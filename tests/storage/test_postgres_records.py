@@ -27,6 +27,12 @@ from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresS
 from reef.storage.sql.setup import postgres_url
 
 
+MEMORY_ARTIFACTS = {
+    "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+    "config": {"label": "storage"},
+}
+
+
 def record(record_id="first", scenario="math"):
     return AgentRecord.create(
         agent_record_id=record_id,
@@ -143,7 +149,7 @@ def test_a_deployment_file_cannot_name_a_storage_class(tmp_path):
         "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
         "  record_database_url: postgresql://user:secret@example.invalid/db\n"
     )
-    with pytest.raises(ValueError, match=r"record_backend must be a string"):
+    with pytest.raises(ValueError, match=r"record-backend must be a string"):
         service_config_from_mapping(translate_layout(load_config(path)))
 
 
@@ -190,7 +196,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
         values = {"record_backend": backend, "record_database_url": url, "record_database_schema": schema}
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
+        artifact_backend=MEMORY_ARTIFACTS,
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
         **values,
@@ -206,8 +212,10 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             assert isinstance(scenario.records, ItemRecordStore)
             if restart:
                 assert scenario.records.read("math", "first") == record()
+                assert dispatcher.storage.read_settings("notes") == ScenarioSettings(owner="acme")
             else:
                 scenario.records.append(record())
+                dispatcher.storage.write_settings("notes", ScenarioSettings(owner="acme"))
         finally:
             dispatcher.close()
 

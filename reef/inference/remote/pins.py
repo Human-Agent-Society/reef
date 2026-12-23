@@ -3,15 +3,195 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
+from reef_client.provider_protocol import SSE_DONE
 
 from reef.core.weight_layout import WeightLayout
 from reef.inference.contracts import parse_full_weight_name
+
+#: Characters stripped by ``bytes.strip()``, used so SSE remainder checks match raw byte semantics.
+ASCII_WHITESPACE = " \t\r\n\x0b\x0c"
+#: Keys whose presence marks an object as a generation payload rather than a pre-generation refusal.
+REFUSAL_EXCLUDED_KEYS = ("text", "choices", "output_ids", "meta_info")
+#: SSE line endings as defined by the SSE specification (CR, LF, or CRLF).
+LINE_END = re.compile(r"[\r\n]")
+
+
+def is_refusal_object(value: Mapping[str, object]) -> bool:
+    """Whether a lone JSON object ``value`` is a pre-generation engine refusal."""
+    return value.get("error") is not None and not any(key in value for key in REFUSAL_EXCLUDED_KEYS)
+
+
+def has_finish_reason(value: Mapping[str, object], engine: str) -> bool:
+    """Whether JSON object ``value`` carries a native finish reason for ``engine``."""
+    if engine == "sglang":
+        meta = value.get("meta_info")
+        return isinstance(meta, dict) and meta.get("finish_reason") is not None
+    choices = value.get("choices")
+    return (
+        isinstance(choices, list)
+        and bool(choices)
+        and all(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
+    )
+
+
+class StreamCompletionVerifier:
+    """Verify incrementally whether an SSE byte stream proves that one native generation stopped.
+
+    Values:
+    - ``engine`` is a ``str``. ``"sglang"`` checks ``meta_info.finish_reason`` on the last JSON event;
+      any other value (for ``"vllm"``) checks ``finish_reason`` on every entry of a non-empty ``choices`` list.
+    - ``decoder`` is a UTF-8 incremental decoder with ``errors="replace"`` that holds at most 3 incomplete bytes.
+    - ``line_parts`` is the ordered list of decoded chunks for the current unfinished line, without CR or LF;
+      it is empty after a line end or when ``failed`` is true.
+    - ``data_lines`` is the ordered list of ``data:`` field values (each with at most one leading ASCII space
+      removed) for the current unfinished SSE event; it is empty after an event boundary or when ``failed`` is true.
+    - ``pending_cr`` is true iff the last decoded character was CR not yet paired with a following LF.
+    - ``event_has_nonspace`` is true iff any completed line in the current unfinished event contained a character
+      outside ``ASCII_WHITESPACE``.
+    - ``done_seen`` is true iff a completed event with data equal to ``SSE_DONE`` has been observed.
+    - ``frame_count`` is a non-negative ``int`` counting completed non-empty JSON data events observed so far.
+    - ``single_refusal`` is true iff ``frame_count >= 1`` and the first JSON event satisfied
+      ``is_refusal_object``.
+    - ``has_error`` is true iff any observed JSON event had a truthy ``"error"`` value.
+    - ``last_has_finish_reason`` is true iff the most recently observed JSON event satisfied ``has_finish_reason``.
+    - ``failed`` is a monotonic ``bool`` latch that becomes true upon trailing data after ``SSE_DONE``,
+      invalid JSON, a non-object JSON event, or an unfinished non-whitespace event at EOF; once true, subsequent
+      bytes are ignored and buffers are cleared.
+    - ``finished`` is a monotonic ``bool`` flag that becomes true once ``finish`` completes.
+
+    Invariant: retained state is ``O(single frame)`` because each line and event is processed and discarded upon
+    completion, and no parsed JSON object or prior frame is stored.
+
+    Purpose: ``RemoteInferenceServer.forward`` feeds each upstream SSE chunk into one verifier per pinned request
+    instead of buffering the entire stream, and ``generation_stopped`` delegates SSE bodies to it.
+    """
+
+    def __init__(self, engine: str) -> None:
+        self.engine = engine
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.line_parts: list[str] = []
+        self.data_lines: list[str] = []
+        self.pending_cr = False
+        self.event_has_nonspace = False
+        self.done_seen = False
+        self.frame_count = 0
+        self.single_refusal = False
+        self.has_error = False
+        self.last_has_finish_reason = False
+        self.failed = False
+        self.finished = False
+
+    def fail(self) -> None:
+        """Latch failure and release buffered state for the remainder of the stream."""
+        self.failed = True
+        self.line_parts.clear()
+        self.data_lines.clear()
+        self.pending_cr = False
+        self.event_has_nonspace = False
+
+    def feed(self, chunk: bytes) -> None:
+        """Consume raw SSE bytes ``chunk`` and update completion state without retaining prior frames.
+
+        Raises ``RuntimeError`` if called after ``finish``.
+        """
+        if self.finished:
+            raise RuntimeError("cannot feed a finished StreamCompletionVerifier")
+        if self.failed or not chunk:
+            return
+        self.consume_text(self.decoder.decode(chunk, final=False))
+
+    def finish(self) -> bool:
+        """Flush pending UTF-8 bytes, reject unfinished non-whitespace events, and return the result.
+
+        Returns true iff the fed stream satisfies all completion invariants of ``generation_stopped``.
+        Repeated calls return the same result without decoding again.
+        """
+        if not self.finished:
+            if not self.failed:
+                self.consume_text(self.decoder.decode(b"", final=True))
+            if not self.failed and (
+                self.event_has_nonspace or any(part.strip(ASCII_WHITESPACE) for part in self.line_parts)
+            ):
+                self.fail()
+            self.line_parts.clear()
+            self.data_lines.clear()
+            self.finished = True
+        if self.failed or self.frame_count == 0:
+            return False
+        if self.frame_count == 1 and self.single_refusal:
+            return True
+        if self.has_error:
+            return False
+        return self.last_has_finish_reason
+
+    def consume_text(self, text: str) -> None:
+        """Split decoded ``text`` on CR, LF, and CRLF line ends and advance line and event state."""
+        position = 0
+        length = len(text)
+        while position < length and not self.failed:
+            if self.pending_cr:
+                self.pending_cr = False
+                if text[position] == "\n":
+                    position += 1
+                    continue
+            match = LINE_END.search(text, position)
+            if match is None:
+                self.line_parts.append(text[position:])
+                return
+            end = match.start()
+            if end > position:
+                self.line_parts.append(text[position:end])
+            self.finish_line()
+            self.pending_cr = text[end] == "\r"
+            position = end + 1
+
+    def finish_line(self) -> None:
+        """Finish the current line; an empty line ends the current SSE event."""
+        if not self.line_parts:
+            self.finish_event()
+            return
+        line = "".join(self.line_parts)
+        self.line_parts.clear()
+        if line.startswith("data:"):
+            self.data_lines.append(line[len("data:") :].removeprefix(" "))
+        if not self.event_has_nonspace and line.strip(ASCII_WHITESPACE):
+            self.event_has_nonspace = True
+
+    def finish_event(self) -> None:
+        """Validate the completed SSE event's joined ``data:`` payload and clear event buffers."""
+        data = "\n".join(self.data_lines)
+        self.data_lines.clear()
+        self.event_has_nonspace = False
+        if not data:
+            return
+        # The terminal marker ends a stream: data or a second marker after it is not a native answer.
+        if self.done_seen:
+            self.fail()
+            return
+        if data == SSE_DONE:
+            self.done_seen = True
+            return
+        try:
+            value = json.loads(data)
+        except ValueError:
+            self.fail()
+            return
+        if not isinstance(value, dict):
+            self.fail()
+            return
+        self.frame_count += 1
+        if self.frame_count == 1:
+            self.single_refusal = is_refusal_object(value)
+        if value.get("error"):
+            self.has_error = True
+        self.last_has_finish_reason = has_finish_reason(value, self.engine)
 
 
 def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:
@@ -26,40 +206,20 @@ def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:
     case.
     """
     if "text/event-stream" in content_type:
-        decoder = SSEFrameDecoder()
-        frames = decoder.feed(body)
-        final, remainder = decoder.finalize()
-        events = [data for frame in (*frames, *final) if (data := frame_data(frame))]
-        # The terminal marker ends a stream: an unfinished event or data after the marker is not a native answer.
-        if remainder.strip() or SSE_DONE in events[:-1]:
-            return False
-        documents: list[str | bytes] = [data for data in events if data != SSE_DONE]
-    else:
-        documents = [body]
+        verifier = StreamCompletionVerifier(engine)
+        verifier.feed(body)
+        return verifier.finish()
     try:
-        values = [json.loads(document) for document in documents]
+        value = json.loads(body)
     except ValueError:
         return False
-    if not values or not all(isinstance(value, dict) for value in values):
+    if not isinstance(value, dict):
         return False
-    if (
-        len(values) == 1
-        and values[0].get("error") is not None
-        and not any(key in values[0] for key in ("text", "choices", "output_ids", "meta_info"))
-    ):
+    if is_refusal_object(value):
         return True
-    if any(value.get("error") for value in values):
+    if value.get("error"):
         return False
-    last = values[-1]
-    if engine == "sglang":
-        meta = last.get("meta_info")
-        return isinstance(meta, dict) and meta.get("finish_reason") is not None
-    choices = last.get("choices")
-    return (
-        isinstance(choices, list)
-        and bool(choices)
-        and all(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
-    )
+    return has_finish_reason(value, engine)
 
 
 class RequestPins:

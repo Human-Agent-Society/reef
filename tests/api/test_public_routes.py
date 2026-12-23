@@ -102,7 +102,7 @@ def test_the_routes_that_a_scoped_credential_opens_come_from_the_table() -> None
         "inference.post_artifact_evaluation",
         "inference.post_artifact_evaluation_attempt",
     }
-    assert opened(ROUND_MODEL_ROUTES) == {"inference.post_evaluation"}
+    assert opened(ROUND_MODEL_ROUTES) == {"inference.post_evaluation", "inference.post_named_model"}
     assert opened(ROUND_ROUTES) == {name for name in ROUTES if name.startswith("recipe_rounds.")}
     # The patterns read raw paths: an escaped "/" stays in its segment, and a step is one to nine digits.
     assert EVALUATION_ROUTES.match("/reef/scenarios/team%2Fagent/evaluation/v1/messages")

@@ -37,9 +37,13 @@ def kinds() -> list[ModuleType]:
 
 
 def summary(value: object) -> str:
-    """The first paragraph of the docstring of ``value`` as one line; empty for a value with no docstring."""
+    """The first paragraph of the docstring of ``value`` as one line; empty for a value with no docstring.
+
+    A Sphinx role such as ``:meth:`open` `` becomes the literal ``open``, because the site knows no Sphinx roles.
+    """
     paragraph = (inspect.getdoc(value) or "").split("\n\n")[0]
-    return " ".join(line.strip() for line in paragraph.splitlines())
+    line = " ".join(line.strip() for line in paragraph.splitlines())
+    return re.sub(r":[a-z]+:`~?([^`]+)`", r"``\1``", line)
 
 
 def is_error(value: object) -> bool:

@@ -208,7 +208,7 @@ class HttpInferenceHandler(InferenceHandler):
     UpstreamRequestHeaders implementations provide artifact identity, provider
     authentication, or deployment-specific headers.
 
-    ``inference`` returns the provider's JSON object. A provider status of 400 or more raises
+    ``inference`` returns the provider's JSON object. A provider status of 300 or more, after redirects, raises
     ``UpstreamStatusError`` with that status, the provider's ``Retry-After`` wait (``retry_after_seconds``) and the
     limit that its reply names (``upstream_limit``); the handler sends each request once. A successful status
     whose body is not one JSON object raises ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``,
@@ -276,12 +276,14 @@ class HttpInferenceHandler(InferenceHandler):
             "headers": dict(headers),
         }
 
-    def _status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
+    def status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
+        """The error of a provider's answer with ``status``, 300 or more, the text ``body`` and the ``Retry-After``
+        header value. A redirect that the handler did not follow is the provider's failure, with status 502."""
         # Only the wait of the header leaves the reply: no other provider header reaches the error.
         wait_seconds = retry_after_seconds(retry_after, time.time())
         return UpstreamStatusError(
             f"{self._error_label} returned {status}: {body[:400]}",
-            status=status,
+            status=status if status >= 400 else 502,
             retry_after_seconds=wait_seconds,
             limit=upstream_limit(status, body, retry_after=wait_seconds),
         )
@@ -328,10 +330,10 @@ class HttpInferenceHandler(InferenceHandler):
         try:
             response = await self.send(session, self.post_arguments(artifact, path, payload))
             async with response:
-                if response.status >= 400:
+                if response.status >= 300:
                     # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
                     body = (await response.read()).decode(errors="replace")
-                    raise self._status_error(response.status, body, response.headers.get("Retry-After"))
+                    raise self.status_error(response.status, body, response.headers.get("Retry-After"))
                 try:
                     value = await response.json()
                 except (aiohttp.ContentTypeError, ValueError) as exc:
@@ -376,13 +378,13 @@ class HttpInferenceHandler(InferenceHandler):
             if shared is None:
                 await session.close()
 
-        if response.status >= 400:
+        if response.status >= 300:
             retry_after = response.headers.get("Retry-After")
             try:
                 body = error_text(await response.read(), response.headers.get("Content-Encoding"))
             finally:
                 await close()
-            raise self._status_error(response.status, body, retry_after)
+            raise self.status_error(response.status, body, retry_after)
         return InferenceStream(
             status=response.status,
             headers={

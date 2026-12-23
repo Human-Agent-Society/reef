@@ -143,6 +143,8 @@ class RequestHandling:
             artifact_id=normalized_payload.get("artifact_id"),
         )
         try:
+            if parsed.request_type is RequestType.REPORT:
+                self._dispatcher.records.check_report(item, payload)
             return self._dispatcher.records.accept_record(item)
         except Exception as exc:
             logger.warning(

@@ -7,12 +7,14 @@ overridden hook, a table of references or a file named after an internal concept
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 
 import pytest
 
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.protocol.evaluation.selection import Evaluation
 from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
@@ -24,6 +26,16 @@ RECIPE_MODULES = sorted(
 )
 #: The hooks that the declarations replace: no recipe overrides one.
 REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
+#: The recipe directories, and the config files of their examples (``reef recipe run --config @config.json``).
+RECIPE_DIRECTORIES = sorted(path.parent for path in (REPO_ROOT / "recipes").glob("**/recipe/recipe.yml"))
+RUN_CONFIGS = [
+    (directory, path)
+    for directory in RECIPE_DIRECTORIES
+    for path in sorted((directory.parent / "examples").rglob("config*.json"))
+]
+#: The config keys that hold the address, the key or the API of a model. ``inference.models`` of the deployment file
+#: holds them for every recipe.
+MODEL_ADDRESS_KEYS = {"model_url", "model_api", "model_api_key_env", "models", "served_api"}
 
 
 def recipe_classes() -> list[type[Recipe]]:
@@ -84,3 +96,28 @@ def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     assert (
         not older
     ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+
+
+@pytest.mark.unit
+def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
+    assert RUN_CONFIGS
+    for directory, path in RUN_CONFIGS:
+        # Reef refuses a run with another key.
+        unknown = set(json.loads(path.read_text())) - set(read_recipe_manifest(directory).config)
+        assert not unknown, f"{path.relative_to(REPO_ROOT)}: {sorted(unknown)}"
+
+
+@pytest.mark.unit
+def test_a_recipe_names_each_model_that_it_calls() -> None:
+    callers = 0
+    for directory in RECIPE_DIRECTORIES:
+        manifest = read_recipe_manifest(directory)
+        config = manifest.config
+        names = [key for key in config if key in ("model", "judge_model", "extract_model")]
+        if names:
+            callers += 1
+            assert "model_timeout_s" in config, directory
+            assert not MODEL_ADDRESS_KEYS & set(config) and not manifest.src.secrets, directory
+            for key in names:
+                assert config[key] in ("active", ""), f"{directory}: active is the model that the scenario serves"
+    assert callers == 5

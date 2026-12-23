@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from typing import Any
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
+from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, converted_apis
 from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 
@@ -518,3 +524,159 @@ def test_a_call_can_be_sent_again(path):
 
     assert asyncio.run(twice())["model"]
     assert backend.bodies[0] == backend.bodies[1]
+
+
+class MessageTokenTokenizer:
+    """Tokenizer that encodes the JSON-serialized chat messages so prompt IDs change with every rendered character."""
+
+    def __init__(self) -> None:
+        self.rendered_messages: list[list[dict[str, Any]]] = []
+
+    def apply_chat_template(
+        self, messages: list[dict[str, Any]], *, tokenize: bool, add_generation_prompt: bool, **kwargs: Any
+    ) -> list[int]:
+        assert tokenize is True and add_generation_prompt is True
+        self.rendered_messages.append(messages)
+        return [ord(char) for char in json.dumps(messages, ensure_ascii=False)]
+
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        return "".join(chr(token) for token in token_ids)
+
+
+def billing_message_body(system: Any) -> dict[str, Any]:
+    return {
+        "model": "served-model",
+        "max_tokens": 2,
+        "system": system,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+def test_anthropic_request_strips_billing_header_blocks_matching_dialects() -> None:
+    first_payload = billing_message_body(
+        [
+            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=abcd1234;"},
+            {"type": "text", "text": "You are concise."},
+        ]
+    )
+    second_payload = billing_message_body(
+        [
+            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=ef567890;"},
+            {"type": "text", "text": "You are concise."},
+        ]
+    )
+    original_first = copy.deepcopy(first_payload)
+    first_request = anthropic_request(first_payload)
+    second_request = anthropic_request(second_payload)
+    assert first_request == second_request
+    assert first_request["messages"] == [
+        {"role": "system", "content": "You are concise."},
+        {"role": "user", "content": "hi"},
+    ]
+    assert first_payload == original_first
+
+    only_header = billing_message_body([{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=only;"}])
+    assert anthropic_request(only_header)["messages"] == [{"role": "user", "content": "hi"}]
+
+    # Match dialects.py: validate block type first, match exact case and no leading whitespace, leave strings intact.
+    with pytest.raises(ValueError, match="supports only text blocks"):
+        anthropic_request(billing_message_body([{"type": "image", "text": f"{BILLING_HEADER} cch=1;"}]))
+    for kept in (
+        [{"type": "text", "text": f" {BILLING_HEADER} cch=1;"}],
+        [{"type": "text", "text": f"{BILLING_HEADER.upper()} cch=1;"}],
+        f"{BILLING_HEADER} cch=1;",
+    ):
+        expected = kept[0]["text"] if isinstance(kept, list) else kept
+        assert anthropic_request(billing_message_body(kept))["messages"][0] == {"role": "system", "content": expected}
+
+    # The shared helper must not mutate the input sequence.
+    blocks = [{"type": "text", "text": f"{BILLING_HEADER} cch=1;"}, {"type": "text", "text": "Keep me."}]
+    assert strip_billing_header_blocks(blocks) == [{"type": "text", "text": "Keep me."}]
+    assert len(blocks) == 2
+
+
+@pytest.mark.parametrize(
+    ("handler_type", "generate_path"),
+    [
+        (SGLangInferenceHandler, "/generate"),
+        (VLLMInferenceHandler, "/inference/v1/generate"),
+    ],
+)
+def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
+    handler_type: type[SGLangInferenceHandler] | type[VLLMInferenceHandler],
+    generate_path: str,
+) -> None:
+    async def run() -> None:
+        received_prompt_ids: list[list[int]] = []
+
+        async def generate(request: web.Request) -> web.Response:
+            body = await request.json()
+            if handler_type is SGLangInferenceHandler:
+                received_prompt_ids.append(body["input_ids"])
+                return web.json_response(
+                    {
+                        "text": "ok",
+                        "meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": [[-0.1, 65]]},
+                    }
+                )
+            prompt_ids = body["token_ids"]
+            received_prompt_ids.append(prompt_ids)
+            return web.json_response(
+                {
+                    "request_id": "req-1",
+                    "model": "served-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "token_ids": [65],
+                            "logprobs": {"content": [{"token": "A", "logprob": -0.1, "bytes": None}]},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": 1, "total_tokens": 1},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post(generate_path, generate)
+        async with TestServer(app) as server:
+            tokenizer = MessageTokenTokenizer()
+            handler = handler_type(str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=tokenizer)
+            first_body = billing_message_body(
+                [
+                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=aaaa1111;"},
+                    {"type": "text", "text": "You are helpful."},
+                ]
+            )
+            second_body = billing_message_body(
+                [
+                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=bbbb2222;"},
+                    {"type": "text", "text": "You are helpful."},
+                ]
+            )
+            only_header_body = billing_message_body(
+                [{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=cccc3333;"}]
+            )
+            expected_first = copy.deepcopy(first_body)
+            expected_second = copy.deepcopy(second_body)
+
+            first_call = model_call(handler, MESSAGES_PATH, first_body, model_name=None, serving_config={})
+            second_call = model_call(handler, MESSAGES_PATH, second_body, model_name=None, serving_config={})
+            assert isinstance(first_call, NativeCall) and isinstance(second_call, NativeCall)
+            await first_call.send(artifact())
+            await second_call.send(artifact())
+
+            assert first_call.recorded == expected_first
+            assert second_call.recorded == expected_second
+            assert received_prompt_ids[0] == received_prompt_ids[1]
+
+            first_count = await handler.inference(artifact(), "/v1/messages/count_tokens", first_body)
+            second_count = await handler.inference(artifact(), "/v1/messages/count_tokens", second_body)
+            assert first_count == second_count == {"input_tokens": len(received_prompt_ids[0])}
+
+            await handler.inference(artifact(), MESSAGES_PATH, only_header_body)
+            assert tokenizer.rendered_messages[-1] == [{"role": "user", "content": "hi"}]
+            only_header_count = await handler.inference(artifact(), "/v1/messages/count_tokens", only_header_body)
+            assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
+
+    asyncio.run(run())

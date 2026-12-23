@@ -451,6 +451,7 @@ components:
         previous_job_id: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/previous_job_id}
         train_from_artifact_id: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/train_from_artifact_id}
         model: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/model}
+        sources: {$ref: ../messages.schema.json#/$defs/JobPayload/properties/sources}
         scenario: {$ref: common.yaml#/components/schemas/Identifier}
         job_id: {$ref: common.yaml#/components/schemas/Identifier}
         ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
@@ -477,6 +478,32 @@ components:
         model: null
         scenario: demo
         job_id: trainingjobs-1
+        max_attempts: 3
+      - backend: tinker
+        start: snapshot:{"revision":"artifact-a1","root":null}
+        data:
+          data_id: demo:data:2
+          uri: s3://reef-example/job-data
+          key: demo/data/2
+          sample_count: 2
+          kind: trajectory
+        parameters: {}
+        request:
+          id: trainingrequests-2
+          text: Improve the explanation.
+          parameters: {}
+        component: weights
+        previous_job_id: null
+        train_from_artifact_id: artifact-a1
+        model: null
+        sources:
+        - kind: set
+          name: helpful
+          scenario: demo
+          repeat: 2.5
+          count: 2
+        scenario: demo
+        job_id: trainingjobs-2
         max_attempts: 3
     Resource:
       allOf:

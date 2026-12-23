@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import time
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -51,6 +52,9 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:.+}", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}", _ok)
     app.router.add_get("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", _ok)
+    app.router.add_post("/reef/scenarios/{scenario}/models/{model}/v1/service-token", _service_token)
+    app.router.add_post("/reef/scenarios/{scenario}/models/{model}/v1/{route:.+}", _ok)
+    app.router.add_get("/reef/scenarios/{scenario}/models/{model}/v1/{route:.+}", _ok)
 
     async def _round(request: web.Request) -> web.Response:
         credential = round_credential(request)
@@ -347,15 +351,17 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
     asyncio.run(run())
 
 
-def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -> None:
+@pytest.mark.parametrize("model", ["evaluation", "models/judge"], ids=["served model", "named model"])
+def test_a_src_token_opens_the_unrecorded_model_calls_of_its_scenario_alone(model: str) -> None:
+    call = f"/reef/scenarios/mine/{model}/v1/chat/completions"
+
     async def run() -> None:
-        call = "/reef/scenarios/mine/evaluation/v1/chat/completions"
         async with _make_client("secret") as client:
             # An OpenAI client sends the token as a Bearer credential, an Anthropic one in x-api-key.
             for headers in ({"Authorization": f"Bearer {round_token()}"}, {"x-api-key": round_token()}):
                 response = await client.post(call, headers=headers)
                 assert response.status == 200
-            service_token = "/reef/scenarios/mine/evaluation/v1/service-token"
+            service_token = f"/reef/scenarios/mine/{model}/v1/service-token"
             response = await client.post(service_token, headers={"x-api-key": round_token()})
             assert (response.status, await response.text()) == (200, "False")
 
@@ -364,6 +370,8 @@ def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -
                 ("POST", call, round_token("other")),
                 ("POST", call, round_token(expires_at=int(time.time()) - 1)),
                 ("GET", call, round_token()),
+                ("POST", "/reef/scenarios/mine/models/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/models/a/b/v1/chat/completions", round_token()),
                 # Calls that make a record, and evaluation calls that name an artifact or a component.
                 ("POST", "/v1/chat/completions", round_token()),
                 ("POST", "/reef/scenarios/mine/v1/chat/completions", round_token()),

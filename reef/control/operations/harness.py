@@ -26,6 +26,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
 from reef.control.trainers.trainer import Trainer
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.core.work.harness import HarnessImportAnswer
@@ -287,10 +288,10 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
 
 
 def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
-    """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ArtifactNotFoundError`` for an
-    unknown one or one without files. It never creates a scenario."""
+    """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ScenarioNotFoundError`` for an
+    unknown one, and ``ArtifactNotFoundError`` for one without files. It never creates a scenario."""
     if not dispatcher.scenarios.has(scenario_name):
-        raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
+        raise ScenarioNotFoundError(f"unknown scenario {scenario_name!r}")
     scenario = dispatcher.lifecycle.registry.get_or_create(scenario_name)
     if scenario is None:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")

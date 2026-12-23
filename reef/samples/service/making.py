@@ -128,7 +128,7 @@ class SampleMaker:
         if work.source is not None:
             raise PluginConfigError(
                 f"{work.samples} is a class of recipe source {work.source}, and this samples service makes samples in "
-                "its own process: the deployment sets reef.recipe_host"
+                "its own process: the deployment sets reef.recipe-host"
             )
         samples_class = import_plugin_class(work.samples, Samples, setting="make_samples samples")
         report_type = (

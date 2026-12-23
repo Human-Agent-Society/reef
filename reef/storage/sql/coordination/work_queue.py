@@ -7,11 +7,13 @@ import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cached_property
 from typing import ClassVar, Literal
 
 import sqlalchemy
 from sqlalchemy import (
     ColumnElement,
+    Select,
     and_,
     bindparam,
     case,
@@ -256,6 +258,36 @@ class SQLWorkQueue(SQLWorkQueueBase):
         pos = func.strpos(col, ":")
         return case((pos > 0, func.split_part(col, ":", 1)), else_=col)
 
+    @cached_property
+    def takeable(self) -> tuple[ColumnElement[bool], ...]:
+        """The conditions of an item that a worker can take: queued in the queue ``look_queue``, of one of the kinds
+        ``look_kinds``, available at ``look_moment``, and with no earlier open item of its serial key."""
+        item = self.table
+        earlier = self.table.alias("earlier")
+        blocked = exists(
+            select(earlier.c.item_id).where(
+                earlier.c.queue == item.c.queue,
+                earlier.c.serial_key == item.c.serial_key,
+                earlier.c.serial_key.is_not(None),
+                earlier.c.created_sequence < item.c.created_sequence,
+                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
+                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
+            )
+        )
+        return (
+            item.c.queue == bindparam("look_queue"),
+            item.c.state == "queued",
+            item.c.kind.in_(bindparam("look_kinds", expanding=True)),
+            item.c.available_at <= bindparam("look_moment"),
+            not_(and_(item.c.serial_key.is_not(None), blocked)),
+        )
+
+    @cached_property
+    def any_takeable(self) -> Select[tuple[str]]:
+        """The query of a look for an item. Each idle worker runs it several times a second, and to build it takes
+        longer than to run it."""
+        return select(self.table.c.item_id).where(*self.takeable).limit(1)
+
     @queue_operation
     def take(
         self,
@@ -278,33 +310,20 @@ class SQLWorkQueue(SQLWorkQueueBase):
             return None
         moment = clock(now)
         item = self.table
-        earlier = self.table.alias("earlier")
-        blocked = exists(
-            select(earlier.c.item_id).where(
-                earlier.c.queue == item.c.queue,
-                earlier.c.serial_key == item.c.serial_key,
-                earlier.c.serial_key.is_not(None),
-                earlier.c.created_sequence < item.c.created_sequence,
-                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
-                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
-            )
-        )
-        conditions = [
-            item.c.queue == queue,
-            item.c.state == "queued",
-            item.c.kind.in_(list(kinds)),
-            item.c.available_at <= moment,
-            not_(and_(item.c.serial_key.is_not(None), blocked)),
-        ]
+        conditions = list(self.takeable)
+        any_takeable = self.any_takeable
         if exclude_item_ids:
-            conditions.append(item.c.item_id.not_in(sorted(exclude_item_ids)))
-        base_query = select(item).where(*conditions)
+            not_excluded = item.c.item_id.not_in(sorted(exclude_item_ids))
+            conditions.append(not_excluded)
+            any_takeable = any_takeable.where(not_excluded)
+        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": moment}
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
         with self.database.read() as connection:
             dialect = connection.dialect.name
-            if connection.execute(base_query.limit(1)).first() is None:
+            if connection.execute(any_takeable, look).first() is None:
                 return None
+        base_query = select(item).where(*conditions)
         order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
         if fair_group is None:
             query = base_query.order_by(order_sequence).limit(1)
@@ -341,7 +360,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            found = connection.execute(query).mappings().first()
+            found = connection.execute(query, look).mappings().first()
             if found is None:
                 return None
             chosen = item_from_row(found)

@@ -45,8 +45,10 @@ class RoundContext:
     """The context of one round, as both scripts read it from ``round.json``.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1: a round that stopped with an error
-    runs again as its next attempt. ``start_artifact`` is the artifact that the round starts from and
-    ``serving_artifact`` the one that serves when the round starts; each is None while the runtime has none.
+    runs again as its next attempt. ``start_artifact`` is the training start when the attempt
+    opens: the artifact that a training without ``train_from`` continues, also when it does not serve.
+    ``serving_artifact`` is the active artifact then, also while its runtime is stopped. Each is None while the
+    scenario has none.
     ``config`` is the recipe's config with the mount's overrides. ``budget`` holds the limits;
     ``gpu_hours_used`` and ``credits_used`` are finite numbers from 0. ``history`` holds a summary of each earlier
     round that has one, in increasing order of ``round``, each below ``round``.
@@ -98,20 +100,26 @@ class RoundContext:
 class RoundNetwork:
     """The services that a round's scripts reach.
 
-    Values: ``recipe_api_url`` is the absolute http or https URL of the recipe API. ``model_gateway_url`` is the
-    absolute http or https URL at which ``src`` calls the model that its scenario serves, or None for a scenario that
-    serves none. ``restricted`` is True when ``src`` may reach only the hosts of both and of ``src.egress``, and the
-    tests only the recipe API; False leaves the network public, for a local environment such as Docker that cannot
+    Values: ``recipe_api_url`` is the absolute http or https URL of the recipe API. ``models_url`` is the absolute
+    http or https URL below which ``src`` calls the models that ``inference.models`` names. ``model_gateway_url`` is
+    the absolute http or https URL at which ``src`` calls the model that its scenario serves, or None for a scenario
+    that serves none. ``restricted`` is True when ``src`` may reach only the hosts of these and of ``src.egress``, and
+    the tests only the recipe API; False leaves the network public, for a local environment such as Docker that cannot
     enforce Harbor's allowlist. Purpose: the round writer gives the URLs to the scripts and writes each phase's
     network policy from it.
     """
 
     recipe_api_url: str
+    models_url: str
     model_gateway_url: str | None = None
     restricted: bool = True
 
     def __post_init__(self) -> None:
-        for label, url in (("recipe_api_url", self.recipe_api_url), ("model_gateway_url", self.model_gateway_url)):
+        for label, url in (
+            ("recipe_api_url", self.recipe_api_url),
+            ("models_url", self.models_url),
+            ("model_gateway_url", self.model_gateway_url),
+        ):
             if url is not None and (urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname):
                 raise RoundTaskError(f"{label} is an absolute http or https URL")
 
@@ -120,9 +128,11 @@ class RoundNetwork:
         return self.allowlist(self.recipe_api_url)
 
     def src_policy(self, egress: tuple[str, ...]) -> dict[str, object]:
-        """The Harbor network policy of ``src``: the hosts of the recipe API, of the served model and of ``egress``,
-        or public."""
-        urls = [self.recipe_api_url] + ([] if self.model_gateway_url is None else [self.model_gateway_url])
+        """The Harbor network policy of ``src``: the hosts of the recipe API, of the models and of ``egress``, or
+        public."""
+        urls = [self.recipe_api_url, self.models_url] + (
+            [] if self.model_gateway_url is None else [self.model_gateway_url]
+        )
         return self.allowlist(*urls, hosts=egress)
 
     def allowlist(self, *urls: str, hosts: tuple[str, ...] = ()) -> dict[str, object]:
@@ -224,8 +234,9 @@ def task_config(manifest: RecipeManifest, context: RoundContext, network: RoundN
     }
     environment = network.policy() | {key: value for key, value in resources.items() if value is not None}
     src_env = script_env("/solution", SRC_TOKEN_VARIABLE) | {name: f"${{{name}}}" for name in manifest.src.secrets}
+    # The tests' token opens no model call, so only src gets the addresses.
+    src_env["REEF_MODELS_URL"] = network.models_url
     if network.model_gateway_url is not None:
-        # The tests' token opens no model call, so only src gets the address.
         src_env["REEF_MODEL_GATEWAY_URL"] = network.model_gateway_url
     config: dict[str, object] = {
         "schema_version": HARBOR_SCHEMA_VERSION,

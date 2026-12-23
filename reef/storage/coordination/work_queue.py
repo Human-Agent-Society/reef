@@ -66,8 +66,10 @@ class WorkLogs(ABC):
         *,
         created_sequence: int | None = None,
     ) -> None:
-        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. Each line's number is new in the
-        attempt. A flush can follow completion. With a creation sequence, discard lines for a deleted or replaced item.
+        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. A line whose number already exists
+        in the attempt keeps the stored line, so retrying a timed-out write is safe; the Data Service raises
+        ``WorkConflictError`` if the new line differs. A flush can follow completion. With a creation sequence, discard
+        lines for a deleted or replaced item.
         """
 
     @abstractmethod

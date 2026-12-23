@@ -113,7 +113,9 @@ def error_response(
         "error": {"code": code, "message": message, "retryable": retryable, "details": dict(details or {})},
         "request_id": request_id,
     }
-    return web.json_response(body, status=status, headers={**(headers or {}), "X-Request-ID": request_id})
+    return web.json_response(
+        body, status=status, headers={**(headers or {}), "X-Request-ID": request_id, "Cache-Control": "no-store"}
+    )
 
 
 def upstream_status(exc: UpstreamStatusError) -> int:
@@ -294,4 +296,5 @@ __all__ = [
     "translate_error",
     "translate_errors",
     "translate_http_error",
+    "translate_model_error",
 ]

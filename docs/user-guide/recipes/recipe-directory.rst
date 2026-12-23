@@ -25,8 +25,9 @@ Start it on a scenario of a running Reef:
 
    reef recipe run demo my-recipe
 
-The deployment must set ``reef.recipe-sources`` and ``reef.recipe-api-url`` (`Run the recipe
-<../../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
+A scenario that does not exist yet also needs ``--model MODEL``, the model that it serves (`reef recipe
+<../../reference/cli.rst#reef-recipe>`__). The deployment must set ``reef.recipe-sources`` and ``reef.recipe-api-url``
+(`Run the recipe <../../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 
 How a round runs
 ----------------
@@ -50,6 +51,8 @@ A run is a sequence of rounds. Each round goes through these stages:
 - A **candidate** is an artifact that ``src`` proposed: one that a job trained, or a harness that the script edited.
 - Without ``tests/``, the last candidate of the round serves.
 - A script sets the condition of the next round, such as "when this job ends" or "after 10 new reports".
+- The artifact that serves stays when a person activated another one during the round, or when the candidate waits for
+  a person's review (`How a run runs <../../reference/http-api-recipe-runs.rst#how-a-run-runs>`__).
 - When ``src`` fails, the round runs again, up to three attempts. Then the run fails.
 
 A round is a Harbor task: ``src`` is its solution, and ``tests`` its verifier. Each script runs in a container of its
@@ -98,69 +101,113 @@ This one uses every group of keys that Reef applies:
      objectives: [sft]
    budget:
      deadline: 2027-01-31T00:00:00Z
+   report: report.schema.json
 
 Reef refuses a key that this page does not list, and a file that the manifest names and the directory does not hold.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 16 58
+   :widths: 24 10 14 52
 
    * - Key
+     - Type
      - Default
      - Value
    * - ``schema``
+     - String
      - Required
      - ``reef.recipe/1``
    * - ``name``
+     - String
      - Required
      - A lower case name, or ``owner/name``. Digits, ``.``, ``_`` and ``-`` can follow the first character
    * - ``version``
+     - String
      - Required
      - A text. Quote a number: ``"1"``
    * - ``target``
+     - String
      - ``weights``
      - The component that the recipe trains: ``weights``, ``harness``, or another one of the deployment
    * - ``environment.cpus``, ``environment.memory_mb``, ``environment.storage_mb``
+     - Numbers
      - The sandbox provider's
      - The resources of the container
    * - ``src.entry``
+     - String
      - ``src/run.sh``
      - The script of each round, a file below ``src/``
    * - ``src.timeout_sec``
+     - Number
      - Required
      - Harbor stops the script after this many seconds
    * - ``src.egress``
+     - List
      - ``[]``
      - More hosts that ``src`` may reach: host names, IP addresses or CIDR ranges (`Network and secrets`_)
    * - ``src.secrets``
+     - List
      - ``[]``
      - Variables of the evaluation service's environment that ``src`` gets (`Network and secrets`_)
    * - ``tests``
+     - Object
      - No tests
      - ``tests.entry``, a file below ``tests/`` (default ``tests/test.sh``), and ``tests.timeout_sec``, required.
        The directory has ``tests/`` only with this key
    * - ``carry``
+     - List
      - ``[]``
      - Absolute container paths that ``src`` of the next round finds again (`Keep data between rounds`_)
    * - ``config``
+     - Object
      - ``{}``
-     - A JSON object that both scripts read. ``reef recipe run --config`` merges into it for one run:
-       nested objects merge key by key, and any other value replaces
+     - A JSON object that both scripts read. ``reef recipe run --config`` merges into it for one run,
+       key by key, in nested objects too. Declare each key that a script reads: Reef refuses a run with another
+       top-level key
    * - ``permissions.actions``
+     - List
      - ``[]``
      - What the scripts may do (`Permissions`_)
    * - ``permissions.objectives``
+     - List
      - ``[]``
      - The built-in `algorithms <../recipes.rst#algorithms>`__ that ``src`` may train, such as ``sft``
    * - ``budget.deadline``
+     - String
      - No deadline
      - An ISO 8601 time with a time zone. The run ends then
+   * - ``report``
+     - String
+     - Every report passes
+     - The path of a JSON Schema file for client reports (`The reports that a recipe takes`_)
 
 .. note::
 
-   Reef checks these keys but does not apply them yet: ``budget.gpu_hours``, ``budget.credits``,
-   ``permissions.models``, and ``report``, the path of a JSON Schema for client reports. Do not rely on them as a
-   limit.
+   Reef checks these keys but does not apply them yet: ``budget.gpu_hours``, ``budget.credits`` and
+   ``permissions.models``. Do not rely on them as a limit.
+
+The reports that a recipe takes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A recipe that cannot train on a report without a score says so in the file that ``report`` names:
+
+.. code:: json
+
+   {"type": "object", "required": ["score"], "properties": {"score": {"type": "number"}}}
+
+While the run runs, ``POST /reef/report`` checks each report against this schema, and answers 400 with the field that is
+wrong, such as ``score is required``. So a client learns at once that its report cannot train. `GET .../contract
+<../../reference/http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ shows the schema.
+
+- The schema describes the body as the client sends it, without ``agent_record_id``. Reef stores only ``score``,
+  ``feedback``, ``references`` and ``metadata``, so require no other key. ``"additionalProperties": false`` refuses a
+  misspelled key.
+- Reef takes these keywords: ``type``, ``properties``, ``required``, ``additionalProperties``, ``items`` and ``anyOf``.
+  ``title``, ``description``, ``default``, ``examples``, ``$schema`` and ``$comment`` explain and check nothing. The
+  start of a run refuses any other keyword, such as ``$ref`` or ``minimum``.
+- The file holds at most 64 KiB, 32 levels of schemas, and 16 options in its ``anyOf`` lists together.
+- The schema applies from the start of the run to its end. Reef does not check stored reports again, nor reports that
+  a client imports with ``POST /reef/records``. So the script still skips a report that it cannot use.
 
 Permissions
 ~~~~~~~~~~~
@@ -212,7 +259,8 @@ src/
 ----
 
 Reef starts ``src.entry`` in the recipe directory, as a program. So its first line names its interpreter, such as
-``#!/usr/bin/env python3``. A Python script reads the round and takes actions with ``reef_client.recipe``:
+``#!/usr/bin/env python3``. A Python script reads the round and takes actions with ``reef_client.recipe``
+(`Round script API <../../reference/recipe-script-api.rst>`__ defines each method):
 
 .. code:: python
 
@@ -269,6 +317,9 @@ that this run served before:
            reward=score,
        )
 
+Reef evaluates a candidate with new weights only on a runtime that answers from any version, such as Tinker. On Slime
+with SGLang, ``evaluate`` refuses it (400).
+
 ``decide`` writes two files into ``/logs/verifier``. A script in another language writes them itself:
 
 - ``reward.json``: an object of numbers, such as ``{"reward": 0.62}``.
@@ -317,6 +368,9 @@ Use the variables, not the paths:
    * - ``REEF_MODEL_GATEWAY_URL``
      - ``src`` only, when the scenario serves a model: where to `call it
        <../../reference/http-api-recipe-runs.rst#call-the-served-model>`__
+   * - ``REEF_MODELS_URL``
+     - ``src`` only: where to `call the models outside Reef
+       <../../reference/http-api-recipe-runs.rst#call-a-model-outside-reef>`__ that the deployment names
    * - Each name of ``src.secrets``
      - ``src`` only: its value
 
@@ -333,7 +387,9 @@ Use the variables, not the paths:
    * - ``round``, ``attempt``
      - The number of the round, from 0, and of its attempt, from 1
    * - ``start_artifact``, ``serving_artifact``
-     - The artifact that the round starts from, and the one that serves. Null when there is none
+     - The training start, from which the next job trains, and the artifact that serves. The training start is the
+       newest trained artifact, until a person sets another one with `train-from
+       <../operate.rst#train-from-an-artifact>`__. Null when there is none
    * - ``config``
      - ``config`` of the manifest with the changes of ``--config``
    * - ``budget``
@@ -358,10 +414,15 @@ A new run starts with none of them.
 Network and secrets
 -------------------
 
-``src`` reaches Reef's round routes, the served model and the hosts of ``src.egress``. The tests reach the round
-routes only. Docker cannot enforce this: there, both scripts reach the whole network.
+``src`` reaches Reef's round routes, the served model, the models of ``inference.models`` and the hosts of
+``src.egress``. The tests reach the round routes only. Docker cannot enforce this: there, both scripts reach the whole
+network.
 
-``src.secrets`` names variables, such as ``OPENAI_API_KEY``. Set each one in the environment of the evaluation service,
+To call a model outside Reef, such as a judge, name it in `inference.models
+<../../reference/configuration-inference.rst#name-models-outside-reef>`__ of the deployment. Reef sends the call and
+keeps the provider's key.
+
+``src.secrets`` names variables, such as ``HF_TOKEN``. Set each one in the environment of the evaluation service,
 which is the process of ``reef serve`` when one process runs every service. A round fails when a variable is
 missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``.
 
@@ -390,7 +451,7 @@ Each recipe below keeps its directory in ``recipe/``:
    * - `minimal <../../../recipes/minimal/README.md>`__
      - The smallest complete recipe: train on the runs that passed
    * - `SDFT <../evolve-your-model.rst>`__
-     - Training on corrections, with a walk through the code
+     - Training on demonstrations, with a walk through the code
    * - `GEPA <../evolve-your-harness.rst>`__
      - A harness that a model rewrites, with a walk through the code
    * - `TTT-Discover <../../../recipes/tttd/README.md>`__

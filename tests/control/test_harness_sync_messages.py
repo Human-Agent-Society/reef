@@ -6,6 +6,7 @@ import pytest
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.operations.harness_imports import import_answer
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.work.harness import (
     HARNESS_SYNC_CONTRACT,
     HARNESS_SYNC_KIND,
@@ -90,7 +91,11 @@ def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> No
 @pytest.mark.unit
 def test_import_answer_gives_the_answer_or_raises_the_error_of_the_refusal() -> None:
     assert import_answer(final({"answer": ANSWER})).to_json() == ANSWER
-    for kind, error in (("conflict", ArtifactConflictError), ("not_found", ArtifactNotFoundError)):
+    for kind, error in (
+        ("conflict", ArtifactConflictError),
+        ("scenario_not_found", ScenarioNotFoundError),
+        ("not_found", ArtifactNotFoundError),
+    ):
         with pytest.raises(error, match="no"):
             import_answer(final({"refused": {"kind": kind, "message": "no"}}))
     with pytest.raises(ValueError, match="bad files"):

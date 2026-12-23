@@ -951,6 +951,15 @@
     ]
   },
   {
+    "operation": "inference.post_named_model",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/models/{model}/v1/{route}",
+    "access": "use",
+    "credentials": [
+      "src_round_token"
+    ]
+  },
+  {
     "operation": "inference.post_component_evaluation",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}",

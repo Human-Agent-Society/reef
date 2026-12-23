@@ -53,32 +53,6 @@ def snapshot_files(scenario: Scenario) -> ScenarioArtifactFiles:
     )
 
 
-def test_the_head_is_the_latest_publish_and_a_step_that_published_nothing_keeps_it(tmp_path: Path) -> None:
-    answers = iter((MARKER, None))
-    dispatcher, scenario = harness_scenario(tmp_path, lambda workspace, services: next(answers))
-    snapshots = snapshot_files(scenario)
-    created = scenario.artifact_status()[COMPONENT]["active"]
-    try:
-        # The snapshot the scenario was created on is its root snapshot.
-        assert scenario.repository.materialize(scenario.repository.start_artifact).artifact_id == created
-        # Before a publish the head is the snapshot the scenario was created on, the one the catalog lists.
-        assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
-        assert snapshots.artifact(created, COMPONENT).files == PI_SEED.files
-        run_step(scenario, "1")
-        published = scenario.artifact_status()[COMPONENT]["active"]
-        assert published != created
-        assert snapshots.head(COMPONENT) == ArtifactTextFiles(published, dict(MARKED.files))
-        assert run_step(scenario, "2").metrics["skipped"] == "the method left the head tree unchanged"
-        assert snapshots.head(COMPONENT).artifact_id == published
-        # Every committed snapshot reads by id, the root included; an id the scenario never committed is not found.
-        assert snapshots.artifact(created, COMPONENT).files == PI_SEED.files
-        assert snapshots.artifact(published, COMPONENT).files == MARKED.files
-        with pytest.raises(ArtifactNotFoundError, match="has no artifact 'nope'"):
-            snapshots.artifact("nope", COMPONENT)
-    finally:
-        dispatcher.close()
-
-
 def test_an_inactive_artifact_is_the_head_the_next_step_builds_on(tmp_path: Path) -> None:
     trees = []
     dispatcher, scenario = harness_scenario(
@@ -86,16 +60,27 @@ def test_an_inactive_artifact_is_the_head_the_next_step_builds_on(tmp_path: Path
         lambda workspace, services: trees.append(workspace.tree()) or MARKER,
         activation=PluginReference(NeverActivate, {}),
     )
+    snapshots = snapshot_files(scenario)
     created = scenario.artifact_status()[COMPONENT]["active"]
     try:
+        # Before a publish the head is the root snapshot, on which the scenario was created.
+        assert scenario.repository.materialize(scenario.repository.start_artifact).artifact_id == created
+        assert snapshots.head(COMPONENT) == snapshots.artifact(created, COMPONENT)
+        assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
         run_step(scenario, "1")
         # The activation rule kept the snapshot inactive, but it is the head: steps build on what training made.
         assert scenario.artifact_status()[COMPONENT]["active"] == created
-        inactive = snapshot_files(scenario).head(COMPONENT)
+        inactive = snapshots.head(COMPONENT)
         assert inactive.artifact_id != created and inactive.files == MARKED.files
         # Step 2 starts from the inactive tree, where the same patch changes nothing.
         assert run_step(scenario, "2").metrics["skipped"] == "the method left the head tree unchanged"
         assert trees == [PI_SEED, MARKED]
+        # A step that published nothing keeps the head.
+        assert snapshots.head(COMPONENT) == inactive
+        # A committed snapshot reads by id; an id the scenario never committed is not found.
+        assert snapshots.artifact(inactive.artifact_id, COMPONENT).files == MARKED.files
+        with pytest.raises(ArtifactNotFoundError, match="has no artifact 'nope'"):
+            snapshots.artifact("nope", COMPONENT)
     finally:
         dispatcher.close()
 

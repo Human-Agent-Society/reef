@@ -23,15 +23,18 @@ from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.named_models import NamedModels
 from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage
 
 
 def add_inference_routes(app: web.Application, replica: InferenceReplica) -> None:
     """Add the model routes of ``replica`` (see the module rules) to ``app``, and open the replica's provider
-    connections while ``app`` runs: they close after the app's requests end. For engines whose calls Reef converts,
-    load the converter in a thread when ``app`` starts, so that no client waits the seconds that it takes."""
+    connections, and those of its named models, while ``app`` runs: they close after the app's requests end.
+    For engines whose calls Reef converts, load the converter in a thread when ``app`` starts, so that no client
+    waits the seconds that it takes."""
     app.cleanup_ctx.append(replica.connections.while_app_runs)
+    app.cleanup_ctx.append(replica.named_models.connections.while_app_runs)
 
     async def converter(app: web.Application) -> AsyncIterator[None]:
         loading = asyncio.create_task(asyncio.to_thread(load_litellm))
@@ -89,12 +92,20 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
             request, path, scenario=request.match_info["scenario"], record=not rollout, rollout=rollout
         )
 
-    async def evaluation(request: web.Request) -> web.StreamResponse:
-        path = checked(request.match_info["route"])
+    async def check_round(request: web.Request) -> None:
+        """Refuse the round token of a script whose round no longer runs it: the token does not say so itself."""
         credential = round_credential(request)
         if credential is not None:
-            # A recipe's round script calls the model. Its token does not say whether its round still runs.
             await asyncio.to_thread(require_open_round, replica.storage, credential)
+
+    async def named_model(request: web.Request) -> web.StreamResponse:
+        path = checked(request.match_info["route"])
+        await check_round(request)
+        return await replica.answer_named(request, request.match_info["model"], path)
+
+    async def evaluation(request: web.Request) -> web.StreamResponse:
+        path = checked(request.match_info["route"])
+        await check_round(request)
         return await replica.answer(request, path, scenario=request.match_info["scenario"], record=False, rollout=True)
 
     async def artifact(request: web.Request) -> web.StreamResponse:
@@ -129,6 +140,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     model_routes.add(add_public_route(app, "inference.post_scenario_inference", scenario_inference))
     model_routes.add(add_public_route(app, "inference.post_evaluation", evaluation))
     model_routes.add(add_public_route(app, "inference.post_component_evaluation", evaluation))
+    model_routes.add(add_public_route(app, "inference.post_named_model", named_model))
     # Register before the broad routes. Older replicas reject these suffixes before executing a model.
     model_routes.add(add_public_route(app, "inference.post_artifact_attempt", artifact))
     model_routes.add(add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation))
@@ -147,6 +159,7 @@ def deployment_replica(
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
     scenarios: KnownScenarios | None = None,
+    named_models: NamedModels | None = None,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -156,7 +169,8 @@ def deployment_replica(
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
-    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``).
+    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``). ``named_models`` are
+    the models of ``inference.models``; None is a deployment without one.
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -173,6 +187,7 @@ def deployment_replica(
         for_codex,
         ProviderConnections(connection_limit),
         scenarios,
+        NamedModels({}) if named_models is None else named_models,
     )
 
 
