@@ -34,8 +34,8 @@ Recipes
      - ``sft``
      - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `TTT-Discover <../../recipes/tttd/README.md>`__
-     - The scored attempts at one hard problem form a grid of groups. One complete grid is one job. In the
-       Guidance-TTT example, a guide model trains and the executor stays frozen.
+     - A recipe directory. The scored attempts at one hard problem form a grid of groups. One complete grid is one
+       job. In the Guidance-TTT example, a guide model trains and the executor stays frozen.
      - ``tttd``
      - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
