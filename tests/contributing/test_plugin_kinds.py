@@ -137,14 +137,15 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "kind", ["harness", "inference_runtime", "samples", "sandbox", "task_generator", "training_backend"]
-)
-def test_a_kind_that_a_training_image_imports_needs_no_sqlalchemy(kind: str) -> None:
+def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy() -> None:
     # A training image installs Reef without its dependencies and holds no SQLAlchemy. It writes a training backend,
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
-    code = f"import sys; sys.modules['sqlalchemy'] = None; import reef.plugins.{kind}"
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=120)
+    code = (
+        "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
+        "harness, inference_runtime, samples, sandbox, task_generator, training_backend"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
 
 
 def _reef_classes(annotation: object, found: set[type]) -> None:
