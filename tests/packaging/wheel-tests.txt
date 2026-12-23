@@ -73,7 +73,6 @@ tests/train/harness_backend/methods/reefine/test_reefine_multimodal.py
 tests/recipes/reefine/test_reefine_recipe.py
 tests/recipes/reefine/test_reefine_tutorial.py
 tests/recipes/sao/test_sao_pipeline.py
-tests/recipes/tttd/test_tttd.py
 tests/samples/test_generator_designer.py
 tests/samples/test_generator_harbor.py
 tests/samples/test_generator_server.py

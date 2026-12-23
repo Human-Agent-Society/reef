@@ -29,7 +29,7 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
 
     Values: the attributes of ``TinkerAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
     the class by its built-in name. ``loss_fn`` is Tinker's ``importance_sampling``. A job trains its data once.
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` gives. The training
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that a job of ``recipes/tttd`` gives. The training
     service calls ``prepare_job`` once for each job and ``inputs`` for each optimizer step. With a ``kl_coef`` above
     0, the service also gives the log-probabilities of each row's response tokens under the frozen base model.
     """

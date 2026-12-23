@@ -335,9 +335,8 @@ file that you leave out passes on a machine without torch and fails in CI.
 Recipe classes
 --------------
 
-The other recipes of the cookbook, such as `TTT-Discover <../../recipes/tttd/README.md>`__ and
-`Reefine <../../recipes/beta/reefine/README.md>`__, and the generic recipes of the algorithms' examples, are recipe
-classes. A scenario mounts a recipe file that names the class (`The recipe file
+Some recipes of the cookbook, such as `Reefine <../../recipes/beta/reefine/README.md>`__, and the generic recipes of
+the algorithms' examples, are recipe classes. A scenario mounts a recipe file that names the class (`The recipe file
 <../user-guide/recipes/recipe-file.rst>`__). This section describes this form, for the recipes that still use it.
 RFC #2370 moves them to recipe directories.
 
@@ -348,8 +347,6 @@ A recipe class names one class for each step of learning, by the service that ru
 - ``jobs``: which samples one job trains, in which order. The default keeps the order of arrival.
 - ``algorithm``: the training algorithm of each job, such as the built-in ``sft``.
 - ``evaluation``: whether a new version serves.
-
-`TTT-Discover's recipe class <../../recipes/tttd/recipe.py>`__ names all five, each with a comment.
 
 Where to import extension types
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -453,8 +450,7 @@ Set ``recipe.jobs.job-samples`` to the number of samples that start a job in aut
 count.
 
 The default ``DistillJobData`` keeps samples in arrival order. To reorder or group them, implement
-`Jobs.make_job_data <../user-guide/recipes/recipe-classes.rst#jobs>`__. For example,
-`TTT-Discover <../../recipes/tttd/jobs.py>`__ groups related rollouts.
+`Jobs.make_job_data <../user-guide/recipes/recipe-classes.rst#jobs>`__.
 Keep the supplied data ID when you return `JobData <../reference/python-protocols.rst#training>`__.
 
 Reef passes backend options separately as `job parameters <../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.

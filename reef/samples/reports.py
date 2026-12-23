@@ -136,7 +136,7 @@ class ReportGrouping:
         """Return the training group and retry slot of a report that has samples. The default is an independent report.
 
         These coordinates belong to the stage, separately from an item's
-        comparison group. For example, TTTD trains a whole step containing
+        comparison group. For example, SDPO trains a whole step containing
         several comparison groups. A None slot uses the report ID. A group
         keeps the first report of a slot: a later report of that slot ends
         without training.

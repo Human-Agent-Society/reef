@@ -34,10 +34,10 @@ Recipes
      - ``sft``
      - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `TTT-Discover <../../recipes/tttd/README.md>`__
-     - The scored attempts at one hard problem form a grid of groups. One complete grid is one job. In the
-       Guidance-TTT example, a guide model trains and the executor stays frozen.
+     - A recipe directory. The scored attempts at one hard problem form a grid of groups. One complete grid is one
+       job. In the Guidance-TTT example, a guide model trains and the executor stays frozen.
      - ``tttd``
-     - ``training.backend``: Slime or Tinker
+     - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
      - A recipe directory. A judge model scores each turn of a conversation from the next user turn. Each judged turn
        is one sample.
@@ -171,8 +171,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (TTT-Discover, Reefine) names it, such as
-  ``recipes.tttd.recipe:TTTDRecipe``.
+- A recipe with a class of its own, such as Reefine, names it: ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
   skill stream, and the SAO examples do.
