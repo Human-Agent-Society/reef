@@ -1579,3 +1579,45 @@ def test_tunnel_pump_sends_502_when_relay_rejects_oversized_empty_body_header(
                     server.server_close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_expired_write_deadline_after_stream_finished_falls_back_to_502(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(remote_module, "REPLY_WRITE_TIMEOUT_S", 0.2)
+    release = threading.Event()
+    stalled: list[bool] = []
+    served_results: list[bool] = []
+    served = threading.Event()
+    serve_request = TunnelPump.serve
+
+    async def noted_serve(pump: TunnelPump, *args: Any) -> bool:
+        try:
+            outcome = await serve_request(pump, *args)
+            served_results.append(outcome)
+            return outcome
+        finally:
+            served.set()
+
+    monkeypatch.setattr(TunnelPump, "serve", noted_serve)
+    relay = Relay("test-secret")
+    base_handler = relay.tunnel_handler()
+
+    class StallingHeadHandler(base_handler):  # type: ignore[valid-type,misc]
+        def do_POST(self) -> None:  # noqa: N802
+            if self.headers.get("Transfer-Encoding", "").lower() == "chunked" and not stalled:
+                stalled.append(True)
+                release.wait(5)
+                self.close_connection = True
+                return
+            super().do_POST()
+
+    try:
+        with connected(relay, StallingHeadHandler) as (_, local_url):
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(post(f"{local_url}/echo", {"a": 1}), timeout=10)
+            assert raised.value.code == 502
+            assert served.wait(10)
+    finally:
+        release.set()
+    assert stalled == [True]
+    assert served_results == [True]

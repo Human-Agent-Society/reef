@@ -742,6 +742,7 @@ class TunnelPump:
 
                 for attempt in range(3):
                     stream_finished = False
+                    write_deadline = None
                     try:
                         async with (
                             asyncio.timeout(None) as write_deadline,
@@ -773,6 +774,8 @@ class TunnelPump:
                             raise
                     except (ClientConnectionError, ClientPayloadError, TimeoutError) as exc:
                         if upstream_failed:
+                            raise
+                        if write_deadline is not None and write_deadline.expired():
                             raise
                         if stream_finished:
                             # The full stream was handed to the transport before the trailing 200 ACK failed.

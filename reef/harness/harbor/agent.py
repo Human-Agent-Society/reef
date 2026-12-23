@@ -345,6 +345,9 @@ class BridgedAgent(BaseInstalledAgent):
                     name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP
                 }
                 header = json.dumps({"status": response.status, "headers": response_headers}).encode("utf-8")
+                if len(header) >= sandbox_relay.MAX_STREAM_HEADER_BYTES:
+                    data = b"the Reef host returned headers larger than the sandbox relay limit"
+                    header = json.dumps({"status": 502, "headers": {"Content-Type": "text/plain"}}).encode("utf-8")
         except (aiohttp.ClientError, TimeoutError) as exc:
             data = f"the Reef host did not answer: {exc}".encode()
             header = json.dumps({"status": 502, "headers": {"Content-Type": "text/plain"}}).encode("utf-8")

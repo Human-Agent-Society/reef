@@ -1600,3 +1600,81 @@ def test_merge_mcp_servers_keeps_task_order_and_refuses_shadowing() -> None:
     ):
         with pytest.raises(ValueError):
             merge_mcp_servers(task, bundles)
+
+
+def test_bridged_agent_replaces_oversized_header_frame_with_502(tmp_path: Path) -> None:
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+
+    from reef.execution.sandbox import relay as sandbox_relay
+    from reef.execution.sandbox.relay import Relay
+
+    async def run() -> tuple[bytes, int]:
+        oversized_headers = {f"X-Pad-{index}": "x" * 7000 for index in range(10)}
+
+        async def huge(request: web.Request) -> web.Response:
+            return web.Response(status=204, headers=oversized_headers)
+
+        app = web.Application()
+        app.router.add_get("/huge", huge)
+        async with TestServer(app) as server, ClientSession() as local:
+            agent = bridge_agent(tmp_path, port=server.port)
+            raw_reply = await agent.answer(
+                local, {"id": "c1", "method": "GET", "path": "/huge", "headers": {}, "body": ""}
+            )
+        header_line, _ = raw_reply.split(b"\n", 1)
+        assert len(header_line) < sandbox_relay.MAX_STREAM_HEADER_BYTES
+        parsed = json.loads(header_line.decode("utf-8"))
+        assert parsed["status"] == 502
+
+        relay = Relay("test-secret")
+        local_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.local_handler())
+        tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.tunnel_handler())
+        threads = [
+            threading.Thread(target=local_server.serve_forever, daemon=True),
+            threading.Thread(target=tunnel_server.serve_forever, daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        caller_status: list[int] = []
+
+        def call_local() -> None:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{local_server.server_port}/huge", timeout=5) as resp:
+                    caller_status.append(resp.status)
+            except urllib.error.HTTPError as err:
+                caller_status.append(err.code)
+
+        caller = threading.Thread(target=call_local)
+        caller.start()
+        try:
+            poll = urllib.request.Request(
+                f"http://127.0.0.1:{tunnel_server.server_port}/next", headers={"x-relay-secret": "test-secret"}
+            )
+            with urllib.request.urlopen(poll, timeout=5) as resp:
+                request_id = json.loads(resp.read())["id"]
+            with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=5) as sock:
+                sock.sendall(
+                    f"POST /reply/{request_id} HTTP/1.1\r\n".encode("ascii")
+                    + b"Host: 127.0.0.1\r\n"
+                    + b"x-relay-secret: test-secret\r\n"
+                    + f"Content-Length: {len(raw_reply)}\r\n\r\n".encode("ascii")
+                    + raw_reply
+                )
+                assert sock.recv(4096).startswith(b"HTTP/1.1 200 ")
+            caller.join(5)
+            return raw_reply, caller_status[0]
+        finally:
+            caller.join(5)
+            for server_obj in (local_server, tunnel_server):
+                server_obj.shutdown()
+                server_obj.server_close()
+
+    _, status = asyncio.run(run())
+    assert status == 502
