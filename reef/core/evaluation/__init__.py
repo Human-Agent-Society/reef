@@ -7,7 +7,7 @@ evaluations; training on tasks assembles the same rollouts into samples.
 
 Recipe scores and acceptance rules come from ``reef.protocol.evaluation``. This package owns execution and API types.
 
-- ``scores`` defines rollout failure causes.
+- ``scores`` defines rollout failure causes, the action for each cause, and how a rollout ended.
 - ``collection`` holds the collection that an evaluation runs on.
 - ``policy`` uses the shared harness and model values to define rollout requests and runners.
 - ``requests`` holds a client's request to evaluate one artifact, and the settings of such an evaluation.
