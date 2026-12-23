@@ -446,7 +446,8 @@ class SlimeTrainingComponent(SlimeJobs):
 
         An override of what the actor loads, such as ``no_load_optim``, applies when workers start, so each job needs
         new ones. A critic also needs new workers when a role override or a custom hook can change whether it loads
-        its optimizer state. ``write_driver_files`` must run first: the check reads the job's copy of the overrides
+        its optimizer state. So does each job when a role overrides ``no_save_optim`` with another value.
+        ``write_driver_files`` must run first: the check reads the job's copy of the overrides
         (``ROLE_CONFIG_FILE``), as the driver does.
         """
         # Slime applies a custom config after parsing flags. It can replace even the job's role file.
@@ -457,6 +458,9 @@ class SlimeTrainingComponent(SlimeJobs):
         args = copy.copy(self.loss_family_args(family, parameters))
         if args.megatron_config_path is not None:
             args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
+        # New workers load the optimizer state as the checkpoint's record says. Both roles share the record, which
+        # follows this value (prepare_checkpoint_storage), so it is wrong for a role with another one.
+        weights_only = args.no_save_optim
         if args.use_critic:
             critic_args = role_arguments(args, "critic")
             # Only a new critic runs the deployment and algorithm hooks (configure_critic_objective).
@@ -467,8 +471,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 and type(family).configure_critic_args is not SlimeAlgorithm.configure_critic_args
             ):
                 return False
-            # A checkpoint has one record for both roles. It cannot attest to a role that omits its optimizer.
-            if parameters.load_optimizer_state and critic_args.no_save_optim:
+            if critic_args.no_save_optim != weights_only:
                 return False
         # Slime and the driver set these for the start of each job. Without their values, only an override sets one.
         args.load, args.ckpt_step = None, None
@@ -480,7 +483,8 @@ class SlimeTrainingComponent(SlimeJobs):
             known_functions.update((built_in.at_worker_start, built_in.before_train))
         return (
             parameters.load_optimizer_state is not False
-            and not (parameters.load_optimizer_state and args.no_save_optim)
+            and not (parameters.load_optimizer_state and weights_only)
+            and args.no_save_optim == weights_only
             and {family.at_worker_start, family.before_train} <= known_functions
             and not args.keep_old_actor
             and args.ref_update_interval is None
