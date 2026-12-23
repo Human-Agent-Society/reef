@@ -30,9 +30,11 @@ from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
 from reef.control.recipe.base import Recipe
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.queue import WorkItem
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import StoredItem
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
@@ -432,6 +434,65 @@ def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_a
         assert response.status == 200, await response.text()
         assert (await response.json())["items"][0]["metadata"]["trajectory_sets"] == []
         assert synced == [{"math"}]
+
+    served(dispatcher, check)
+
+
+def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    request_sync = data_operations.request_data_sync
+    requested: list[str] = []
+
+    def recorded_request(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:
+        requested.append(scenario)
+        return request_sync(queue, owner, scenario)
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        holds = "/reef/namespaces/acme/scenarios/{}/trajectory-sets/{}"
+        for scenario, held in (("math", "day-1"), ("review", "day-2")):
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": "acme"})
+            assert (await client.put(holds.format(scenario, held), headers=AUTH, json={})).status == 200
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        joined = {"ids": ["t1"], "lists": {"trajectory_sets": {"add": ["day-1"]}}}
+        assert (await client.post(f"{base}/metadata/lists", headers=AUTH, json=joined)).status == 200
+        monkeypatch.setattr(data_operations, "request_data_sync", recorded_request)
+
+        async def syncs_of(route: str, body: dict[str, object]) -> list[str]:
+            requested.clear()
+            response = await client.post(f"{base}/{route}", headers=AUTH, json=body)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is True
+            return sorted(requested)
+
+        # t1 joins day-2: only its holder syncs, not the holder of day-1, whose use stays. The same patch again, or
+        # the same change of a list that is no set, syncs nothing.
+        both = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
+        assert await syncs_of("metadata", both) == ["review"]
+        assert await syncs_of("metadata", both) == []
+        tagged = {"ids": ["t1"], "lists": {"tags": {"add": ["new"]}}}
+        assert await syncs_of("metadata/lists", tagged) == []
+        assert await syncs_of("metadata/lists", tagged) == []
+        # A list change of a set syncs the holders of the sets that it names, also when it changes no item.
+        assert await syncs_of("metadata/lists", {**joined, "lists": {"trajectory_sets": {"add": ["day-2"]}}}) == [
+            "review"
+        ]
+        # A new entry in scenarios syncs its scenario, and the same entry again syncs nothing.
+        assigned = {"ids": ["t1"], "patch": {"scenarios": {"math": "train"}}}
+        assert await syncs_of("metadata", assigned) == ["math"]
+        assert await syncs_of("metadata", assigned) == []
+
+        # Without a wait, the response returns before the sync ends, and the sync is still requested.
+        requested.clear()
+        left = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-2"]}, "wait": False}
+        response = await client.post(f"{base}/metadata", headers=AUTH, json=left)
+        assert response.status == 200, await response.text()
+        assert (await response.json())["synced"] is False
+        assert requested == ["math"]
+        for route, body in (("metadata", {**both, "wait": "no"}), ("metadata/lists", {**tagged, "wait": None})):
+            assert (await client.post(f"{base}/{route}", headers=AUTH, json=body)).status == 400, body
 
     served(dispatcher, check)
 

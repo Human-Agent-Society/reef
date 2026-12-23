@@ -42,7 +42,7 @@ from reef.storage.data.metadata import (
     created_metadata,
     patched_metadata,
 )
-from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
+from reef.storage.data.sets import SET_KEYS, SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
 
@@ -572,68 +572,112 @@ def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
 
 
 def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply ``{"ids": [...], "patch": {...}}``, one JSON merge patch on each item's metadata; return the items.
+    """Apply ``{"ids": [...], "patch": {...}, "wait": bool}``, one JSON merge patch on each item's metadata; return
+    the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
 
-    The scenarios that the patch adds to an item, or moves to another split, are checked first. Raise
-    ``ItemNotFoundError`` for an unknown ID and ``ValueError`` for a patch that ``patched_metadata`` refuses.
+    The scenarios that the patch adds to an item, or moves to another split, are checked first. Only the scenarios
+    whose uses the write changes sync (``changed_use_scenarios``). Raise ``ItemNotFoundError`` for an unknown ID and
+    ``ValueError`` for another body or for a patch that ``patched_metadata`` refuses.
     """
     check_owner(owner)
-    ids, patch = body.get("ids"), body.get("patch")
-    if body.keys() != {"ids", "patch"} or not isinstance(ids, list) or not isinstance(patch, Mapping):
-        raise ValueError("the body holds only 'ids', an array of item IDs, and 'patch', a JSON merge patch")
+    ids, patch, wait = body.get("ids"), body.get("patch"), body.get("wait", True)
+    if (
+        body.keys() - {"wait"} != {"ids", "patch"}
+        or not isinstance(ids, list)
+        or not isinstance(patch, Mapping)
+        or not isinstance(wait, bool)
+    ):
+        raise ValueError(
+            "the body holds only 'ids', an array of item IDs, 'patch', a JSON merge patch, and an optional 'wait', "
+            "a boolean"
+        )
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
     store = data.require_store()
     current = touched_items(store, owner, ids)
     uses: dict[str, list[Use]] = {}
-    changed: list[Mapping[str, Any]] = []
     for item in current:
-        patched = patched_metadata(item.metadata, patch)
-        after = patched["scenarios"]
-        changed += [item.metadata, patched]
+        after = patched_metadata(item.metadata, patch)["scenarios"]
         for scenario, split in after.items():
             if item.scenarios.get(scenario) != split:
                 uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
-    # The holds are read before the write: a task that leaves a benchmark leaves the scenarios that hold it.
-    touched = using_scenarios(store, owner, changed)
     updated = store.update(owner, ids, patch)
-    synced = sync_touched(data, owner, touched)
+    synced = sync_touched(data, owner, changed_use_scenarios(store, owner, current, updated), wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
 
 
 def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply ``{"ids": [...], "lists": {key: {add, remove}}}``: add values to the list under each key of each item's
-    metadata, and remove values from it, in one transaction (``DataStore.update_lists``, RFC #1843); return the items.
+    """Apply ``{"ids": [...], "lists": {key: {add, remove}}, "wait": bool}``: add values to the list under each key
+    of each item's metadata, and remove values from it, in one transaction (``DataStore.update_lists``, RFC #1843);
+    return the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
 
-    Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Each
-    scenario that uses an item before or after the change, also by the hold of a set, syncs, as after
-    ``update_items``; so does each scenario that holds a set that ``lists`` names. Raise ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key
-    whose value is not a list, or for a list that ``patched_metadata`` refuses.
+    Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Only
+    the scenarios whose uses the write changes sync (``changed_use_scenarios``), as after ``update_items``. Raise
+    ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key whose value is not a list,
+    or for a list that ``patched_metadata`` refuses.
     """
     check_owner(owner)
-    ids, lists = body.get("ids"), body.get("lists")
-    if body.keys() != {"ids", "lists"} or not isinstance(ids, list) or not isinstance(lists, Mapping) or not lists:
+    ids, lists, wait = body.get("ids"), body.get("lists"), body.get("wait", True)
+    if (
+        body.keys() - {"wait"} != {"ids", "lists"}
+        or not isinstance(ids, list)
+        or not isinstance(lists, Mapping)
+        or not lists
+        or not isinstance(wait, bool)
+    ):
         raise ValueError(
-            "the body holds only 'ids', an array of item IDs, and 'lists', an object from metadata key to {add, remove}"
+            "the body holds only 'ids', an array of item IDs, 'lists', an object from metadata key to {add, remove}, "
+            "and an optional 'wait', a boolean"
         )
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
     changes = {key: ListChange.from_json(change) for key, change in lists.items()}
     store = data.require_store()
     current = touched_items(store, owner, ids)
-    # Each named value counts as a member, so that the holders of a set sync also when another writer changes the
-    # item between this read and the write.
-    named = {key: [*change.added, *change.removed] for key, change in changes.items()}
-    changed: list[Mapping[str, Any]] = []
     for item in current:
-        after = patched_metadata(item.metadata, changed_lists(item.metadata, changes))
-        changed += [item.metadata, after, {**item.metadata, **named}]
-    # The holds are read before the write: a task that leaves a benchmark leaves the scenarios that hold it.
-    touched = using_scenarios(store, owner, changed)
+        # Refuse a change that gives metadata that a change may not give before the write.
+        patched_metadata(item.metadata, changed_lists(item.metadata, changes))
+    # Each named set counts as changed, so that its holders sync also when another writer changes the item between
+    # the read above and the write.
+    named = {
+        set_kind: {*changes[key].added, *changes[key].removed} for set_kind, key in SET_KEYS.items() if key in changes
+    }
     updated = store.update_lists(owner, ids, changes)
-    synced = sync_touched(data, owner, touched)
+    touched = changed_use_scenarios(store, owner, current, updated, named)
+    synced = sync_touched(data, owner, touched, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+
+
+def changed_use_scenarios(
+    store: DataStore,
+    owner: str,
+    before: Sequence[StoredItem],
+    after: Sequence[StoredItem],
+    named: Mapping[str, Iterable[str]] | None = None,
+) -> set[str]:
+    """The scenarios whose uses a metadata change of items of ``owner`` changes, from each item in ``before``, read
+    before the write, and the same item in ``after``, as the write returns it. ``after`` holds each item of
+    ``before``. ``named`` maps a set kind (a key of ``SET_KEYS``) to more sets that count as changed.
+
+    A scenario is in the result when an item gets or loses its entry in ``scenarios``, or moves to another split,
+    when it holds a set that an item joins or leaves (``held_sets``), and when it holds a set of ``named``. A
+    scenario that only keeps its uses of the items is not in the result.
+    """
+    written = {item.item_id: item for item in after}
+    scenarios: set[str] = set()
+    sets: dict[str, set[str]] = {set_kind: set(names) for set_kind, names in (named or {}).items()}
+    for item in before:
+        new = written[item.item_id]
+        changed_splits = item.scenarios.items() ^ new.scenarios.items()
+        scenarios.update(scenario for scenario, _ in changed_splits)
+        kind, old_names = held_sets(item.metadata) or ("", ())
+        _, new_names = held_sets(new.metadata) or ("", ())
+        sets.setdefault(kind, set()).update(set(old_names) ^ set(new_names))
+    for set_kind, set_names in sorted(sets.items()):
+        if set_names:
+            scenarios.update(store.holds.holders(owner, set_kind, sorted(set_names)))
+    return scenarios
 
 
 def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
