@@ -387,8 +387,8 @@ def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() ->
     prompts = RECIPE / "src" / "prompts"
     assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in prompts.iterdir()} == digests
     defaults = {
-        "judge_model": "served",
-        "extract_model": "served",
+        "judge_model": "active",
+        "extract_model": "active",
         "success_score": 1.0,
         "max_items_per_trace": 3,
         "max_items": 50,
@@ -885,6 +885,14 @@ def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedMod
     rounds.extra["BIG_MODEL_KEY"] = ""
     rounds.accept(recorded_call("i2", "two"))
     assert "BIG_MODEL_KEY" in rounds.step().stderr
+
+
+@pytest.mark.integration
+def test_active_alone_names_the_model_that_the_scenario_serves(start: Any) -> None:
+    rounds = start({"judge_model": "served"})
+    rounds.accept(recorded_call("i1", "one"))
+    stderr = rounds.step().stderr
+    assert "models has no entry 'served'" in stderr and "active names the model that the scenario serves" in stderr
 
 
 @pytest.mark.integration

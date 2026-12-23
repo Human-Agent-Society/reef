@@ -284,8 +284,8 @@ def test_scenario_limits_and_idle_unload_are_reef_settings():
     ("values", "message"),
     [
         ({"scenario_idle_unload_s": 0}, "scenario-idle-unload-s must be positive"),
-        ({"max_loaded_scenarios": 0}, "max_loaded_scenarios must be positive"),
-        ({"max_scenarios": -1}, "max_scenarios must be positive"),
+        ({"max_loaded_scenarios": 0}, r"reef\.max-loaded-scenarios must be positive"),
+        ({"max_scenarios": -1}, r"reef\.max-scenarios must be positive"),
         (
             {"scenario_admission": "reef.control.scenario.admission:ScenarioLimits", "max_scenarios": 3},
             "configure the built-in admission",

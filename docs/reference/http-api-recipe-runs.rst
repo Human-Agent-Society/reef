@@ -97,7 +97,8 @@ directory on disk (`CLI <cli.rst>`__):
 
    ``config`` : object : {}
        Merges into the ``config`` of ``recipe.yml`` key by key, in nested objects too. A key that the request does not
-       name keeps its value.
+       name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
+       ``job_parameters``, are not checked.
 
 **Response:** 201 with the run:
 
@@ -129,15 +130,18 @@ directory on disk (`CLI <cli.rst>`__):
 .. container:: errors
 
    400
-       An unknown key, a source that control does not keep, or an invalid ``recipe.yml``. The deployment does not have
-       the recipe's ``target`` component. ``permissions.objectives`` names an objective that is no built-in of the
-       backend that trains the target. Fix the recipe or the deployment, then start again.
+       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
+       ``recipe.yml``. The deployment does not have the recipe's ``target`` component.
+       ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target. Fix the
+       request, the recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
        An unknown scenario.
    409
        ``run_conflict``: the scenario runs a recipe. Stop that run first.
+   501
+       The deployment sets no ``reef.recipe-sources`` or no ``reef.recipe-api-url``. The message names the setting.
 
 **Example:**
 

@@ -953,7 +953,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     start: Callable[..., Rounds],
 ) -> None:
     with OutsideModel(chat(reply(1)), Trickle(), chat(reply(2))) as model:
-        rounds = start(**of_outside(model, count=2, model_timeout_seconds=2))
+        rounds = start(**of_outside(model, count=2, model_timeout_s=2))
         began = time.monotonic()
         finished = rounds.step()
         # The reply sends for 20 seconds, with a piece every quarter of a second.
@@ -998,7 +998,7 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     # A proxy of the developer would take the call in place of the host.
     environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start(environ=environ, model_url="http://two.test", model_timeout_seconds=2, count=1)
+    rounds = start(environ=environ, model_url="http://two.test", model_timeout_s=2, count=1)
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
     assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
@@ -1182,7 +1182,7 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
         ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
         ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
-        ({"model_timeout_seconds": 7200}, "at most 3000"),
+        ({"model_timeout_s": 7200}, "at most 3000"),
         ({"model_api": "other"}, "model_api is one of"),
         ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
         ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),

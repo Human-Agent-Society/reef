@@ -175,9 +175,9 @@ class RoundTrialWorker(QueueWorker):
     def run_round(self, scenario: str, work: RoundWork) -> RoundTrialResult:
         """Run the round of ``work`` of ``scenario``, and answer what it left."""
         if self.sources is None:
-            return RoundTrialResult("this deployment keeps no recipe sources: set reef.recipe_sources")
+            return RoundTrialResult("this deployment keeps no recipe sources: set reef.recipe-sources")
         if self.recipe_api_url is None:
-            return RoundTrialResult("the scripts cannot reach control: set reef.recipe_api_url")
+            return RoundTrialResult("the scripts cannot reach control: set reef.recipe-api-url")
         self.work_directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="round-", dir=self.work_directory) as temporary:
             root = Path(temporary)

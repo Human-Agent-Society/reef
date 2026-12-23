@@ -61,7 +61,7 @@ def interpolate_environment(config: Mapping[str, Any], config_path: str | Path) 
         details = "\n".join(f"  {name} ({', '.join(locations)})" for name, locations in missing.items())
         raise DeployConfigError(
             f"config {config_path}: missing or empty required environment variables:\n{details}\n"
-            "Set these variables before running reef serve, or override the corresponding config fields."
+            "Set these variables, or give these fields another value."
         )
     return resolved
 

@@ -141,15 +141,17 @@ class Model:
 
 
 def model_of(reef: Reef, name: str, config: Mapping[str, Any]) -> Model:
-    """The model ``name`` of ``judge_model`` or ``extract_model``: the scenario's model for ``served``, else the entry
+    """The model ``name`` of ``judge_model`` or ``extract_model``: the scenario's model for ``active``, else the entry
     of ``config``'s ``models``. ``SystemExit`` names what is missing."""
-    if name == "served":
+    if name == "active":
         if reef.model_url is None:
             raise SystemExit("the scenario serves no model: name another one in models, judge_model and extract_model")
-        return Model(reef.model_url, "active", reef.model_token, str(config.get("served_api", "openai")))
+        return Model(reef.model_url, name, reef.model_token, str(config.get("served_api", "openai")))
     entry = (config.get("models") or {}).get(name)
     if not isinstance(entry, dict) or not entry.get("url") or not entry.get("model"):
-        raise SystemExit(f"models has no entry {name!r} with a url and a model")
+        raise SystemExit(
+            f"models has no entry {name!r} with a url and a model (active names the model that the scenario serves)"
+        )
     key_name = str(entry.get("api_key_env") or "")
     # The token of the round, which opens this run, is in such a variable.
     if key_name.startswith("REEF_"):

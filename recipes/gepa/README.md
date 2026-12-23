@@ -74,6 +74,7 @@ key):
 | `model_url` | string | empty | The address of a reflection model outside Reef, without `/v1` |
 | `model_api` | string | `openai` | The API of the reflection model: `openai` or `anthropic` |
 | `model_api_key_env` | string | empty | The variable of its key |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 900, so that the repeats of a call end before Reef stops the round |
 
 For a reflection model outside Reef, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress`
 and the variable of the key to `secrets`. An `http://` address sends the key and the prompts unencrypted: use one only in
@@ -154,7 +155,7 @@ with the same error.
    | `evolution.method.config.max_metric_calls` | the same name; the default is 150, not no limit |
    | `evolution.method.config.trainset_size` | no setting: the search always follows the order of the training benchmark |
    | `evolution.method.config.feedback`, a `Feedback` class | the function `feedback` of `src/feedback.py` |
-   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model_url`, `model`, `model_api` and `model_api_key_env` |
+   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model_url`, `model`, `model_api`, `model_api_key_env` and `model_timeout_s` |
    | the runs that a client reports | `train_benchmark`: Reef runs each parent itself |
    | `evolution.evaluation.tasks` and `scorer` | `validation_benchmark` |
    | `evolution.evaluation.repeats` | `validation_rollouts` |

@@ -113,5 +113,36 @@ def test_mount_sends_the_model_of_the_recipe_file_or_of_the_option(tmp_path: Pat
 def test_mount_raises_reef_s_refusal(tmp_path: Path, reef: str) -> None:
     Reef.status = 400
     path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.plugins.samples:WeightTrainingRecipe}\n")
-    with pytest.raises(DeployConfigError, match=r"Reef refused the recipe \(400\)"):
+    with pytest.raises(DeployConfigError, match=r"Reef refused POST /reef/scenarios \(400\): .*refused"):
         main(["mount", "math", str(path), "--url", reef, "--token", "secret"])
+
+
+def test_mount_reads_the_address_of_reef_from_the_environment(
+    tmp_path: Path, reef: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Reef.status = 201
+    monkeypatch.setenv("REEF_URL", reef)
+    monkeypatch.setenv("REEF_TOKEN", "secret")
+    path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.plugins.samples:WeightTrainingRecipe}\n")
+    main(["mount", "math", str(path)])
+    assert [(body["name"], token) for body, token in Reef.received] == [("math", "Bearer secret")]
+
+
+def test_mount_of_a_recipe_directory_names_the_command_that_runs_it(tmp_path: Path) -> None:
+    file = write(tmp_path / "recipe.yaml", "recipe: {implementation: recipe}\n")
+    with pytest.raises(DeployConfigError, match=f"is a directory: give the recipe file, {file}$"):
+        read_recipe_file(tmp_path)
+    manifest = write(tmp_path / "recipe.yml", "schema: reef.recipe/1\nname: demo\n")
+    for given in (tmp_path, manifest):
+        with pytest.raises(DeployConfigError, match=f"run: reef recipe run SCENARIO {tmp_path}$"):
+            read_recipe_file(given)
+
+
+def test_an_unset_variable_of_a_recipe_file_is_named_without_another_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("JOB_SAMPLES", raising=False)
+    path = write(tmp_path / "recipe.yaml", "recipe: {jobs: {job-samples: '${JOB_SAMPLES:?}'}}\n")
+    with pytest.raises(DeployConfigError, match=r"JOB_SAMPLES \(recipe\.jobs\.job-samples\)") as refused:
+        read_recipe_file(path)
+    assert "reef serve" not in str(refused.value)

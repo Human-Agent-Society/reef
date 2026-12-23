@@ -42,8 +42,8 @@ Common options
      - Default
      - Meaning
    * - ``--url URL``
-     - ``http://127.0.0.1:8900``
-     - The Reef server. The commands do not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
+     - ``$REEF_URL``, else ``http://127.0.0.1:8900``
+     - The Reef server, an ``http`` or ``https`` URL.
    * - ``--token TOKEN``
      - ``$REEF_TOKEN``
      - The service token. Reef refuses any other token.
@@ -60,9 +60,14 @@ from each of the commands:
      - What to do
    * - ``cannot reach Reef at http://127.0.0.1:8900: [Errno 61] Connection refused``
      - Start Reef, or give its address with ``--url``.
-   * - ``Reef refused ... (401): invalid service token``
+   * - ``the address of Reef is '': ...``
+     - Set ``REEF_URL`` or ``--url``. An unset variable in ``--url "$REEF_URL"`` gives an empty address.
+   * - ``Reef at http://127.0.0.1:8900 did not answer POST ... in 120 seconds. ...``
+     - Read ``reef recipe status`` or the scenario first: Reef may still do what the command asked. Then run the command
+       again.
+   * - ``Reef refused ... (401): unauthenticated: invalid service token``
      - Set ``REEF_TOKEN`` or ``--token`` to a token of ``reef.tokens``.
-   * - ``Reef refused ... (403): ...``
+   * - ``Reef refused ... (403): forbidden: ...``
      - Use the service token. The token that you gave has fewer rights.
 
 ``reef serve``
@@ -220,7 +225,8 @@ Starts a run of a recipe directory on a scenario, and creates the scenario when 
    * - ``--config JSON``, ``--config @PATH``
      - None
      - A JSON object, or ``@`` and the path of a JSON file that holds one, such as ``@config.json``. It merges into the
-       ``config`` of ``recipe.yml`` key by key, in nested objects too. Other values replace.
+       ``config`` of ``recipe.yml`` key by key, in nested objects too. Other values replace. Reef refuses a top-level
+       key that the ``config`` of ``recipe.yml`` does not have.
    * - ``--url URL``, ``--token TOKEN``
      - `Common options`_
      - The Reef server and the service token.
@@ -296,16 +302,20 @@ For a recipe that you can run as it is, see the `minimal recipe <../../recipes/m
      - What to do
    * - ``my-recipe holds no recipe.yml: it is no recipe directory``
      - Give the directory that holds ``recipe.yml``.
+   * - ``... To mount a recipe file, run: reef scenario mount SCENARIO recipe.yaml``
+     - Run that command: ``recipe.yaml`` is a recipe file, the other form of a recipe.
    * - ``my-recipe/recipe.yml: ...``
      - Correct the key or value that the message names.
    * - ``--config is a JSON object or @PATH of a JSON file: ...``
      - Correct the JSON or the path.
    * - ``(409): run_conflict: the scenario runs recipe run <run_id>: stop it first``
      - Stop that run with ``reef recipe stop``. A scenario runs one recipe at a time.
-   * - ``(409): scenario 'demo' serves the model ...; a scenario's model is set when it is created``
+   * - ``(400): invalid_request: ... the recipe takes no config key 'min-score'; it takes min_score``
+     - Correct the key in ``--config``. In a recipe of your own, add the key to ``config`` of ``recipe.yml``.
+   * - ``(409): conflict: scenario 'demo' serves the model ...; a scenario's model is set when it is created: ...``
      - Leave out ``--model``, or use another scenario.
-   * - ``(501): this deployment keeps no recipe sources: set reef.recipe_sources``
-     - Set ``reef.recipe-sources`` in the deployment file, and restart Reef.
+   * - ``(501): not_implemented: ... set reef.recipe-sources``, or ``... set reef.recipe-api-url``
+     - Set the named setting in the deployment file, and restart Reef.
 
 ``reef recipe status``
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -365,9 +375,9 @@ Output (shortened):
 
    * - Message
      - What to do
-   * - ``(404): unknown scenario 'demo'``
+   * - ``(404): scenario_not_found: unknown scenario 'demo'``
      - Check the scenario's name.
-   * - ``(404): scenario 'demo' has no recipe run '...'``
+   * - ``(404): not_found: scenario 'demo' has no recipe run '...'``
      - List the runs with ``reef recipe status demo``.
 
 ``reef recipe stop``
@@ -506,9 +516,11 @@ Output (shortened):
      - Give the recipe file, not the deployment file.
    * - ``recipe file recipe.yaml needs a recipe section``
      - Add the ``recipe`` section.
-   * - ``Reef refused the recipe (400): scenario 'demo' refused the recipe: cannot import recipe reference
+   * - ``... To run a recipe directory, run: reef recipe run SCENARIO my-recipe``
+     - Run that command: the path is a recipe directory or its ``recipe.yml``, the other form of a recipe.
+   * - ``Reef refused ... (400): ...: scenario 'demo' refused the recipe: cannot import recipe reference
        'recipes.missing.recipe:MissingRecipe': No module named 'recipes.missing'``
      - Correct what the message names. Reef checked the recipe and mounted nothing.
-   * - ``Reef refused the recipe (409): scenario 'demo' serves the model ...; a scenario's model is set when it is
-       created``
+   * - ``Reef refused ... (409): conflict: scenario 'demo' serves the model ...; a scenario's model is set when it is
+       created: ...``
      - Leave out ``--model``, or use another scenario.

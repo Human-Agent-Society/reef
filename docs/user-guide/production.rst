@@ -183,7 +183,7 @@ Tell Reef the addresses that others use, and keep the engine addresses private:
      - For a composite recipe, the bind address. For a round of a recipe directory, ``reef.recipe-api-url``
      - An inference address that the other services and the sandboxes of the rounds reach
    * - ``reef.recipe-api-url``
-     - Unset: every round fails
+     - Unset: Reef refuses the start of a run
      - A control address that the sandboxes of the rounds reach
 
 Restart a service
@@ -623,11 +623,11 @@ from the store, and runs its scripts with Harbor in a sandbox. The scripts call 
      - Meaning
    * - ``reef.recipe-sources``
      - Unset: the ``sources`` of a recipe host (``reef.recipe-host.config.sources``). Without them too, Reef refuses an
-       upload
-     - Where control keeps the uploaded directories. The evaluation service reads them there, so on several hosts the
-       path is on the shared disk
+       upload and the start of a run
+     - Where control keeps the uploaded directories, and the uploaded code of recipe files. The evaluation
+       service and the recipe host read them there, so on several hosts the path is on the shared disk
    * - ``reef.recipe-api-url``
-     - Unset: every round fails
+     - Unset: Reef refuses the start of a run
      - The ``http`` or ``https`` URL at which a sandbox reaches control. For E2B and Modal, it must be reachable from
        their cloud: use HTTPS. For Docker, see the addresses below
    * - ``reef.recipe-harbor``

@@ -142,8 +142,8 @@ if hint_agent_options.get("score_full_context") and hint_agent_options.get("enab
     raise SystemExit("score_full_context of hint_agent_options needs enable_summarize false")
 if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
-if not 0 < float(config["model_timeout_seconds"]) <= MAX_CALL_SECONDS:
-    raise SystemExit(f"model_timeout_seconds is above 0 and at most {MAX_CALL_SECONDS:g}")
+if not 0 < float(config["model_timeout_s"]) <= MAX_CALL_SECONDS:
+    raise SystemExit(f"model_timeout_s is above 0 and at most {MAX_CALL_SECONDS:g}")
 
 
 def new_generation(generation: int) -> dict[str, Any]:
