@@ -27,6 +27,7 @@ from typing import Any
 
 from reef.core.errors import DeployConfigError
 from reef.core.recipe_rounds.manifest import RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 
 #: Names that a packed recipe directory leaves out, at any depth: caches and version control.
 SKIPPED_NAMES = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"})
@@ -70,7 +71,7 @@ def read_recipe_directory_manifest(directory: Path) -> None:
     if not (directory / "recipe.yml").is_file():
         raise DeployConfigError(f"{directory} holds no recipe.yml: it is no recipe directory")
     try:
-        read_recipe_manifest(directory)
+        read_report_schema(directory, read_recipe_manifest(directory))
     except RecipeManifestError as exc:
         raise DeployConfigError(f"{directory / 'recipe.yml'}: {exc}") from exc
 

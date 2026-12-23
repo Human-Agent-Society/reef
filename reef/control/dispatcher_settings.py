@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control import ingest
+from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.serving import ScenarioServing
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.store_changes import ScenarioWork
@@ -41,7 +42,9 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
-        (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
+        (``Report.json_schema``) of the scenario's report type, or the one that its running recipe run stores
+        (``RecipeRun.report_schema``); ``allOf`` both when it has both, and ``None`` when it has neither. The run comes
+        from the store, not from memory: the data service answers this too, and control changes the runs."""
         registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
@@ -50,6 +53,15 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             schemas = {
                 kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
             }
+            run = scenario_recipe_runs(current).running()
+            report_schemas = [
+                schema
+                for schema in (
+                    None if current.report_type is None else current.report_type.json_schema(),
+                    None if run is None else run.report_schema,
+                )
+                if schema is not None
+            ]
             return {
                 "scenario": scenario,
                 # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
@@ -58,7 +70,9 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.facts.request_types),
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
-                "report_schema": None if current.report_type is None else current.report_type.json_schema(),
+                "report_schema": (
+                    {"allOf": report_schemas} if len(report_schemas) > 1 else next(iter(report_schemas), None)
+                ),
             }
 
     @contextmanager

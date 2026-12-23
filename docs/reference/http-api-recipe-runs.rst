@@ -124,6 +124,11 @@ directory on disk (`CLI <cli.rst>`__):
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
+   ``report_schema`` : object or null
+       The JSON Schema that Reef checks client reports against while the run runs (`report of recipe.yml
+       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
+       every report.
+
 **Errors:**
 
 .. container:: errors
@@ -131,7 +136,8 @@ directory on disk (`CLI <cli.rst>`__):
    400
        An unknown key, a source that control does not keep, or an invalid ``recipe.yml``. The deployment does not have
        the recipe's ``target`` component. ``permissions.objectives`` names an objective that is no built-in of the
-       backend that trains the target. Fix the recipe or the deployment, then start again.
+       backend that trains the target. ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the
+       recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
@@ -154,7 +160,7 @@ directory on disk (`CLI <cli.rst>`__):
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "actions": ["register_set", "train"], "objectives": ["sft"]}
+       "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
 --------------------
@@ -193,7 +199,7 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
       {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-                 "actions": ["register_set", "train"], "objectives": ["sft"]}]}
+                 "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
 -----------------
@@ -286,7 +292,7 @@ Each round has:
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "actions": ["register_set", "train"], "objectives": ["sft"],
+       "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
          {"round": 0, "attempt": 1, "stage": "decided", "start_artifact": "artifact-1",
           "serving_artifact": "artifact-1", "candidates": ["artifact-2"], "resume": null, "finish_reason": null,
@@ -340,7 +346,8 @@ round. A training or an evaluation that the run started goes on: it belongs to t
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
-       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"]}
+       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"],
+       "report_schema": null}
 
 The round routes
 ----------------

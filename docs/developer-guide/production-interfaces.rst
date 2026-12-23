@@ -243,12 +243,12 @@ the body of the Responses API, and ``/v1/messages`` and ``/v1/messages/count_tok
      - The receipt of the last model call of each run that the report scores
    * - ``score``
      - Number
-     - When the recipe's report type requires it
+     - When the recipe's report type or report schema requires it
      - A finite number
    * - ``metadata``
      - Object
-     - When the recipe's report type has fields
-     - The other fields of the report type
+     - When the recipe's report type or report schema has fields in it
+     - The other fields of the report
    * - ``agent_record_id``
      - String
      - No

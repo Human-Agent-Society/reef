@@ -18,7 +18,7 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import REQUEST_HANDLING_KEY
 from reef.control.api.routes import scenarios as scenario_routes
 from reef.control.operations.recipe_rounds import RecipeRunStart, check_recipe_run
-from reef.control.recipe.directory import read_recipe_directory
+from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.sources import DirectorySources, RecipeSourceError, source_digest
 from reef.core.plugins import PluginConfigError
@@ -235,13 +235,13 @@ def test_no_other_run_starts_between_the_check_of_a_request_and_its_run(tmp_path
 
 
 @pytest.mark.unit
-def test_a_run_start_names_a_source_and_holds_a_manifest() -> None:
-    manifest = RecipeManifest.parse(yaml.safe_load(MANIFEST))
-    assert RecipeRunStart("a" * 64, manifest).manifest is manifest
+def test_a_run_start_names_a_source_and_holds_a_directory() -> None:
+    directory = RecipeDirectory(RecipeManifest.parse(yaml.safe_load(MANIFEST)), None)
+    assert RecipeRunStart("a" * 64, directory).directory is directory
     for source in ("", "A" * 64, None):
         with pytest.raises(RecipeSourceError, match="64 lowercase hex digits"):
-            RecipeRunStart(source, manifest)
-    with pytest.raises(TypeError, match="RecipeManifest"):
+            RecipeRunStart(source, directory)
+    with pytest.raises(TypeError, match="RecipeDirectory"):
         RecipeRunStart("a" * 64, {"name": "demo"})
 
 
@@ -290,8 +290,8 @@ def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tm
     sources.put(source_digest(data), data)
     components = {"weights": frozenset({"sft"}), "harness": HarnessFacts.builtin_algorithms}
     # The harness methods are the harness target's objectives; the weights backend's names are not.
-    assert read_recipe_directory(source_digest(data), {}, sources, components).target == "harness"
+    assert read_recipe_directory(source_digest(data), {}, sources, components).manifest.target == "harness"
     with pytest.raises(RecipeConfigError, match=r"names \['reefine'\], which the harness backend does not have"):
         read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"another"})})
     # A backend that lists no names checks each job's objective itself.
-    assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).target == "harness"
+    assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).manifest.target == "harness"
