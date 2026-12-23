@@ -244,6 +244,20 @@ def test_a_page_key_opens_the_two_pages_of_its_scenario_and_nothing_else() -> No
     asyncio.run(run())
 
 
+def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
+    from aiohttp.test_utils import make_mocked_request
+
+    from reef.core.http.auth import page_key_opens
+
+    digest = hashlib.sha256(b"secret").digest()
+    key = page_key_for_digest(digest, "mine")
+    request = make_mocked_request("GET", f"/reef/harness/requests/req%7B1%7D/page?scenario=mine&key={key}")
+    assert page_key_opens(request, (digest,)) is True
+    # An encoded slash stays inside one segment instead of matching a nested path.
+    slash = make_mocked_request("GET", f"/reef/harness/requests/a/b/page?scenario=mine&key={key}")
+    assert page_key_opens(slash, (digest,)) is False
+
+
 def test_a_page_query_carries_the_key_of_the_service_token_the_request_presented() -> None:
     """A route hands out page links whose query carries the page key of the token that opened it, by the Bearer
     header or x-api-key; an evaluation token, which opens no page, gets none, and with authentication off the query

@@ -150,9 +150,20 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
     )
     assert train.target({}, {}, {"scenario": "math"}) == RouteTarget(None, None)
     # A page reads the query's scenario when the header is absent, as the page itself does.
+    from reef.control.api.routes.system import page_headers
+
     page = ROUTES["system.get_request_page"]
     assert page.target({"record_id": "r"}, {}, {"scenario": "math"}) == RouteTarget("math", None)
     assert page.target({"record_id": "r"}, {"x-reef-scenario": "a"}, {"scenario": "b"}) == RouteTarget("a", None)
+    mixed_headers = [("x-reef-scenario", "a"), ("X-Reef-Scenario", "b"), ("x-reef-scenario", "c")]
+    from multidict import MultiDict
+
+    multi = MultiDict(mixed_headers)
+    assert (
+        page.target({"record_id": "r"}, multi, {"scenario": "q"})
+        == RouteTarget(scenario_header(page_headers(multi, {"scenario": "q"})), None)
+        == RouteTarget("c", None)
+    )
     assert ROUTES["system.get_status"].target({}, {"x-reef-scenario": "math"}, {}) == RouteTarget(None, None)
     with pytest.raises(KeyError):
         hold.target({"owner": "team"}, {}, {})

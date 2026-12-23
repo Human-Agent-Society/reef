@@ -310,7 +310,11 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
     of the query's non-empty ``scenario`` for one accepted digest. An ``x-reef-scenario`` header that names another
     scenario gives False. It raises nothing.
     """
-    if "Authorization" in request.headers or request.method != "GET" or not PAGE_ROUTES.match(request.path):
+    if (
+        "Authorization" in request.headers
+        or request.method != "GET"
+        or not PAGE_ROUTES.match(request.rel_url.raw_path)
+    ):
         return False
     key = request.query.get("key") or ""
     scenario = request.query.get("scenario", "").strip()

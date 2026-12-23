@@ -20,9 +20,9 @@ def page_headers(headers: Mapping[str, str], query: Mapping[str, str]) -> dict[s
     header; the header wins when both are present. The page key stands in for
     the token in :mod:`reef.core.http.auth`, for the page routes alone.
     """
-    merged = dict(headers.items())
+    merged = {key.lower(): value for key, value in headers.items()}
     scenario = query.get("scenario", "").strip()
-    if scenario and not any(key.lower() == SCENARIO_HEADER for key in merged):
+    if scenario and SCENARIO_HEADER not in merged:
         merged[SCENARIO_HEADER] = scenario
     return merged
 
