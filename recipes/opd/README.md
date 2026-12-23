@@ -45,11 +45,13 @@ reef recipe run opd-math recipes/opd/recipe --model "$OPD_MODEL_PATH" --config @
 `options` of the math example's `recipe.yaml`:
 `{"max_teacher_tokens": 32768, "job_parameters": {"options": {"global-batch-size": 256, ...}}}`.
 
-Each round takes the next `job_samples` reports, registers them as samples whose teacher reads the student's own
-sequence, and trains `opd` on them. The next round proposes the trained artifact, and the recipe, which has no
-tests, serves it. Without enough reports, a round waits for the missing ones. `reef recipe status opd-math` shows the
-runs, and `reef recipe stop opd-math RUN_ID` stops one. [Evolve a model](../../docs/user-guide/evolve-your-model.rst)
-explains the rounds with SDFT's recipe, which works the same way.
+Each round takes the next `job_samples` reports that are not stale, registers them as samples whose teacher reads the
+student's own sequence, and trains `opd` on them. A report is stale when a version older than the serving one answered
+its call (`max_artifact_lag`). The next round proposes the trained artifact, and the recipe, which has no tests, serves
+it. That round starts no job: the round after it finds the new version as the serving one. Without enough reports, a
+round waits for the missing ones. `reef recipe status opd-math` shows the runs, and `reef recipe stop opd-math RUN_ID`
+stops one. [Evolve a model](../../docs/user-guide/evolve-your-model.rst) explains the rounds with SDFT's recipe, which
+works the same way.
 
 ## Run the example
 
@@ -104,6 +106,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   one optimizer step. A job of more than 1000 reports registers several sets, as `register_set` takes at most 1000
   records.
 - `max_teacher_tokens`: the longest student sequence that trains (0, no limit).
+- `max_artifact_lag`: how many versions older than the serving one the version that answered a report's call may be
+  (0). A staler report does not train, and does not count for `job_samples`.
 - `job_parameters`: the parameters of each job. `options` holds Slime's training hyperparameters, and
   `algorithm_options` the options of the `opd` algorithm, as below. Without `algorithm_options`, the algorithm's
   defaults apply.

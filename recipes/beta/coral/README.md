@@ -191,10 +191,10 @@ Each round:
 1. Reads the reports after the last job. A report is one graded attempt, with `metadata.coral`.
 2. Puts the attempts of one parent commit (of no parent: the root) in groups of `group_size`, the first report of a
    commit counting; a parent's later siblings form a new group. A complete group trains when one artifact served all
-   its calls.
+   its calls, and that artifact is not stale (`max_artifact_lag`); another group is left as a whole.
 3. Once complete groups hold `job_samples` attempts, registers them (each attempt's calls one sample, the score its
    reward), each group one comparison set (the record's `calls` and `group` in `register_set`), and trains `tttd`. The
-   next round proposes the trained artifact, and the recipe, which has no tests, serves it.
+   next round proposes the trained artifact, and the recipe, which has no tests, serves it. That round starts no job.
 
 An attempt whose calls have different `tools` does not train, and does not count for its group: one sample has one list
 of tools.
@@ -222,6 +222,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   for a group of two.
 - `job_samples`: the attempts of one job, in complete groups (4). Set a multiple of `group_size`. A group whose
   attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
+- `max_artifact_lag`: how many versions older than the serving one the version that ran a group may be (0). CORAL's
+  agents work on while a job trains: with 0, a group with an attempt of an older version does not train.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
   `lr` and `kl-coef`. Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
   `rollout-batch-size` to the groups of one job, `job_samples` divided by `group_size`.

@@ -4,23 +4,25 @@
 Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
-   serves the last candidate of a round, so each new version serves.
+   serves the last candidate of a round, so each new version serves once Reef decides the round. The round that
+   proposes starts no job: the next round finds the new version as its serving artifact.
 2. Read the reports after the cursor, the last report that a job took. Each report is one graded CORAL attempt, with
    its score and ``metadata.coral``: its ``commit_hash`` and its ``parent_hash``. The attempts of one parent commit
    (of no parent: the root) are siblings, and the first ``group_size`` of them form one group; a parent's later
    siblings form a new group. An attempt whose calls have different tools does not count: one sample has one list of
-   tools. A complete group trains when one artifact served all its calls. Once complete groups
-   hold ``job_samples`` attempts, register them, each attempt one sample of all its calls with the score as its reward
-   and each group one comparison set, and train the built-in ``tttd`` objective on them. Move the cursor past the last report read: a group that is not complete then is left,
-   as its later siblings would run on the new version. A set that misses an attempt, which retention removed, does
-   not train, and the next round reads its groups again. The next round opens when the job ends; without a job, it
-   opens when a report came after the last one read for each attempt that the job is missing, and reads again from
-   the cursor.
+   tools. A complete group trains when one artifact served all its calls, and that artifact served at most
+   ``max_artifact_lag`` versions before the serving one; another group is left as a whole. Once complete groups hold
+   ``job_samples`` attempts, register them, each attempt one sample of all its calls with the score as its reward
+   and each group one comparison set, and train the built-in ``tttd`` objective on them. Move the cursor past the
+   last report read: a group that is not complete then is left, as its later siblings would run on the new version.
+   A set that misses an attempt, which retention removed, does not train, and the next round reads its groups again.
+   The next round opens when the job ends; without a job, it opens when a report came after the last one read for
+   each attempt that the job is missing, and reads again from the cursor.
 
-The script keeps only the cursor from one round to the next, no record ID: retention may remove records, and the
-next round reads what the scenario still keeps. A round that fails runs again as its next attempt. The round's plan
-is kept in the script's state the first time, so an attempt repeats the same calls with the same keys, and Reef
-answers each repeat with what the first call did.
+The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
+remove records, and the next round reads what the scenario still keeps. A round that fails runs again as its next
+attempt. The round's plan is kept in the script's state the first time, so an attempt repeats the same calls with
+the same keys, and Reef answers each repeat with what the first call did.
 """
 
 import json
@@ -43,8 +45,11 @@ reef = Reef.from_env()
 config = reef.config
 group_size = int(config.get("group_size", 4))
 job_samples = int(config.get("job_samples", 4))
+max_artifact_lag = int(config.get("max_artifact_lag", 0))
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
+if max_artifact_lag < 0:
+    raise SystemExit("max_artifact_lag is from 0")
 if group_size < 3:
     # tttd sets the weight of each reward of a group at a KL divergence of log(2), which two rewards never reach.
     raise SystemExit("group_size is at least 3: tttd has no finite advantages for a group of two")
@@ -102,10 +107,27 @@ def attempt_of(report: dict) -> dict | None:
     return attempt
 
 
-def group_trains(group: list[dict]) -> bool:
+def served_versions() -> list[str]:
+    """The versions that served, oldest first, the serving one last: at most ``max_artifact_lag + 1`` of them. Empty
+    while the runtime has none: no sample is stale then."""
+    versions = list(reef.state.get("versions", []))
+    serving = reef.round.serving_artifact
+    if serving is not None and (not versions or versions[-1] != serving):
+        versions.append(serving)
+    return versions[-(max_artifact_lag + 1) :]
+
+
+def fresh(attempt: dict, versions: list[str]) -> bool:
+    """Whether each call of ``attempt`` is of one of ``versions``. Without a known serving version, no attempt is
+    stale; nor is one without its calls, which does not train."""
+    return not versions or attempt["artifacts"] <= set(versions)
+
+
+def group_trains(group: list[dict], versions: list[str]) -> bool:
     """Whether the complete group ``group`` trains: the scenario keeps each call of its attempts, one artifact served
-    them all, and one set holds their calls. The scores of attempts of several versions do not compare."""
-    if any(attempt["calls"] is None for attempt in group):
+    them all, one of ``versions``, and one set holds their calls. The scores of attempts of several versions do not
+    compare."""
+    if any(attempt["calls"] is None or not fresh(attempt, versions) for attempt in group):
         return False
     artifacts = set().union(*(attempt["artifacts"] for attempt in group))
     if len(artifacts - {None}) > 1:
@@ -132,8 +154,9 @@ def fewest_reports(ready: int, open_groups: dict[str, list[dict]]) -> int:
 
 def make_plan() -> dict:
     """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
-    ``through``, the sequence of the last report that a job took."""
+    ``through``, the sequence of the last report that a job took, and the versions that served."""
     plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
+    versions = plan["versions"] = served_versions()
     # The cursor before this round: a round whose set misses an attempt reads its groups again from here.
     plan["from"] = plan["through"]
     training_key = reef.state.get("training")
@@ -143,7 +166,9 @@ def make_plan() -> dict:
             # The next round opens when the job ends; this one only waits on.
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
-            plan["propose"] = training.artifact_id
+            # The candidate serves once Reef decides this round, and the next job trains on from it. The next round
+            # chooses the reports of that job, against the version that serves then.
+            return {**plan, "propose": training.artifact_id}
     # The open group of each parent, its attempts in arrival order, and the records of the complete groups that train.
     # A group's name is its parent and its number among the parent's groups.
     open_groups: dict[str, list[dict]] = {}
@@ -166,7 +191,7 @@ def make_plan() -> dict:
         # The group is complete: later siblings of its parent form a new group.
         del open_groups[attempt["parent"]]
         index = numbers[attempt["parent"]] = numbers.get(attempt["parent"], -1) + 1
-        if not group_trains(group):
+        if not group_trains(group, versions):
             continue
         name = f"{attempt['parent']}#{index}"
         ready.extend(
@@ -175,7 +200,11 @@ def make_plan() -> dict:
         if len(ready) >= job_samples:
             plan["train"], plan["through"] = ready, plan["read"]
             return plan
-    plan["missing"] = fewest_reports(len(ready), open_groups)
+    # An open group with a stale attempt does not train once it is complete.
+    can_train = {
+        parent: group for parent, group in open_groups.items() if all(fresh(attempt, versions) for attempt in group)
+    }
+    plan["missing"] = fewest_reports(len(ready), can_train)
     return plan
 
 
@@ -211,8 +240,12 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
+    # The next round opens once the reports after the cursor can fill a job.
+    reef.resume_when(new_records=fewest_reports(0, {}), after_sequence=plan["through"], request_type="report")
+    raise SystemExit(0)
 if plan["train"] is None:
-    reef.state.update(training=None, through=plan["through"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     # The next round opens once a report came after the last one read for each attempt that the job is missing, and
     # reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
@@ -226,9 +259,9 @@ if any(one.trajectory_count != one.records for one in made):
     # Some of the attempts gave no sample, such as reports that retention removed (made.skipped): a part of a group
     # does not train. The cursor stays, and the next round opens at once: it reads the groups again without
     # them, and trains the complete ones.
-    reef.state.update(training=None, through=plan["from"])
+    reef.state.update(training=None, through=plan["from"], versions=plan["versions"])
     reef.resume_when(at=time.time())
 else:
     reef.train(key=f"round-{number}-job", sets=made, objective="tttd", parameters=job_parameters)
-    reef.state.update(training=f"round-{number}-job", through=plan["through"])
+    reef.state.update(training=f"round-{number}-job", through=plan["through"], versions=plan["versions"])
     reef.resume_when(done=f"round-{number}-job")
