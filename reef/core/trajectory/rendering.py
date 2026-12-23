@@ -12,6 +12,7 @@ tokenizer. The message helpers bring provider messages into the form that chat t
 from __future__ import annotations
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -20,9 +21,19 @@ from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
 from reef.protocol.training.job_data import JobData
+
+logger = logging.getLogger(__name__)
+
+
+class SampleLeftOutError(ReefError, ValueError):
+    """A trajectory sample that a job leaves out of its data; the message is the reason.
+
+    Purpose: ``rendered_samples`` raises it, and ``render_job_data`` keeps the reason beside the sample's index.
+    """
 
 
 def flatten_content(content: Any) -> str:
@@ -197,9 +208,12 @@ def trained_turns(
         if not is_copied and not is_abnormal
     ]
     if not trained:
+        reasons = sorted(
+            {str(step_finish_reason(step)) for step, ended in zip(agent_steps, abnormal, strict=True) if ended}
+        )
         raise ValueError(
             "a trajectory needs one or more agent steps to train; copied context steps and steps whose call ended "
-            "abnormally train nothing"
+            f"abnormally train nothing (finish reasons of the abnormal ends: {', '.join(reasons) or 'none'})"
         )
     if trained[0] == 0:
         raise ValueError("a trajectory needs a system or user step before its first trained agent step")
@@ -375,33 +389,66 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     override the template's own arguments (``recorded_template_arguments``). Samples that share one document, as the
     times that a job trains one trajectory do (``read_job_data``), render once and share the result.
     """
+    rendered = render_job_data(data, template)
+    return rendered.data, tuple(rendered.left_out)
+
+
+@dataclass(frozen=True)
+class RenderedJobData:
+    """What ``render_job_data`` made of a job's data.
+
+    Values: ``data`` holds the samples that train. ``left_out`` maps the index of each sample of the job that was left
+    out, in increasing order, to the non-empty reason.
+    Purpose: a training component trains ``data``, and says why the others do not train (``reasons``).
+    """
+
+    data: JobData
+    left_out: Mapping[int, str]
+
+    def reasons(self) -> str:
+        """Each distinct reason with its number of samples, the most frequent first."""
+        return "; ".join(f"{reason} ({count})" for reason, count in Counter(self.left_out.values()).most_common())
+
+
+def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
+    """``rendered_job_data`` with the reason of each trajectory that is left out, which it also logs."""
     samples: list[Sample] = []
-    left_out: list[int] = []
+    left_out: dict[int, str] = {}
     # The samples of ``data`` keep each document alive, so an ID names one document during the call.
     uses = Counter(id(sample.trajectory) for sample in data.samples if isinstance(sample, TrajectorySample))
-    shared: dict[int, list[TrajectorySample] | None] = {}
+    shared: dict[int, list[TrajectorySample] | str] = {}
     for index, sample in enumerate(data.samples):
         if not isinstance(sample, TrajectorySample) or sample.training.get("tokens"):
             samples.append(sample)
             continue
         document = id(sample.trajectory)
-        rendered = shared[document] if document in shared else rendered_samples(sample, template)
+        rendered = shared[document] if document in shared else samples_or_reason(sample, template)
         if uses[document] > 1:
             shared[document] = rendered
-        if rendered is None:
-            left_out.append(index)
+        if isinstance(rendered, str):
+            left_out[index] = rendered
         else:
             records = sample.source_agent_record_ids
             samples.extend(
                 replace(segment, group_id=sample.group_id, source_agent_record_ids=records) for segment in rendered
             )
-    return JobData(data.data_id, tuple(samples), request=data.request), tuple(left_out)
+    result = RenderedJobData(JobData(data.data_id, tuple(samples), request=data.request), left_out)
+    if left_out:
+        logger.warning(
+            "job data %s: %d of %d samples do not train: %s",
+            data.data_id,
+            len(left_out),
+            len(data.samples),
+            result.reasons(),
+        )
+    return result
 
 
-def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory | None:
-    """Return one recorded call's prompt and reply, or None for a failed, ambiguous or incomplete record.
+def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory:
+    """One recorded call's prompt and reply, by the token IDs that the engine returned.
 
     A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
+    ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
     """
     steps = trajectory.get("steps")
     if (
@@ -412,27 +459,41 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
         or steps[-1].get("is_copied_context", False) is not False
         or any(step["source"] == "agent" and step.get("is_copied_context") is not True for step in steps[:-1])
     ):
-        return None
+        raise SampleLeftOutError("the call asked for token IDs, and its trajectory does not end in its one reply")
     reply = steps[-1]
     reason = step_finish_reason(reply)
     if reason in ABNORMAL_FINISH_REASONS and reason not in TRUNCATED_FINISH_REASONS:
-        return None
+        raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
     metrics = reply.get("metrics")
-    if not isinstance(metrics, Mapping):
-        return None
-    prompt = metrics.get("prompt_token_ids")
-    completion = metrics.get("completion_token_ids")
-    if not isinstance(prompt, list) or not prompt or not isinstance(completion, list) or not completion:
-        return None
+    prompt, completion = (
+        (metrics.get("prompt_token_ids"), metrics.get("completion_token_ids"))
+        if isinstance(metrics, Mapping)
+        else (None, None)
+    )
+    if (
+        not isinstance(prompt, list)
+        or not isinstance(completion, list)
+        or not prompt
+        or not completion
+        or any(type(token) is not int or token < 0 for token in [*prompt, *completion])
+    ):
+        raise SampleLeftOutError("the call asked for token IDs, and its record has no valid ones")
     tokens = [*prompt, *completion]
-    if any(type(token) is not int or token < 0 for token in tokens):
-        return None
     return RenderedTrajectory(tokens, [1] * len(completion))
 
 
-def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | None:
-    """The samples of ``sample`` rendered with ``template``, one for each segment, or None when it is left out
-    (``rendered_job_data``)."""
+def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | str:
+    """The ``rendered_samples`` of ``sample``, or the reason why it is left out. Only the text stays: the
+    error would keep the tokens of its frames alive while ``render_job_data`` shares the result."""
+    try:
+        return rendered_samples(sample, template)
+    except SampleLeftOutError as exc:
+        return str(exc)
+
+
+def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample]:
+    """The samples of ``sample`` rendered with ``template``, one for each segment; ``SampleLeftOutError`` when it is
+    left out (``rendered_job_data``)."""
     arguments = recorded_template_arguments(sample)
     sample_template = template.with_arguments(arguments) if arguments else template
     teacher = TeacherRequest.of_sample(sample)
@@ -446,25 +507,22 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     if own_sequence and isinstance(records, list) and len(records) == 1:
         try:
             payload = recorded_payloads(sample)[0]
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise SampleLeftOutError(str(exc)) from exc
         use_sampled_ids = payload.get("return_token_ids") is True
     if use_sampled_ids:
-        sequence = sampled_student_sequence(sample.trajectory)
-        if sequence is None:
-            return None
-        segments: tuple[RenderedTrajectory, ...] = (sequence,)
+        segments: tuple[RenderedTrajectory, ...] = (sampled_student_sequence(sample.trajectory),)
     else:
         try:
             segments = render_trajectory(sample_template, sample.trajectory)
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise SampleLeftOutError(str(exc)) from exc
     max_tokens = sample.metadata.get("max_tokens")
     if isinstance(max_tokens, int) and max_tokens > 0 and any(len(part.tokens) > max_tokens for part in segments):
-        return None
+        raise SampleLeftOutError(f"the rendered trajectory is longer than its max_tokens, {max_tokens}")
     if len(segments) > 1:
         if teacher is not None or candidates:
-            return None
+            raise SampleLeftOutError("a teacher reads one reply, and the trajectory renders as several segments")
         return [
             sample.with_training(
                 tokens=part.tokens, loss_mask=part.loss_mask, segment={"index": index, "count": len(segments)}
@@ -476,20 +534,25 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
     if teacher is not None:
         teacher_tokens = teacher.teacher_tokens(sample_template, rendered)
         if teacher_tokens is None:
-            return None
+            raise SampleLeftOutError(f"the teacher sequence is longer than its max_tokens, {teacher.max_tokens}")
         fields["teacher_tokens"] = teacher_tokens
     if candidates:
         rendered_candidates = []
+        failures: Counter[str] = Counter()
         for hint, request in candidates:
             # A candidate whose prompt the template cannot render drops, as a failed hint does.
             try:
                 candidate_tokens = request.teacher_tokens(sample_template, rendered)
-            except ValueError:
+            except ValueError as exc:
+                failures[str(exc)] += 1
                 continue
-            if candidate_tokens is not None:
+            if candidate_tokens is None:
+                failures[f"its sequence is longer than its max_tokens, {request.max_tokens}"] += 1
+            else:
                 rendered_candidates.append({"hint": hint, "teacher_tokens": candidate_tokens})
         if not rendered_candidates:
-            return None
+            causes = "; ".join(f"{cause} ({count})" for cause, count in failures.most_common())
+            raise SampleLeftOutError(f"no teacher candidate can be used: {causes}")
         fields["teacher_candidates"] = rendered_candidates
     return [sample.with_training(**fields)]
 
