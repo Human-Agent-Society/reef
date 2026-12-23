@@ -321,6 +321,52 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="run r1 failed: the script exited with 1"):
             asyncio.run(agent._wait_until_serving("stream-1"))
 
+    @pytest.mark.parametrize("stopped", ["before the start", "after the start"])
+    def test_an_attempt_that_stopped_at_the_start_leaves_no_second_run(
+        self, harbor_runtime, monkeypatch, tmp_path, stopped
+    ):
+        import asyncio
+        import subprocess
+        from types import SimpleNamespace
+
+        from reef_client import ReefClientError
+
+        from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
+        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
+
+        class LocalEnvironment:
+            async def exec(self, command, user=None):
+                done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+                return SimpleNamespace(return_code=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+        runs: dict[str, list[dict]] = {}
+
+        def get(client, path):
+            scenario = path.split("/")[3]
+            if scenario not in runs:
+                raise ReefClientError(404, "no scenario")
+            return {"runs": runs[scenario]} if path.endswith("/recipe-runs") else {"state": "ready"}
+
+        stops = [stopped]
+
+        def start(scenario):
+            if stops and stops[0] == "before the start":
+                raise ConnectionError(stops.pop())
+            runs[scenario] = [{"run_id": "r1", "state": "running", "reason": None}]
+            if stops:
+                raise ConnectionError(stops.pop())
+
+        monkeypatch.setattr(agent_module, "STATE_DIR", str(tmp_path / "state"))
+        monkeypatch.setattr(agent_module.ReefClient, "get", get)
+        agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
+        monkeypatch.setattr(agent, "_start_recipe", start)
+        with pytest.raises(ConnectionError, match=stopped):
+            asyncio.run(agent._ensure_scenario(LocalEnvironment()))
+        kept = (tmp_path / "state" / "scenario.starting").read_text()
+        # The next attempt goes on with that scenario, and so does each later session.
+        assert [asyncio.run(agent._ensure_scenario(LocalEnvironment())) for _ in range(2)] == [kept, kept]
+        assert list(runs) == [kept]
+
     def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
         from types import SimpleNamespace
 

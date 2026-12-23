@@ -78,11 +78,16 @@ These settings come from the environment:
 - `OPENCLAWRL_USER_LLM_URL` and `OPENCLAWRL_USER_LLM_MODEL` name the student model that the stack serves on port
   30001. Both are required: when either is unset, reef-eval rejects every task. Use the host's address, not
   localhost, because the student service calls it from inside a container.
+- Reef gets the environment of `run.sh` without the variables whose names are those of credentials, such as
+  `HF_TOKEN`: a recipe that runs on this Reef can ask for its variables by name.
 - `WANDB_API_KEY=...` goes to Reef for live training curves (also set `observability.wandb.enabled: true` in
   `serve.yaml`). It also starts `results/learning_curve.py`, which logs the result of each session into the same
   W&B group.
 
 ### Switch streams, or restart
+
+An earlier version of this example ran Reef in Compose. `docker compose down` does not stop that container now, so
+remove it once: `docker rm -f reef-openclawrl`.
 
 A Slime deployment trains one scenario for its lifetime. A different stream name, or a fresh run directory, on a
 stack that has trained already fails with "training is already bound to scenario ...". Before you switch streams or
@@ -126,8 +131,9 @@ shutdown stops its own runtime.
 
 - To launch Reef yourself, first start the PRM and the student model. Then export `OPENCLAWRL_RUN_DIR`,
   `OPENCLAWRL_HOST_IP` and `REEF_TOKEN` as `run.sh` does, and restrict Reef's local GPU pool, for example:
-  `CUDA_VISIBLE_DEVICES=3,4,5,6,7 reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml`. A `run.sh` with
-  the same token in `~/reef-run/token` then uses this Reef.
+  `CUDA_VISIBLE_DEVICES=3,4,5,6,7 reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml`. With the
+  same token in `~/reef-run/token` and `OPENCLAWRL_USE_RUNNING_REEF=1`, `run.sh` then uses this Reef. Without that
+  variable, `run.sh` stops when a server that it did not start answers at Reef's address: it would get the token.
 - Set `RAY_ADDRESS` only to connect Slime to an external cluster, which Reef leaves running. That cluster must not
   include the PRM and student GPUs: the GPU visibility of Reef's process does not limit an external cluster. An
   external address that does not answer is an error.

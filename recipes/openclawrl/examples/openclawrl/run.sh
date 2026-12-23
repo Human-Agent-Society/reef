@@ -50,16 +50,33 @@ if [ -n "$reef_pid" ] && [[ "$(ps -o args= -p "$reef_pid" 2>/dev/null || true)" 
 fi
 healthy() { curl -sf --max-time 10 "$REEF_URL/healthz" >/dev/null; }
 if healthy; then
-    [ -n "$reef_pid" ] || echo "    using a Reef that this script did not start; stop it where you started it"
+    # Any server can answer the health check, and the next steps send it the token: use only a Reef that this script
+    # started, or one that the operator vouches for.
+    if [ -z "$reef_pid" ] && [ "${OPENCLAWRL_USE_RUNNING_REEF:-}" != 1 ]; then
+        echo "run.sh: $REEF_URL answers already, but this script did not start it." >&2
+        echo "run.sh: set OPENCLAWRL_USE_RUNNING_REEF=1 to use your own Reef there, or stop that server." >&2
+        echo "run.sh: a version of this example that ran Reef in Compose left it in the container" \
+            "reef-openclawrl: docker rm -f reef-openclawrl" >&2
+        exit 1
+    fi
 else
     if [ -n "$reef_pid" ]; then
         echo "run.sh: Reef (process $reef_pid) runs but does not answer; see $RUN_DIR/reef.log." >&2
         echo "run.sh: wait for it, or stop it with: kill $reef_pid" >&2
         exit 1
     fi
+    # A recipe that runs on this Reef can ask for each variable of Reef's environment by name (src.secrets). So Reef
+    # gets no variable of this shell whose name is that of a credential, except the W&B key, which Reef itself uses.
+    withheld=()
+    while IFS= read -r name; do
+        case "$name" in
+            WANDB_API_KEY) ;;
+            *KEY | *KEY_ID | *TOKEN | *SECRET* | *PASSWORD* | *PASSWD* | *CREDENTIAL*) withheld+=(-u "$name") ;;
+        esac
+    done < <(compgen -e)
     # Slime alone uses this pool: four actor GPUs and one rollout GPU. setsid keeps Reef running after this script.
-    CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-3,4,5,6,7}" \
-    OPENCLAWRL_RUN_DIR="$RUN_DIR" OPENCLAWRL_HOST_IP="$HOST_IP" REEF_TOKEN="$REEF_TOKEN" \
+    env ${withheld[@]+"${withheld[@]}"} CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-3,4,5,6,7}" \
+        OPENCLAWRL_RUN_DIR="$RUN_DIR" OPENCLAWRL_HOST_IP="$HOST_IP" REEF_TOKEN="$REEF_TOKEN" \
         setsid reef serve -c "$PWD/serve.yaml" > "$RUN_DIR/reef.log" 2>&1 < /dev/null &
     reef_pid=$!
     echo "$reef_pid" > "$RUN_DIR/reef.pid"

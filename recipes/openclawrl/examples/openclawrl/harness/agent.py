@@ -202,15 +202,32 @@ class HermesStreamAgent(BaseAgent):
         if existing:
             await self._wait_until_serving(existing)
             return existing
-        minted = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}"
-        # The inference routes serve only a scenario that exists: create it, and start the recipe on it, before hermes
-        # calls the shim.
-        await asyncio.to_thread(self._start_recipe, minted)
-        await self._exec(
-            environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"
-        )
-        await self._wait_until_serving(minted)
-        return minted
+        # The state keeps the scenario's name before the recipe starts on it. An attempt that stopped in between left
+        # the name in scenario.starting: this one goes on with that scenario, and starts no second run on another one.
+        starting = f"{STATE_DIR}/scenario.starting"
+        scenario = (await self._exec(environment, f"cat {starting} 2>/dev/null || true")).strip()
+        if scenario:
+            started = await asyncio.to_thread(self._has_recipe_run, scenario)
+        else:
+            scenario, started = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}", False
+            await self._exec(environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(scenario)} > {starting}")
+        if not started:
+            # The inference routes serve only a scenario that exists: create it, and start the recipe on it, before
+            # hermes calls the shim.
+            await asyncio.to_thread(self._start_recipe, scenario)
+        await self._exec(environment, f"mv {starting} {STATE_DIR}/scenario")
+        await self._wait_until_serving(scenario)
+        return scenario
+
+    def _has_recipe_run(self, scenario: str) -> bool:
+        """Whether a run of the recipe, running or ended, exists on ``scenario``; False when Reef has no such
+        scenario."""
+        try:
+            return bool(ReefClient(self._reef_url, token=TOKEN).get(f"/reef/scenarios/{scenario}/recipe-runs")["runs"])
+        except ReefClientError as error:
+            if error.status == 404:
+                return False
+            raise
 
     async def _wait_until_serving(self, scenario: str) -> None:
         """Return once the engines serve ``scenario`` and a run of the recipe is running on it.
