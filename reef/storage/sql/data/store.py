@@ -53,6 +53,7 @@ from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemGroup, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
+from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
 from reef.storage.data.store import DataStore
@@ -207,6 +208,11 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
+
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.update_lists(owner, item_ids, changes)
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         return self.item_writes.join_set(owner, kind, name, item_ids)

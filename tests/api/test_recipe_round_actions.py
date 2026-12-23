@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.records import inference, report
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.round_scripts import TOKEN, SavingComponent, bearer
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
@@ -20,31 +20,15 @@ from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import fingerprint_of, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_training import round_request_id
-from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.training_job import TrainingJob
 
-TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
-
-
-class SavingComponent(UploadComponent):
-    """An upload component whose jobs save one checkpoint, so that each finished job publishes an artifact."""
-
-    def train(self, job: TrainingJob):
-        super().train(job)
-        return StubTrainingComponent.train(self, job)
-
-
-def bearer(run_id: str, phase: str) -> dict[str, str]:
-    credential = RoundCredential("s", run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 def nothing_written(dispatcher, run_id: str, key: str) -> bool:

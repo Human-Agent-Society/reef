@@ -554,6 +554,60 @@ process: the subclass names only its factory.
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
 
+**Job data.** ``TrainingJob.data`` names the job data directory of the job: its samples, in job order. A
+component that trains in the Reef host reads ``job.data.read()``. A component that runs the job elsewhere copies
+``job.data.uri`` there, and reads the files itself. The directory does not change after Reef writes it. Format 2
+holds two files, and no file of a task:
+
+.. list-table::
+   :header-rows: 1
+
+   * - File
+     - Content
+   * - ``job.json``
+     - One JSON object with exactly four keys. ``format`` is the integer 2. ``key`` is the key of the samples:
+       64 lowercase hexadecimal characters. ``sample_count`` is the number of lines of ``samples.jsonl``.
+       ``kind`` is ``"trajectory"``, ``"task"``, or ``null`` for a job without samples.
+   * - ``samples.jsonl``
+     - One JSON object for each sample, one sample on each line, in job order. All samples have the same kind. A
+       task line has no ``task_path``. Its ``files`` holds ``partition`` and ``digest``, the name of the task's
+       directory in the task file store, and ``name``, the name of that directory.
+
+For example, a job of one task:
+
+.. code-block:: json
+
+   {"format": 2, "key": "44867c1b22143c7def79ebf0aa6fecd892c818f8f8087bb49e1131f51df30680", "sample_count": 1, "kind": "task"}
+
+.. code-block:: json
+
+   {"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"data/team-a","digest":"50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c","name":"add"}}
+
+The key is the SHA-256 of the lines in order. Each line adds the bytes of its object as Python's
+``json.dumps(line, sort_keys=True, separators=(",", ":"))`` writes them: no space between tokens, sorted keys,
+and a ``\u`` escape for each character that is not ASCII. Two jobs of the same samples have the same key, so they
+share one directory.
+
+``reef.plugins.training_backend`` reads the format without a data store:
+
+- ``job_header(directory)`` returns the header as a ``WrittenJobData``. It raises ``ValueError`` for another format,
+  a missing or an extra key, a count that is a bool or negative, a key that is not 64 lowercase hexadecimal
+  characters, or another kind.
+- ``job_tasks(directory)`` returns a ``JobTask`` for each task, in job order. ``JobTask.name`` is one path
+  component: not empty, not ``.`` or ``..``, and with no ``/``, ``\`` or NUL character.
+- ``verify_job_data(directory)`` reads ``samples.jsonl`` one line at a time. It raises ``ValueError`` when the
+  number of lines or the key differs from the header. Call it after you copy a directory across storage. Reef's own
+  reads do not call it.
+
+The place of a task's files in your copy of the task file store is your choice. This test keeps each partition in
+one directory, ``mount``
+(`tests/storage/test_job_data.py <../../tests/storage/test_job_data.py>`__):
+
+.. code:: python
+
+   header = verify_job_data(copy)
+   task_directories = [mount / task.files.digest / task.name for task in job_tasks(copy)]
+
 **Setting.** In the deployment file, ``serve.yaml``, ``training.backend`` names the backend, and
 ``training.options`` holds its options (`tutorials/tinker/serve.yaml <../../tutorials/tinker/serve.yaml>`__):
 

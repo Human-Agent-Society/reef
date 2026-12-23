@@ -7,7 +7,6 @@ import asyncio
 import base64
 import io
 import tarfile
-import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher, mode_mount
+from tests.support.round_scripts import TOKEN, bearer
 from tests.support.task_service_stubs import packed, task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -25,7 +25,6 @@ from reef.control.operations import recipe_tasks
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
@@ -39,7 +38,6 @@ from reef.train.jobs.base import Jobs
 
 pytestmark = pytest.mark.integration
 
-TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 TASKS = "/reef/scenarios/s/rounds/v1/tasks"
 
@@ -69,8 +67,7 @@ class Round:
             scenario_recipe_rounds(current, self.run_id).open(0, 1, None, None)
 
     def headers(self, phase: str) -> dict[str, str]:
-        credential = RoundCredential("s", self.run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-        return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
+        return bearer(self.run_id, phase)
 
     async def register(self, status: int = 200, phase: str = "src", **body: object):
         response = await self.client.post(TASKS, headers=self.headers(phase), json=body)

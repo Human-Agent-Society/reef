@@ -6,6 +6,8 @@ import asyncio
 import io
 import json
 import tarfile
+import threading
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,12 +27,20 @@ from tests.support.trajectory_uploads import (
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
+from reef.control.data_access import DataAccess
+from reef.control.operations import data as data_operations
 from reef.control.recipe.base import Recipe
+from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.data import DATA_SYNC_QUEUE
+from reef.core.work.queue import WorkItem
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
+from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.data.items import StoredItem
 from reef.storage.data.queries import ItemFilter
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
@@ -446,6 +456,245 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         missing = {"scenario": "math", "split": "eval"}
         assert (await client.post(f"{stored}/coding/scenarios", headers=AUTH, json=missing)).status == 404
         assert len((await (await client.get(f"{base}?benchmark=full", headers=AUTH)).json())["items"]) == 2
+
+    served(dispatcher, check)
+
+
+def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        await upload_trajectories(client, AUTH, "t1", "t2", scenario=None, base=base)
+        held = await client.put("/reef/namespaces/acme/scenarios/math/trajectory-sets/day-1", headers=AUTH, json={})
+        assert held.status == 200, await held.text()
+
+        async def trajectories() -> list[tuple[str, str | None]]:
+            page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
+            return [(s["sample_id"], s["held_set"]) for s in page["samples"] if s["kind"] == "trajectory"]
+
+        joined = {"ids": ["t1", "t2"], "lists": {"trajectory_sets": {"add": ["day-1"]}, "tags": {"add": ["new"]}}}
+        response = await client.post(lists, headers=AUTH, json=joined)
+        assert response.status == 200, await response.text()
+        receipt = await response.json()
+        assert receipt["synced"] is True
+        assert [item["metadata"]["tags"] for item in receipt["items"]] == [["new"], ["new"]]
+        assert await trajectories() == [("t1", "day-1"), ("t2", "day-1")]
+        # A removal from the held set ends the use of t1 and keeps its other lists.
+        left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}}
+        (item,) = (await (await client.post(lists, headers=AUTH, json=left)).json())["items"]
+        assert (item["metadata"]["trajectory_sets"], item["metadata"]["tags"]) == ([], ["new"])
+        assert await trajectories() == [("t2", "day-1")]
+        for body, status in (
+            ({"ids": ["t1"], "lists": {"scenarios": {"add": ["math"]}}}, 400),
+            ({"ids": ["t1"], "lists": {"tags": {"add": ["a"], "remove": ["a"]}}}, 400),
+            ({"ids": ["t1"], "lists": {"tags": {}}}, 400),
+            ({"ids": ["t1"], "lists": {}}, 400),
+            ({"ids": ["t1"], "patch": {}}, 400),
+            ({"ids": [["t1"]], "lists": {"tags": {"add": ["a"]}}}, 400),
+            ({"ids": ["t1", "missing"], "lists": {"tags": {"add": ["a"]}}}, 404),
+        ):
+            assert (await client.post(lists, headers=AUTH, json=body)).status == status, body
+        assert (await (await client.get(f"{base}/t1", headers=AUTH)).json())["metadata"]["tags"] == ["new"]
+
+    served(dispatcher, check)
+
+
+def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_after_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    read_items, sync = data_operations.touched_items, data_operations.sync_touched
+    synced: list[set[str]] = []
+
+    def read_before_the_add(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
+        # The read of the removal sees t1 as it was before another request added it to day-1.
+        return [
+            replace(item, metadata={**item.metadata, "trajectory_sets": []}) for item in read_items(store, owner, ids)
+        ]
+
+    def recorded_sync(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait: bool = True) -> bool:
+        synced.append(set(scenarios))
+        return sync(data, owner, synced[-1], wait=wait)
+
+    async def check(client: TestClient) -> None:
+        base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        await client.put("/reef/namespaces/acme/scenarios/math/trajectory-sets/day-1", headers=AUTH, json={})
+        added = {"ids": ["t1"], "lists": {"trajectory_sets": {"add": ["day-1"]}}}
+        assert (await client.post(lists, headers=AUTH, json=added)).status == 200
+        monkeypatch.setattr(data_operations, "touched_items", read_before_the_add)
+        monkeypatch.setattr(data_operations, "sync_touched", recorded_sync)
+        removed = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}}
+        response = await client.post(lists, headers=AUTH, json=removed)
+        assert response.status == 200, await response.text()
+        assert (await response.json())["items"][0]["metadata"]["trajectory_sets"] == []
+        assert synced == [{"math"}]
+
+    served(dispatcher, check)
+
+
+def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    request_sync = data_operations.request_data_sync
+    run_sync = DataSyncWorker.run_item
+    requested: list[str] = []
+    queued: list[WorkItem] = []
+    gate = threading.Event()
+    gate.set()
+
+    def recorded_request(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:
+        requested.append(scenario)
+        item = request_sync(queue, owner, scenario)
+        queued.append(item)
+        return item
+
+    def gated_run_item(self: DataSyncWorker, item: WorkItem, lease_lost: threading.Event):
+        gate.wait(timeout=10.0)
+        return run_sync(self, item, lease_lost)
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        holds = "/reef/namespaces/acme/scenarios/{}/trajectory-sets/{}"
+        for scenario, held in (("math", "day-1"), ("review", "day-2")):
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": "acme"})
+            assert (await client.put(holds.format(scenario, held), headers=AUTH, json={})).status == 200
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        joined = {"ids": ["t1"], "lists": {"trajectory_sets": {"add": ["day-1"]}}}
+        assert (await client.post(f"{base}/metadata/lists", headers=AUTH, json=joined)).status == 200
+        monkeypatch.setattr(data_operations, "request_data_sync", recorded_request)
+
+        async def syncs_of(route: str, body: dict[str, object]) -> list[str]:
+            requested.clear()
+            response = await client.post(f"{base}/{route}", headers=AUTH, json=body)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is True
+            return sorted(requested)
+
+        # A patch that touches no scenario or set, and a list change of a list that is no set, sync nothing.
+        assert await syncs_of("metadata", {"ids": ["t1"], "patch": {"tags": ["new"]}}) == []
+        tagged = {"ids": ["t1"], "lists": {"tags": {"add": ["new"]}}}
+        assert await syncs_of("metadata/lists", tagged) == []
+        assert await syncs_of("metadata/lists", tagged) == []
+        # A list change of a set syncs only the holders of the sets that it names, also when it changes no item.
+        add_day_2 = {**joined, "lists": {"trajectory_sets": {"add": ["day-2"]}}}
+        assert await syncs_of("metadata/lists", add_day_2) == ["review"]
+        assert await syncs_of("metadata/lists", add_day_2) == ["review"]
+        # A patch naming scenarios syncs those scenarios, not unrelated holders of the item, also on repeat.
+        assigned = {"ids": ["t1"], "patch": {"scenarios": {"math": "train"}}}
+        assert await syncs_of("metadata", assigned) == ["math"]
+        assert await syncs_of("metadata", assigned) == ["math"]
+        # A merge patch naming sets syncs the holders of the named sets.
+        both = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
+        assert await syncs_of("metadata", both) == ["math", "review"]
+
+        # Without a wait, the response returns before the sync ends, and the sync is still requested.
+        monkeypatch.setattr(DataSyncWorker, "run_item", gated_run_item)
+        queued.clear()
+        gate.clear()
+        try:
+            requested.clear()
+            unassigned = {"ids": ["t1"], "patch": {"scenarios": {"math": None}}, "wait": False}
+            response = await client.post(f"{base}/metadata", headers=AUTH, json=unassigned)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is False
+            assert requested == ["math"]
+            requested.clear()
+            left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}, "wait": False}
+            response = await client.post(f"{base}/metadata/lists", headers=AUTH, json=left)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is False
+            assert requested == ["math"]
+        finally:
+            gate.set()
+        assert queued
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while True:
+            pending = [
+                item
+                for item in queued
+                if (current := dispatcher.coordination.work_queue.read(DATA_SYNC_QUEUE, item.id)) is not None
+                and not current.final
+            ]
+            if not pending:
+                break
+            assert asyncio.get_running_loop().time() < deadline, pending
+            await asyncio.sleep(0.05)
+        # An empty scenario name is refused before committing any other metadata field.
+        bad_scenario = {"ids": ["t1"], "patch": {"scenarios": {"": None}, "tags": ["unwritten"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=bad_scenario)).status == 400
+        assert (await (await client.get(f"{base}/t1", headers=AUTH)).json())["metadata"]["tags"] == ["new"]
+        for route, body in (("metadata", {**both, "wait": "no"}), ("metadata/lists", {**tagged, "wait": None})):
+            assert (await client.post(f"{base}/{route}", headers=AUTH, json=body)).status == 400, body
+
+    served(dispatcher, check)
+
+
+def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    read_items, request_sync = data_operations.touched_items, data_operations.request_data_sync
+    requested: list[str] = []
+    fail_once: list[bool] = []
+
+    def recorded_request(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:
+        if fail_once:
+            fail_once.pop()
+            raise RuntimeError("queue unavailable")
+        requested.append(scenario)
+        return request_sync(queue, owner, scenario)
+
+    def read_with_stale_assignment(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
+        # Pretend the pre-read still saw math/train and day-1 after another writer removed them.
+        return [
+            replace(
+                item,
+                metadata={
+                    **item.metadata,
+                    "scenarios": {**item.metadata.get("scenarios", {}), "math": "train"},
+                    "trajectory_sets": ["day-1"],
+                },
+            )
+            for item in read_items(store, owner, ids)
+        ]
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        holds = "/reef/namespaces/acme/scenarios/{}/trajectory-sets/{}"
+        for scenario, held in (("math", "day-1"), ("review", "day-2")):
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": "acme"})
+            assert (await client.put(holds.format(scenario, held), headers=AUTH, json={})).status == 200
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        monkeypatch.setattr(data_operations, "request_data_sync", recorded_request)
+
+        # Concurrent removal between pre-read and write: restoring math/train and day-1 still syncs math.
+        monkeypatch.setattr(data_operations, "touched_items", read_with_stale_assignment)
+        for patch in ({"scenarios": {"math": "train"}}, {"trajectory_sets": ["day-1"]}):
+            requested.clear()
+            response = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is True
+            assert requested == ["math"]
+
+        # Failed sync enqueue after store.update commits: retrying the same request still syncs.
+        monkeypatch.setattr(data_operations, "touched_items", read_items)
+        for patch, target in (
+            ({"scenarios": {"review": "train"}}, "review"),
+            ({"trajectory_sets": ["day-2"]}, "review"),
+        ):
+            fail_once.append(True)
+            requested.clear()
+            first = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert first.status == 500
+            retry = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert retry.status == 200, await retry.text()
+            assert (await retry.json())["synced"] is True
+            assert requested == [target]
 
     served(dispatcher, check)
 

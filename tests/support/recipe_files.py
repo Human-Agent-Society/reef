@@ -10,9 +10,13 @@ recipes from a flat config, with the test's keys merged over the file's.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+import yaml
+
 from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.loading import load_recipe
 from reef.core.values import deep_merge
 
@@ -86,3 +90,8 @@ def generated_task_recipe(config: Mapping[str, Any] | None = None) -> WeightTrai
 def mounted_recipe(mount: Mapping[str, Any], config: Mapping[str, Any] | None = None) -> WeightTrainingRecipe:
     """The recipe file ``mount``, loaded with the flat ``config`` merged over it (``deep_merge``)."""
     return load_recipe(WeightTrainingRecipe, deep_merge(flat_config(mount), config or {}), {})
+
+
+def load_recipe_config(path: Path) -> dict[str, Any]:
+    """The flat recipe config of the recipe file at ``path``, in the public layout (``recipe_config_from_file_layout``)."""
+    return recipe_config_from_file_layout(yaml.safe_load(path.read_text(encoding="utf-8")))

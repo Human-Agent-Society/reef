@@ -13,7 +13,6 @@ from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.core.serving import ServedArtifact
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 
@@ -38,19 +37,6 @@ class ScenarioServing(RoundActivation):
         self.registry = registry
         self.routes = routes
         self.publisher = publisher
-
-    def published_routes(self, scenario: str) -> tuple[ServedArtifact, ...] | None:
-        """Read the published routes without loading the scenario or allocating a per-name lock.
-
-        An unknown or deleted scenario has no selection. A registered scenario waiting for
-        its first deployment has an empty tuple. Check deletion after reading the route snapshot.
-        """
-        if not self.registry.directory.has(scenario):
-            return None
-        rows = self.routes.read_scenario(scenario)
-        if self.registry.was_deleted(scenario):
-            return None
-        return tuple(rows.values())
 
     def activate_round_artifact(
         self, scenario: str, artifact_id: str, component: str | None, replaces: str | None

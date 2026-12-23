@@ -8,14 +8,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import asdict, replace
 
 import pytest
 import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls, conversation
 from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
@@ -47,6 +47,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
+from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import ScenarioHold
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
@@ -144,52 +145,6 @@ def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
     assert (again.inserted, second.inserted) == (False, True)
     assert again == first
     assert not store.read("acme", "t1").inserted
-
-
-@pytest.mark.parametrize("accept", [False, True])
-def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store, tmp_path, accept):
-    folder = tmp_path / "example"
-    folder.mkdir()
-    (folder / "instruction.md").write_text("Count the blue squares.")
-    task = NewItem("example", folder, {"kind": "task"})
-    existing = trajectory("earlier")
-    with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
-        (original,) = writer.create("acme", [existing])
-        receipts = sqlalchemy.Table(
-            "example_receipt",
-            sqlalchemy.MetaData(schema=writer.items_table.schema),
-            sqlalchemy.Column("sequence", sqlalchemy.BigInteger, primary_key=True),
-        )
-        with writer.transaction() as connection:
-            receipts.create(connection)
-
-        def visible():
-            with reader.engine.connect() as connection:
-                ids = list(
-                    connection.scalars(select(reader.items_table.c.item_id).order_by(reader.items_table.c.sequence))
-                )
-                return ids, list(connection.scalars(select(receipts.c.sequence)))
-
-        decision = nullcontext() if accept else pytest.raises(ValueError, match="job cancelled")
-        with decision, writer.item_writes.create_transaction("acme", [existing, task]) as (connection, items):
-            prior, added = items
-            assert prior.sequence == original.sequence and not prior.inserted
-            connection.execute(receipts.insert().values(sequence=added.sequence))
-            assert visible() == (["earlier"], [])
-            if not accept:
-                raise ValueError("job cancelled")
-        assert visible() == ((["earlier", "example"], [added.sequence]) if accept else (["earlier"], []))
-        if accept:
-            with writer.item_writes.create_transaction("acme", [task]) as (_, replay):
-                assert replay[0].sequence == added.sequence and not replay[0].inserted
-        with (
-            pytest.raises(ItemConflictError),
-            writer.item_writes.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
-        ):
-            pytest.fail("The caller received a conflicting batch")
-        assert reader.read("acme", "discard") is None
-        with writer.item_writes.create_transaction("acme", []) as (_, empty):
-            assert empty == ()
 
 
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
@@ -946,11 +901,6 @@ def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
 )
 def test_the_upper_bound_of_a_prefix_is_the_next_string_after_its_strings(prefix, bound):
     assert prefix_upper_bound(prefix) == bound
-
-
-def calls(*turns: int) -> list[NewItem]:
-    """The record items of calls of one conversation of the scenario ``coding``, with ``turns`` turns each."""
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
 
 
 def test_record_items_that_share_messages_read_back_exactly(store):
@@ -2759,6 +2709,83 @@ def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
         names = [f"set-{index}" for index in range(16)]
         list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
         assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
+
+
+def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "old", "eval")
+    changes = {"benchmarks": ListChange(added=("full", "lite"), removed=("old",)), "tags": ListChange(added=("a",))}
+    (changed,) = store.update_lists("acme", ["add"], changes)
+    assert changed.metadata["benchmarks"] == ["lite", "full"]
+    assert (changed.metadata["tags"], changed.metadata["note"]) == (["a"], "keep")
+    # The same change again changes nothing.
+    assert store.update_lists("acme", ["add"], changes) == (changed,)
+    assert store.read("acme", "add").metadata == changed.metadata
+    # The sets and the uses that the holds give follow the change.
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add"]
+    assert store.query("acme", ItemFilter(benchmark="old")) == ()
+    assert uses_of(store, "coding") == [("add", "train", "full")]
+    # A removal of a value that the list does not have, from a key that the item does not have, adds no key.
+    (unchanged,) = store.update_lists("acme", ["t0"], {"labels": ListChange(removed=("x",))})
+    assert "labels" not in unchanged.metadata
+
+
+def test_a_list_change_refuses_a_value_that_is_no_list_and_changes_nothing(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", note="text"), trajectory("t0")])
+    before = store.read("acme", "add").metadata
+    add = ListChange(added=("x",))
+    for item_ids, changes, error, message in (
+        (["add"], {"note": add}, ValueError, "metadata.note is not a list"),
+        (["add"], {"scenarios": add}, ValueError, "metadata.scenarios is not a list"),
+        (["add"], {"kind": add}, ValueError, "metadata.kind is not a list"),
+        (["add"], {"origin": add}, ValueError, "metadata.origin is set at creation"),
+        (["add", "t0"], {"benchmarks": add}, ValueError, "only a task item"),
+        (["add"], {}, ValueError, "at least one key"),
+        (["add", "missing"], {"benchmarks": add}, ItemNotFoundError, "missing"),
+    ):
+        with pytest.raises(error, match=message):
+            store.update_lists("acme", item_ids, changes)
+    assert store.read("acme", "add").metadata == before
+    for added, removed, message in (
+        (("x", "x"), (), "distinct"),
+        (("",), (), "non-empty"),
+        (("x",), ("x",), "adds and removes 'x'"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ListChange(added, removed)
+    # A change keeps its own tuple: a later change of the caller's list does not change it.
+    values = ["x"]
+    change = ListChange(added=values)  # type: ignore[arg-type]
+    values.append("x")
+    assert (change.added, change.applied([])) == (("x",), ["x"])
+    # Non-string and unhashable entries stay in place in their original order.
+    mixed = [{"k": 1}, "old", 3, "keep", "old"]
+    assert ListChange(added=("new", "keep"), removed=("old",)).applied(mixed) == [{"k": 1}, 3, "keep", "new"]
+    # Empty item IDs return () for update, update_lists and join_set, while keeping owner and change validation.
+    assert store.update("acme", [], {"note": "x"}) == ()
+    assert store.update_lists("acme", [], {"tags": add}) == ()
+    assert store.join_set("acme", "benchmark", "full", []) == ()
+    with pytest.raises(ValueError, match="owner"):
+        store.update_lists("a/b", [], {"tags": add})
+    with pytest.raises(ValueError, match="at least one key"):
+        store.update_lists("acme", [], {})
+
+
+def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add", "old-0", "old-1", tags=["old-0", "old-1"])])
+        names = [f"set-{index}" for index in range(16)]
+
+        def change(index: int) -> None:
+            # Each writer adds its own value; two writers also remove the values that the item started with.
+            removed = (f"old-{index}",) if index < 2 else ()
+            change = ListChange(added=(names[index],), removed=removed)
+            store.update_lists("acme", ["add"], {"benchmarks": change, "tags": change})
+
+        list(pool.map(change, range(len(names))))
+        metadata = store.read("acme", "add").metadata
+        assert sorted(metadata["benchmarks"]) == sorted(metadata["tags"]) == sorted(names)
 
 
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):

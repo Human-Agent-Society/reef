@@ -99,7 +99,7 @@ An engine that Reef runs, and Tinker, answer all three APIs. Reef sends a call t
 Chat Completions, and converts the answer back. Reef answers 400, and names the field, for a request that Chat
 Completions cannot express: a tool that the provider runs, such as web search, a document block, or
 ``previous_response_id``. The engine does not enforce the grammar of a custom tool: the model reads it in the tool's
-description. A reasoning effort that the deployment does not name gives the deployment's default.
+description. A reasoning effort that the deployment does not name, or that the model refuses, gives the default.
 ``/v1/messages/count_tokens`` is not converted.
 
 Reef sends each call to an external provider unchanged, so the provider must answer the route. To convert the other

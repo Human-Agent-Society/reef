@@ -33,7 +33,7 @@ from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
-from reef.storage.data.metadata import group_value
+from reef.storage.data.metadata import ListChange, group_value
 from reef.storage.data.queries import ItemFilter, check_groups, check_sets
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
@@ -94,6 +94,13 @@ class DataStore(ABC):
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
+    * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key
+      in the metadata of each item, all or none (``changed_lists``, then ``patched_metadata``), and keeps the other
+      keys. It reads and writes each list in one transaction, so a concurrent change of the same list is not lost. A
+      second call with the same changes changes nothing. A change of a set key (``SET_KEYS``) changes the sets of the
+      items and the uses that the holds of those sets give, as ``update`` does. An unknown ID is an
+      ``ItemNotFoundError``; a key whose value is not a list, or a result that ``patched_metadata`` refuses, is a
+      ``ValueError``. It returns the updated items, without content.
     * ``join_set(owner, kind, name, item_ids)`` puts each item in the set ``name`` of ``kind``, all or none, and keeps
       the other sets of each item. A scenario that holds the set uses the items from then on. An unknown ID is an
       ``ItemNotFoundError``, and an item of another kind than the set's a ``ValueError``. It returns the items, without
@@ -211,6 +218,18 @@ class DataStore(ABC):
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
+
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction.
+
+        An update with a patch replaces a whole list, so a caller that adds one value to it would lose a value that
+        another caller adds meanwhile. This call reads each list and writes it in the transaction.
+
+        SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``update``.
+        """
+        raise NotImplementedError("the data store does not support changes of metadata lists")
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         """Put the items ``item_ids`` of ``owner`` in the set ``name`` of ``kind``, in one transaction.

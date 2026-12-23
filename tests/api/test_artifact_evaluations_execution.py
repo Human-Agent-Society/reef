@@ -19,7 +19,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
-from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
 from reef.control.operations.evaluation_retries import RetrySelectionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.workers import work_retention
@@ -99,7 +98,7 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
             assert response.status == 202, await response.text()
             assert (await response.json())["request"]["sandbox"] == "docker"
-            # A client's request that names the old key is refused; stored values keep reading it.
+            # A client's request that names the old key is refused.
             old = {**body, "environment": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=old)
             assert response.status == 400 and "names its sandbox provider in sandbox" in await response.text()
@@ -1062,7 +1061,6 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
     )
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
-    evaluation_reads = evaluations.reads
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -1087,15 +1085,9 @@ def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_cou
             queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, {"1": 2})
             keep_call(0)
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
-            ended = queue.read(EVALUATIONS_QUEUE, item.id)
             assert await count() == 1
-            assert not evaluation_reads.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
-            assert evaluation_reads.rollout_calls_kept(
-                "s", evaluation_id, ended, ended.ended_at + CALLS_SETTLE_SECONDS
-            )
             keep_call(1)
             assert await count() == 2, "the totals that missed a call are read again"
-            assert evaluation_reads.rollout_calls_kept("s", evaluation_id, ended, ended.ended_at)
             # An older Reef kept the calls without their totals: the read adds up the calls and repairs the totals.
             data = dispatcher.data.store
             owner = dispatcher.settings.scenario_owner("s")

@@ -70,6 +70,7 @@ from tests.smoke.inference_features import (
 )
 from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
+from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -81,7 +82,6 @@ from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER, 
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop
-from reef.inference.api.app import build_inference_app
 from reef.inference.api.served_models import conversation_bucket
 from reef.inference.contracts import (
     InferenceHandler,

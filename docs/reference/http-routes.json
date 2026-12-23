@@ -50,6 +50,11 @@
     "path": "/reef/namespaces/{owner}/data/metadata"
   },
   {
+    "operation": "data.post_update_lists",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/metadata/lists"
+  },
+  {
     "operation": "data.post_start",
     "method": "POST",
     "path": "/reef/namespaces/{owner}/data/imports"

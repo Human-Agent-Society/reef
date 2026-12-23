@@ -52,6 +52,7 @@ from reef.control.operations.data import (
     requested_filter,
     restore_items,
     set_listing,
+    update_item_lists,
     update_items,
     update_stored_set,
 )
@@ -188,7 +189,7 @@ def register_data_routes(
 
 def register_item_routes(app: web.Application, data: DataAccess, max_task_archive_bytes: int) -> None:
     """The routes that create, query and change many items of a data owner: ``POST`` and ``GET`` on the data prefix,
-    the trajectory and task uploads, the replace of a task's files and the metadata update."""
+    the trajectory and task uploads, the replace of a task's files and the metadata updates."""
 
     async def create(request: web.Request) -> web.Response:
         body = await read_object(request.clone(client_max_size=MAX_CREATE_BYTES))
@@ -287,6 +288,11 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         receipt = await asyncio.to_thread(update_items, data, request.match_info["owner"], body)
         return web.json_response(receipt)
 
+    async def update_lists(request: web.Request) -> web.Response:
+        body = await read_object(request)
+        receipt = await asyncio.to_thread(update_item_lists, data, request.match_info["owner"], body)
+        return web.json_response(receipt)
+
     add_public_route(app, "data.post_create", create)
     add_public_route(app, "data.get_query", query)
     add_public_route(app, "data.post_read", read)
@@ -295,6 +301,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
     add_public_route(app, "data.post_create_tasks", create_tasks)
     add_public_route(app, "data.put_replace_task", replace_task)
     add_public_route(app, "data.post_update", update)
+    add_public_route(app, "data.post_update_lists", update_lists)
 
 
 def register_transfer_routes(app: web.Application, data: DataAccess) -> None:

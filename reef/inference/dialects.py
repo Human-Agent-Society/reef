@@ -108,6 +108,9 @@ RESPONSES_ITEMS = frozenset(
 RESPONSES_TOOLS = frozenset({"custom", "function", "namespace"})
 RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 
+#: The first line of a user message that was a system message in the middle of the conversation.
+LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
+
 #: More equal stream chunks in a row than a reply can have. LiteLLM ends a stream with an error after 100 of them, but
 #: a model may repeat a token.
 UNLIMITED_REPEATED_CHUNKS = 2**62
@@ -238,14 +241,19 @@ class ConvertedCall(ModelCall):
     def error_frame(self, message: str) -> bytes:
         """The event that ends a failed stream in the client's dialect."""
 
-    def chat_body(self, converted: Mapping[str, Any], serving_config: Mapping[str, JsonValue]) -> dict[str, Any]:
-        """The body that the backend's handler receives for ``converted``, the body that LiteLLM made. ``recorded``
-        gets each value that the handler set or changed."""
+    def chat_body(
+        self, converted: Mapping[str, Any], serving_config: Mapping[str, JsonValue], *, with_effort: bool = True
+    ) -> dict[str, Any]:
+        """The body that the backend's handler receives for ``converted``, the body that LiteLLM made, without the
+        client's reasoning effort when ``with_effort`` is false. ``recorded`` gets each value that the handler set or
+        changed."""
         # LiteLLM derives these two from other fields. The client's own effort is in ``extensions``.
         body = {
             key: value for key, value in converted.items() if key not in ("reasoning_effort", "web_search_options")
         }
         body = {**body, "messages": chat_messages(body["messages"]), **self.extensions()}
+        if not with_effort:
+            body = {key: value for key, value in body.items() if key != "reasoning_effort"}
         try:
             sent = self.with_handler_values(body, serving_config)
         except ValueError as exc:
@@ -328,8 +336,11 @@ class ConvertedCall(ModelCall):
 
 
 def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """``messages`` of LiteLLM without the fields that only LiteLLM reads. Content of text parts alone becomes one
-    string, which every chat template and sampler takes."""
+    """``messages`` of LiteLLM as every chat template takes them, without the fields that only LiteLLM reads.
+
+    Content of text parts alone becomes one string. Some templates, such as Qwen's, refuse a system message that is
+    not the first message. Codex sends two of them, its instructions and a developer message. So the system messages at
+    the start become one, and a later one becomes a user message that says where it comes from."""
     cleaned: list[dict[str, Any]] = []
     for message in messages:
         kept = {key: value for key, value in message.items() if key != "thinking_blocks"}
@@ -340,6 +351,11 @@ def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
             kept["tool_calls"] = [
                 {key: value for key, value in call.items() if key != "index"} for call in kept["tool_calls"]
             ]
+        if kept["role"] == "system" and cleaned:
+            if len(cleaned) == 1 and cleaned[0]["role"] == "system":
+                cleaned[0]["content"] = f"{cleaned[0]['content']}\n\n{kept['content']}"
+                continue
+            kept = {"role": "user", "content": f"{LATER_SYSTEM_MESSAGE}\n{kept['content']}"}
         cleaned.append(kept)
     return cleaned
 
@@ -371,13 +387,20 @@ class ChatExchange(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
             converted = json.loads(await request.aread())
-            body = self.call.chat_body(converted, self.artifact.serving_config)
-            if converted.get("stream") is not True:
-                self.completion = await self.call.handler.inference(self.artifact, CHAT_COMPLETIONS_PATH, body)
-                self.answered = True
-                return httpx.Response(200, json=stopped(self.completion), request=request)
-            self.stream = await self.call.handler.inference_stream(self.artifact, CHAT_COMPLETIONS_PATH, body)
+            try:
+                answer = await self.ask(converted)
+            except UpstreamStatusError as exc:
+                # A model can know other efforts than the provider's models, for which Claude Code and Codex name one
+                # in each call. The model's chat template then refuses the call before it generates anything.
+                named = "reasoning_effort" in self.call.extensions() and "effort" in str(exc).lower()
+                if exc.status != 400 or not named:
+                    raise
+                answer = await self.ask(converted, with_effort=False)
             self.answered = True
+            if not isinstance(answer, InferenceStream):
+                self.completion = answer
+                return httpx.Response(200, json=stopped(self.completion), request=request)
+            self.stream = answer
             headers = {name.lower(): value.lower() for name, value in self.stream.headers.items()}
             if "text/event-stream" not in headers.get("content-type", "") or "content-encoding" in headers:
                 raise UpstreamStatusError(
@@ -395,6 +418,13 @@ class ChatExchange(httpx.AsyncBaseTransport):
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, stream=ChatFrames(first, frames), request=request
         )
+
+    async def ask(self, converted: Mapping[str, Any], *, with_effort: bool = True) -> dict[str, Any] | InferenceStream:
+        """The handler's answer to ``converted``, the body that LiteLLM made: a stream when the body asks for one."""
+        body = self.call.chat_body(converted, self.artifact.serving_config, with_effort=with_effort)
+        if converted.get("stream") is True:
+            return await self.call.handler.inference_stream(self.artifact, CHAT_COMPLETIONS_PATH, body)
+        return await self.call.handler.inference(self.artifact, CHAT_COMPLETIONS_PATH, body)
 
     async def frames(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
         """The frames of the backend's Chat Completions stream, up to its ``[DONE]``. Set ``failure`` and raise it for

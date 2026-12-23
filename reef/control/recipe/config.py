@@ -3,25 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
-import yaml
 
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import pipeline_section
 from reef.core.plugins import PluginConfigError
-
-
-def load_recipe_config(path: str | Path) -> dict[str, Any]:
-    """Load a recipe file in the public layout and return its flat recipe config."""
-    config_path = Path(path)
-    try:
-        loaded = yaml.safe_load(config_path.read_text())
-    except (OSError, yaml.YAMLError) as exc:
-        raise RecipeConfigError(f"cannot load recipe config {config_path}: {exc}") from exc
-    return recipe_config_from_file_layout(loaded)
 
 
 def recipe_config_from_mapping(loaded: Any) -> dict[str, Any]:

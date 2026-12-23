@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from tests.support.component_trainers import advance_job
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
@@ -105,13 +106,13 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         assert len(trainer.pipeline.requests.queued) == 2
         make_samples(trainer)
         # The commit that submits a job consumes its request; the job's end is the next commit.
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         # The next hand-over finishes the consumed request's item and keeps the other queued.
         give_requests(training_requests, trainer)
         assert training_requests.get("one").final and [request.id for request in training_requests.queued()] == ["two"]
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         give_requests(training_requests, trainer)
         assert [batch.request_id for batch in component.batches] == ["one", "two"] and training_requests.queued() == ()
         assert trainer.pipeline.requests.queued == {}

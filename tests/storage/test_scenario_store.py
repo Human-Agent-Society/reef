@@ -51,41 +51,35 @@ def commit(step: int = 1, *, scenario: str = "math") -> CommitRecord:
     )
 
 
-@pytest.fixture
-def store(storage):
-    with closing(storage.open("math")) as session:
-        yield session
-
-
-def test_commit_is_fenced_and_preserves_readable_records(store):
-    store.records.append(record("record-1"))
-    accepted = store.append_commit(expected_commit_number=0, commit=commit())
+def test_commit_is_fenced_and_preserves_readable_records(session):
+    session.records.append(record("record-1"))
+    accepted = session.append_commit(expected_commit_number=0, commit=commit())
 
     assert accepted == commit()
-    assert store.history() == (accepted,)
-    assert [row.agent_record_id for row in store.records.replay("math")] == ["record-1"]
-    assert store.training_run_position() == (0, 1)
+    assert session.history() == (accepted,)
+    assert [row.agent_record_id for row in session.records.replay("math")] == ["record-1"]
+    assert session.training_run_position() == (0, 1)
 
 
-def test_retry_returns_original_timestamp_even_after_later_commits(store):
-    original = store.append_commit(expected_commit_number=0, commit=commit())
-    store.append_commit(expected_commit_number=1, commit=commit(2))
+def test_retry_returns_original_timestamp_even_after_later_commits(session):
+    original = session.append_commit(expected_commit_number=0, commit=commit())
+    session.append_commit(expected_commit_number=1, commit=commit(2))
 
-    accepted = store.append_commit(expected_commit_number=0, commit=replace(original, recorded_at=9999.0))
+    accepted = session.append_commit(expected_commit_number=0, commit=replace(original, recorded_at=9999.0))
 
     assert accepted.recorded_at == original.recorded_at
-    assert len(store.history()) == 2
-    assert store.training_run_position() == (0, 2)
+    assert len(session.history()) == 2
+    assert session.training_run_position() == (0, 2)
 
 
-def test_retry_with_tuple_values_matches_the_stored_json(store):
+def test_retry_with_tuple_values_matches_the_stored_json(session):
     # A stored record reads back lists where the caller's commit held tuples.
     tuples = replace(commit(), algorithm_state={"path": ("a", "b")}, metrics={"paths": ({"stages": ()},)})
 
-    original = store.append_commit(expected_commit_number=0, commit=tuples)
+    original = session.append_commit(expected_commit_number=0, commit=tuples)
 
-    assert store.append_commit(expected_commit_number=0, commit=tuples) == original
-    assert store.history()[0].metrics == {"paths": [{"stages": []}]}
+    assert session.append_commit(expected_commit_number=0, commit=tuples) == original
+    assert session.history()[0].metrics == {"paths": [{"stages": []}]}
 
 
 @pytest.mark.parametrize(
@@ -98,36 +92,36 @@ def test_retry_with_tuple_values_matches_the_stored_json(store):
         {"checkpoint": False},
     ],
 )
-def test_retry_rejects_different_committed_content(store, changed):
-    original = store.append_commit(expected_commit_number=0, commit=commit())
+def test_retry_rejects_different_committed_content(session, changed):
+    original = session.append_commit(expected_commit_number=0, commit=commit())
 
     with pytest.raises(ScenarioStoreConflictError, match="conflicts"):
-        store.append_commit(expected_commit_number=0, commit=replace(original, **changed))
+        session.append_commit(expected_commit_number=0, commit=replace(original, **changed))
 
-    assert store.history() == (original,)
+    assert session.history() == (original,)
 
 
-def test_commit_rejects_skips_wrong_expected_commit_number_and_foreign_scenario(store):
+def test_commit_rejects_skips_wrong_expected_commit_number_and_foreign_scenario(session):
     with pytest.raises(ScenarioStoreConflictError, match="current commit number is 0"):
-        store.append_commit(expected_commit_number=1, commit=commit(2))
+        session.append_commit(expected_commit_number=1, commit=commit(2))
     with pytest.raises(ScenarioStoreConflictError, match="commit number must be 1"):
-        store.append_commit(expected_commit_number=0, commit=commit(2))
+        session.append_commit(expected_commit_number=0, commit=commit(2))
     with pytest.raises(ScenarioStoreConflictError, match="scenario 'code'"):
-        store.append_commit(expected_commit_number=0, commit=commit(scenario="code"))
+        session.append_commit(expected_commit_number=0, commit=commit(scenario="code"))
 
-    assert store.history() == ()
+    assert session.history() == ()
 
 
 @pytest.mark.parametrize("expected", [-1, True, 0.5])
-def test_commit_validates_expected_commit_number(store, expected):
+def test_commit_validates_expected_commit_number(session, expected):
     with pytest.raises(ValueError, match="expected_commit_number"):
-        store.append_commit(expected_commit_number=expected, commit=commit())
+        session.append_commit(expected_commit_number=expected, commit=commit())
 
 
-def test_recover_adopts_checkpoint_and_preserves_its_fields(store):
-    store.records.append(record("record-2"))
+def test_recover_adopts_checkpoint_and_preserves_its_fields(session):
+    session.records.append(record("record-2"))
     checkpoint = replace(commit(2), metrics={"quality": 0.5})
-    head = store.recover(checkpoint=checkpoint)
+    head = session.recover(checkpoint=checkpoint)
 
     assert head is checkpoint
     assert head.commit_number == 2
@@ -137,29 +131,29 @@ def test_recover_adopts_checkpoint_and_preserves_its_fields(store):
     assert head.metrics == {"quality": 0.5}
     assert head.consumed_ids == frozenset({"record-2"})
     assert head.consumed_ids == frozenset({"record-2"})
-    assert store.records.count("math") == 1
-    assert store.history() == (head,)
-    store.append_commit(expected_commit_number=2, commit=commit(3))
-    assert store.training_run_position() == (0, 2)
+    assert session.records.count("math") == 1
+    assert session.history() == (head,)
+    session.append_commit(expected_commit_number=2, commit=commit(3))
+    assert session.training_run_position() == (0, 2)
 
 
-def test_recover_keeps_unverified_checkpoint_operation(store):
-    head = store.recover(checkpoint=replace(commit(2), operation_verified=False))
+def test_recover_keeps_unverified_checkpoint_operation(session):
+    head = session.recover(checkpoint=replace(commit(2), operation_verified=False))
 
     assert head.operation == "training"
     assert head.operation_verified is False
 
 
-def test_recovery_at_creation_is_empty_and_foreign_checkpoint_is_rejected(store):
-    assert store.recover(checkpoint=None) is None
+def test_recovery_at_creation_is_empty_and_foreign_checkpoint_is_rejected(session):
+    assert session.recover(checkpoint=None) is None
     with pytest.raises(ReefError, match="checkpoint belongs to scenario 'code'"):
-        store.recover(checkpoint=commit(scenario="code"))
+        session.recover(checkpoint=commit(scenario="code"))
 
 
-def test_recovery_rejects_a_commit_that_is_not_a_checkpoint(store):
+def test_recovery_rejects_a_commit_that_is_not_a_checkpoint(session):
     with pytest.raises(ReefError, match="requires a checkpoint commit"):
-        store.recover(checkpoint=replace(commit(), checkpoint=False))
-    assert store.history() == ()
+        session.recover(checkpoint=replace(commit(), checkpoint=False))
+    assert session.history() == ()
 
 
 def operation_commit(step: int, operation: str) -> CommitRecord:
@@ -176,18 +170,18 @@ def operation_commit(step: int, operation: str) -> CommitRecord:
     )
 
 
-def test_training_position_ignores_activate_and_resets_on_train_from(store):
-    store.append_commit(expected_commit_number=0, commit=commit())
-    store.append_commit(expected_commit_number=1, commit=operation_commit(2, "activate"))
-    assert store.training_run_position() == (0, 1)
-    store.append_commit(expected_commit_number=2, commit=operation_commit(3, "train_from"))
-    store.append_commit(expected_commit_number=3, commit=commit(4))
-    assert store.training_run_position() == (3, 1)
+def test_training_position_ignores_activate_and_resets_on_train_from(session):
+    session.append_commit(expected_commit_number=0, commit=commit())
+    session.append_commit(expected_commit_number=1, commit=operation_commit(2, "activate"))
+    assert session.training_run_position() == (0, 1)
+    session.append_commit(expected_commit_number=2, commit=operation_commit(3, "train_from"))
+    session.append_commit(expected_commit_number=3, commit=commit(4))
+    assert session.training_run_position() == (3, 1)
 
 
-def test_close_is_idempotent_and_rejects_further_use(store, monkeypatch):
+def test_close_is_idempotent_and_rejects_further_use(session, monkeypatch):
     calls = 0
-    records = store.records
+    records = session.records
     close_records = records.close
 
     def close_once():
@@ -196,18 +190,18 @@ def test_close_is_idempotent_and_rejects_further_use(store, monkeypatch):
         close_records()
 
     monkeypatch.setattr(records, "close", close_once)
-    store.close()
-    store.close()
+    session.close()
+    session.close()
 
     assert calls == 1
     with pytest.raises(RuntimeError, match="store is closed"):
-        store.history()
+        session.history()
     with pytest.raises(RuntimeError, match="store is closed"):
-        store.append_commit(expected_commit_number=0, commit=commit())
+        session.append_commit(expected_commit_number=0, commit=commit())
     with pytest.raises(RuntimeError, match="store is closed"):
-        store.recover(checkpoint=None)
+        session.recover(checkpoint=None)
     with pytest.raises(RuntimeError, match="store is closed"):
-        _ = store.records
+        _ = session.records
 
 
 def sqlite_session(*, database=None, initial_commit_number=0):
