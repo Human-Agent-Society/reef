@@ -86,7 +86,7 @@ def test_local_failure_unblocks_pending_and_rejects_queued_work():
         def run(self):
             self.calls += 1
             started.set()
-            release.wait()
+            release.wait(30)
 
     executor = Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker),)))
     listener = Listener()

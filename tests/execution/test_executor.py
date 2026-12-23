@@ -69,7 +69,8 @@ class WaitingWorker(Worker):
 
     def wait(self):
         self.calls += 1
-        self.event.wait()
+        # A bound, so that a call which waits for the worker fails the test and does not stop the run.
+        self.event.wait(30)
         return "done"
 
 
@@ -268,6 +269,8 @@ def test_local_timeout_does_not_retry_or_cancel_worker():
         assert isinstance(future, ExecutorFuture)
         with pytest.raises(TimeoutError, match="worker work may still be running"):
             future.result(timeout=0)
+        with pytest.raises(TimeoutError, match="worker work may still be running"):
+            future.result(timeout=0.01)
         event.set()
         assert future.result(timeout=2) == "done"
         assert worker.calls == 1
@@ -414,6 +417,15 @@ def test_ray_failure_polling_preserves_total_timeout_budget(fake_ray, monkeypatc
         assert waits == [0.1, 0.1, pytest.approx(0.05)]
         assert sum(event[0] == "submit" for event in fake_ray.events) == 1
         assert executor.failure is None
+    finally:
+        executor.shutdown()
+
+
+def test_ray_health_check_reports_a_transport_timeout(fake_ray):
+    executor = RayExecutor.from_workers([FakeActor(fake_ray, Worker(0), init_error=FakeTimeoutError())])
+    try:
+        with pytest.raises(TimeoutError, match="executor RPC timed out"):
+            executor.check_health(timeout=0)
     finally:
         executor.shutdown()
 

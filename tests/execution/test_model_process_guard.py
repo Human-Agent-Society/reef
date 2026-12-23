@@ -145,7 +145,8 @@ def test_a_stop_before_the_wait_wakes_the_waiter_which_restores_the_handlers(sto
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     read_fd, write_fd = os.pipe()
     waiter = _StopWaiter(read_fd)
-    waiting = threading.Thread(target=waiter.wait, daemon=True)
+    wakes: list[None] = []
+    waiting = threading.Thread(target=lambda: wakes.append(waiter.wait()), daemon=True)
     try:
         waiter.install()
         if stop is None:
@@ -156,7 +157,8 @@ def test_a_stop_before_the_wait_wakes_the_waiter_which_restores_the_handlers(sto
                 os.kill(os.getpid(), stop)
         waiting.start()
         waiting.join(timeout=10)
-        assert not waiting.is_alive()
+        # A wait that raises adds nothing.
+        assert not waiting.is_alive() and wakes == [None]
     finally:
         waiter.close()
         if stop is not None:
