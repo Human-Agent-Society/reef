@@ -7,17 +7,25 @@ A training component renders the steps into the tokens that it trains (``reef.co
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.payloads import (
+    ATIF_IMAGE_TYPES,
+    OPENAI_CHAT,
+    OPENAI_RESPONSES,
+    atif_agent,
+    image_path,
+    message_entry,
+)
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord
@@ -305,8 +313,13 @@ def make_trajectory(
     return builder.sample(reward, feedback)
 
 
-def has_image_content(payload: Mapping[str, object]) -> bool:
-    """Whether provider conversation fields or ATIF steps contain an image part.
+#: The part types of an image. Reef's ATIF form keeps an image of the first three as an image part.
+MESSAGE_IMAGE_TYPES = ("image", "image_url", "input_image")
+IMAGE_TYPES = (*MESSAGE_IMAGE_TYPES, "computer_screenshot", "image_generation_call")
+
+
+def image_parts(payload: Mapping[str, object]) -> Iterator[Mapping[str, Any]]:
+    """Each image part of the provider conversation fields or the ATIF steps of ``payload``, in no given order.
 
     Only conversation fields are searched; metadata, tool definitions and tool arguments are ignored.
     """
@@ -318,19 +331,38 @@ def has_image_content(payload: Mapping[str, object]) -> bool:
         if isinstance(value, list):
             pending.extend(value)
         elif isinstance(value, Mapping):
-            if value.get("type") in (
-                "image",
-                "image_url",
-                "input_image",
-                "computer_screenshot",
-                "image_generation_call",
-            ):
-                return True
+            if value.get("type") in IMAGE_TYPES:
+                yield value
+                continue
             pending.extend(
                 value.get(key)
                 for key in ("content", "output", "source", "message", "choices", "observation", "results")
             )
-    return False
+
+
+def has_image_content(payload: Mapping[str, object]) -> bool:
+    """Whether provider conversation fields or ATIF steps contain an image part (``image_parts``)."""
+    return next(image_parts(payload), None) is not None
+
+
+def check_training_image(part: Mapping[str, Any]) -> None:
+    """Raise ``ValueError`` unless a job can train on the image part ``part``: a part of ``MESSAGE_IMAGE_TYPES``
+    that holds its bytes, as a base64 ``data:`` URI of a type of ``ATIF_IMAGE_TYPES``.
+
+    A job reads its data only, so an address or a file path names an image that the job does not have.
+    """
+    image = image_path(part) if part.get("type") in MESSAGE_IMAGE_TYPES else None
+    if image is None:
+        raise ValueError(f"an image that trains is one of {', '.join(ATIF_IMAGE_TYPES)}")
+    head, separator, data = image[1].partition(";base64,")
+    if not separator or head.partition(";")[0].removeprefix("data:") not in ATIF_IMAGE_TYPES:
+        raise ValueError("an image that trains holds its bytes as a base64 data: URI, not an address or a path")
+    try:
+        content = base64.b64decode(data, validate=True)
+    except ValueError as exc:
+        raise ValueError(f"an image that trains has valid base64 data: {exc}") from exc
+    if not content:
+        raise ValueError("an image that trains is not empty")
 
 
 def message_provider(payload: Mapping[str, Any]) -> str:

@@ -206,6 +206,10 @@ class TrainingBackendFacts(ABC):
       backend runs, or None, the default, for a backend that runs only its built-in algorithms.
     - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
       (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
+    - ``trains_images``: whether a job of the backend can train on the images of a trajectory. A backend that states
+      True refuses a job whose data holds an image that the job cannot train on
+      (``reef.storage.data.job_data.IMAGE_JOB_DATA_FORMAT``); it never trains on the text without the image. With
+      False, the default, control refuses an imported record or data item that holds an image.
 
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
     holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
@@ -247,6 +251,7 @@ class TrainingBackendFacts(ABC):
     start_files: tuple[str, ...] | None
     algorithm_backend: str | None = None
     trains_scenario_models: bool = False
+    trains_images: bool = False
 
     def check_data(self) -> None:
         """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
@@ -268,6 +273,7 @@ class TrainingBackendFacts(ABC):
                 "shares_scenarios": self.shares_scenarios,
                 "concurrent_jobs": self.concurrent_jobs,
                 "trains_scenario_models": self.trains_scenario_models,
+                "trains_images": self.trains_images,
             }
         except AttributeError as exc:
             raise TypeError(f"{owner} sets no data member {exc.name}") from exc

@@ -20,6 +20,11 @@ whose lines all train once has format 2. A reader of format 2 refuses format 3, 
 an error. ``job_data_rows`` gives each line once with its count, for a component that repeats by index.
 ``job_data_samples`` and ``read_job_data`` give a sample as often as it trains.
 
+Format 4 is the format of a job with a trajectory that holds an image (``has_image_content``). ``job.json`` always has
+``line_count``, and a line can have ``repeat``, as in format 3. A reader of an earlier format refuses format 4, so a
+training image that drops images cannot train on the text that remains. A reader of format 4 trains on each image, or
+refuses the job or the trajectory.
+
 The directory holds no task files. The task file store keeps the one copy of each task's directory
 (``reef.storage.data.tasks.TaskFileStore``).
 
@@ -54,6 +59,7 @@ from threading import Condition
 from typing import IO, Any
 
 from reef.core.training_request import TrainingRequest
+from reef.core.trajectory.atif import has_image_content
 from reef.protocol.samples import (
     FILES_DIGEST_PATTERN,
     SAMPLE_KINDS,
@@ -70,11 +76,15 @@ from reef.protocol.training.job_data import JobData
 JOB_DATA_FORMAT = 2
 #: The format of a directory with a trajectory that trains more than once.
 REPEATED_JOB_DATA_FORMAT = 3
+#: The format of a directory with a trajectory that holds an image.
+IMAGE_JOB_DATA_FORMAT = 4
+JOB_DATA_FORMATS = (JOB_DATA_FORMAT, REPEATED_JOB_DATA_FORMAT, IMAGE_JOB_DATA_FORMAT)
 JOB_FILE = "job.json"
 SAMPLES_FILE = "samples.jsonl"
 #: The keys of ``job.json``: no more and no fewer.
 JOB_HEADER_KEYS = frozenset({"format", "key", "sample_count", "kind"})
-#: The key of ``job.json`` that only ``REPEATED_JOB_DATA_FORMAT`` adds, and that of a repeated line of ``samples.jsonl``.
+#: The key of ``job.json`` that the formats after ``JOB_DATA_FORMAT`` add, and that of a repeated line of
+#: ``samples.jsonl``.
 LINE_COUNT_KEY = "line_count"
 REPEAT_KEY = "repeat"
 #: A job data key: the lowercase hexadecimal SHA-256 of the lines of the samples.
@@ -201,6 +211,11 @@ def sample_line(sample: Sample) -> dict[str, Any]:
     return entry
 
 
+def holds_image(sample: Sample) -> bool:
+    """Whether ``sample`` is a trajectory that holds an image (``has_image_content``)."""
+    return isinstance(sample, TrajectorySample) and has_image_content(sample.trajectory)
+
+
 def sample_lines(data: JobData) -> Iterator[dict[str, Any]]:
     """The lines of ``samples.jsonl`` for ``data``, in job order (``sample_line``). It holds one line at a time: a
     request can name tens of thousands of trajectories, whose content is gigabytes."""
@@ -232,6 +247,7 @@ class WrittenJobData:
     None. ``kind`` is the kind of those samples, ``"trajectory"`` or ``"task"``, or None when it has none.
     ``line_count`` is the number of lines of ``samples.jsonl``, an int and not a bool from 1 to ``sample_count`` for a
     directory with samples. It is ``sample_count`` exactly when no sample repeats, and None stands for that.
+    ``holds_images`` is whether a trajectory holds an image, and is False unless ``kind`` is ``"trajectory"``.
 
     Purpose: ``write_job_data_rows`` returns it, and ``JobDirectories.write`` reads it to make the
     ``JobDataRef`` of the directory. ``job_header`` reads it back from ``job.json``, and ``read_job_data`` takes the
@@ -242,6 +258,7 @@ class WrittenJobData:
     sample_count: int
     kind: SampleKind | None
     line_count: int | None = None
+    holds_images: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or JOB_DATA_KEY_PATTERN.fullmatch(self.key) is None:
@@ -258,21 +275,30 @@ class WrittenJobData:
             raise ValueError("WrittenJobData.line_count must be an int from 1 to its sample_count")
         if self.line_count != self.sample_count and self.kind != "trajectory":
             raise ValueError("only trajectories can train more than once in one job")
+        if type(self.holds_images) is not bool or (self.holds_images and self.kind != "trajectory"):
+            raise ValueError("WrittenJobData.holds_images is a bool, and only trajectories hold images")
 
     @property
     def repeats(self) -> bool:
         """Whether a sample trains more than once."""
         return self.line_count != self.sample_count
 
+    @property
+    def format(self) -> int:
+        """The format of the directory, one of ``JOB_DATA_FORMATS``."""
+        if self.holds_images:
+            return IMAGE_JOB_DATA_FORMAT
+        return REPEATED_JOB_DATA_FORMAT if self.repeats else JOB_DATA_FORMAT
+
 
 def job_file(written: WrittenJobData) -> bytes:
     """The bytes of ``job.json`` of the directory that ``written`` describes."""
     header = {
-        "format": REPEATED_JOB_DATA_FORMAT if written.repeats else JOB_DATA_FORMAT,
+        "format": written.format,
         "key": written.key,
         "sample_count": written.sample_count,
         "kind": written.kind,
-        **({LINE_COUNT_KEY: written.line_count} if written.repeats else {}),
+        **({} if written.format == JOB_DATA_FORMAT else {LINE_COUNT_KEY: written.line_count}),
     }
     return json.dumps(header).encode("utf-8")
 
@@ -281,9 +307,8 @@ def parse_job_header(text: str, directory: Path) -> WrittenJobData:
     """The header that the text ``text`` of ``job.json`` of the directory ``directory`` holds.
 
     The text must be one JSON object with exactly the keys ``format``, ``key``, ``sample_count`` and ``kind``, and
-    ``line_count`` in ``REPEATED_JOB_DATA_FORMAT``. ``format`` is the int ``JOB_DATA_FORMAT`` or
-    ``REPEATED_JOB_DATA_FORMAT``, the format that ``job_file`` gives the other keys, which hold a valid
-    ``WrittenJobData``. ``ValueError``, which names ``directory``, for any other text.
+    ``line_count`` in each format after ``JOB_DATA_FORMAT``. ``format`` is an int of ``JOB_DATA_FORMATS``, the one
+    that ``job_file`` gives the other keys, which hold a valid ``WrittenJobData``. ``ValueError``, which names ``directory``, for any other text.
     """
     try:
         header = json.loads(text)
@@ -292,19 +317,22 @@ def parse_job_header(text: str, directory: Path) -> WrittenJobData:
     if not isinstance(header, dict):
         raise ValueError(f"{directory}/{JOB_FILE} is not a JSON object")
     format_number = header.get("format")
-    if type(format_number) is not int or format_number not in (JOB_DATA_FORMAT, REPEATED_JOB_DATA_FORMAT):
-        raise ValueError(
-            f"{directory} is no job data directory of format {JOB_DATA_FORMAT} or {REPEATED_JOB_DATA_FORMAT}"
-        )
-    is_repeated = format_number == REPEATED_JOB_DATA_FORMAT
-    keys = JOB_HEADER_KEYS | {LINE_COUNT_KEY} if is_repeated else JOB_HEADER_KEYS
+    if type(format_number) is not int or format_number not in JOB_DATA_FORMATS:
+        raise ValueError(f"{directory} is no job data directory of a format of {JOB_DATA_FORMATS}")
+    keys = JOB_HEADER_KEYS if format_number == JOB_DATA_FORMAT else JOB_HEADER_KEYS | {LINE_COUNT_KEY}
     if set(header) != keys:
         raise ValueError(f"{directory}/{JOB_FILE} must hold exactly the keys {sorted(keys)}")
     try:
-        written = WrittenJobData(header["key"], header["sample_count"], header["kind"], header.get(LINE_COUNT_KEY))
+        written = WrittenJobData(
+            header["key"],
+            header["sample_count"],
+            header["kind"],
+            header.get(LINE_COUNT_KEY),
+            holds_images=format_number == IMAGE_JOB_DATA_FORMAT,
+        )
     except ValueError as exc:
         raise ValueError(f"{directory}/{JOB_FILE} is malformed: {exc}") from exc
-    if written.repeats != is_repeated:
+    if written.format != format_number:
         raise ValueError(f"{directory}/{JOB_FILE} of format {format_number} must count a repeated sample")
     return written
 
@@ -366,6 +394,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
     try:
         digest = hashlib.sha256()
         sample_count = 0
+        holds_images = False
         kind: SampleKind | None = None
         # One line at a time: the lines of a job of many trajectories are gigabytes.
         with (staged / SAMPLES_FILE).open("w", encoding="utf-8") as lines:
@@ -374,11 +403,12 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
                 if kind is not None and row_kind != kind:
                     raise ValueError(f"job data at {directory} holds both trajectories and tasks")
                 kind = row_kind
+                holds_images = holds_images or holds_image(sample)
                 entry = sample_line(sample)
                 digest.update(key_encoding(entry))
                 lines.write(sample_text(entry, sort_keys=False) + "\n")
                 sample_count += 1
-        written = WrittenJobData(digest.hexdigest(), sample_count, kind)
+        written = WrittenJobData(digest.hexdigest(), sample_count, kind, holds_images=holds_images)
         (staged / JOB_FILE).write_bytes(job_file(written))
         os.replace(staged, directory)
         return written
@@ -435,10 +465,11 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     line_count = 0
     sample_count = 0
     kind: SampleKind | None = None
+    holds_images = False
     failed = False
 
     def write(index: int, lines_file: IO[bytes]) -> None:
-        nonlocal next_index, line_count, sample_count, kind, failed
+        nonlocal next_index, line_count, sample_count, kind, holds_images, failed
         try:
             if failed:
                 return
@@ -446,6 +477,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
             kinds: set[SampleKind] = set()
             samples = batches.read_batch(index)
             repeats = batches.read_repeats(index) or (1,) * len(samples)
+            batch_holds_images = any(holds_image(sample) for sample in samples)
             for row in (JobRow(sample, repeat) for sample, repeat in zip(samples, repeats, strict=True)):
                 kinds.add("task" if isinstance(row.sample, TaskSample) else "trajectory")
                 entry = sample_line(row.sample)
@@ -465,6 +497,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                     lines_file.write(line + b"\n")
                 line_count += len(lines)
                 sample_count += sum(repeats)
+                holds_images = holds_images or batch_holds_images
                 kind = next(iter(kinds), kind)
                 next_index += 1
                 turn.notify_all()
@@ -481,7 +514,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
             for written_batch in writes:
                 written_batch.result()
-        written = WrittenJobData(digest.hexdigest(), sample_count, kind, line_count)
+        written = WrittenJobData(digest.hexdigest(), sample_count, kind, line_count, holds_images)
         (staged / JOB_FILE).write_bytes(job_file(written))
         os.replace(staged, directory)
         return written
@@ -801,6 +834,7 @@ class JobDataRef:
 
 
 __all__ = [
+    "IMAGE_JOB_DATA_FORMAT",
     "JOB_DATA_FORMAT",
     "JOB_DATA_PREFIX",
     "JOB_FILE",

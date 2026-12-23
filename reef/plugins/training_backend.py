@@ -5,8 +5,8 @@ that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts,
 control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it
 reads the options of the backend and says which component and which serving the deployment gets. A component reads
 the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``,
-or ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once. A component that runs the job
-elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the
+``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory
+holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the
 task file store by ``job_tasks``. These reads need no data store.
 
 The base classes of this kind: ``TrainingComponent``, ``TrainingComponentFactory``, ``TrainingBackendFacts``,
@@ -55,6 +55,7 @@ from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.storage.data.job_data import (
+    IMAGE_JOB_DATA_FORMAT,
     JOB_DATA_FORMAT,
     JOB_DATA_PREFIX,
     REPEATED_JOB_DATA_FORMAT,
@@ -98,6 +99,7 @@ from reef.train.slime_backend.single_job import (
 
 __all__ = [
     "CONVERSATION_FIELDS",
+    "IMAGE_JOB_DATA_FORMAT",
     "JOB_DATA_FORMAT",
     "JOB_DATA_PREFIX",
     "MANIFEST",

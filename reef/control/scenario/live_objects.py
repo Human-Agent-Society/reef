@@ -334,8 +334,15 @@ def harness_adapter(live: LiveObjects) -> str | None:
 
 
 def refuses_images(live: LiveObjects) -> bool:
-    """Whether the deployment trains weights. Weight training currently supports text only."""
+    """Whether the deployment trains weights. Weight training takes no image from a record. It takes the images of a
+    trajectory item when its backend trains on them (``trains_images``)."""
     return live.training_facts is not None
+
+
+def trains_images(live: LiveObjects) -> bool:
+    """Whether the deployment's training backend can train on the images of a trajectory
+    (``TrainingBackendFacts.trains_images``)."""
+    return live.training_facts is not None and live.training_facts.trains_images
 
 
 def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -734,5 +741,6 @@ __all__ = [
     "harness_served_model",
     "refuses_images",
     "scenario_components",
+    "trains_images",
     "weight_component_name",
 ]

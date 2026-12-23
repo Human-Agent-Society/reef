@@ -595,6 +595,13 @@ trains. A component that reads the files itself must check ``format``. With Reef
 ``job_data_rows`` gives each line once with its ``repeat``, so that a component converts it once and repeats it by index.
 ``job_data_samples`` and ``read_job_data`` give a trajectory as often as it trains.
 
+A job with a trajectory that holds an image has format 4. ``job.json`` has the integer 4 as ``format`` and always has
+``line_count``, and a line can have ``repeat`` as in format 3. Each image that trains is a base64 ``data:`` URI in the
+``source.path`` of its ATIF part. A component must train on the images of a trajectory, leave the trajectory out, or
+refuse the job. It must not train on the text without the image. ``trained_turns`` raises ``ValueError`` for a
+trajectory with an image, unless the caller sets ``keep_images``. A backend whose jobs can train on images states
+``trains_images = True`` in its ``TrainingBackendFacts``. Control then accepts trajectory items with images.
+
 ``reef.plugins.training_backend`` reads the format without a data store:
 
 - ``job_header(directory)`` returns the header as a ``WrittenJobData``. It raises ``ValueError`` for another format,

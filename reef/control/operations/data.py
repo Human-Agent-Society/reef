@@ -30,7 +30,7 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.control.data_access import DataAccess
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.trajectory.atif import has_image_content
+from reef.core.trajectory.atif import check_training_image, has_image_content, image_parts
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
@@ -253,7 +253,16 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
                 and isinstance(content, Mapping)
                 and has_image_content(content)
             ):
-                raise ValueError(f"item {item.item_id!r} holds an image, and the deployment does not train on images")
+                if checked["kind"] == "record" or not data.trains_images:
+                    raise ValueError(
+                        f"item {item.item_id!r} holds an image, and the deployment does not train on images"
+                        + (" of records" if data.trains_images else "")
+                    )
+                for part in image_parts(content):
+                    try:
+                        check_training_image(part)
+                    except ValueError as exc:
+                        raise ValueError(f"item {item.item_id!r} holds an image that cannot train: {exc}") from exc
     for checked in created:
         for scenario, split in checked["scenarios"].items():
             uses.setdefault(scenario, []).append(new_use(checked["kind"], split))

@@ -18,7 +18,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
+from reef.core.trajectory.atif import (
+    IMAGE_TYPES,
+    atif_messages,
+    check_training_image,
+    recorded_payloads,
+    step_finish_reason,
+)
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -34,15 +40,34 @@ def flatten_content(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
-def normalize_messages_for_template(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects."""
+def normalize_messages_for_template(
+    messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False
+) -> list[dict[str, Any]]:
+    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects.
+
+    With ``keep_images``, the content of a message with an image stays a list of its text and ``image_url`` parts.
+    ``ValueError``: a message holds an image without ``keep_images``, so its text alone would train; or, with it, an
+    image that cannot train (``check_training_image``), or one in a message that is not a user or tool message.
+    """
     normalized: list[dict[str, Any]] = []
     for message in messages:
         entry = dict(message)
         if entry.get("role") == "developer":
             entry["role"] = "system"
         content = entry.get("content")
-        if content is not None and not isinstance(content, str):
+        parts = [part for part in content if isinstance(part, Mapping)] if isinstance(content, list) else []
+        images = [part for part in parts if part.get("type") in IMAGE_TYPES]
+        if images and not keep_images:
+            raise ValueError("a message holds an image, and this training reads text only")
+        if images:
+            if entry.get("role") not in ("user", "tool"):
+                raise ValueError(
+                    f"an image trains in a user or tool message, not in a message of the role {entry.get('role')}"
+                )
+            for part in images:
+                check_training_image(part)
+            entry["content"] = [part for part in parts if part.get("type") in ("text", *IMAGE_TYPES)]
+        elif content is not None and not isinstance(content, str):
             entry["content"] = flatten_content(content)
         if entry.get("tool_calls"):
             entry["tool_calls"] = [normalize_tool_call(call) for call in entry["tool_calls"]]
@@ -145,7 +170,9 @@ def trajectory_tools(trajectory: Mapping[str, Any]) -> list[dict[str, Any]] | No
     return [dict(tool) for tool in tools] if isinstance(tools, list) and tools else None
 
 
-def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[int]]:
+def trained_turns(
+    trajectory: Mapping[str, Any], *, keep_images: bool = False
+) -> tuple[list[dict[str, Any]], list[int]]:
     """The chat messages of an ATIF trajectory, normalized for a chat template, and the positions of its trained
     turns: the agent steps that are not copied context and whose call did not end abnormally (``render_trajectory``).
 
@@ -153,12 +180,15 @@ def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
     truncated reply, for example, would train as a complete turn with the template's end of turn after it. A step
     without a finish reason trains, as in an uploaded trajectory.
 
-    ``ValueError``: ``is_copied_context`` is not a boolean; the trajectory has no agent step that trains, or its first
-    trained step has no step before it. A trajectory that passes may still fail to render, with a chat template that
+    A caller that trains on images sets ``keep_images``, and gets a message with an image as a list of parts
+    (``normalize_messages_for_template``).
+
+    ``ValueError``: a message holds an image that ``normalize_messages_for_template`` refuses; ``is_copied_context``
+    is not a boolean; the trajectory has no agent step that trains, or its first trained step has no step before it. A trajectory that passes may still fail to render, with a chat template that
     does not render a trained turn after its own generation prompt.
     """
     steps = trajectory.get("steps") or []
-    conversation = normalize_messages_for_template(atif_messages(trajectory))
+    conversation = normalize_messages_for_template(atif_messages(trajectory), keep_images=keep_images)
     # atif_messages turns each agent step into exactly one assistant message, in step order.
     agent_steps = [step for step in steps if step["source"] == "agent"]
     copied = [step.get("is_copied_context", False) for step in agent_steps]
