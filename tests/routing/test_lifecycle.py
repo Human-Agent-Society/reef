@@ -1017,19 +1017,22 @@ def test_invalid_control_commands_do_not_change_acceptance(overrides: dict[str, 
     assert not acceptance.accepting
 
 
-def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers() -> None:
+def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     acceptance = RequestAcceptance(settings(), PendingWrites())
     with pytest.raises(web.HTTPServiceUnavailable):
         acceptance.control(command("open", open_deadline_monotonic=time.monotonic() - 1))
     # An expired open changes nothing; the revision stays free.
     assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
-    applied = command("open", 1, open_deadline_monotonic=time.monotonic() + 0.05)
+    deadline = time.monotonic() + 60
+    applied = command("open", 1, open_deadline_monotonic=deadline)
     assert acceptance.control(applied)["accepting"] is True
-    time.sleep(0.1)
+    monkeypatch.setattr("reef.routing.lifecycle.time", SimpleNamespace(monotonic=lambda: deadline + 1))
     # The owner's retry after the deadline reads the open it already applied.
     assert acceptance.control(applied)["control_revision"] == 1
     with pytest.raises(web.HTTPConflict):
-        acceptance.control({**applied, "open_deadline_monotonic": time.monotonic() + 60})
+        acceptance.control({**applied, "open_deadline_monotonic": deadline + 60})
     # Only an open carries a deadline.
     with pytest.raises(web.HTTPBadRequest):
         acceptance.control(command("close", 2, open_deadline_monotonic=time.monotonic() + 60))

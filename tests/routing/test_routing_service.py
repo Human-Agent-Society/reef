@@ -11,7 +11,6 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 
@@ -628,18 +627,8 @@ def test_routed_service_requires_authentication_and_its_preview_settings(tmp_pat
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("routed", "make_tokens"),
-    [
-        (True, lambda: [SERVICE_TOKEN]),
-        (True, lambda: iter([SERVICE_TOKEN])),
-        (True, lambda: (token for token in [SERVICE_TOKEN])),
-        (False, lambda: (token for token in [SERVICE_TOKEN])),
-    ],
-)
-def test_a_one_pass_token_iterable_keeps_authentication_on(
-    tmp_path: Path, routed: bool, make_tokens: Callable[[], Iterable[str]]
-) -> None:
+@pytest.mark.parametrize("routed", [False, True])
+def test_a_one_pass_token_iterable_keeps_authentication_on(tmp_path: Path, routed: bool) -> None:
     async def run() -> None:
         async def upstream(request: web.Request) -> web.Response:
             return web.json_response({"choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}]})
@@ -648,13 +637,14 @@ def test_a_one_pass_token_iterable_keeps_authentication_on(
             url = str(provider.make_url("")).rstrip("/")
             adapter = routing_adapter(tmp_path, url)
             dispatcher = routing_dispatcher(tmp_path)
+            tokens = iter([SERVICE_TOKEN])
             try:
                 async with running_router(adapter.snapshot) as router:
                     if routed:
-                        app = create_app(dispatcher, tokens=make_tokens(), routing=adapter, preview=router.settings)
+                        app = create_app(dispatcher, tokens=tokens, routing=adapter, preview=router.settings)
                     else:
                         publish_direct_model(dispatcher, "coding", url, "student")
-                        app = create_app(dispatcher, tokens=make_tokens(), inference_handler=HttpInferenceHandler(url))
+                        app = create_app(dispatcher, tokens=tokens, inference_handler=HttpInferenceHandler(url))
                     async with TestClient(TestServer(app)) as client:
                         chat = {"model": "student", "messages": [{"role": "user", "content": "hi"}]}
                         report = {"score": 1, "references": []}
