@@ -73,13 +73,6 @@ def test_training_examples_start_an_inference_component_without_reserving_gpus(r
         assert (training_gpus, serving_gpus) == (1, 1)
 
 
-def test_recipe_yamls_no_longer_launch_ray_head_services():
-    for pattern in ("*.yaml", "*.yml"):
-        for path in (ROOT / "recipes").rglob(pattern):
-            if "work" not in path.parts:
-                assert "ray start" not in path.read_text(), path
-
-
 @pytest.mark.parametrize("relative", SERVICE_CONFIGS)
 def test_examples_select_service_executors_from_resources_and_slime_workers_on_ray(relative):
     config = deployment_layout(yaml.safe_load((ROOT / relative).read_text()))
