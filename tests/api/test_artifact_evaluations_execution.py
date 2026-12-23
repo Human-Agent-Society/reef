@@ -549,6 +549,8 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            # The test settles by itself: the results thread can end the evaluation before the peer finishes.
+            evaluations.results.close()
             artifact_id = await created(client, tmp_path, "add", "sort")
             accepted = evaluations.start(
                 "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
