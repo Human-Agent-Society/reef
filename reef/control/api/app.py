@@ -34,7 +34,7 @@ from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
-from reef.core.http.errors import MODEL_ROUTES
+from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
@@ -105,9 +105,16 @@ def own_dispatcher(app: web.Application, dispatcher: Dispatcher) -> None:
 async def routed_routes_only(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
 ) -> web.StreamResponse:
-    """Answer 404 for every route a routed deployment does not serve, before the route runs."""
+    """Answer 404 in the JSON error body for every route a routed deployment does not serve, before acceptance."""
     if (request.method, request.path) not in ROUTED_PUBLIC_ROUTES:
-        raise web.HTTPNotFound(text=f"{request.method} {request.path} is not served by a routed deployment")
+        raise raised_answer(
+            error_response(
+                404,
+                "not_found",
+                f"{request.method} {request.path} is not served by a routed deployment",
+                retryable=False,
+            )
+        )
     return await handler(request)
 
 
@@ -528,13 +535,13 @@ def create_app(
             dispatcher.workers.begin_stop()
 
         app.on_shutdown.append(stop_taking_work)
+    if routing is not None:
+        # Before managed acceptance so unsupported writes still answer 404 JSON while stopping,
+        # while model error translation stays inside the managed root lease.
+        app.middlewares.insert(1, routed_routes_only)
+        app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
         serve_managed_lifecycle(app, request_handling, lifecycle, writes)
-    if routing is not None:
-        # After translate_errors (and after the managed acceptance middleware), so a refused non-model path
-        # gets the JSON error body and admitted model errors stay inside the root lease.
-        app.middlewares.append(routed_routes_only)
-        app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     configure_browser_access(app, console_origins)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.

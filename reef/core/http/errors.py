@@ -273,7 +273,7 @@ async def translate_errors(request: web.Request, handler):
         if translated is None:
             raise RuntimeError("mapped service error did not translate") from exc
         logger.warning(
-            "%s %s failed with %s: %s (HTTP %d, request %s)",
+            "%s %r failed with %s: %s (HTTP %d, request %s)",
             request.method,
             request.path,
             type(exc).__name__,

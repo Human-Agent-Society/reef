@@ -479,6 +479,13 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path,
             # The lifecycle stays private even with its own token; on public TCP that token opens nothing.
             control = await service.client.request(method, path, headers=CONTROL_HEADERS, json={})
             assert control.status == 401
+            # Unsupported writes keep the 404 JSON envelope even while managed admission is stopping.
+            service.client.app[REQUEST_ACCEPTANCE].owner_lost()
+            stopping = await service.client.post("/reef/lifecycle", headers=routing_headers(), json={})
+            assert stopping.status == 404
+            stopping_body = await stopping.json()
+            assert stopping_body["error"]["code"] == "not_found"
+            assert stopping_body["request_id"] == stopping.headers["X-Request-ID"]
             assert service.provider.received == [] and service.router.selections == []
             assert service.dispatcher.scenarios.list() == ()
             assert (await service.client.get("/healthz")).status == 200
