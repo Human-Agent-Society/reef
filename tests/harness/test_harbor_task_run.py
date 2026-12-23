@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -46,6 +47,7 @@ from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
+    NODE_VERSION,
     PLATFORM_COMMAND,
     NodeBuild,
     NodeRuntimeError,
@@ -784,6 +786,14 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
     assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+
+
+def test_the_smoke_tests_run_every_npm_agent_on_the_node_of_the_containers() -> None:
+    workflow = (Path(__file__).parents[2] / ".github" / "workflows" / "harness-smoke.yml").read_text()
+
+    assert set(re.findall(r'node-version: "([^"]+)"', workflow)) == {NODE_VERSION.removeprefix("v")}
+    installs = re.findall(r"run: npm install .*", workflow)
+    assert installs and all("--engine-strict" in install for install in installs)
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
