@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
-from threading import Thread
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 from tests.support.polling import became_true
+from tests.support.serving import published_round
 
 from reef.control.workers.served_models import (
     ControlInstance,
@@ -25,6 +28,7 @@ from reef.core.work.inference import (
     ScheduledStop,
     ServedBesideArtifact,
 )
+from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -51,6 +55,7 @@ class Runtime:
 
 class Registry:
     def __init__(self, runtime: Runtime) -> None:
+        self.runtime = runtime
         self.scenario = SimpleNamespace(
             name="math",
             runtime=runtime,
@@ -119,7 +124,7 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
         stop_delay_seconds=CACHE_SECONDS + 10,
     )
     publisher.acquire(now=99.0)
-    assert publisher.run_once(now=100.0)
+    assert published_round(publisher, now=100.0)
     first = store.serving_requests.current_request("math")
     assert first.state == "queued" and first.started_at is None
     assert first.payload == {
@@ -130,11 +135,11 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
         "serving_config": {"temperature": 0.6},
     }
     assert store.served_models.read_scenario("math") == {}
-    assert publisher.run_once(now=100.5)
+    assert published_round(publisher, now=100.5)
     assert store.serving_requests.current_request("math").id == first.id
 
     runtime.artifact_id = "artifact-2"
-    assert publisher.run_once(now=101.0)
+    assert published_round(publisher, now=101.0)
     second = store.serving_requests.current_request("math")
     assert second.id != first.id and second.payload["artifact_id"] == "artifact-2"
     assert store.work_queue.read(first.queue, first.id).state == "failed"
@@ -154,7 +159,7 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
     store = coordination()
     publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
     publisher.acquire(now=0)
-    publisher.run_once(now=1)
+    published_round(publisher, now=1)
     request = store.serving_requests.current_request("math")
     assert request.payload["beside"] == {
         "older-weights": {
@@ -180,13 +185,13 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
         stop_delay_seconds=60,
     )
     active.acquire(now=100.0)
-    assert active.run_once(now=100.0)
+    assert published_round(active, now=100.0)
     assert store.control_lease.acquire("control-2", now=110.0) is None
     standby = ServedModelsPublisher(registry, store, second, instance_id="control-2", stop_delay_seconds=60)
     standby.acquire(now=131.0)
-    assert standby.run_once(now=131.0)
+    assert published_round(standby, now=131.0)
     assert store.control_lease.current().instance_id == "control-2"
-    assert not active.run_once(now=132.0)
+    assert not published_round(active, now=132.0)
     assert (first.lost, second.lost) == (1, 0)
 
 
@@ -197,7 +202,7 @@ def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() 
         Registry(Runtime()), store, Instance(), instance_id="control-1", stop_delay_seconds=60
     )
     active.acquire()
-    assert active.run_once()
+    assert published_round(active)
     active.stop()
     state = wait_for_control_lease(store.control_lease, "control-2", poll_seconds=0.01)
     assert (state.instance_id, state.number) == ("control-2", 2)
@@ -212,7 +217,7 @@ def test_an_instance_whose_lease_expired_while_it_started_stops_at_its_first_rou
     )
     publisher.acquire(now=100.0)
     assert store.control_lease.acquire("control-2", now=131.0) is not None
-    assert not publisher.run_once(now=132.0)
+    assert not published_round(publisher, now=132.0)
     assert instance.lost == 1
 
 
@@ -225,7 +230,7 @@ def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> No
     )
     publisher.acquire(now=100.0)
     first_number = publisher.lease_number
-    assert not publisher.run_once(now=131.0)
+    assert not published_round(publisher, now=131.0)
     assert instance.lost == 1
     assert store.control_lease.acquire("next", now=131.0).number == first_number + 1
 
@@ -245,7 +250,7 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
         stop_delay_seconds=60,
     )
     publisher.acquire(now=131.0)
-    assert publisher.run_once(now=131.0)
+    assert published_round(publisher, now=131.0)
     assert runtime.stopped == []
     assert store.served_models.due_stops(131.0) == (ScheduledStop(old, 110.0),)
 
@@ -258,17 +263,17 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
         Registry(runtime), store, Instance(), instance_id="control", stop_delay_seconds=60
     )
     publisher.acquire(now=0.0)
-    publisher.run_once(now=0.0)
+    published_round(publisher, now=0.0)
     delays = [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0]
     assert [retry_delay_seconds(retries) for retries in range(len(delays))] == delays
     assert retry_delay_seconds(10_000) == 3600.0
     moment = 0.0
     for retries, delay in enumerate(delays):
         failed = fail_current_request(store, now=moment)
-        assert publisher.run_once(now=moment + delay - 1)
+        assert published_round(publisher, now=moment + delay - 1)
         assert store.serving_requests.current_request("math").id == failed
         moment += delay
-        assert publisher.run_once(now=moment)
+        assert published_round(publisher, now=moment)
         retried = store.serving_requests.current_request("math")
         assert retried.id != failed and retried.state == "queued"
         assert retried.metadata == {AUTOMATIC_RETRIES: retries + 1}
@@ -276,7 +281,7 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     # A failed request whose payload is no longer desired is replaced at once, with no retry count.
     fail_current_request(store, now=moment)
     runtime.artifact_id = "artifact-2"
-    assert publisher.run_once(now=moment + 1)
+    assert published_round(publisher, now=moment + 1)
     replaced = store.serving_requests.current_request("math")
     assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
 
@@ -287,9 +292,9 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     registry = Registry(Runtime())
     publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
     publisher.acquire(now=0.0)
-    publisher.run_once(now=0.0)
+    published_round(publisher, now=0.0)
     fail_current_request(store, now=0.0)
-    publisher.run_once(now=60.0)
+    published_round(publisher, now=60.0)
     fail_current_request(store, now=60.0)
     assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
@@ -298,9 +303,9 @@ def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     manual = store.serving_requests.current_request("math")
     assert manual.state == "queued" and manual.metadata == {}
     fail_current_request(store, now=61.0)
-    publisher.run_once(now=120.0)
+    published_round(publisher, now=120.0)
     assert store.serving_requests.current_request("math").id == manual.id
-    publisher.run_once(now=121.0)
+    published_round(publisher, now=121.0)
     assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
 
@@ -318,14 +323,14 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
     registry = UnloadingRegistry(Runtime())
     publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
     publisher.acquire(now=0.0)
-    assert publisher.run_once(now=0.0)
+    assert published_round(publisher, now=0.0)
     published = store.serving_requests.current_request("math")
     assert published is not None and published.payload["artifact_id"] == "artifact-1"
 
     # The scenario unloads after loaded_scenarios() snapshots it and before desired() reads it.
     registry.loaded = False
     assert publisher.desired("math") is None
-    assert publisher.run_once(now=1.0)
+    assert published_round(publisher, now=1.0)
     assert store.serving_requests.current_request("math").id == published.id
 
 
@@ -357,6 +362,111 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
     assert store.control_lease.current().expires_at <= time.time()
     with pytest.raises(RuntimeError, match="released the control lease"):
         publisher.start()
+
+
+class HeldRegistry(Registry):
+    """Two loaded scenarios, ``math`` and ``code``. The read of the selection of ``math`` waits for ``release``, as a
+    read of the artifact store waits for an upload; ``reading`` is set once it waits, and ``reads`` counts the reads.
+    """
+
+    def __init__(self, runtime: Runtime) -> None:
+        super().__init__(runtime)
+        self.reading, self.release = Event(), Event()
+        self.reads = 0
+        self.other = SimpleNamespace(**vars(self.scenario))
+        self.other.name = "code"
+        read = self.scenario.artifact_selection
+
+        def held_selection(ref: object = None) -> ArtifactSelection:
+            self.reads += 1
+            self.reading.set()
+            assert self.release.wait(60)
+            return read(ref)
+
+        self.scenario.artifact_selection = held_selection
+
+    def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
+        return (self.scenario, self.other)
+
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+        return {"math": self.scenario, "code": self.other}.get(scenario)
+
+
+@pytest.fixture
+def held() -> Iterator[HeldRegistry]:
+    registry = HeldRegistry(Runtime())
+    yield registry
+    registry.release.set()
+
+
+@pytest.mark.unit
+def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_lease(held: HeldRegistry) -> None:
+    store = coordination()
+    instance = Instance()
+    publisher = ServedModelsPublisher(
+        held, store, instance, instance_id="control-1", stop_delay_seconds=60, interval_seconds=0.05
+    )
+    publisher.start()
+    assert held.reading.wait(60)
+    expires_at = store.control_lease.current().expires_at
+    # Two renewals in a row: a round that ran before the read waited can give only the first.
+    for _ in range(2):
+        assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=60)
+    # A standby that comes after the first expiry does not get the lease.
+    assert store.control_lease.acquire("control-2", now=expires_at + 0.001) is None
+    # The rounds go on for the other scenario, and start no second read of this one.
+    first = store.serving_requests.current_request("code")
+    held.runtime.artifact_id = "artifact-2"
+    assert became_true(lambda: store.serving_requests.current_request("code").id != first.id, timeout_seconds=60)
+    assert store.serving_requests.current_request("math") is None and held.reads == 1
+    held.release.set()
+    assert became_true(lambda: store.serving_requests.current_request("math") is not None, timeout_seconds=60)
+    publisher.stop()
+    assert instance.lost == 0
+
+
+@pytest.mark.unit
+def test_a_scenario_whose_store_read_waits_holds_up_no_publish_or_withdrawal_of_another(held: HeldRegistry) -> None:
+    store = coordination()
+    publisher = ServedModelsPublisher(held, store, Instance(), instance_id="control-1", stop_delay_seconds=60)
+    publisher.acquire()
+    with ThreadPoolExecutor(3) as pool:
+        waiting = pool.submit(publisher.publish, held.scenario)
+        try:
+            assert held.reading.wait(60)
+            pool.submit(publisher.publish, held.other).result(60)
+            assert store.serving_requests.current_request("code").payload["artifact_id"] == "artifact-1"
+            pool.submit(publisher.withdraw, "code").result(60)
+            assert store.serving_requests.current_request("code").payload == {}
+            # The withdrawal of the scenario itself waits, so that the older selection does not follow it.
+            withdrawal = pool.submit(publisher.withdraw, "math")
+            assert not waiting.done() and not withdrawal.done()
+        finally:
+            held.release.set()
+        waiting.result(60)
+        withdrawal.result(60)
+    assert store.serving_requests.current_request("math").payload == {}
+
+
+@pytest.mark.unit
+def test_a_publish_that_outlives_the_lease_writes_nothing(held: HeldRegistry) -> None:
+    store = coordination()
+    instance = Instance()
+    publisher = ServedModelsPublisher(held, store, instance, instance_id="control-1", stop_delay_seconds=60)
+    publisher.acquire(now=100.0)
+    with ThreadPoolExecutor(2) as pool:
+        waiting = pool.submit(publisher.publish, held.scenario, now=100.0)
+        try:
+            assert held.reading.wait(60)
+            assert store.control_lease.acquire("control-2", now=131.0).number == publisher.lease_number + 1
+        finally:
+            held.release.set()
+        # This instance has not seen the loss: the store refuses the number of its lease.
+        assert publisher.held
+        with pytest.raises(ControlLeaseConflictError):
+            waiting.result(60)
+    assert store.serving_requests.current_request("math") is None
+    assert not publisher.run_once(now=132.0) and instance.lost == 1
 
 
 @pytest.mark.unit

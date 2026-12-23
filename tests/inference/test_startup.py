@@ -22,7 +22,7 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
-from tests.support.serving import Engines, take_inference_owner
+from tests.support.serving import Engines, publish_loaded, take_inference_owner
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec, TextFileTree
@@ -1138,7 +1138,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
     assert (stopped.state, stopped.error) == ("failed", REPLACED)
     # A control round compares the payloads without the redeploy number, so it keeps the redeploy request.
-    control.lifecycle.publisher.run_once()
+    publish_loaded(control.lifecycle.publisher)
     assert control.coordination.serving_requests.current_request("math").id == redeploy.id
     runtime.release.set()
     assert worker.run_once()
@@ -1478,7 +1478,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     assert withdrawn.state == "finished" and not withdrawn.payload
 
     control.serving.redeploy("math")
-    control.lifecycle.publisher.run_once()
+    publish_loaded(control.lifecycle.publisher)
     assert control.coordination.serving_requests.current_request("math").id == withdrawn.id
     # The worker has no serving work, and the runtime activated only the first start.
     assert not worker.run_once()
@@ -1526,7 +1526,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
     try:
         routes = restarted.coordination.served_models
         assert not restarted.lifecycle.registry.get_or_create("math").serves
-        restarted.lifecycle.publisher.run_once()
+        publish_loaded(restarted.lifecycle.publisher)
         assert not restarted_worker.run_once()
         restarted.serving.redeploy("math")
         assert not restarted_worker.run_once()
@@ -1538,7 +1538,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         assert restarted_worker.run_once()
         assert restarted_runtime.stops == [served] and restarted_runtime.activated == []
         assert routes.due_stops(time.time()) == ()
-        restarted.lifecycle.publisher.run_once()
+        publish_loaded(restarted.lifecycle.publisher)
         assert not restarted_worker.run_once()
         assert restarted.coordination.serving_requests.current_request("math").id == withdrawn.id
         assert routes.read_scenario("math") == {}
