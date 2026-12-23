@@ -13,7 +13,10 @@ import importlib.util
 import json
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import replace
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -174,6 +177,21 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
     monkeypatch.setattr(chemistry, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
     with pytest.raises(TimeoutError, match="no artifact after v1"):
         chemistry.wait_for_artifact("v1", -1)
+
+
+@pytest.mark.unit
+def test_a_status_that_reef_cannot_read_is_asked_again(chemistry, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(code: int) -> None:
+        def answer(request: urllib.request.Request, timeout: float) -> None:
+            raise urllib.error.HTTPError(request.full_url, code, "refused", Message(), None)
+
+        monkeypatch.setattr(urllib.request, "urlopen", answer)
+
+    refuse(503)
+    assert chemistry.serving_status() is None
+    refuse(401)
+    with pytest.raises(RuntimeError, match="is gone or rejects"):
+        chemistry.serving_status()
 
 
 @pytest.mark.unit

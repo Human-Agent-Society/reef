@@ -328,7 +328,9 @@ def test_resume_rejects_incomplete_historical_evaluation(monkeypatch, campaign_a
     assert service.inference_calls == 4
 
 
-@pytest.mark.parametrize("mismatch", ["samples", "job", "missing_job", "two_jobs", "previous_weights", "weights"])
+@pytest.mark.parametrize(
+    "mismatch", ["samples", "other_samples", "job", "missing_job", "two_jobs", "previous_weights", "weights"]
+)
 def test_resume_rejects_a_different_batch_or_checkpoint(monkeypatch, campaign_args, mismatch):
     from recipes.opd.examples.math import run
 
@@ -340,6 +342,9 @@ def test_resume_rejects_a_different_batch_or_checkpoint(monkeypatch, campaign_ar
     submission, checkpoint, finished, _ = service.commits
     if mismatch == "samples":
         submission["metrics"]["training_request"]["samples"].pop()
+    elif mismatch == "other_samples":
+        # Another campaign's batch: as many samples, from the same artifact.
+        submission["metrics"]["training_request"]["samples"] = ["recipe-round/set-1/a.0", "recipe-round/set-1/b.0"]
     elif mismatch == "job":
         checkpoint["metrics"]["training_job"]["job_id"] = "different-job"
     elif mismatch == "missing_job":
@@ -352,7 +357,8 @@ def test_resume_rejects_a_different_batch_or_checkpoint(monkeypatch, campaign_ar
         checkpoint["components"]["weights"] = "wrong-weights"
     campaign_args.resume = True
     with pytest.raises(
-        RuntimeError, match=r"training job that made r1|job that made r1 did not train 2 samples from r0"
+        RuntimeError,
+        match=r"training job that made r1|job that made r1 did not train exactly the 2 given reports from r0",
     ):
         Campaign(campaign_args).run()
     assert service.updates == 1
@@ -367,6 +373,36 @@ def test_a_failed_job_ends_the_campaign(monkeypatch, campaign_args):
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(RuntimeError, match="Training failed: out of memory"):
         Campaign(campaign_args).run()
+
+
+def test_an_ended_recipe_run_ends_the_wait_with_its_reason():
+    from recipes.opd.examples.math.run import check_recipe_run
+
+    ended = {"run_id": "run", "state": "failed", "reason": "the round script exited with 1"}
+    client = SimpleNamespace(get=lambda _: {"runs": [ended]})
+    with pytest.raises(RuntimeError, match="run run failed: the round script exited with 1"):
+        check_recipe_run(client, "s")
+
+
+def test_an_artifact_serves_once_the_engines_answer_with_it():
+    from reef_client import ReefClientError
+
+    from recipes.opd.examples.math.run import serves
+
+    status = {"artifact_id": "r0", "state": "ready"}
+    client = SimpleNamespace(get=lambda _: status)
+    # The history may name r1 already, while the engines still answer with r0.
+    assert serves(client, "s") and serves(client, "s", "r0") and not serves(client, "s", "r1")
+
+    def refuse(code):
+        def get(_):
+            raise ReefClientError(code, "refused")
+
+        return SimpleNamespace(get=get)
+
+    assert not serves(refuse(503), "s", "r1")
+    with pytest.raises(ReefClientError):
+        serves(refuse(401), "s", "r1")
 
 
 def test_only_artifacts_that_served_are_history():
@@ -533,7 +569,7 @@ def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
     before = routing_driver["weights"](client)
     first = before[-1]["artifact_id"]
     accept_reports(opd_service.dispatcher, 2, artifact_id=first, metadata={"teacher_context": ""})
-    history, job = routing_driver["await_update"](client, before, 2, 60)
+    history, job = routing_driver["await_update"](client, before, ["r0", "r1"], 60)
 
     assert len(history) == 2 and history[-1]["active"]
     assert job["submitted"]["components"]["weights"] == first
@@ -544,8 +580,8 @@ def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
         opd_service.dispatcher.records.accept_record(called)
         sent = report(f"report-{name}", name, scenario="s", metadata={"teacher_context": context})
         opd_service.dispatcher.records.accept_record(sent)
-    with pytest.raises(RuntimeError, match="did not train 2 samples"):
-        routing_driver["await_update"](client, history, 2, 60)
+    with pytest.raises(RuntimeError, match="did not train exactly the 2 given reports"):
+        routing_driver["await_update"](client, history, ["report-left-out", "report-taken"], 60)
 
 
 @pytest.mark.unit

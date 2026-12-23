@@ -170,6 +170,8 @@ def read_scenario(path: str) -> dict[str, Any] | None:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
+        if error.code == 503:
+            return None  # Reef cannot read its state now; try again
         raise RuntimeError(gone) from error  # answered and rejected: not our deployment
     except urllib.error.URLError as error:
         if isinstance(error.reason, (ConnectionRefusedError, socket.gaierror)):

@@ -15,9 +15,11 @@ from reef_client import ReefClient, ReefClientError
 
 from recipes.opd.examples.math.run import (
     Question,
+    check_recipe_run,
     load_questions,
     report_id,
     served_history,
+    serves,
     training_commits,
     write_json,
 )
@@ -132,25 +134,17 @@ def report_student(native: ReefClient, receipt: str) -> None:
         raise RuntimeError(f"Unexpected report acknowledgement for {receipt}")
 
 
-def check_training(native: ReefClient) -> None:
-    """``RuntimeError`` when a training job of the scenario's recipe run failed."""
-    (run,) = native.get(f"{SCENARIO_PATH}/recipe-runs")["runs"]
-    for played in native.get(f"{SCENARIO_PATH}/recipe-runs/{run['run_id']}")["rounds"]:
-        training = played["training"]
-        if training is not None and training["state"] == "failed":
-            raise RuntimeError(f"Native training failed: {training['error']}")
-
-
-def await_update(native: ReefClient, before: list[dict], samples: int, timeout: float) -> tuple[list[dict], dict]:
-    """Wait until one new artifact serves, and check that one job trained it on ``samples`` samples. Return the
+def await_update(
+    native: ReefClient, before: list[dict], reports: list[str], timeout: float
+) -> tuple[list[dict], dict]:
+    """Wait until one new artifact serves, and check that one job trained it on ``reports``. Return the
     history with it, and the commits of the job (``training_commits``)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         history = weights(native)
-        ready = native.get(f"{SCENARIO_PATH}/inference/status")["state"] == "ready"
-        if len(history) > len(before) and ready:
+        if len(history) > len(before) and serves(native, SCENARIO, history[-1]["artifact_id"]):
             break
-        check_training(native)
+        check_recipe_run(native, SCENARIO)
         time.sleep(2)
     else:
         raise TimeoutError("Timed out waiting for the native OPD weight publication")
@@ -162,7 +156,7 @@ def await_update(native: ReefClient, before: list[dict], samples: int, timeout: 
     ):
         raise RuntimeError("Expected exactly one new weight artifact descended from the preceding one")
     commits = native.get(f"{SCENARIO_PATH}/commits?after_commit_number=0&limit=100")["commits"]
-    return history, training_commits(commits, before=previous, trained=published["artifact_id"], samples=samples)
+    return history, training_commits(commits, before=previous, trained=published["artifact_id"], reports=reports)
 
 
 def main() -> None:
@@ -240,7 +234,8 @@ def run(args: argparse.Namespace, questions: list[Question], output: Path, recor
         for row in students:
             report_student(native, row["native_receipt"])
         wait_start = time.monotonic()
-        history, job = await_update(native, history, len(students), args.update_timeout)
+        reports = [report_id(SCENARIO, receipt) for receipt in receipts]
+        history, job = await_update(native, history, reports, args.update_timeout)
         timing = {
             "teacher_control_seconds": rollout_start - started,
             "student_collection_seconds": report_start - rollout_start,
