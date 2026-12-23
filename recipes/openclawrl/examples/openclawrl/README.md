@@ -10,13 +10,16 @@ the student's reactions.
 
 - **You will:** run a stream of 72 sessions, and measure how many sessions the agent needs before its answers match
   the student's taste.
-- **You need:** a single GPU host with seven free GPUs, Docker, and `uv` (for `uvx`, which runs reef-eval).
+- **You need:** a single Linux GPU host with seven free GPUs, the Slime GPU environment of
+  [Train model weights](../../../../docs/user-guide/evolve-your-model.rst) on it, Docker, and `uv` (for `uvx`, which
+  runs reef-eval).
 - **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.
 
 ## Setup (once)
 
-The example's `docker-compose.yaml` assigns the GPUs. Keep the three pools separate, and change the Compose device
-assignments for your host:
+The example's `docker-compose.yaml` assigns the GPUs of the PRM and the student model, and `run.sh` those of Reef.
+Keep the three pools separate. For another host, change the Compose device assignments, and set
+`CUDA_VISIBLE_DEVICES` for `run.sh`:
 
 - GPU 0: free.
 - GPU 1: the PRM.
@@ -34,11 +37,14 @@ pip install uv
 As in the reference run script, Qwen3-4B-Thinking-2507 is both the policy, which trains, and the PRM, the frozen base
 model on its own engine.
 
-On a host that you did not set up yourself, check two more things:
+Reef runs on the host, not in a container of the example: the recipe runs in rounds, and Reef starts a Docker
+container for each round. So the `reef` command, with Slime, must work in the shell that starts `run.sh`. The Reef GPU
+image holds that environment. In a shell of the image, `run.sh` needs the Docker and Compose command line and `uv`,
+the host's network (`--network host`) and its Docker socket. Mount the checkout, `~/models` and `~/reef-run` at the
+same absolute paths as on the host, because the host's Docker daemon reads them there.
 
-- reef-eval needs Python 3.12 or newer. If `uvx` selects an older interpreter, set `UV_PYTHON=3.12`.
-- The repository root must not contain a stale `reef.egg-info`. The root is mounted into the container, so the stale
-  directory hides the installed package's entry points, and the sglang plugin does not load.
+On a host that you did not set up yourself, check one more thing: reef-eval needs Python 3.12 or newer. If `uvx`
+selects an older interpreter, set `UV_PYTHON=3.12`.
 
 ## Run
 
@@ -48,13 +54,20 @@ OPENCLAWRL_USER_LLM_MODEL=qwen3-32b-user-llm \
 bash recipes/openclawrl/examples/openclawrl/run.sh
 ```
 
-`run.sh` builds the student service image and starts the training stack in Docker. Compose starts and checks the
-PRM and the student model, starts Reef when the PRM is ready, and starts the harness when all three services are
-healthy. Then `run.sh` runs the 72-session stream through reef-eval.
+`run.sh` builds the student service image. Compose starts and checks the PRM and the student model, and then `run.sh`
+starts Reef and waits until it answers. Then `run.sh` runs the 72-session stream through reef-eval. The first session
+creates the stream's scenario and starts the recipe directory on it (`reef recipe run`, with `config.json`).
 
 The stack keeps running after the stream ends. The same command again continues the stream where the lab stopped,
-and reuses the healthy stack. `docker compose down` in this directory stops the whole example, the PRM and the
-student model included.
+and reuses the healthy stack. Reef's log is `~/reef-run/reef.log`. To stop the whole example, run in this directory:
+
+```bash
+kill "$(cat ~/reef-run/reef.pid)"
+docker compose down
+```
+
+Each round of the recipe is a container that calls Reef and the PRM at the host's IP. `reef recipe status SCENARIO`
+with `--url http://<host-ip>:28900` and the token of `~/reef-run/token` shows the rounds.
 
 The models (`~/models`), the checkpoints (`~/reef-run`) and the task list are constants at the top of `run.sh`.
 These settings come from the environment:
@@ -62,7 +75,7 @@ These settings come from the environment:
 - `OPENCLAWRL_USER_LLM_URL` and `OPENCLAWRL_USER_LLM_MODEL` name the student model that the stack serves on port
   30001. Both are required: when either is unset, reef-eval rejects every task. Use the host's address, not
   localhost, because the student service calls it from inside a container.
-- `WANDB_API_KEY=...` goes into the stack for live training curves (also set `observability.wandb.enabled: true` in
+- `WANDB_API_KEY=...` goes to Reef for live training curves (also set `observability.wandb.enabled: true` in
   `serve.yaml`). It also starts `results/learning_curve.py`, which logs the result of each session into the same
   W&B group.
 
@@ -70,7 +83,8 @@ These settings come from the environment:
 
 A Slime deployment trains one scenario for its lifetime. A different stream name, or a fresh run directory, on a
 stack that has trained already fails with "training is already bound to scenario ...". Before you switch streams or
-start a variant, stop the stack with `docker compose down` in this directory.
+start a variant, stop Reef. Use a new run directory for a stream of an earlier version of this example, whose
+scenario mounted a recipe file: the harness refuses to go on with a scenario on which no recipe runs.
 
 A stopped stack restarts from `$RUN_DIR`:
 
@@ -78,6 +92,7 @@ A stopped stack restarts from `$RUN_DIR`:
 - The teacher loads again from the base HF weights.
 - The committed head is published again.
 - A training job that a stop interrupted continues from its job directory.
+- The recipe's run goes on.
 
 The harness runs every container command, hermes included, as your user, so a stopped run leaves nothing owned by
 root in `$RUN_DIR/lab/streams/<stream>/state`. A state directory that an earlier harness wrote can need a one-time
@@ -101,15 +116,17 @@ uv run --no-project --with matplotlib \
     --lab ~/reef-run/lab --csv results/<run>/learning_curve.csv --plot results/<run>/learning_curve.png
 ```
 
-### Run Reef without Compose
+### Run Reef by hand
 
 Reef starts a local Ray runtime for Slime and connects its HTTP service to the training-owned inference engine. Its
 shutdown stops its own runtime.
 
-- To launch Reef directly, first start the PRM and the student model. Then restrict Reef's local GPU pool, for
-  example: `CUDA_VISIBLE_DEVICES=3,4,5,6,7 reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml`.
+- To launch Reef yourself, first start the PRM and the student model. Then export `OPENCLAWRL_RUN_DIR`,
+  `OPENCLAWRL_HOST_IP` and `REEF_TOKEN` as `run.sh` does, and restrict Reef's local GPU pool, for example:
+  `CUDA_VISIBLE_DEVICES=3,4,5,6,7 reef serve -c recipes/openclawrl/examples/openclawrl/serve.yaml`. A `run.sh` with
+  the same token in `~/reef-run/token` then uses this Reef.
 - Set `RAY_ADDRESS` only to connect Slime to an external cluster, which Reef leaves running. That cluster must not
-  include the PRM and student GPUs: the GPU visibility of the Reef container does not limit an external cluster. An
+  include the PRM and student GPUs: the GPU visibility of Reef's process does not limit an external cluster. An
   external address that does not answer is an error.
 
 ## How it works
@@ -157,8 +174,8 @@ three changes:
    cannot set the `x-reef-scenario` or `x-reef-tag-session` header itself. The shim adds the scenario and a stable
    conversation tag, then forwards the request to Reef. The recipe prefers this tag to match a session; without it,
    it matches transcripts.
-2. At position 0, it makes a Reef scenario ID, creates the scenario with `recipe.yaml` mounted, and writes the ID to
-   `$REEF_EVAL_STATE_DIR`. One stream is one scenario, which is one chain of artifacts in Reef.
+2. At position 0, it makes a Reef scenario ID, creates the scenario and starts the recipe directory on it with
+   `reef recipe run`, and writes the ID to `$REEF_EVAL_STATE_DIR`. One stream is one scenario, which is one chain of artifacts in Reef.
 3. At the start of every position, it writes the hermes config, with context compression, reasoning display and the
    tirith scanner off. The reply on stdout must be the answer alone.
 
@@ -170,11 +187,11 @@ reef-eval starts the task container and the judge service for the next session
   -> hermes runs one turn; its model calls go through the shim to Reef
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the harness posts hermes's reply to the student service, and the student reacts
-  -> on the next model call, the samples class uses the session tag to bind the preceding call to its following tool result or user reaction
+  -> a round of the recipe reads the new calls, and uses the session tag to bind each call to its following tool result or user reaction
   -> the PRM judges that next state and may propose a hindsight hint
-  -> global-batch-size judged turns form one batch; the training component renders each turn and its hint candidates
+  -> job_samples judged turns form one job; the training component renders each turn and its hint candidates
   -> the actor computes the student's top-K at the step's start; the top-K select loss trains the policy
-  -> Megatron performs one optimizer step and synchronizes weights to SGLang
+  -> Megatron performs one optimizer step; the next round serves the new weights, which synchronizes them to SGLang
   -> the next session runs on the updated weights
 ```
 
@@ -183,15 +200,16 @@ reef-eval starts the task container and the judge service for the next session
 
 - The Reef YAML has no `service` or `services` sections. HTTP settings use `reef.*`; Reef assembles inference and
   training.
-- The judging stage of the recipe uses a separately deployed PRM, through `recipe.samples.prm-url` and
-  `recipe.samples.prm-tokenizer-path` in `recipe.yaml`. The tokenizer must match the served PRM. PRM request timeouts
-  and scoring errors belong to the recipe.
+- The recipe judges with a separately deployed PRM. `run.sh` gives its URL to the harness, which puts it in the run's
+  config as `prm_url`. The tokenizer in the image of the rounds must match the served PRM. PRM request timeouts and
+  scoring errors belong to the recipe.
+- `config.json` holds the other keys of the run's config, with Slime's hyperparameters.
 - The example's Compose file owns the launch arguments, health checks and GPU assignments of the PRM and the student
   model. Set native SGLang options in the commands of those containers.
 - The student-model endpoint belongs to the user-simulation harness. Reef does not receive it.
 
-To use an existing PRM in the Compose example, remove the `prm` container and Reef's Compose `depends_on: prm` entry.
-Then update the two PRM fields under `recipe.samples` in `recipe.yaml`.
+To use an existing PRM, remove the `prm` container from the Compose file, and change `prm_url` in `run.sh`. For another
+PRM model, also change `PRM_TOKENIZER` in `recipes/openclawrl/recipe/environment/Dockerfile`.
 
 ## Results
 
@@ -255,9 +273,9 @@ results/
   2026-08-27-gsm8k-stream-qwen3-4b-thinking/
                                  the learning curve of a complete run
 serve.yaml                       Reef/Slime configuration
-recipe.yaml                      the OpenClawRL recipe and its PRM endpoint, which each stream's scenario mounts
-docker-compose.yaml              Reef, PRM and student-model containers with separate GPUs
-run.sh                           builds the student service image, starts the stack, runs the stream
+config.json                      the config of the recipe's run: the job size, the PRM's limits and Slime's options
+docker-compose.yaml              PRM and student-model containers with separate GPUs
+run.sh                           builds the student service image, starts the two models and Reef, runs the stream
 restamp.sh                       re-pins the 72 tasks to user_sim/'s content hash after a change there
 pyproject.toml                   makes harness/ importable
 ```

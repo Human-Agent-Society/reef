@@ -8,8 +8,8 @@ reef-eval invokes this once per stream position. It owns the whole session:
   on the same host the deployment already allowlists for reef;
 * the **reef scenario id**, minted at position 0 and carried in
   ``$REEF_EVAL_STATE_DIR`` — one stream, one scenario, one weight chain; a
-  fresh variant starts fresh. The harness creates the scenario with the
-  OpenClawRL recipe of ``recipe.yaml`` mounted, as ``reef scenario mount`` does;
+  fresh variant starts fresh. The harness creates the scenario and runs the
+  OpenClaw-RL recipe directory on it with ``reef recipe run``;
 * **host ownership of the state mount**: every command in the container,
   hermes included, runs as the user running reef-eval, and each position
   first hands the hermes home back to that user. reef-eval resets the live
@@ -32,7 +32,9 @@ reef-eval invokes this once per stream position. It owns the whole session:
 
 Agent configuration (``--agent-arg``): ``reef_url`` (required; reef as
 reachable from inside a container, e.g. ``http://172.17.0.1:28900`` — and
-allowlist that host) and ``hermes_memory`` (off by default: memory and
+allowlist that host), ``prm_url`` (required; the PRM's server as reachable
+from the containers of the recipe's rounds), ``model`` (required; the model
+that the scenario serves and trains) and ``hermes_memory`` (off by default: memory and
 weights are two separate adaptation channels; the paper's numbers need
 memory OFF, and memory-only / weights-only / both are variants of the
 same stream). Everything else is a constant below, except ``REEF_TOKEN``:
@@ -45,6 +47,7 @@ import asyncio
 import json
 import os
 import shlex
+import subprocess
 import threading
 import time
 import uuid
@@ -53,7 +56,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -63,8 +65,9 @@ from reef_client.serve import CaptureStore, ServeConfig, build_handler
 TOKEN = os.environ.get("REEF_TOKEN", "")  # run.sh mints one per run: the stack listens on the LAN
 MODEL = "reef"  # model name hermes sends through the shim
 SCENARIO_PREFIX = "openclawrl-stream"
-#: The recipe file that each minted scenario mounts: the OpenClawRL recipe of serve.yaml's deployment.
-RECIPE_FILE = Path(__file__).resolve().parents[1] / "recipe.yaml"
+#: The recipe directory that runs on each minted scenario, and the config of its run without the PRM's URL.
+RECIPE = Path(__file__).resolve().parents[3] / "recipe"
+RECIPE_CONFIG = Path(__file__).resolve().parents[1] / "config.json"
 MAX_TURNS = 8
 TURN_TIMEOUT_S = 600
 SHIM_PORT = 29101
@@ -129,31 +132,17 @@ security:
 """
 
 
-def mounted_recipe() -> dict[str, Any]:
-    """The recipe object of ``RECIPE_FILE``, with the sections beside its ``recipe``."""
-    sections = yaml.safe_load(RECIPE_FILE.read_text())
-    mounted = dict(sections["recipe"])
-    for name in ("activation", "pipeline"):
-        if name in sections:
-            if name in mounted:
-                raise ValueError(f"duplicate recipe section: {name}")
-            mounted[name] = sections[name]
-    return mounted
-
-
-def recipe_model() -> str:
-    """The model of ``RECIPE_FILE``, which each minted scenario serves and trains: serve.yaml names none."""
-    return str(yaml.safe_load(RECIPE_FILE.read_text())["model"])
-
-
 class HermesStreamAgent(BaseAgent):
     """Drive one hermes homework session against the judge service."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._reef_url = str(kwargs.get("reef_url", "")).strip().rstrip("/")
-        if not self._reef_url:
-            raise ValueError("the hermes stream harness requires --agent-arg reef_url=http://<host>:<port>")
+        self._prm_url = str(kwargs.get("prm_url", "")).strip().rstrip("/")
+        self._model = str(kwargs.get("model", "")).strip()
+        for name, value in (("reef_url", self._reef_url), ("prm_url", self._prm_url), ("model", self._model)):
+            if not value:
+                raise ValueError(f"the hermes stream harness requires the --agent-arg {name}")
         self._hermes_memory = str(kwargs.get("hermes_memory", "")).strip().lower() in ("1", "true", "yes")
         # The container user for every command the harness runs: the host
         # user, so the state mount never holds root-owned files. None (the
@@ -208,20 +197,34 @@ class HermesStreamAgent(BaseAgent):
     async def _ensure_scenario(self, environment: BaseEnvironment) -> str:
         existing = (await self._exec(environment, f"cat {STATE_DIR}/scenario 2>/dev/null || true")).strip()
         if existing:
+            await asyncio.to_thread(self._require_running_recipe, existing)
             return existing
         minted = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}"
-        # The inference routes serve only a scenario that exists: create it, with the recipe mounted, before hermes
+        # The inference routes serve only a scenario that exists: create it, and start the recipe on it, before hermes
         # calls the shim.
-        await asyncio.to_thread(
-            ReefClient(self._reef_url, token=TOKEN).post,
-            "/reef/scenarios",
-            minted,
-            {"name": minted, "recipe": mounted_recipe(), "model": recipe_model()},
-        )
+        await asyncio.to_thread(self._start_recipe, minted)
         await self._exec(
             environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"
         )
         return minted
+
+    def _start_recipe(self, scenario: str) -> None:
+        """Create ``scenario`` and start the recipe directory on it. This environment has no Reef, so the command of
+        the host's Reef does it."""
+        config = {**json.loads(RECIPE_CONFIG.read_text()), "prm_url": self._prm_url}
+        command = ["reef", "recipe", "run", scenario, str(RECIPE), "--model", self._model]
+        command += ["--config", json.dumps(config), "--url", self._reef_url]
+        # The command reads the token from REEF_TOKEN.
+        started = subprocess.run(command, capture_output=True, text=True, check=False)
+        if started.returncode != 0:
+            raise RuntimeError(f"reef recipe run failed ({started.returncode}): {started.stderr[-2000:]}")
+
+    def _require_running_recipe(self, scenario: str) -> None:
+        """Raise when no run of the recipe is running on ``scenario``: the stream would go on and train nothing."""
+        runs = ReefClient(self._reef_url, token=TOKEN).get(f"/reef/scenarios/{scenario}/recipe-runs")["runs"]
+        if not any(run["state"] == "running" for run in runs):
+            last = f"{runs[-1]['state']}: {runs[-1]['reason']}" if runs else "it never started"
+            raise RuntimeError(f"no recipe runs on scenario {scenario!r} ({last}); use a new run directory")
 
     def _upstream_health(self) -> tuple[int, str]:
         """``(successful reef calls so far, last upstream error seen)``.

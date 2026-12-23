@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# The OpenClawRL deployment (Reef, independent PRM and student model), then the 72-session GSM8K
-# stream through reef-eval. Setup (once): see README. State goes to $RUN_DIR.
+# The OpenClawRL deployment (Reef on this host; the PRM and the student model in Compose), then the 72-session
+# GSM8K stream through reef-eval. Setup (once): see README. State goes to $RUN_DIR.
 #
 # The stack is left running and a healthy one is reused, so a re-run continues
-# where the lab left off; `docker compose down` stops it. A trained
-# stack is bound to its scenario, so switching STREAM_NAME or RUN_DIR needs a
+# where the lab left off. `kill "$(cat ~/reef-run/reef.pid)"` stops Reef and `docker compose down` stops the
+# two models. A trained stack is bound to its scenario, so switching STREAM_NAME or RUN_DIR needs a
 # restart.
 set -euo pipefail
 cd "$(dirname "$0")"
-REEF_ROOT="$(cd ../../../.. && pwd)"
 
-REEF_IMAGE="reef-openclawrl"
-REEF_CONFIG="recipes/openclawrl/examples/openclawrl/serve.yaml"
+REEF_IMAGE="reef-openclawrl"       # its SGLang serves the PRM and the student model
 MODEL_DIR="$HOME/models"
+POLICY="$MODEL_DIR/Qwen3-4B-Thinking-2507"   # the model that the scenario serves and Slime trains
 RUN_DIR="$HOME/reef-run"
 STREAM_NAME="gsm8k"
 TASKS="$PWD/harbor-tasks"          # all 72 sessions, in order
@@ -20,6 +19,8 @@ HOST_IP="$(hostname -I | awk '{print $1}')"
 REEF_URL="http://${HOST_IP}:28900"
 
 # Prerequisites
+command -v reef >/dev/null \
+    || { echo "run.sh: reef not found; run this in the environment with Reef and Slime (see README)" >&2; exit 1; }
 command -v uvx >/dev/null || { echo "run.sh: uvx not found (pip install uv)" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 1; }
 docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
@@ -33,17 +34,30 @@ USER_SIM_TAG="$(cat user_sim/{Dockerfile,personas.py,pyproject.toml,student_serv
 grep -q "FROM openclawrl-user-sim:$USER_SIM_TAG" harbor-tasks/gsm8k-s000/environment/Dockerfile.judge \
     || { echo "run.sh: user_sim/ changed; re-stamp the 72 tasks with ./restamp.sh" >&2; exit 1; }
 docker build -q -t "openclawrl-user-sim:$USER_SIM_TAG" user_sim >/dev/null
-[ -f "$RUN_DIR/token" ] || openssl rand -hex 16 > "$RUN_DIR/token"
+[ -f "$RUN_DIR/token" ] || (umask 077 && openssl rand -hex 16 > "$RUN_DIR/token")
 REEF_TOKEN="$(cat "$RUN_DIR/token")"
 
-# 1. Compose owns Reef, PRM and student-model startup and readiness.
+# 1. The stack. Compose owns the startup and readiness of the PRM and the student model; then Reef starts.
 echo "==> [1/2] the reef stack at $REEF_URL (a cold boot takes ~6 minutes on B200s)"
-# compose reads these from the environment; the subshell keeps the token out of
-# everything that runs after it.
-(
-    export REEF_IMAGE REEF_CONFIG MODEL_DIR RUN_DIR REEF_ROOT REEF_TOKEN
-    docker compose up -d --wait
-) || { echo "run.sh: the stack never became healthy; docker compose logs" >&2; exit 1; }
+REEF_IMAGE="$REEF_IMAGE" MODEL_DIR="$MODEL_DIR" docker compose up -d --wait \
+    || { echo "run.sh: the PRM or the student model never became healthy; docker compose logs" >&2; exit 1; }
+if ! curl -sf "$REEF_URL/healthz" >/dev/null; then
+    # Slime alone uses this pool: four actor GPUs and one rollout GPU. setsid keeps Reef running after this script.
+    CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-3,4,5,6,7}" \
+    OPENCLAWRL_RUN_DIR="$RUN_DIR" OPENCLAWRL_HOST_IP="$HOST_IP" REEF_TOKEN="$REEF_TOKEN" \
+        setsid reef serve -c "$PWD/serve.yaml" > "$RUN_DIR/reef.log" 2>&1 < /dev/null &
+    reef_pid=$!
+    echo "$reef_pid" > "$RUN_DIR/reef.pid"
+    ready_deadline=$((SECONDS + 3600))
+    while ! curl -sf "$REEF_URL/healthz" >/dev/null; do
+        if ! kill -0 "$reef_pid" 2>/dev/null || (( SECONDS >= ready_deadline )); then
+            tail -n 100 "$RUN_DIR/reef.log" >&2
+            echo "run.sh: Reef did not become ready" >&2
+            exit 1
+        fi
+        sleep 5
+    done
+fi
 
 # 2. The stream, through reef-eval in an ephemeral uvx environment
 
@@ -63,7 +77,7 @@ REEF_TOKEN="$REEF_TOKEN" uvx \
     --with reef-client \
     reef-eval stream "$TASKS" --name "$STREAM_NAME" \
         --agent harness:HermesStreamAgent \
-        --agent-arg kwargs="{\"reef_url\": \"$REEF_URL\"}" \
+        --agent-arg kwargs="{\"reef_url\": \"$REEF_URL\", \"prm_url\": \"http://$HOST_IP:23001\", \"model\": \"$POLICY\"}" \
         --agent-arg extra_allowed_hosts="[\"$HOST_IP\"]" \
         --lab "$RUN_DIR/lab" \
         "$@"

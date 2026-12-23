@@ -1,8 +1,8 @@
 """The round script of the OpenClaw-RL recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
 The script links each turn to its next state, asks the PRM, and registers each judged turn with its reward and
-teacher candidates. The first test feeds one stream of calls to the script and to the recipe file of the example
-(``recipes/openclawrl/examples/openclawrl/recipe.yaml``, with the classes of ``recipes/openclawrl``), each with its own
+teacher candidates. The first test feeds one stream of calls to the script and to the recipe class
+(``recipes.openclawrl.recipe:OpenClawRLRecipe``) with the example's config, each with its own
 stub PRM server that votes the same, and checks that the PRM gets the same requests, byte for byte, and that the job
 trains the same turns with the same rewards and teacher candidates. Both render each reply with one fake tokenizer
 (``tests.recipes.openclawrl.support.FAKE_TRANSFORMERS``): a real tokenizer is not available offline.
@@ -10,6 +10,7 @@ trains the same turns with the same rewards and teacher candidates. Both render 
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -191,18 +192,27 @@ def script_config(prm: StubPRM, **config) -> dict:
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("transformers")
-def test_a_round_trains_the_turns_that_the_recipe_file_of_the_example_trains(
+def test_a_round_trains_the_turns_that_the_recipe_class_trains(
     reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     records = stream(time.time())
     reference_prm, script_prm = StubPRM(EVALUATIONS, HINTS), StubPRM(EVALUATIONS, HINTS)
     try:
-        recipe = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())
-        recipe["recipe"]["samples"].update(
-            {"prm-url": reference_prm.url, "prm-tokenizer-path": TOKENIZER, "prm-max-hint-candidates": 2}
-        )
-        recipe["recipe"]["jobs"].update({"job-samples": 5, "prm-record-file": str(tmp_path / "prm-records.jsonl")})
+        parameters = json.loads((EXAMPLE / "config.json").read_text())["job_parameters"]
+        recipe = {
+            "recipe": {
+                "implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe",
+                "config": {"job-parameters": {"options": parameters["options"]}},
+                "samples": {
+                    "prm-url": reference_prm.url,
+                    "prm-tokenizer-path": TOKENIZER,
+                    "prm-max-hint-candidates": 2,
+                },
+                "jobs": {"job-samples": 5},
+                "algorithm": parameters["algorithm_options"],
+            }
+        }
         path = tmp_path / "recipe.yaml"
         path.write_text(yaml.safe_dump(recipe))
         reference = offline_pipeline(EXAMPLE / "serve.yaml", path)
@@ -321,14 +331,15 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_defaults_are_the_ex
     config = manifest.config
     # The judge's defaults are those of OpenClawRLJudgingSettings, and the example's where it sets them.
     defaults = {field.name: field.default for field in fields(OpenClawRLJudgingSettings)}
-    recipe = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
-    example = {key.replace("-", "_"): value for key, value in recipe["samples"].items()}
+    example = json.loads((EXAMPLE / "config.json").read_text())
     for key in ("session_ttl_s", "max_open_sessions", "prm_m", "prm_temperature", "prm_max_tokens"):
         assert config[key] == defaults[key]
     for key in ("prm_timeout_s", "prm_max_hint_candidates"):
         assert config[key] == example[key]
     assert config["prm_concurrency"] == defaults["prm_concurrency"]
     assert config["prm_url"] == "" and config["prm_tokenizer_path"] == "/opt/prm-tokenizer"
-    assert config["job_samples"] == recipe["jobs"]["job-samples"]
-    assert config["job_parameters"] == {"algorithm_options": recipe["algorithm"]}
+    assert config["job_samples"] == example["job_samples"]
+    assert config["job_parameters"]["algorithm_options"] == example["job_parameters"]["algorithm_options"]
+    # One job is one optimizer step.
+    assert example["job_parameters"]["options"]["global-batch-size"] == str(example["job_samples"])
     assert config["max_artifact_lag"] == 0
