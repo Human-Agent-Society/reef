@@ -25,8 +25,9 @@ def plain_http_hosts(values: Iterable[str], name: str) -> tuple[str, ...]:
     if isinstance(values, str) or not isinstance(values, Iterable):
         raise ValueError(f"{name} must be a list of hosts")
     hosts = tuple(values)
+    label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
     for host in hosts:
-        if not isinstance(host, str) or not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host):
+        if not isinstance(host, str) or not re.fullmatch(rf"{label}(\.{label})*", host):
             raise ValueError(f"{name} must contain exact lower-case hosts without a scheme, port, path or wildcard")
     return tuple(dict.fromkeys(hosts))
 

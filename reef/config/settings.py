@@ -613,8 +613,8 @@ class ServiceSettings:
         public_path=("data", "plain_http_hosts"),
         help=(
             "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
-            "wildcard. The reads then send their token over the network in plain text, so name only a host inside a "
-            "private network that you trust. Empty allows loopback only."
+            "wildcard. The reads then send their token and get their answers over the network in plain text, so name "
+            "only a host inside a private network that you trust. Empty allows loopback only."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.

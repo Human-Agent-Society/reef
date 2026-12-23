@@ -1127,7 +1127,24 @@ def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_depl
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hosts", ["cell-data", ["*"], ["*.svc"], ["http://cell-data"], ["cell-data:80"], [""], [1]])
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "cell-data",
+        ["*"],
+        ["*.svc"],
+        ["http://cell-data"],
+        ["cell-data:80"],
+        ["cell-data/path"],
+        ["user@cell-data"],
+        ["cell-data#frag"],
+        ["cell..svc"],
+        ["cell-.svc"],
+        ["a" * 64],
+        [""],
+        [1],
+    ],
+)
 def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
     with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
         replace(settings(tmp_path), data_plain_http_hosts=hosts)
