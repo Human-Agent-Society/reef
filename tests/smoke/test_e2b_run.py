@@ -184,4 +184,4 @@ def test_the_evaluation_worker_scores_a_real_remote_rollout(model_endpoint, tmp_
     scored = worker.run(TaskRun(bound_files(binding, "pi"), task, record_dir), ModelBindings(binding))
     assert scored.score.value == 1.0 and scored.failure is None
     assert scored.reply is not None and "REEF_E2B_OK" in scored.reply
-    assert (record_dir / "rollout.json").is_file()
+    assert (record_dir / "run.json").is_file()

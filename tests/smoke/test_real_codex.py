@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Mapping
@@ -140,21 +141,9 @@ def bound_files(files: Mapping[str, str] | None = None, *, binding: ModelBinding
     return render_tree(HarnessTree(dict(files or {})), descriptor, binding.config_overlays(descriptor))
 
 
-def capturing_wrapper(tmp_path: Path, capture: Path) -> str:
-    wrapper = tmp_path / "codex-capturing"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'"{REAL_CODEX}" "$@"\n'
-        "status=$?\n"
-        f'find "$CODEX_HOME/sessions" -name "*.jsonl" -exec cp {{}} "{capture}" \\;\n'
-        "exit $status\n"
-    )
-    wrapper.chmod(0o755)
-    return str(wrapper)
-
-
 def test_real_codex_renders_runs_collects_and_cleans_up(tmp_path: Path) -> None:
     server, base_url = started_server()
+    keep_dir = tmp_path / "sessions"
     try:
         files = bound_files(
             {
@@ -163,13 +152,13 @@ def test_real_codex_renders_runs_collects_and_cleans_up(tmp_path: Path) -> None:
             },
             binding=model_binding(base_url),
         )
-        capture = Path(os.environ.get("REEF_REAL_CODEX_SESSION_OUT", tmp_path / "real-codex-session.jsonl"))
         result = run_task(
             get_adapter("codex"),
             files,
             "Reply with exactly the word READY",
-            binary=capturing_wrapper(tmp_path, capture),
+            binary=REAL_CODEX,
             timeout=120.0,
+            keep_dir=keep_dir,
         )
     finally:
         server.shutdown()
@@ -185,6 +174,7 @@ def test_real_codex_renders_runs_collects_and_cleans_up(tmp_path: Path) -> None:
     path, authorization, body = server.requests[0]
     assert path == "/v1/responses"
     assert authorization == "Bearer reef-smoke-key"
+    assert json.loads(body)["reasoning"]["effort"] == "medium"
     # Codex advertises skill metadata first and reads the body only when the
     # model chooses the skill; discovery is the adapter contract here. The
     # skills come from the plugin reef, and a command is a skill there too.
@@ -197,7 +187,11 @@ def test_real_codex_renders_runs_collects_and_cleans_up(tmp_path: Path) -> None:
     # The grader reads the stub's reply from the run the real binary wrote.
     assert final_assistant_text(result.trajectory) == "READY"
     assert result.residue == ()
-    assert capture.is_file() and capture.stat().st_size > 0
+    sessions = list(keep_dir.rglob("*.jsonl"))
+    assert len(sessions) == 1 and sessions[0].stat().st_size > 0, sessions
+    capture = os.environ.get("REEF_REAL_CODEX_SESSION_OUT")
+    if capture:
+        shutil.copyfile(sessions[0], capture)
 
 
 def test_real_codex_session_config_lets_the_model_ask_the_person_to_leave_the_sandbox(tmp_path: Path) -> None:
@@ -229,20 +223,15 @@ def test_real_codex_session_config_lets_the_model_ask_the_person_to_leave_the_sa
     assert "# Escalation Requests" in permissions and "Approval policy is currently never" not in permissions
 
 
-@pytest.mark.parametrize("reasoning", [True, False])
-def test_codex_sends_reasoning_parameters_only_when_supported(reasoning: bool) -> None:
+def test_codex_omits_reasoning_parameters_when_unsupported() -> None:
     server, base_url = started_server()
     try:
-        binding = replace(model_binding(base_url), metadata=ModelMetadata(640_000, reasoning))
+        binding = replace(model_binding(base_url), metadata=ModelMetadata(640_000, False))
         files = bound_files(binding=binding)
         result = run_task(get_adapter("codex"), files, "Reply READY", binary=REAL_CODEX, timeout=30.0)
         assert result.exit_code == 0, result.stderr
         assert "fallback metadata" not in result.stdout + result.stderr
-        body = json.loads(server.requests[0][2])
-        if reasoning:
-            assert body["reasoning"]["effort"] == "medium"
-        else:
-            assert body.get("reasoning", {}) == {}
+        assert json.loads(server.requests[0][2]).get("reasoning", {}) == {}
     finally:
         server.shutdown()
         server.server_close()
