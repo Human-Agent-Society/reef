@@ -1159,21 +1159,26 @@ def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("agent_limit", "job_limit", "trial_limit", "expected"),
+    ("agent_limit", "job_limit", "trial_limit", "context_limit", "expected"),
     [
         # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
-        (None, None, None, 6),
-        (3, None, None, 3),
-        (None, 2, None, 2),
-        (None, None, 4, 4),
-        (8, 7, 9, 6),
-        (5, 4, 3, 3),
+        (None, None, None, 9, 6),
+        (3, None, None, 9, 3),
+        (None, 2, None, 9, 2),
+        (None, None, 4, 9, 4),
+        (8, 7, 9, 9, 6),
+        (5, 4, 3, 9, 3),
+        # Without a context limit, a trial limit above the default of 1024 is the reply limit of a call
+        # without an agent limit.
+        (None, None, 2048, None, 2048),
+        (512, None, 2048, None, 512),
+        (4096, None, 2048, None, 2048),
     ],
 )
 def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
-    agent_limit, job_limit, trial_limit, expected
+    agent_limit, job_limit, trial_limit, context_limit, expected
 ) -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=9)
+    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=context_limit)
     trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
     request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
     assert trial.answer("/v1/chat/completions", request)[0] == 200
