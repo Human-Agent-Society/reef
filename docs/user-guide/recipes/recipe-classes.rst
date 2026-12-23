@@ -151,9 +151,6 @@ may call it at once. Control then sends its record sets to the samples service i
 never waits for the model, and the samples service makes that many samples of one item at once, each on its own
 thread. ``make_samples`` of such a class may block; it must be safe to call from several threads at once.
 
-OpenClaw-RL uses all three (`samples.py <../../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
-arrives, and a judge scores it by that next turn.
-
 Jobs
 ----
 
@@ -266,7 +263,7 @@ runs. ``recipe.algorithm`` of the recipe file sets its options, which each job c
   divided by the group's standard deviation, so rewards that differ a little give small advantages. A job whose
   groups each have equal rewards trains nothing. The algorithm has no options.
 - ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
-  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
+  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ trains it).
 - ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
   (`SAO <../../../recipes/sao/README.md>`__).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):

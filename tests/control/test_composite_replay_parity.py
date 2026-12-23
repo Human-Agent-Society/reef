@@ -59,7 +59,7 @@ from reef.train.harness_backend.settings import EvolutionSettings
 
 
 class _SessionSamples(JudgedTurns):
-    """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
+    """A judged path of tagged sessions, with one-token stub samples: the next turn of a session completes the one before it,
     and the judge judges it as its sample is made; a turn equal to its session's last request is a client retry and
     ends untrained, as do reports. A turn marked declined is unusable."""
 
