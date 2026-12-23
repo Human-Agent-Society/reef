@@ -231,8 +231,22 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         receipt = await added.json()
         assert (receipt["task_count"], receipt["synced"]) == (2, True)
         assert receipt["holds"] == [
-            {"scenario": "math", "kind": "benchmark", "name": "lite", "split": "eval", "item_count": 1},
-            {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 2},
+            {
+                "scenario": "math",
+                "kind": "benchmark",
+                "name": "lite",
+                "split": "eval",
+                "item_count": 1,
+                "via": "coding",
+            },
+            {
+                "scenario": "math",
+                "kind": "benchmark",
+                "name": "full",
+                "split": "eval",
+                "item_count": 2,
+                "via": "coding",
+            },
         ]
         # The scenario holds the collection, so it uses the tasks of its benchmarks, and no task item changed.
         used = await (await client.get(f"{base}?kind=task&scenario=math", headers=AUTH)).json()
@@ -243,7 +257,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         held_collections = "/reef/namespaces/acme/scenarios/math/collections"
         holds = await (await client.get(held_collections, headers=AUTH)).json()
         assert holds["holds"] == [
-            {"scenario": "math", "kind": "collection", "name": "coding", "split": "eval", "item_count": 2}
+            {"scenario": "math", "kind": "collection", "name": "coding", "split": "eval", "item_count": 2, "via": None}
         ]
         # A task in two held benchmarks is used once through each.
         tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
@@ -263,6 +277,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "name": "extra",
             "split": "eval",
             "item_count": 1,
+            "via": None,
             "synced": True,
         }
         joined = {"ids": ["sort"], "patch": {"benchmarks": ["full", "extra"]}}
@@ -294,6 +309,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "name": "day-1",
             "split": "train",
             "item_count": 1,
+            "via": None,
             "synced": True,
         }
         assert (await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "eval"})).status == 400
@@ -402,7 +418,7 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
             f"{stored}/outer/scenarios", headers=AUTH, json={"scenario": "math", "split": "eval"}
         )
         assert (await again.json())["holds"] == [
-            {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 1}
+            {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 1, "via": "outer"}
         ]
         listed = await (await client.get(held, headers=AUTH)).json()
         assert [(hold["name"], hold["split"]) for hold in listed["holds"]] == [("outer", "eval")]
@@ -426,6 +442,59 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
         assert ((await empty.json())["holds"], (await empty.json())["task_count"]) == ([], 0)
         await client.put(f"{stored}/later", headers=AUTH, json={"benchmarks": ["extra"]})
         assert await benchmarks() == [("sum", "extra")]
+
+    served(dispatcher, check)
+
+
+def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        holds = "/reef/namespaces/acme/holds"
+        for scenario in ("math", "code"):
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": "acme"})
+        stored = "/reef/namespaces/acme/collections"
+        assert (await client.put(f"{stored}/inner", headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        assert (await client.put(f"{stored}/outer", headers=AUTH, json={"collections": ["inner"]})).status == 200
+        for path in ("math/benchmarks/lite", "code/collections/outer"):
+            held = await client.put(f"/reef/namespaces/acme/scenarios/{path}", headers=AUTH, json={"split": "eval"})
+            assert held.status == 200, await held.text()
+
+        found = await client.get(holds, params={"kind": "benchmark", "name": "lite"}, headers=AUTH)
+        assert found.status == 200, await found.text()
+        assert await found.json() == {
+            "owner": "acme",
+            "kind": "benchmark",
+            "name": "lite",
+            "holds": [
+                {
+                    "scenario": "code",
+                    "kind": "benchmark",
+                    "name": "lite",
+                    "split": "eval",
+                    "item_count": 0,
+                    "via": "outer",
+                },
+                {
+                    "scenario": "math",
+                    "kind": "benchmark",
+                    "name": "lite",
+                    "split": "eval",
+                    "item_count": 0,
+                    "via": None,
+                },
+            ],
+        }
+        outer = await (await client.get(holds, params={"kind": "collection", "name": "outer"}, headers=AUTH)).json()
+        assert [(hold["scenario"], hold["via"]) for hold in outer["holds"]] == [("code", None)]
+        # An unknown set and another owner give no hold.
+        unknown = await (await client.get(holds, params={"kind": "benchmark", "name": "full"}, headers=AUTH)).json()
+        assert unknown["holds"] == []
+        other = "/reef/namespaces/other/holds"
+        isolated = await (await client.get(other, params={"kind": "benchmark", "name": "lite"}, headers=AUTH)).json()
+        assert isolated == {"owner": "other", "kind": "benchmark", "name": "lite", "holds": []}
+        for params in ({"kind": "benchmark"}, {"name": "lite"}, {"kind": "benchmarks", "name": "lite"}):
+            assert (await client.get(holds, params=params, headers=AUTH)).status == 400, params
 
     served(dispatcher, check)
 

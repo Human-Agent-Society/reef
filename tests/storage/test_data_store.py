@@ -2360,6 +2360,43 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert [use[0] for use in uses_of(store, "review")] == ["mul"]
 
 
+def test_a_patch_of_the_benchmarks_changes_only_the_uses_of_the_sets_that_a_task_joins_or_leaves(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "review", "benchmark", "lists", "eval")
+    kept = [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))]
+
+    # The task joins a second benchmark: the holder of the first keeps its use, with its sequence.
+    store.update("acme", ["add"], {"benchmarks": ["math", "lists"]})
+    assert [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))] == kept
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+    # The task leaves the first benchmark: the use of its holder ends.
+    store.update("acme", ["add"], {"benchmarks": ["lists"]})
+    assert uses_of(store, "coding") == []
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+
+def test_a_patch_of_the_benchmarks_waits_only_for_the_holders_of_the_sets_that_change(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+        store.task_collections.write("acme", TaskCollection("suite", benchmarks=("math",)))
+        store.holds.hold("acme", "coding", "benchmark", "math", "train")
+        store.holds.hold("acme", "review", "collection", "suite", "eval")
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # Another write holds the locks of the holders of the benchmark that the task stays in, one through a
+            # collection.
+            store.lock_scenarios(holder, "acme", ["coding", "review"])
+            assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=10)
+            leaves = pool.submit(store.update, "acme", ["add"], {"benchmarks": ["lists"]})
+            with pytest.raises(FutureTimeoutError):
+                leaves.result(timeout=0.5)
+        assert leaves.result(timeout=10)
+        assert uses_of(store, "coding") == [] and uses_of(store, "review") == []
+
+
 def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp_path):
     store.create(
         "acme",
@@ -2456,6 +2493,49 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert store.holds.release("acme", "review", "collection", "coding", "train")
     assert store.task_collections.delete("acme", "coding")
     assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
+
+
+def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sort", "lite")])
+    store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+    store.task_collections.write("acme", TaskCollection("inner", benchmarks=("lite",)))
+    store.task_collections.write("acme", TaskCollection("outer", collections=("inner",)))
+    store.task_collections.write("acme", TaskCollection("other", benchmarks=("full",)))
+    store.holds.hold("acme", "math", "benchmark", "lite", "eval")
+    store.holds.hold("acme", "math", "collection", "inner", "eval")
+    store.holds.hold("acme", "code", "collection", "outer", "train")
+    store.holds.hold("acme", "code", "collection", "other", "train")
+    store.holds.hold("acme", "code", "trajectory_set", "day-1", "train")
+
+    # A direct hold comes before a hold through a collection; a nested collection gives the outer one as via.
+    assert store.holds.holds_of_set("acme", "benchmark", "lite") == (
+        ScenarioHold("code", "benchmark", "lite", "train", 2, via="outer"),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2, via="inner"),
+    )
+    # A collection has only its direct holds: "outer" holds "inner" but is no hold of it.
+    assert store.holds.holds_of_set("acme", "collection", "inner") == (
+        ScenarioHold("math", "collection", "inner", "eval", 2),
+    )
+    assert store.holds.holds_of_set("acme", "trajectory_set", "day-1") == (
+        ScenarioHold("code", "trajectory_set", "day-1", "train", 1),
+    )
+    # A held benchmark without items, an unknown set and another owner give the holds that exist, or none.
+    assert store.holds.holds_of_set("acme", "benchmark", "full") == (
+        ScenarioHold("code", "benchmark", "full", "train", 0, via="other"),
+    )
+    assert store.holds.holds_of_set("acme", "benchmark", "missing") == ()
+    assert store.holds.holds_of_set("acme", "collection", "missing") == ()
+    assert store.holds.holds_of_set("other", "benchmark", "lite") == ()
+    for kind, name in (("set", "lite"), ("benchmark", "")):
+        with pytest.raises(ValueError, match="a hold"):
+            store.holds.holds_of_set("acme", kind, name)
+    with pytest.raises(ValueError, match="only a benchmark hold"):
+        ScenarioHold("math", "collection", "inner", "eval", 2, via="outer")
+
+    # A release ends the hold through the collection, and the direct hold stays.
+    store.holds.release("acme", "math", "collection", "inner", "eval")
+    assert [hold.via for hold in store.holds.holds_of_set("acme", "benchmark", "lite")] == ["outer", None]
 
 
 def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks(store, tmp_path):

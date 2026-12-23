@@ -23,6 +23,7 @@ from reef.control.operations.collections import (
     delete_collection,
     hold_set,
     list_collections,
+    list_holders,
     list_holds,
     read_collection,
     release_set,
@@ -454,7 +455,8 @@ def register_collection_routes(app: web.Application, data: DataAccess) -> None:
 
 def register_hold_routes(app: web.Application, data: DataAccess) -> None:
     """The routes of the benchmarks, trajectory sets and collections that a scenario holds: list the holds, hold a
-    set or a collection, and end a hold."""
+    set or a collection, and end a hold. One more route lists the holds of one set or collection by all scenarios
+    of the owner."""
 
     async def holds(request: web.Request) -> web.Response:
         owner, scenario = request.match_info["owner"], request.match_info["scenario"]
@@ -475,9 +477,15 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         split = request.query.get("split")
         return web.json_response(await asyncio.to_thread(release_set, data, *names, split))
 
+    async def set_holds(request: web.Request) -> web.Response:
+        """The holds of one set or collection by the scenarios of the owner, from the query ``kind`` and ``name``."""
+        kind, name = request.query.get("kind", ""), request.query.get("name", "")
+        return web.json_response(await asyncio.to_thread(list_holders, data, request.match_info["owner"], kind, name))
+
     add_public_route(app, "data.get_holds", holds)
     add_public_route(app, "data.put_hold", hold)
     add_public_route(app, "data.delete_hold", hold)
+    add_public_route(app, "data.get_set_holds", set_holds)
 
 
 __all__ = ["download_seconds", "register_data_routes"]

@@ -215,8 +215,13 @@ class ScenarioHold:
     their benchmark or trajectory set (``ItemUse.held_set``). The membership is live: an item that joins the set
     later is used too, and so is a benchmark that joins the collection later.
 
-    Purpose: ``ScenarioHolds.hold`` and ``ScenarioHolds.of_scenario`` return it, and the routes of a scenario's
-    benchmarks, trajectory sets and collections give it to a client.
+    ``via`` is None or a non-empty string. It is None exactly when the value is a direct hold: a row of the scenario's
+    holds. Otherwise ``kind`` is ``benchmark``, and ``via`` is a collection that the scenario holds in ``split`` and
+    that has the benchmark ``name`` (``collection_benchmarks``): the hold that gives the scenario the benchmark.
+
+    Purpose: ``ScenarioHolds.hold``, ``ScenarioHolds.of_scenario`` and ``ScenarioHolds.holds_of_set`` return it, and
+    the routes of a scenario's benchmarks, trajectory sets and collections and of the holds of a set give it to a
+    client.
     """
 
     scenario: str
@@ -224,11 +229,16 @@ class ScenarioHold:
     name: str
     split: str
     item_count: int
+    via: str | None = None
 
     def __post_init__(self) -> None:
         check_hold(self.scenario, self.kind, self.name, self.split)
         if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
             raise ValueError("a hold's item_count is a non-negative int")
+        if self.via is not None and (not isinstance(self.via, str) or not self.via):
+            raise ValueError("a hold's via is None or a non-empty string")
+        if self.via is not None and self.kind != "benchmark":
+            raise ValueError("only a benchmark hold has a via collection")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -237,17 +247,25 @@ class ScenarioHold:
             "name": self.name,
             "split": self.split,
             "item_count": self.item_count,
+            "via": self.via,
         }
+
+
+def check_held(kind: object, name: object) -> None:
+    """Raise ``ValueError`` unless ``kind`` is one of ``HOLD_KINDS`` and ``name`` is a non-empty string: the set or
+    collection that a hold can name."""
+    if kind not in HOLD_KINDS:
+        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_KINDS)}")
+    if not isinstance(name, str) or not name:
+        raise ValueError("a hold's name is a non-empty string")
 
 
 def check_hold(scenario: object, kind: object, name: object, split: object = "train") -> None:
     """Raise ``ValueError`` unless the arguments name a hold by a scenario of the set or collection ``name`` of
     ``kind`` in ``split``: a benchmark or a collection in ``train`` or ``eval``, or a trajectory set in ``train``."""
-    if kind not in HOLD_KINDS:
-        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_KINDS)}")
-    for label, value in (("scenario", scenario), ("name", name)):
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"a hold's {label} is a non-empty string")
+    check_held(kind, name)
+    if not isinstance(scenario, str) or not scenario:
+        raise ValueError("a hold's scenario is a non-empty string")
     if split not in SPLIT_NAMES:
         raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
     if kind == "trajectory_set" and split != "train":
@@ -291,6 +309,17 @@ class ScenarioHolds(ABC):
         """The scenarios that hold one of the sets or collections ``names`` of ``kind``, in name order. For
         ``benchmark``, a scenario also holds each benchmark of the collections that it holds. A write that changes
         the items of a set wakes them."""
+
+    @abstractmethod
+    def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
+        """The holds of the set or collection ``name`` of ``kind`` by the scenarios of ``owner``, in the order of
+        their scenarios, splits and ``via``, a direct hold first.
+
+        Each direct hold of ``name`` gives one value with ``via`` None. For ``benchmark``, each hold of a collection
+        that has the benchmark (``collection_benchmarks``) gives one more value, with the held collection as
+        ``via``. A collection that has the benchmark through a collection under it counts too. A set or collection
+        that no scenario holds, or that ``owner`` does not have, gives no value. ``item_count`` counts the items of
+        ``name``. A ``ValueError`` for an invalid owner, kind or name (``check_held``)."""
 
 
 class StoredSets(ABC):
