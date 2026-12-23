@@ -281,6 +281,8 @@ class GitWorkspace:
         self.local_objects = None if self.local_repository is None else self.local_repository / "lfs" / "objects"
         with WORKSPACE_LOCKS_LOCK:
             self.lock = WORKSPACE_LOCKS.setdefault(self.work_dir, RLock())
+        #: The full IDs of the commits that ``fetch_version`` got from the remote into the clone.
+        self.fetched_commits: set[str] = set()
 
     def open_repository(self) -> None:
         """Clone if needed and configure the commit author, LFS hooks and file attributes. The caller holds
@@ -639,6 +641,9 @@ class GitWorkspace:
     def fetch_version(self, version: str) -> str:
         """Fetch ``version`` from the remote and return its commit id.
 
+        A commit never changes, so a full commit ID that this workspace fetched before needs no second fetch while the
+        clone still holds it. A ref name is always fetched.
+
         Every publish path fetches the snapshot it builds on or pushes through
         here. The remote holds that commit and its history, and a remote
         tracking ref records it, so the LFS pre push check scans only the
@@ -648,9 +653,19 @@ class GitWorkspace:
         the scan.
         """
         with self.lock:
+            if version in self.fetched_commits:
+                try:
+                    # Git refuses a ref to an object that the clone lacks.
+                    self.client.git("update-ref", FETCHED_SNAPSHOT_REF, version)
+                    return version
+                except ArtifactPublicationError:
+                    # A new clone took the place of the old one, or Git pruned the commit.
+                    self.fetched_commits.discard(version)
             self.client.git("fetch", "origin", version)
             self.client.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
-            return self.client.git("rev-parse", "FETCH_HEAD")
+            commit = self.client.git("rev-parse", "FETCH_HEAD")
+            self.fetched_commits.add(commit)
+            return commit
 
     def ls_remote(self, ref_name: str) -> str | None:
         """Return the object ID of the remote ref ``ref_name``, or None when the ref does not exist."""
