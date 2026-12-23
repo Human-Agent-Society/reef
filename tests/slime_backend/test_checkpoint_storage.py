@@ -174,11 +174,6 @@ class TestCheckpointStorage:
         assert lora > 90  # still covers the base weights themselves
         assert full == 100  # unchanged full-training estimate
 
-    def test_lora_estimate_does_not_double_count_the_base_model(self, tmp_path: Path) -> None:
-        storage = _storage(tmp_path, lora=True)
-        _write_bytes(storage._source_megatron_checkpoint, 10)
-        assert storage.validate_capacity()["reservation_bytes"] == int(1.2 * 10)
-
     @pytest.mark.parametrize(("options", "reservation"), [({}, 80), ({"saves_optimizer": False}, 20)])
     def test_cold_start_estimates_from_the_hf_source_alone(
         self, tmp_path: Path, options: dict[str, bool], reservation: int

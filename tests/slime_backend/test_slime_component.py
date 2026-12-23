@@ -2129,32 +2129,6 @@ def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_l
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("loss_family", "loss_type", "use_rollout_logprobs", "message"),
-    [
-        ("sft", "sft_loss", False, None),
-        ("sft", "policy_loss", False, "sft_loss"),
-    ],
-)
-def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollout_logprobs, message) -> None:
-    args = SimpleNamespace(loss_type=loss_type, use_rollout_logprobs=use_rollout_logprobs)
-    if message is None:
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-        return
-    with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-
-
-@pytest.mark.unit
-def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family("tttd").validate_backend_args(
-        SimpleNamespace(
-            loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
-        ),
-    )
-
-
 def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",

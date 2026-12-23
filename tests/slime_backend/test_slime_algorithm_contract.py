@@ -274,9 +274,17 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # An argv naming none of the options stamps the paper defaults rather than leaving args bare.
     defaults = SimpleNamespace()
     topk.apply_driver_options(defaults, None)
-    assert defaults.openclawrl_w_rl == 1.0
-    assert defaults.openclawrl_hint_selection == "sequence_optimal"
-    assert defaults.openclawrl_topk == 4
+    assert vars(defaults) == {
+        "loss_family": "openclawrl",
+        "openclawrl_w_rl": 1.0,
+        "openclawrl_w_opd": 1.0,
+        "openclawrl_adv_diff_clip": 1.0,
+        "openclawrl_hint_selection": "sequence_optimal",
+        "openclawrl_subset_mode": "student",
+        "openclawrl_topk": 4,
+    }
+    # A weight of zero or less and a negative clip are valid settings.
+    OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
 
     # The driver forwards the parsed Settings into bind on every real boot.
     assert topk.bind(settings) is topk
@@ -323,22 +331,6 @@ def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
         topk.parse_driver_options(["--openclawrl-w-rl=nan"])
     with pytest.raises(ValueError, match="adv_diff_clip"):
         topk.parse_driver_options(["--openclawrl-adv-diff-clip=inf"])
-
-
-@pytest.mark.unit
-def test_openclawrl_keeps_valid_configurations() -> None:
-    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
-
-    assert OpenclawrlSettings() == OpenclawrlSettings(
-        w_rl=1.0,
-        w_opd=1.0,
-        adv_diff_clip=1.0,
-        hint_selection="sequence_optimal",
-        subset_mode="student",
-        topk=4,
-    )
-    disabled = OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
-    assert disabled.adv_diff_clip == -1.0
 
 
 @pytest.mark.unit

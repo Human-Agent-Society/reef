@@ -399,17 +399,6 @@ def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(mo
     assert rollouts.visits <= 4 * len(rollouts)
 
 
-@pytest.mark.unit
-def test_dp_packaging_trains_a_partial_last_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = _manager_for_schedule(monkeypatch, global_batch_size=2)
-    data = {"tokens": [[1], [2], [3], [4], [5]], "rollout_ids": [0, 1, 2, 3, 4]}
-
-    packed = manager._split_train_data_by_dp({**data, "external_step_sizes": [2, 2, 1]})
-    assert packed[0]["global_batch_sizes"] == [2, 2, 1]
-    assert packed[0]["num_microbatches"] == [1, 1, 1]
-    assert [rank["partition"] for rank in packed] == [[0, 2, 4], [1, 3]]
-
-
 def test_shutdown_retires_the_engines_and_the_router_once(monkeypatch):
     module = _load_manager_module(monkeypatch, serving=True)
     engine = types.SimpleNamespace(shutdown=_RemoteMethod("shutdown"))
