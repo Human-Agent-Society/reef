@@ -452,23 +452,25 @@ class ProviderRuntime(InferenceRuntime):
 class CallingLab(TaskLab):
     """A test ``TaskLab`` that sends a fixed schedule of chat calls to the rollout's endpoint and starts no sandbox.
 
-    Values: ``calls`` is a positive int (number of requests per trial); ``reward`` is the float reward written by each
-    trial; ``fails_after_refusal`` is a bool controlling whether a non-200 final status produces an agent error;
-    ``tool_calls`` is None (no call carries ``tools``) or a tuple of bools with ``len(tool_calls) == calls`` where
-    ``tool_calls[i]`` says whether step ``i`` carries a non-empty ``tools`` list; ``statuses`` records the HTTP status
-    of every call across trials in call order; ``runs`` is the non-negative count of ``run`` calls.
+    Values: ``calls`` is a positive int (number of requests per trial); ``reward`` is the reward written by each
+    trial, a float, or None for a verifier that writes no reward; ``fails_after_refusal`` is a bool controlling
+    whether a non-200 final status produces an agent error; ``tool_calls`` is None (no call carries ``tools``) or a
+    tuple of bools with ``len(tool_calls) == calls`` where ``tool_calls[i]`` says whether step ``i`` carries a
+    non-empty ``tools`` list; ``statuses`` records the HTTP status of every call across trials in call order;
+    ``runs`` is the non-negative count of ``run`` calls.
 
     Purpose: rollout-worker tests pass it to ``provider_rollouts`` to simulate an agent's call sequence against a
     scripted provider. ``run`` requires ``agent["kwargs"]["api_base"]``, sends ``calls`` ``POST /chat/completions``
     requests (continuing after non-200 replies), increments ``runs``, and returns
-    ``RolloutRow(rewards={"reward": reward}, error=..., trial_uri=None)`` with an ``AgentError`` string iff
-    ``statuses[-1] != 200`` and ``fails_after_refusal`` is True, else ``error=None``. ``build_environment`` returns
-    ``""``. Construction raises ``ValueError`` if ``calls < 1`` or ``tool_calls`` does not have one bool per step."""
+    ``RolloutRow(rewards={"reward": reward}, error=..., trial_uri=None)``, with no rewards for a ``reward`` of None,
+    and with an ``AgentError`` string iff ``statuses[-1] != 200`` and ``fails_after_refusal`` is True, else
+    ``error=None``. ``build_environment`` returns ``""``. Construction raises ``ValueError`` if ``calls < 1`` or
+    ``tool_calls`` does not have one bool per step."""
 
     def __init__(
         self,
         calls: int,
-        reward: float,
+        reward: float | None,
         *,
         fails_after_refusal: bool = True,
         tool_calls: Sequence[bool] | None = None,
@@ -507,7 +509,8 @@ class CallingLab(TaskLab):
                 self.statuses.append(exc.code)
         last = self.statuses[-1]
         error = f"AgentError: the model call answered {last}" if last != 200 and self.fails_after_refusal else None
-        return RolloutRow(rewards={"reward": self.reward}, error=error, trial_uri=None)
+        rewards = {} if self.reward is None else {"reward": self.reward}
+        return RolloutRow(rewards=rewards, error=error, trial_uri=None)
 
     async def build_environment(self, task_path, *, overrides) -> str:
         return ""
@@ -701,14 +704,16 @@ def finished_template(queue: WorkQueue, value: EvaluationRollout, error: str | N
 
 
 class EnvironmentLab(CalledThenFailedLab):
-    """A ``CalledThenFailedLab`` that keeps the Harbor environment config of each trial in ``environments``."""
+    """A lab whose agent calls the model, as in ``CalledThenFailedLab``, and whose trial then scores 1. It keeps the
+    Harbor environment config of each trial in ``environments``."""
 
     def __init__(self) -> None:
         self.environments: list[Mapping[str, object]] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.environments.append(overrides["environment"])
-        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        return RolloutRow(rewards={"reward": 1.0}, error=None, trial_uri=None)
 
 
 PREPARED_ENTRY: dict[str, str | None] = {

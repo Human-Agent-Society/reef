@@ -69,6 +69,15 @@ ALLOWED = {
     "reef/execution/sandbox/e2b/trial.py:reap_trial_sandboxes": (
         "issue #2165: a service start stops the trial sandboxes that its previous process left"
     ),
+    "reef/control/artifacts.py:ArtifactOperations.serving_artifacts": (
+        "a service that embeds the control application reads it (#2617); no route of Reef does"
+    ),
+    "reef/control/evaluation_reads_calls.py:EvaluationCallReads.rollout_calls_kept": (
+        "a service that embeds the control application reads it (#2617); no route of Reef does"
+    ),
+    "reef/control/serving.py:ScenarioServing.published_routes": (
+        "a service that embeds the control application reads it (#2617); no route of Reef does"
+    ),
 }
 
 WORD = re.compile(r"[A-Za-z_]\w*")

@@ -51,6 +51,7 @@ from reef.core.trajectory.rendering import (
 from reef.core.values import deep_merge
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
+from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.storage.data.job_data import (
@@ -102,6 +103,7 @@ __all__ = [
     "MANIFEST",
     "REPEATED_JOB_DATA_FORMAT",
     "SAMPLES_FILE",
+    "TASK_IMAGES_VARIABLE",
     "AgentMethod",
     "Artifact",
     "ArtifactConflictError",

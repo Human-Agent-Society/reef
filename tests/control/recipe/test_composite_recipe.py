@@ -18,7 +18,6 @@ from tests.support.component_trainers import checked_commit
 from tests.support.harness_jobs import TEST_METHOD, evolution_config
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
-from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
@@ -216,13 +215,12 @@ def _serve(
     hold_local_cycles: bool = False,
 ) -> Dispatcher:
     """A dispatcher over ``recipe`` and the objects of ``live``, with a data store of its own."""
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         coordination=memory_coordination(),
         hold_local_cycles=hold_local_cycles,
         recipes=FixedRecipe(recipe),

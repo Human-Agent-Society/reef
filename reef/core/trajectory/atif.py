@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
 from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
@@ -173,6 +175,8 @@ class TrajectoryBuilder:
     added, the only messages that a new record is compared with. ``kept`` holds the summaries of the records when
     ``include_records`` is true and is empty otherwise. ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
+    ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
+    that reply is unfinished (``unfinished_reason``), else 0.
 
     Purpose: ``make_trajectory`` adds a list of records, and a reader of a stored rollout adds the records of each
     of its conversations as it reads them, so that it holds one record's body at a time (``add``). ``sample`` gives
@@ -186,11 +190,22 @@ class TrajectoryBuilder:
     record_ids: list[str] = field(default_factory=list)
     first: AgentRecord | None = None
     last: AgentRecord | None = None
+    unfinished_entries: int = 0
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
         of the responses carries the ATIF ``metrics`` of the record's response (``response_metrics``): its token
-        counts, and its token IDs and log probabilities when the response has them."""
+        counts, and its token IDs and log probabilities when the response has them.
+
+        An unfinished reply, such as one that the user interrupted, has its ``unfinished_reason`` as finish reason, so
+        it trains nothing. It stays only at the end of the trajectory: the request of the next record holds what the
+        client kept of it, and that is what the model read next."""
+        stored = record.payload.get("response")
+        reason = unfinished_reason(stored) if isinstance(stored, Mapping) else None
+        if isinstance(stored, Mapping):
+            record = replace(record, payload={**record.payload, "response": recorded_response(stored)})
+        if self.unfinished_entries:
+            self.entries = self.entries[: -self.unfinished_entries]
         provider = message_provider(record.payload)
         request, responses = exchange_messages(record.payload)
         shared = 0
@@ -199,13 +214,24 @@ class TrajectoryBuilder:
                 break
             shared += 1
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
+        if reason is not None:
+            responses = [message for message in responses if has_output(message)]
         reply = [message_entry(message, provider, copied=False) for message in responses]
         response = record.payload.get("response")
         metrics = response_metrics(response) if isinstance(response, Mapping) else None
+        if reason is not None:
+            # Each step of the reply names the reason, because a Responses reply has one step for each output item.
+            ended = {"finish_reason": reason}
+            reply = [
+                [{**step, "metrics": {"extra": ended}} if step.get("source") == "agent" else step for step in entry]
+                for entry in reply
+            ]
+            metrics = {**(metrics or {}), "extra": ended}
         if metrics and reply and reply[-1] and reply[-1][-1].get("source") == "agent":
             reply[-1][-1] = {**reply[-1][-1], "metrics": metrics}
         self.entries.extend(reply)
-        self.history = [*request, *responses]
+        self.unfinished_entries = 0 if reason is None else len(reply)
+        self.history = [*request, *(responses if reason is None else ())]
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
             self.kept.append(call_summary(record))
@@ -309,14 +335,30 @@ def message_provider(payload: Mapping[str, Any]) -> str:
     return OPENAI_RESPONSES if isinstance(payload.get("input"), str) else OPENAI_CHAT
 
 
+def has_output(message: Mapping[str, Any]) -> bool:
+    """Whether the reply message ``message`` holds what a model writes: text, reasoning or a tool call. A content
+    list counts when a part has a value besides its ``type``, such as a ``text`` that is not empty."""
+    content = message.get("content")
+    if isinstance(content, list) and any(
+        value for part in content if isinstance(part, Mapping) for key, value in part.items() if key != "type"
+    ):
+        return True
+    return any(
+        value
+        for key, value in message.items()
+        if key not in ("role", "type", "id", "status", "text_available")
+        and not (key == "content" and isinstance(value, list))
+    )
+
+
 def exchange_messages(payload: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
     """The request messages and the response messages of one provider payload.
 
-    An explicit ``response.training.response_message`` takes precedence over the provider's response. A completed
-    text-only streaming response contributes its aggregated ``response.message``.
+    An explicit ``response.training.response_message`` takes precedence over the provider's response. A recorded
+    stream gives the messages that its events add up to (``recorded_response``), or its ``response.message``.
     """
     response = payload.get("response", {})
-    response = response if isinstance(response, Mapping) else {"content": response}
+    response = recorded_response(response) if isinstance(response, Mapping) else {"content": response}
     training = response.get("training", {})
     training = training if isinstance(training, Mapping) else {}
     request = training.get(

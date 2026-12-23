@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
-from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
 from reef.protocol.records import RequestType
@@ -1067,6 +1068,7 @@ def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400
     asyncio.run(run())
 
 
+@pytest.mark.unit
 def test_inference_answer_normalizes_repeated_scenario_headers_and_path_override(tmp_path: Path) -> None:
     from multidict import CIMultiDict
 
@@ -1101,5 +1103,77 @@ def test_inference_answer_normalizes_repeated_scenario_headers_and_path_override
                 )
                 assert overridden.status == 200
                 assert (await overridden.json())["model"] == "math-v1"
+                padded = await client.post(
+                    "/reef/scenarios/%20math/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                    json=body,
+                )
+                assert padded.status == 400
+                assert "whitespace" in await padded.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("arguments", ["{not-json", "[]"])
+def test_the_service_answers_502_for_malformed_anthropic_tool_calls_and_400_for_bad_requests(
+    tmp_path, arguments: str
+) -> None:
+    class UnusableToolParser:
+        @staticmethod
+        def has_tool_call(text: str) -> bool:
+            return True
+
+        @staticmethod
+        def parse_non_stream(text: str) -> tuple[str, list[SimpleNamespace]]:
+            return "", [SimpleNamespace(name="bash", parameters=arguments)]
+
+    class UnusableToolClient(SGLangGenerateClient):
+        def tool_parser(self, tools, parser_name, tokenizer):
+            return UnusableToolParser()
+
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "call",
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "output_token_logprobs": [[-0.5, 20]],
+                    },
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=UnusableToolClient(),
+            )
+            storage = SQLiteScenarioStorage(tmp_path / "records")
+            coordination = memory_coordination()
+            lease = coordination.control_lease.acquire("control")
+            coordination.served_models.write(
+                ScenarioModel("tools", ACTIVE),
+                ServedArtifact("artifact", str(server.make_url("/")), "served-model"),
+                control_lease_number=lease.number,
+            )
+            replica = build_inference_app(coordination, storage, FixedEngineClients(backend), tokens=None)
+            async with TestClient(TestServer(replica)) as client:
+                headers = {"x-reef-scenario": "tools"}
+                body = {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "run"}],
+                    "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                }
+                assert (await client.post("/v1/messages", json=body, headers=headers)).status == 502
+                assert (
+                    await client.post("/v1/messages", json={**body, "max_tokens": 0}, headers=headers)
+                ).status == 400
 
     asyncio.run(run())

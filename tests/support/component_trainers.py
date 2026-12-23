@@ -13,7 +13,6 @@ from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import became_true
 from tests.support.record_stages import Judge
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
-from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.backend import DefaultStart
@@ -40,6 +39,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.base import Samples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.jobs.base import Jobs
 from reef.train.service.job_queue import JobQueueComponent
@@ -457,13 +457,12 @@ def _dispatcher(
         recipe = two_trainer_recipe(auto_only_components=auto_only_components)
     live = two_trainer_live(built) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
-    storage = data_storage(records)
+    storage = SQLiteScenarioStorage(records)
     dispatcher = assemble_dispatcher(
         repository,
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         experiment_tracker=experiment_tracker,
         hold_local_cycles=hold_local_cycles,
         # The work queues live beside the records, so a restarted dispatcher finds the running job, as in a deployment.

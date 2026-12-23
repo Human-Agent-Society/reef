@@ -23,7 +23,7 @@ from reef.control.evaluation_progress import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
-    rollout_failure_cause,
+    rollout_outcome,
     rollout_result,
     rollout_waits,
 )
@@ -375,9 +375,7 @@ class EvaluationReads(EvaluationCallReads):
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
                 # A cancel or a stop ended a rollout whose work did not fail, so it has no cause, as in the progress.
-                "cause": (
-                    rollout_failure_cause(item) if rollout_ended(item) and not rollout_cancelled(item) else None
-                ),
+                "cause": rollout_outcome(item).cause if rollout_ended(item) else None,
                 "trial_exception": None if result is None else result.trial_exception,
                 "truncated_calls": None if result is None else result.truncated_calls,
             }

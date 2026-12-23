@@ -69,7 +69,7 @@ def test_every_route_of_every_service_is_a_public_route_and_every_public_route_i
         create_app(control),
         create_data_app(data),
         build_inference_app(
-            control.coordination, control.record_storage, FixedEngineClients(NullInferenceHandler()), tokens=None
+            control.coordination, control.storage, FixedEngineClients(NullInferenceHandler()), tokens=None
         ),
         harness,
     )

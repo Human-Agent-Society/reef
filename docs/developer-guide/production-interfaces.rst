@@ -1313,7 +1313,7 @@ The artifact backend is the store that an object store such as S3 or GCS replace
    * - ``build_backend(scenario)``
      - Yes
      - A service needs the versions of a scenario for the first time in this process. ``ArtifactBackend`` keeps
-       the result for later calls.
+       the result for later calls. Calls for different scenarios can run at the same time.
      - The ``RepositoryBackend`` of that scenario
    * - ``has_archived_registration(scenario)``
      - Yes
