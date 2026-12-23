@@ -6,10 +6,170 @@ without training on the demonstrations themselves. The model first answers a req
 student. The same model then reads the request with a demonstration added: this is the teacher. The loss moves the
 student's answer toward the teacher's distribution.
 
-This page walks through the SDFT recipe directory, `recipes/sdft/recipe <../../recipes/sdft/README.md>`__, in the
-order of a round: the manifest, the script, what Reef makes of a report, and the algorithm that trains it. Then it
-runs the quickstart. It assumes `Write a recipe <../developer-guide/write-a-recipe.rst>`__, and explains only what
-SDFT does differently from ``minimal``.
+Here you run the SDFT quickstart. At the end, a small model has trained five steps on your reports, and the scenario
+serves the trained version. Then the page walks through the recipe directory,
+`recipes/sdft/recipe <../../recipes/sdft/README.md>`__, in the order of a round: the manifest, the script, what Reef
+makes of a report, and the algorithm that trains it. It assumes `Write a recipe
+<../developer-guide/write-a-recipe.rst>`__, and explains only what SDFT does differently from ``minimal``.
+
+What you need
+-------------
+
+- Two GPUs, one to serve the model and one to train it, inside the
+  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+- ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/Qwen2.5-1.5B-Instruct``.
+- Docker on the host of Reef. Each round runs in a Docker container, with Harbor, which installs with Reef.
+- About 13 GB of disk for each step, under ``work/checkpoints``. On two H100 GPUs, a step took about three and a half
+  minutes.
+
+On Linux, Docker gives the container no ``host.docker.internal``: before you start, see the note of
+`the minimal recipe <../../recipes/minimal/README.md#run-the-example>`__.
+
+Run it
+------
+
+Run every command from the root of the checkout.
+
+**1. Start Reef:**
+
+.. code:: bash
+
+   export REEF_TOKEN=reef-local
+   reef serve -c recipes/sdft/examples/quickstart/serve.yaml
+
+The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets
+the architecture flags of the model. Like ``minimal``'s, it keeps the uploaded recipe directories and gives the
+rounds an address of Reef:
+
+.. code:: yaml
+
+   # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+   recipe-sources:
+     module: reef.plugins.recipe_host:DirectorySources
+     config:
+       path: work/recipe-sources
+   # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+   recipe-api-url: http://host.docker.internal:8900
+
+Reef is ready when ``http://127.0.0.1:8900/healthz`` answers ``{"ok": true}``.
+
+**2. Start the recipe.** Open a second terminal:
+
+.. code:: bash
+
+   export REEF_TOKEN=reef-local
+   reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
+     --config @recipes/sdft/examples/quickstart/config.json
+
+The command uploads the directory, creates the scenario ``sdft-quickstart`` with the model, and prints the run. Output
+(shortened; the IDs are samples):
+
+.. code:: json
+
+   {
+     "run_id": "0123456789abcdef0123456789abcdef",
+     "target": "weights",
+     "state": "running",
+     "reason": null,
+     "actions": ["register_set", "train"],
+     "objectives": ["sdft"]
+   }
+
+The run's config, `config.json <../../recipes/sdft/examples/quickstart/config.json>`__, gives Slime's training
+hyperparameters of each job:
+
+.. code:: json
+
+   {
+     "job_parameters": {
+       "options": {
+         "num-rollout": 100000000,
+         "rollout-batch-size": 4,
+         "global-batch-size": 4,
+         "n-samples-per-prompt": 1,
+         "rollout-max-response-len": 256,
+         "optimizer": "adam",
+         "lr": 1e-05,
+         "lr-decay-style": "constant",
+         "weight-decay": 0.0,
+         "clip-grad": 1.0,
+         "disable-compute-advantages-and-returns": true
+       },
+       "algorithm_options": {
+         "divergence": "forward"
+       }
+     }
+   }
+
+``--config`` merges into the manifest's ``config`` key by key, in nested objects too. A key that it leaves out keeps the
+manifest's value.
+
+``disable-compute-advantages-and-returns`` keeps Slime's advantage pass off: the ``sdft`` loss computes its own signal.
+
+**3. Run the client.** It runs five steps on sums, with ``Answer: <number>`` as the demonstration:
+
+.. code:: bash
+
+   python recipes/sdft/examples/quickstart/client.py
+
+For each step, the client asks four questions, reports each answer with its demonstration, and waits until a new
+artifact serves:
+
+.. code:: python
+
+   for index in range(REPORTS_PER_STEP):
+       left, right = 10 + step, 30 + 7 * index
+       # 1. The served model answers on its own. The receipt names this call.
+       _, receipt = ask(f"What is {left} + {right}?", temperature=1.0)
+       # 2. The report gives the demonstration for that call.
+       demonstrate(receipt, f"Answer: {left + right}")
+   # 3. A round of the recipe trains one step on the four reports; the next round serves the new version.
+   while serving_artifact() == served:
+       time.sleep(10)
+
+The client prints a line for each step, with the artifact that serves and the loss of the newest training job. It
+also prints the model's answer to one question before the first step and after the last one. ``SDFT_STEPS`` sets the
+number of steps.
+
+The values below come from a run on two H100 GPUs with the recipe file of the same built-in classes, before the
+recipe became a recipe directory. A round makes the same samples and the same job as that recipe file
+(`Test it without a GPU`_). The losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and
+after:
+
+.. code:: text
+
+   before: 'What is 3 + 9?' -> '3 + 9 equals 12.'
+   after 5 steps: 'What is 3 + 9?' -> "Sure, let's break down the problem step by step:\n\n1. First, I need to ..."
+
+The answer moves toward what the teacher says with the default demonstration block in view. Five steps of four reports
+do not teach the model the format of the demonstration. The
+`skill stream <../../recipes/sdft/examples/skill_stream/README.md>`__ has the measured results of SDFT on Reef.
+
+**4. Read the runs of the scenario, and stop the run:**
+
+.. code:: bash
+
+   reef recipe status sdft-quickstart
+   reef recipe stop sdft-quickstart RUN_ID
+
+When a step fails
+~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - What you see
+     - What to do
+   * - ``cannot reach Reef at http://127.0.0.1:8900``
+     - Start Reef, or give its address with ``--url``.
+   * - ``Reef refused POST ... (409)`` with ``run_conflict``
+     - The scenario runs a recipe already. Stop it: ``reef recipe stop sdft-quickstart RUN_ID``.
+   * - The client waits and no new version serves
+     - Run ``reef recipe status sdft-quickstart RUN_ID``. ``training.error`` of the newest rounds says why a job
+       failed, and ``decision`` why a round failed. After a failed job, the next round goes on with later reports.
+   * - The run's ``state`` is ``failed``
+     - A round failed three times. The run's ``reason`` has the error. Correct the cause, then start the run again.
 
 How a round runs
 ----------------
@@ -115,8 +275,8 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
 
 ``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
 and the state keeps a cursor, ``through``, the last report that a job took. The state also keeps the versions that
-the rounds found serving. A report is stale when none of the last ``max_artifact_lag + 1`` of them answered its call: an older model's
-answer does not show what the served model does now:
+the rounds found serving. A report is stale when none of the last ``max_artifact_lag + 1`` of them answered its call:
+an older model's answer does not show what the served model does now:
 
 .. code:: python
 
@@ -281,7 +441,7 @@ To change the demonstration block, change ``DEMONSTRATION_TEMPLATE`` in the scri
 The job
 -------
 
-One round trains one job of ``job_samples`` reports, so the job holds four samples. The quickstart sets Slime's
+One round trains one job of ``job_samples`` reports, so the job holds at most four samples. The quickstart sets Slime's
 ``global-batch-size`` to the same number, so each job is one optimizer step.
 
 The algorithm: the self-teacher and the KL loss
@@ -366,12 +526,16 @@ that it reads:
      - ``0``
      - The first tokens of each reply that the loss leaves out
 
-A few constraints follow from this design. A job trains its data once: the teacher is the model as the job starts, so
-a second pass would distil a teacher that the first pass already moved away from. The training service does not import
-``worker.py``, which imports torch; it reads the file and checks that both functions exist, so a misspelt name
-fails when Reef starts. SDFT runs on Slime only, because the loss reads the teacher's whole distribution at each token,
-which Tinker's losses do not take. Each function in the loss comes from the distillation library that SDFT shares
-with the other distillation algorithms
+A few constraints follow from this design:
+
+- A job trains its data once: the teacher is the model as the job starts, so a second pass would distil a teacher that
+  the first pass already moved away from.
+- The training service does not import ``worker.py``, which imports torch. It reads the file and checks that both
+  functions exist, so a misspelt name fails when a job is submitted, before a GPU worker starts.
+- SDFT runs on Slime only, because the loss reads the teacher's whole distribution at each token, which Tinker's losses
+  do not take.
+
+Each function in the loss comes from the distillation library that SDFT shares with the other distillation algorithms
 (`objectives/distill/ <../../reef/train/slime_backend/objectives/distill/objective.py>`__). How a Slime algorithm
 names its functions is in `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
@@ -381,121 +545,6 @@ Which version serves
 The recipe has no ``tests/``, so the last candidate of each round serves, as in ``minimal``. Each version that a
 job makes serves in the round after the job. To decide which candidate serves, add tests to the recipe
 (`Write a recipe <../developer-guide/write-a-recipe.rst#how-a-round-runs>`__).
-
-Run it
-------
-
-The example runs five steps of SDFT on sums, with ``Answer: <number>`` as the demonstration. It needs:
-
-- two GPUs, one to serve the model and one to train it, inside the
-  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__;
-- ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/Qwen2.5-1.5B-Instruct``;
-- Docker on the host of Reef. Each round runs in a Docker container, with Harbor, which installs with Reef.
-
-The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets
-the architecture flags of the model. Like ``minimal``'s, it keeps the uploaded recipe directories and gives the
-rounds an address of Reef:
-
-.. code:: yaml
-
-   # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
-   recipe-sources:
-     module: reef.plugins.recipe_host:DirectorySources
-     config:
-       path: work/recipe-sources
-   # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
-   recipe-api-url: http://host.docker.internal:8900
-
-On Linux, Docker gives the container no ``host.docker.internal``: see the note of
-`the minimal recipe <../../recipes/minimal/README.md#run-the-example>`__.
-
-The run's config, `config.json <../../recipes/sdft/examples/quickstart/config.json>`__, gives Slime's training
-hyperparameters of each job. ``--config`` replaces a key of the manifest's ``config`` as a whole, so its
-``job_parameters`` repeats ``algorithm_options``:
-
-.. code:: json
-
-   {
-     "job_parameters": {
-       "options": {
-         "num-rollout": 100000000,
-         "rollout-batch-size": 4,
-         "global-batch-size": 4,
-         "n-samples-per-prompt": 1,
-         "rollout-max-response-len": 256,
-         "optimizer": "adam",
-         "lr": 1e-05,
-         "lr-decay-style": "constant",
-         "weight-decay": 0.0,
-         "clip-grad": 1.0,
-         "disable-compute-advantages-and-returns": true
-       },
-       "algorithm_options": {
-         "divergence": "forward"
-       }
-     }
-   }
-
-``disable-compute-advantages-and-returns`` keeps Slime's advantage pass off: the ``sdft`` loss computes its own
-signal.
-
-Start Reef:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local
-   reef serve -c recipes/sdft/examples/quickstart/serve.yaml
-
-When ``/healthz`` answers, open a second terminal. Start the recipe directory on the client's scenario, and run the
-client:
-
-.. code:: bash
-
-   export REEF_TOKEN=reef-local
-   reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
-     --config @recipes/sdft/examples/quickstart/config.json
-   python recipes/sdft/examples/quickstart/client.py
-
-``reef recipe run`` uploads the directory, creates the scenario with the model, and prints the run, with its
-``run_id`` and the state ``running``. For each step, the client asks four questions, reports each answer with its
-demonstration, and waits until a new artifact serves:
-
-.. code:: python
-
-   for index in range(REPORTS_PER_STEP):
-       left, right = 10 + step, 30 + 7 * index
-       # 1. The served model answers on its own. The receipt names this call.
-       _, receipt = ask(f"What is {left} + {right}?", temperature=1.0)
-       # 2. The report gives the demonstration for that call.
-       demonstrate(receipt, f"Answer: {left + right}")
-   # 3. A round of the recipe trains one step on the four reports; the next round serves the new version.
-   while serving_artifact() == served:
-       time.sleep(10)
-
-The client prints a line for each step, with the artifact that serves and the loss of the newest training job. It
-also prints the model's answer to one question before the first step and after the last one. ``SDFT_STEPS`` sets the
-number of steps. Each step saves a checkpoint of about 13 GB under ``work/checkpoints``.
-
-The values below come from a run on two H100 GPUs with the recipe file of the same built-in classes, before the
-recipe became a recipe directory. A round makes the same samples and the same job as that recipe file
-(`Test it without a GPU`_). A step took about three and a half minutes, and the losses of the five steps were 1.22,
-0.32, 0.13, 0.12 and 0.19. The answers before and after:
-
-.. code:: text
-
-   before: 'What is 3 + 9?' -> '3 + 9 equals 12.'
-   after 5 steps: 'What is 3 + 9?' -> "Sure, let's break down the problem step by step:\n\n1. First, I need to ..."
-
-The answer moves toward what the teacher says with the default demonstration block in view. Five steps of four reports
-do not teach the model the format of the demonstration. The
-`skill stream <../../recipes/sdft/examples/skill_stream/README.md>`__ has the measured results of SDFT on Reef.
-
-Read the runs of the scenario, and stop one:
-
-.. code:: bash
-
-   reef recipe status sdft-quickstart
-   reef recipe stop sdft-quickstart RUN_ID
 
 Test it without a GPU
 ---------------------
@@ -508,7 +557,8 @@ tensors on a CPU (`test_sdft_worker.py <../../tests/slime_backend/test_sdft_work
 
 .. code:: bash
 
-   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py tests/slime_backend/test_sdft_worker.py -q
+   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py \
+     tests/slime_backend/test_sdft_worker.py -q
 
 Use your own model
 ------------------
@@ -529,9 +579,8 @@ Start from the quickstart's ``serve.yaml`` and ``config.json``. Keep their GPU l
   `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
-The other weight recipes and algorithms of the cookbook still use a recipe file. For one of them,
-`choose it <recipes.rst>`__ and start from the ``serve.yaml`` and ``recipe.yaml`` of its example
-(`The recipe file <recipes/recipe-file.rst>`__).
+For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config, or the recipe
+file, of its example.
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
@@ -549,4 +598,5 @@ Limits
 - A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 
-`Evolve a harness <evolve-your-harness.rst>`__ evolves a harness instead of the weights. `SDFT's page <../../recipes/sdft/README.md>`__ lists its settings and measured results.
+Next, `evolve a harness <evolve-your-harness.rst>`__ instead of the weights, or read `SDFT's page
+<../../recipes/sdft/README.md>`__ for its settings and measured results.

@@ -40,7 +40,7 @@ does not have it:
    source .venv/bin/activate
    uv pip install -e .
 
-To check the install, run ``reef serve --help``.
+To check the install, run ``reef --version``. It prints the installed version.
 
 - Activate the environment (``source .venv/bin/activate``) in each new terminal that runs ``reef`` or ``python``.
 - To train on Tinker, also install its extra: ``uv pip install -e '.[tinker]'``. The extra installs PyTorch, a large
@@ -70,22 +70,54 @@ Start a shell in the image, from the checkout root:
    docker run --gpus all --network host --ipc host --shm-size 32g -it --name reef-gpu \
      -v ~/models:/root/models \
      -v "$PWD":/workspace/Reef \
+     -v "$PWD":"$PWD" -w "$PWD" \
+     -v /var/run/docker.sock:/var/run/docker.sock \
      reef bash
 
 - ``--network host`` lets Reef, the inference engine and Ray reach each other on ``127.0.0.1``. ``--ipc host
   --shm-size 32g`` gives the training stack its shared memory.
 - The image installs Reef from ``/workspace/Reef``, so the mounted checkout is the code that runs.
-- ``~/models`` of the host is ``/root/models`` in the image: the ``~/models`` that the example recipe files name.
+- ``~/models`` of the host is ``/root/models`` in the image: the ``~/models`` that some examples name.
+- The Docker socket lets Reef start the containers of a recipe's rounds
+  (`Run recipe rounds from the image <#run-recipe-rounds-from-the-image>`__). It also gives this shell full control of
+  the host's Docker.
 - Run every ``reef`` and ``python`` command of the guides in this shell. The image needs no virtual environment.
 - When a guide says "in a second terminal", open a second shell in the same container:
   ``docker exec -it reef-gpu bash``.
+- When you leave the first shell, the container stops. To go back to it, run ``docker start -ai reef-gpu``.
 
-In the image's shell, download the model, such as the model of `Use Reef <../user-guide/use-reef.rst>`__. The image has the
-``hf`` command, so the host needs only Docker. The model lands in ``~/models`` of the host:
+Reef downloads the model of `Use Reef <../user-guide/use-reef.rst>`__ itself. For an example that reads its model from
+``~/models``, such as `SDFT's <../../recipes/sdft/README.md>`__, download the model in the image's shell. It lands in
+``~/models`` of the host:
 
 .. code:: bash
 
-   hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir /root/models/Qwen2.5-1.5B-Instruct
+   hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
+
+Run recipe rounds from the image
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Reef runs each round of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ in a Docker container of
+its own. From the image's shell, it starts these containers with the host's Docker. This needs three things:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - What
+     - How
+   * - The ``docker`` command
+     - Run ``docker compose version`` in the image's shell. If it fails, install the Docker command line and its
+       Compose plugin there (`Docker's instructions <https://docs.docker.com/engine/install/ubuntu/>`__).
+   * - The same paths
+     - The host's Docker reads the files of a round at the path that Reef gives. So the command above also mounts the
+       checkout at its host path. Keep the state of a deployment below it, such as in ``$PWD/work/minimal``.
+   * - The address of Reef
+     - On Linux, a container does not reach a Reef that listens on ``127.0.0.1``. The `README of minimal
+       <../../recipes/minimal/README.md#run-the-example>`__ gives the two settings to change.
+
+More about the image
+~~~~~~~~~~~~~~~~~~~~
 
 The `GPU image notes <../../docker/README.md>`__ explain the image's patches and build options. The `development
 guide <../contributing/development.rst#setup>`__ sets up a checkout for changes to Reef.
@@ -101,6 +133,22 @@ agent:
    pip install reef-client
 
 To check the install, run ``reef-client harness --help``.
+
+If the install fails
+--------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - You see
+     - Do this
+   * - ``reef: command not found``
+     - Activate the environment in this terminal: ``source .venv/bin/activate``.
+   * - ``git: 'lfs' is not a git command``
+     - Install Git LFS: ``brew install git-lfs`` or ``apt install git-lfs``.
+   * - ``docker run`` says that the name ``reef-gpu`` is in use
+     - The container exists. Run ``docker start -ai reef-gpu``, or remove it with ``docker rm reef-gpu``.
 
 Next step
 ---------
