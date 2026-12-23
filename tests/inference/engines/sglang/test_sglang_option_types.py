@@ -148,3 +148,73 @@ def test_a_struct_without_annotations_keeps_its_configured_values():
         types,
         source="SGLang engine options",
     ) == {"mem_fraction_static": 0.5, "tp_size": "1"}
+
+
+def _fake_sglang_modules(monkeypatch, *, server_args: type, router_args: type):
+    server_module = types.ModuleType("sglang.srt.server_args")
+    server_module.ServerArgs = server_args  # type: ignore[attr-defined]
+    router_module = types.ModuleType("sglang_router.launch_router")
+    router_module.RouterArgs = router_args  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang", types.ModuleType("sglang"))
+    monkeypatch.setitem(sys.modules, "sglang.srt", types.ModuleType("sglang.srt"))
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", server_module)
+    monkeypatch.setitem(sys.modules, "sglang_router", types.ModuleType("sglang_router"))
+    monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_module)
+
+
+def test_configuration_loading_validates_engine_option_types(monkeypatch):
+    """An invalid engine option fails while configuration loads, before any startup."""
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeServerArgs)
+    with pytest.raises(ValueError, match="SGLang engine options reads option 'context_length' as an integer"):
+        SGLangSettings(
+            model_path="Qwen/Qwen3-8B",
+            num_gpus=1,
+            gpus_per_engine=1,
+            gpus_per_node=1,
+            options={"context-length": "18944MB"},
+        )
+
+
+def test_configuration_loading_validates_router_option_types(monkeypatch):
+    """An invalid router option fails while configuration loads, before any startup."""
+
+    @dataclass
+    class FakeRouterArgs:
+        port: int = 3000
+
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeRouterArgs)
+    with pytest.raises(ValueError, match="SGLang router options reads option 'port' as an integer"):
+        SGLangSettings(
+            model_path="Qwen/Qwen3-8B",
+            num_gpus=1,
+            gpus_per_engine=1,
+            gpus_per_node=1,
+            router_options={"port": "3000/tcp"},
+        )
+
+
+def test_configuration_loading_without_the_sglang_runtime_still_works(monkeypatch):
+    """A machine that only loads config (no SGLang installed) is not blocked."""
+    for name in list(sys.modules):
+        if name == "sglang" or name.startswith("sglang.") or name == "sglang_router" or name.startswith("sglang_router."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        options={"context-length": "18944"},
+    )
+    assert settings.options["context_length"] == "18944"
+
+
+def test_configuration_loading_accepts_valid_typed_options(monkeypatch):
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeServerArgs)
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        options={"context-length": "18944", "mem-fraction-static": "0.5"},
+    )
+    assert settings.options["context_length"] == "18944"

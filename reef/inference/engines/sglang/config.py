@@ -8,6 +8,7 @@ from typing import Any
 from reef.execution.executor.base import Executor
 from reef.inference.engines.control import EngineSettings
 from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
+from reef.inference.engines.sglang.option_types import validate_router_options, validate_server_options
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,12 @@ class SGLangSettings(EngineSettings):
             raise ValueError("an SGLang engine must fit on one node")
         if self.request_timeout <= 0 or self.startup_timeout <= 0:
             raise ValueError("SGLang timeouts must be positive")
+        # Validate both mappings while configuration loads, before allocation or
+        # router startup: an unquoted-key typo is reported here instead of after
+        # the router has started (review). A machine without the SGLang runtime
+        # installed skips this; startup validates again.
+        validate_server_options(self.options)
+        validate_router_options(self.router_options)
 
     def _prefix_sharing_is_safe(self, options: dict[str, Any]) -> bool:
         """Whether no radix-cache entry can outlive the weights that built it.

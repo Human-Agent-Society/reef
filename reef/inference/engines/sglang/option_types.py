@@ -109,4 +109,49 @@ def _coerce_float(key: str, value: Any, source: str) -> Any:
     raise ValueError(f"{source} reads option {key!r} as a number, and its value {value!r} is not one")
 
 
-__all__ = ["coerce_option_values", "option_field_types"]
+
+def validate_option_types(options: Mapping[str, Any], args_class_getter, *, source: str) -> None:
+    """Raise ``ValueError`` when any configured value cannot be its declared type.
+
+    Called while configuration loads, before allocation or startup, so an
+    invalid ``context-length: "18944MB"`` is reported without starting an engine
+    or router. The argument class (SGLang's ``ServerArgs`` / RouterArgs) is
+    imported lazily by ``args_class_getter``: a machine that only loads and
+    validates configuration does not need the GPU runtime installed, and a
+    missing module leaves validation to startup.
+    """
+    try:
+        args_class = args_class_getter()
+    except ImportError:
+        return
+    field_types = option_field_types(args_class)
+    coerce_option_values(
+        {key: value for key, value in options.items() if key in field_types},
+        field_types,
+        source=source,
+    )
+
+
+def _server_args():
+    from sglang.srt.server_args import ServerArgs
+
+    return ServerArgs
+
+
+def _router_args():
+    from sglang_router.launch_router import RouterArgs
+
+    return RouterArgs
+
+
+def validate_server_options(options: Mapping[str, Any]) -> None:
+    """Validate ``options`` against SGLang's ``ServerArgs`` types, if loadable."""
+    validate_option_types(options, _server_args, source="SGLang engine options")
+
+
+def validate_router_options(options: Mapping[str, Any]) -> None:
+    """Validate ``router_options`` against SGLang router's ``RouterArgs`` types, if loadable."""
+    validate_option_types(options, _router_args, source="SGLang router options")
+
+
+__all__ = ["coerce_option_values", "option_field_types", "validate_option_types", "validate_server_options", "validate_router_options"]
