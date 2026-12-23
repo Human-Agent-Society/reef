@@ -6,8 +6,9 @@ teacher that read a correct attempt at the same question.
 
 - **You will:** train the model and get its learning curve: the score of the served model on the test split every
   five steps.
-- **You need:** eight GPUs with the GPU environment of
-  [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst), Docker for the task container, and `uv`.
+- **You need:** eight GPUs with the
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  Docker for the task container and for the rounds of the recipe, and `uv`.
 
 The data, the prompts, the scoring rule and the training settings come from the reference implementation
 ([lasgroup/SDPO](https://github.com/lasgroup/SDPO) at `7c457fc1b1f6`), which the task image clones.
@@ -46,6 +47,27 @@ bridge:
 ```bash
 SDPO_RECIPE_API_URL=http://172.17.0.1:28902 ./run.sh
 ```
+
+These environment variables change the run:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REEF_SCENARIO` | `sdpo-chemistry` | The scenario of the run. |
+| `SDPO_MODEL_PATH` | `~/models/Qwen3-8B` | The directory of the model. |
+| `SDPO_RUN_DIR` | `./work` | The state, the logs and the results of the run. |
+| `SDPO_RECIPE_API_URL` | `http://host.docker.internal:28902` | The address at which a round's container reaches Reef. |
+| `SDPO_STEPS` | `0`, the whole schedule | The most steps. |
+| `SDPO_EPOCHS` | `30` | The most passes over the training split. |
+| `SDPO_TRAINING_HOURS` | `0`, no limit | Stop at the first evaluation after this much training time. |
+| `SDPO_SEED` | `42` | The seed of the order of the questions. |
+| `SDPO_EVAL_EVERY` | `5` | Score the test split every so many steps. |
+| `SDPO_EVAL_SAMPLES` | `16` | The samples of each test question. |
+
+`SDPO_GROUPS_PER_STEP` and `SDPO_ROLLOUTS_PER_GROUP` (32 and 8) set the grid of the client. When you change them, change
+`groups_per_step`, `rollouts_per_group` and Slime's `global-batch-size` in `config.json` to match.
+
+A scenario keeps the weights that it trained, and a recorded run with the same scenario and settings is skipped. So give
+a new run a new `REEF_SCENARIO`.
 
 ## The protocol
 

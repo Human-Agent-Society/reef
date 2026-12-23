@@ -13,12 +13,14 @@ the task's container with the model that the scenario serves.
 
 ## Run it
 
-From the repository root, write the problems as tasks and start Reef:
+From the repository root, write the problems as tasks and start Reef. The endpoint, the key and the model below are
+samples: set your own, with the address of the endpoint without `/v1`.
 
 ```bash
 uv pip install datasets
 PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
-export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEPA_MODEL=...
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com
+export REEF_UPSTREAM_API_KEY=sk-your-key GEPA_MODEL=gpt-4.1-mini
 reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 

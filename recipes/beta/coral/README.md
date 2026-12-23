@@ -8,16 +8,16 @@ the model, and later attempts run on the new weights. The recipe is beta
 
 - **You will:** connect your CORAL run to Reef, and train a LoRA of the served model on the scores of its attempts.
 - **You need**, from a Reef checkout:
-  - Reef's Slime training environment ([Train model weights](../../../docs/user-guide/evolve-your-model.rst)), with
-    GPUs to train and to serve the model.
+  - The [Reef GPU image](../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+    with GPUs to train and to serve the model.
   - Docker on the host of Reef, for the rounds.
   - CORAL at the commit that the adapter is written against, the CLI of a CORAL agent runtime on `PATH`, such as
     `opencode`, and a CORAL task.
 
 ## Run the example
 
-There is no example task: you bring a CORAL task of your own. `recipe/` is a recipe directory: Reef runs its script in rounds. The other modules of this directory run on your side.
-They connect CORAL to Reef and report its attempts.
+There is no example task: you bring a CORAL task of your own. `recipe/` is a recipe directory, whose script Reef runs
+in rounds. The other modules of this directory run on your side. They connect CORAL to Reef and report its attempts.
 
 ### 1. Start Reef
 
@@ -50,8 +50,7 @@ Write Slime's options of each job to `coral-config.json`, such as:
 ```
 
 These options train one group of four attempts in each job, the recipe's defaults. `tttd` needs a `kl-coef` above 0.
-Then start the recipe on the scenario of the CORAL run, from the root of the
-checkout:
+Then start the recipe on the scenario of the CORAL run, from the root of the checkout:
 
 ```bash
 export REEF_TOKEN=reef-local    # the token of the deployment
@@ -182,7 +181,25 @@ reef recipe stop coral-demo RUN_ID
 
 ## What it trains
 
-The served model's weights. The feedback is CORAL's grader score of each attempt. The scored attempts that start from
+The served model's weights. The feedback is CORAL's grader score of each attempt.
+
+### The report
+
+The watcher sends one `POST /reef/report` for each graded attempt, with these fields. A client of your own must send
+the required ones:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last call of each conversation of the attempt |
+| `score` | number | yes | The grader's score of the attempt |
+| `metadata.coral.commit_hash` | string | yes | The commit of the attempt. Its first report counts |
+| `metadata.coral.parent_hash` | string or null | no | The commit that the attempt started from, which names its group; null for the root |
+| `metadata.coral.agent_id`, `status`, `run_id` | string | no | Where the attempt comes from; the recipe does not read them |
+| `feedback` | string or object | no | The grader's feedback; the recipe does not read it |
+
+### The rounds
+
+The scored attempts that start from
 one parent commit form a group, and each group trains with the built-in `tttd` algorithm, TTT-Discover's: grouped
 leave-one-out advantages, with a KL penalty to the base model. Later attempts run on the new weights.
 
@@ -216,18 +233,21 @@ Known limitations:
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
 
-- `group_size`: the scored attempts of one parent that make a group, at least 3 (4). `tttd` has no finite advantages
-  for a group of two.
-- `job_samples`: the attempts of one job, in complete groups (4). Set a multiple of `group_size`. A group whose
-  attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
-- `max_artifact_lag`: how many versions older than the serving one the version that ran a group may be (0). CORAL's
-  agents work on while a job trains: with 0, a group with an attempt of an older version does not train.
-  The versions that a round of this run found serving count, not one that served only between two rounds.
-- `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
-  `lr` and `kl-coef`. Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `group_size` | integer | 4 | The scored attempts of one parent that make a group, at least 3: `tttd` has no finite advantages for a group of two |
+| `job_samples` | integer | 4 | The attempts of one job, in complete groups: a multiple of `group_size` |
+| `max_artifact_lag` | integer | 0 | How many versions older than the serving one the version that ran a group may be |
+| `job_parameters` | object | `{}` | The parameters of each job. On Slime, `options` holds the training hyperparameters, such as `lr` and `kl-coef` |
+
+- **`max_artifact_lag`.** CORAL's agents work on while a job trains: with 0, a group with an attempt of an older version
+  does not train. The versions that a round of this run found serving count, not one that served only between two rounds.
+- **The batch on Slime.** Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
   `rollout-batch-size` to the groups of one job, `job_samples` divided by `group_size`.
+- **Large groups.** A group whose attempts have more than 10000 calls together, the limit of one `register_set`, does not
+  train.
 
 Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
 

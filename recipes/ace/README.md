@@ -33,10 +33,8 @@ reef recipe run ace recipes/ace/recipe --model qwen3-8b
 
 Then:
 
-1. Connect pi to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
-   describes.
-2. After each session, post a report (`POST /reef/report`) with the receipt of the session's last model call, and a
-   `score` if you have one.
+1. Connect pi to that scenario as [Connect an agent](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
+2. After each session, post [a report](#the-report) with the receipt of the session's last model call.
 
 The first round gives the harness the base rules. Each later round learns from the next `job_samples` reports, imports
 the new `rules.md`, with its `## Playbook` block below the base rules, as a new version of the harness, and serves it.
@@ -57,6 +55,22 @@ correct answer is needed.
 3. Code merges them: it counts the tags, adds the new bullets, and removes harmful bullets and the bullets past the
    cap.
 
+### The report
+
+`POST /reef/report`, with the header `x-reef-scenario: ace`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last model call of each conversation of the session. The method learns from each call only once |
+| `score` | number | no | How well the session went, such as 1 or 0. Without a score, the session must end with a reply of the model |
+| `feedback` | string or object | no | What a person or a check says about the session. The Reflector reads it |
+
+```json
+{"references": ["<receipt>"], "score": 0, "feedback": "The test suite fails."}
+```
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
+
 ## When to use it
 
 - To learn from live agent sessions, with a plain done or not-done score, or with no score at all.
@@ -70,20 +84,34 @@ To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.
 Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
 key):
 
-- `job_samples` (1): the reported runs of one round, at most 1000.
-- `max_traces_per_step`: the most runs that one round reads; each costs up to two model calls (0, no limit).
-- `sections`: the playbook's sections.
-- `max_bullets`: the most bullets that the playbook keeps (100).
-- `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many or more (2).
-- `base_rules`: the rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them
-  again with the next version of the run that serves.
-- `model`: the model of the Reflector and the Curator, `served` (the default, as in the paper) or a name of `models`.
-  `served_api` is the API of the served model: `openai`, `responses` or `anthropic`.
-- `models`: models outside Reef, such as `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env":
-  "STRONG_API_KEY"}}`. Copy the directory and add the host to `src.egress` and the key's name to `src.secrets` of its
-  `recipe.yml`. `timeout_s`, the seconds of one call, is at most 750, so that the two calls of a run end before Reef
-  stops the round. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you
-  trust.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `job_samples` | integer | 1 | The reported runs of one round, 1 to 1000 |
+| `max_traces_per_step` | integer | 0 | The most runs that one round learns from; each costs up to two model calls. 0 sets no limit. No later round reads the runs past it |
+| `sections` | list of strings | four names | The playbook's sections: `Strategies and insights`, `Code and commands`, `Common mistakes to avoid` and `Others` |
+| `max_bullets` | integer | 100 | The most bullets that the playbook keeps |
+| `prune_margin` | integer | 2 | Remove a bullet when its harmful count exceeds its helpful count by this many or more |
+| `base_rules` | string | one line of rules | The rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them again with the next version of the run that serves |
+| `model` | string | `served` | The model of the Reflector and the Curator: `served`, as in the paper, or a name of `models` |
+| `served_api` | string | `openai` | The API of the served model: `openai`, `responses` or `anthropic` |
+| `models` | object | `{}` | Models outside Reef, by name |
+
+Each entry of `models` names one model outside Reef:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `url` | string | required | The address without `/v1`. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you trust |
+| `model` | string | required | The name of the model |
+| `api_key_env` | string | no key | The variable of the key. It cannot start with `REEF_` |
+| `api` | string | `openai` | `openai`, `responses` or `anthropic` |
+| `timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round |
+
+To use one, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the key's name to
+`secrets`. Set the variable in the environment of `reef serve`. For example, with `--config`:
+
+```json
+{"model": "strong", "models": {"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}}
+```
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 `harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.

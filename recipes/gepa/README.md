@@ -29,6 +29,8 @@ Reef with this copy and a long random token ([Run the example](../minimal/README
 
 ## What it trains
 
+The recipe reads no report: Reef runs the tasks itself, and their verifiers give the scores.
+
 The text files of the harness tree: the rules, the skills and the commands. GEPA on Reef does not change tool code,
 config or any other file of the tree.
 
@@ -57,20 +59,26 @@ To improve harness text on fixed evaluation tasks with a scorer. Use another met
 Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
 key):
 
-- `train_benchmark` and `validation_benchmark`: the benchmarks, whose tasks the scenario uses in `train` alone. The
-  validation benchmark has at most 1000 tasks.
-- `minibatch_size` (3): the tasks on which a parent and its child are compared.
-- `seed` (0): the seed of the draws of parents and minibatches.
-- `skip_perfect_score` (true) and `perfect_score` (1.0): skip an iteration whose parent scored at least this on each task
-  of the minibatch.
-- `components` (`[rules, skill]`): the parts of the harness that GEPA rewrites; `command` is one more.
-- `max_metric_calls`: the budget, 150 by default, which is this recipe's own choice; 0 sets no limit.
-- `validation_rollouts`: the runs of each validation task (1).
-- `base_rules`: the rules of a harness that has no file to rewrite when the run starts; empty adds none.
-- `model_url`, `model`, `model_api` (`openai` or `anthropic`) and `model_api_key_env`: a reflection model outside Reef.
-  Also add its host to `src.egress` and the variable of its key to `src.secrets` of a copy of the directory. Without a
-  `model_url`, the model that the scenario serves reflects. An `http://` address sends the key and the prompts
-  unencrypted: use one only in a network that you trust.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `train_benchmark` | string | required | The benchmark of the minibatches, whose tasks the scenario uses in `train` alone |
+| `validation_benchmark` | string | required | The benchmark of the validation pass, also in `train` alone; at most 1000 tasks |
+| `minibatch_size` | integer | 3 | The tasks on which a parent and its child are compared |
+| `validation_rollouts` | integer | 1 | The runs of each validation task; a task's score is their mean |
+| `max_metric_calls` | integer | 150 | The budget: the run ends after this many scored rollouts. 0 sets no limit. The default is this recipe's own choice |
+| `seed` | integer | 0 | The seed of the draws of parents and minibatches |
+| `skip_perfect_score` | boolean | `true` | Skip an iteration whose parent scored at least `perfect_score` on each task of the minibatch |
+| `perfect_score` | number | 1.0 | The score of a solved task |
+| `components` | list of strings | `[rules, skill]` | The parts of the harness that GEPA rewrites: `rules`, `skill` or `command` |
+| `base_rules` | string | empty | The rules of a harness that has no file to rewrite when the run starts; empty adds none |
+| `model` | string | `active` | The reflection model: `active` is the model that the scenario serves. With a `model_url`, the name of the model there |
+| `model_url` | string | empty | The address of a reflection model outside Reef, without `/v1` |
+| `model_api` | string | `openai` | The API of the reflection model: `openai` or `anthropic` |
+| `model_api_key_env` | string | empty | The variable of its key |
+
+For a reflection model outside Reef, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress`
+and the variable of the key to `secrets`. An `http://` address sends the key and the prompts unencrypted: use one only in
+a network that you trust.
 
 Deployment file ([`serve.yaml`](examples/aime/rounds/serve.yaml),
 [the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, and `reef.recipe-sources` and
