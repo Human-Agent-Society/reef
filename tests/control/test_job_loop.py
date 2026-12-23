@@ -160,23 +160,27 @@ def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
     loop = loop_with(component)
     rows = tuple(
         policy_trajectory(f"s-{index}", tuple(range(4000)), (1,) * 3999, (-0.1,) * 3999, 1.0, artifact_id="v1")
-        for index in range(8)
+        for index in range(16)
     )
     data = JobData("math:request:r1", rows)
-    row_bytes = max(len(json.dumps(entry, separators=(",", ":"))) for entry in data.to_dict()["samples"])
+    row_bytes = len(json.dumps(JobData("one", rows[:1]).to_dict()["samples"][0], separators=(",", ":")))
 
     tracemalloc.start()
     try:
-        job_id = loop.job_id(JobLoopState("fake:base"), "fake:base", data, PARAMETERS)
+        loop.job_id(JobLoopState("fake:base"), "fake:base", data, PARAMETERS)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
 
-    # A string of all eight rows would take their bytes twice over, as the str and as its UTF-8.
-    assert peak < 3 * row_bytes
+    # The peak is one row, as a str and as its UTF-8. A string of all the rows takes 16 rows or more. The limit is
+    # between the two, because the trace also counts what other threads allocate.
+    assert peak < 10 * row_bytes
     # The key stands for the rows: equal rows keep one ID, and dropping one gives another.
-    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("other", rows), PARAMETERS) == job_id
-    assert loop.job_id(JobLoopState("fake:base"), "fake:base", JobData("r", rows[:7]), PARAMETERS) != job_id
+    one_id, same_id, other_id = (
+        loop.job_id(JobLoopState("fake:base"), "fake:base", named, PARAMETERS)
+        for named in (JobData("r1", rows[:2]), JobData("r2", rows[:2]), JobData("r1", rows[:1]))
+    )
+    assert one_id == same_id != other_id
 
 
 @pytest.mark.unit
