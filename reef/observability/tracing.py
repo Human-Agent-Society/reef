@@ -8,10 +8,11 @@ Validating the section needs no tracing SDK.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from reef.core.config import config_metadata, config_option
+from reef.core.config import config_metadata, config_option, folded_keys
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +79,7 @@ class TracingSettings:
                 raise ValueError("observability.tracing.endpoint must be a non-empty string")
             object.__setattr__(self, "endpoint", self.endpoint.strip())
         if not isinstance(self.service_name, str) or not self.service_name.strip():
-            raise ValueError("observability.tracing.service_name must be a non-empty string")
+            raise ValueError("observability.tracing.service-name must be a non-empty string")
         object.__setattr__(self, "service_name", self.service_name.strip())
         if self.authorization is not None and not isinstance(self.authorization, str):
             raise ValueError("observability.tracing.authorization must be a string")
@@ -99,26 +100,24 @@ class TracingSettings:
         """Read the ``observability.tracing`` section; ``None`` is an empty section.
 
         A section without ``authorization`` takes it from ``REEF_TRACING_AUTHORIZATION`` in ``environ``.
-        ``ValueError`` when ``value`` is no mapping, names an unknown setting, or holds a value that the
+        A key takes hyphens or underscores; the header names of ``headers`` stay as they are. ``ValueError`` when
+        ``value`` is no mapping, names an unknown setting or one setting in both spellings, or holds a value that the
         constructor refuses.
         """
-        if value is None:
-            value = {}
-        if not isinstance(value, Mapping):
-            raise ValueError("observability.tracing must be a mapping")
-        allowed = {"enabled", "endpoint", "authorization", "headers", "service_name"}
-        unknown = sorted(str(key) for key in value if key not in allowed)
-        if unknown:
-            raise ValueError(f"unknown observability.tracing settings: {', '.join(unknown)}")
-        authorization = value.get("authorization")
+        section = folded_keys(
+            {} if value is None else value,
+            setting="observability.tracing",
+            known={setting.name for setting in dataclasses.fields(cls)},
+        )
+        authorization = section.get("authorization")
         if authorization is None and environ is not None:
             authorization = environ.get(cls.AUTHORIZATION_ENVIRONMENT_VARIABLE)
         return cls(
-            enabled=value.get("enabled", False),
-            endpoint=value.get("endpoint"),
+            enabled=section.get("enabled", False),
+            endpoint=section.get("endpoint"),
             authorization=authorization,
-            headers=value.get("headers"),
-            service_name=value.get("service_name", "reef"),
+            headers=section.get("headers"),
+            service_name=section.get("service_name", "reef"),
         )
 
     def request_headers(self) -> dict[str, str] | None:

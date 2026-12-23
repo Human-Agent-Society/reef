@@ -26,7 +26,7 @@ This deployment file (``serve.yaml``) declares a harness on the Pi adapter, in f
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
    harness:
      adapter: pi
-     state_dir: work/harness
+     state-dir: work/harness
 
 A recipe directory needs ``reef.tokens``, ``reef.recipe-api-url``, and ``reef.recipe-sources`` or ``sources``
 of the recipe host. For a complete file, see the `deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
@@ -51,7 +51,7 @@ The keys
      - string
      - Unset
      - The harness binary. Unset installs the adapter's pinned one.
-   * - ``harness.state_dir``
+   * - ``harness.state-dir``
      - string
      - ``.reef/harness``
      - The directory of each scenario's history and job records. A relative path starts at the working directory of the
@@ -60,7 +60,7 @@ The keys
      - object
      - ``{}``
      - The models that a method calls besides the served model (`The models`_).
-   * - ``harness.model_metadata``
+   * - ``harness.model-metadata``
      - object
      - ``{}``
      - The context window of models, for adapters that need it (`The models`_).
@@ -87,8 +87,8 @@ sandboxes of this page.
 The models
 ----------
 
-Each entry of ``harness.models`` has a name of your choice, except ``served``, which is the served model. Its keys take
-underscores:
+Each entry of ``harness.models`` has a name of your choice, except ``served``, which is the served model. Reef refuses
+any other key than these:
 
 .. list-table::
    :header-rows: 1
@@ -110,18 +110,22 @@ underscores:
      - string
      - ``openai``
      - The API of the provider: ``openai``, ``responses`` or ``anthropic``.
-   * - ``timeout_s``
+   * - ``timeout-s``
      - number
      - ``600``
      - The time limit of a call in seconds.
-   * - ``api_key_env``
+   * - ``api-key``
      - string
      - Unset
-     - The environment variable that holds the key. Use it in place of ``api_key``, which puts the key in the file.
+     - The key itself. Reef uses it before ``api-key-env``.
+   * - ``api-key-env``
+     - string
+     - Unset
+     - The environment variable that holds the key. Use it to keep the key out of the file.
    * - ``metadata``
      - object
      - Unset
-     - The model's ``context_window`` (a positive token count) and ``reasoning`` (a boolean). It needs both.
+     - The model's ``context-window`` (a positive token count) and ``reasoning`` (a boolean). It needs both.
 
 .. code:: yaml
 
@@ -130,16 +134,16 @@ underscores:
        reflection:            # a model of the method
          url: https://api.openai.com
          model: gpt-5
-         api_key_env: REFLECTION_API_KEY
+         api-key-env: REFLECTION_API_KEY
          metadata:
-           context_window: 400000
+           context-window: 400000
            reasoning: true
-     model_metadata:          # the served model, by its exact name
+     model-metadata:          # the served model, by its exact name
        Qwen/Qwen3-8B:
-         context_window: 40960
+         context-window: 40960
          reasoning: true
 
-``harness.model_metadata`` gives the same two values for the served model. It maps an exact model name to them, and does
+``harness.model-metadata`` gives the same two values for the served model. It maps an exact model name to them, and does
 not apply to the models of ``harness.models``. Only an adapter that writes model metadata, such as ``codex``, uses the
 values. Without an entry for the served model, such an adapter reads the provider's ``/models``. Reef does not read
 ``/models`` for a model of ``harness.models``.
@@ -148,7 +152,7 @@ The coding agent
 ----------------
 
 Set ``harness.agent`` for a method that runs a coding agent. Without it, a job whose method needs an agent fails its
-check. Its keys take underscores:
+check. Its keys:
 
 .. list-table::
    :header-rows: 1
@@ -167,7 +171,7 @@ check. Its keys take underscores:
      - Unset
      - The agent's binary. Unset runs ``harness.binary`` when the agent and the harness have the same adapter, and
        else the adapter's pinned binary, which Reef installs.
-   * - ``timeout_s``
+   * - ``timeout-s``
      - number
      - ``1800``
      - The time limit of the agent in seconds.
