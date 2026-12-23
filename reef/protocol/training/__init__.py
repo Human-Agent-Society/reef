@@ -84,7 +84,7 @@ class TrainingSource:
 
 def command_sets(body: Mapping[str, Any]) -> tuple[TrainingSource, ...]:
     """Validate selectors before a recipe step or an external command can supply inputs."""
-    if body.keys() & {"samples", "sample_ids", "sources", "datasets", "task_datasets"}:
+    if body.keys() & {"samples", "sample_ids", "sources", "extra_positions", "datasets", "task_datasets"}:
         raise MessageError("select training data with sets, using trajectory sets or benchmarks")
     if "sets" in body and body["sets"] is None:
         raise MessageError("sets must be a non-empty list")

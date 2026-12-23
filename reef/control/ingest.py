@@ -187,7 +187,7 @@ def replay_selection(
         bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
     ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
-    return replace(request, samples=saved.samples, sources=saved.sources, extra=saved.extra)
+    return replace(request, samples=saved.samples, sources=saved.sources, extra_positions=saved.extra_positions)
 
 
 def resolve_selection(
@@ -196,7 +196,7 @@ def resolve_selection(
     """Resolve selectors once. Keep an ID once even when several sources select it.
 
     The fractional part of a source's ``repeat`` chooses a share of its members (``member_share``). Below 1, the source
-    keeps only that share. Above 1, the share trains one time more (``TrainingRequest.extra``). ``ValueError`` for an
+    keeps only that share. Above 1, the share trains one time more (``TrainingRequest.extra_positions``). ``ValueError`` for an
     empty source, and for sources that would split a comparison group: two sources that select a trajectory or members
     of one group need the same ``repeat``, and a fractional ``repeat`` takes no group that another source selects too.
     """
@@ -223,7 +223,8 @@ def resolve_selection(
                     f"set {source.name!r} shares a comparison group with another set, so no share can train"
                 )
             repeats.update(dict.fromkeys(selected, source.repeat))
-            share = member_share(groups, source.repeat % 1, request.id) if source.repeat % 1 else []
+            # 2.3 % 1 is not 1.3 % 1 in binary, and equal fractions choose equal shares.
+            share = member_share(groups, round(source.repeat % 1, 9), request.id) if source.repeat % 1 else []
             ids: Iterable[str] = share if source.repeat < 1 else groups
         else:
             ids, share = tasks[source], []
@@ -233,7 +234,7 @@ def resolve_selection(
         members.append((source, positions))
         if source.repeat > 1:
             extra.update(dict.fromkeys(indexes[item] for item in share))
-    return replace(request, samples=tuple(indexes), sources=tuple(members), extra=tuple(extra))
+    return replace(request, samples=tuple(indexes), sources=tuple(members), extra_positions=tuple(extra))
 
 
 def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str]:

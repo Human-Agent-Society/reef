@@ -54,7 +54,9 @@ def parse_client(value: object) -> ClientReport:
 def request_parameter(request: LearningRequest) -> dict[str, Any]:
     """``request`` as the ``request`` job parameter of a stage that reads training requests: its ID and its fields
     without the sample IDs or their source positions."""
-    fields = {key: value for key, value in request.to_json().items() if key not in ("samples", "sources", "extra")}
+    fields = {
+        key: value for key, value in request.to_json().items() if key not in ("samples", "sources", "extra_positions")
+    }
     return {"id": request.id, **fields}
 
 
@@ -148,7 +150,7 @@ class TrainingRequest(LearningRequest, Message):
       benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and
       non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that
       train, so a source with a ``repeat`` below 1 lists that share. Sources can overlap. Missing on old requests.
-    - ``extra`` (list of integer): the distinct zero-based indices in ``samples`` of the members that train one time
+    - ``extra_positions`` (list of integer): the distinct zero-based indices in ``samples`` of the members that train one time
       more than the integer part of their source's ``repeat``. Left out when empty.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
@@ -163,7 +165,7 @@ class TrainingRequest(LearningRequest, Message):
     client: Mapping[str, str | dict[str, bool]] = field(default_factory=dict, hash=False)
     samples: tuple[str, ...] = ()
     sources: SourceMembers = ()
-    extra: tuple[int, ...] = ()
+    extra_positions: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -183,12 +185,14 @@ class TrainingRequest(LearningRequest, Message):
             for position in positions
         }
         if (
-            not isinstance(self.extra, tuple)
-            or any(type(position) is not int for position in self.extra)
-            or len(set(self.extra)) != len(self.extra)
-            or not fractional.issuperset(self.extra)
+            not isinstance(self.extra_positions, tuple)
+            or any(type(position) is not int for position in self.extra_positions)
+            or len(set(self.extra_positions)) != len(self.extra_positions)
+            or not fractional.issuperset(self.extra_positions)
         ):
-            raise MessageError("extra must hold distinct positions of sources with a fractional repeat above 1")
+            raise MessageError(
+                "extra_positions must hold distinct positions of sources with a fractional repeat above 1"
+            )
 
     @property
     def source_counts(self) -> SourceCounts:
@@ -197,7 +201,7 @@ class TrainingRequest(LearningRequest, Message):
     @property
     def repeated_samples(self) -> dict[str, int]:
         """The number of times that the job trains each sample, by ID, for the samples that train more than once."""
-        extra = frozenset(self.extra)
+        extra = frozenset(self.extra_positions)
         counts = {
             self.samples[position]: int(source.repeat) + (position in extra)
             for source, positions in self.sources
@@ -218,12 +222,15 @@ class TrainingRequest(LearningRequest, Message):
         samples = value.get("samples", ())
         if "samples" in value and (not isinstance(samples, list) or not samples):
             raise MessageError("samples must be a non-empty list of distinct non-empty sample IDs")
+        extra = value.get("extra_positions", [])
+        if not isinstance(extra, list):
+            raise MessageError("extra_positions must be a list of positions")
         return replace(
             super().from_json(value, request_id=request_id),
             client=value.get("client", {}),
             samples=tuple(samples),
             sources=decode_members(value["sources"]) if "sources" in value else (),
-            extra=tuple(value.get("extra", ())),
+            extra_positions=tuple(extra),
         )
 
     def to_json(self) -> dict[str, JsonValue]:
@@ -239,7 +246,7 @@ class TrainingRequest(LearningRequest, Message):
                 if self.sources
                 else {}
             ),
-            **({"extra": list(self.extra)} if self.extra else {}),
+            **({"extra_positions": list(self.extra_positions)} if self.extra_positions else {}),
         }
 
 
