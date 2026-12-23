@@ -12,9 +12,16 @@ from dataclasses import replace
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.core.work.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
+from reef.core.work.inference import (
+    CACHE_SECONDS,
+    SERVE_KIND_CONTRACT,
+    WITHDRAWAL,
+    ServePayload,
+    ServeRequest,
+    automatic_retry_count,
+)
 from reef.execution.workers import IntervalWorker
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
@@ -77,8 +84,10 @@ class ServedModelsPublisher(IntervalWorker):
 
     ``registry`` owns the scenarios; ``coordination`` stores requests and the lease.
     ``instance`` stops control work after lease loss. ``stop_delay_seconds`` bounds route draining.
-    The positive ``interval_seconds`` is shorter than the control lease. The lease is absent until acquisition
-    and after loss or release. Only a standby waits for another holder. Stop and lease loss are terminal.
+    The positive ``interval_seconds`` is shorter than the control lease. ``lease`` is absent until acquisition
+    and after loss or release; ``lease_renewed_at`` is the timestamp of the last successful acquisition or renewal,
+    and absent whenever ``lease`` is absent. Only a standby waits for another holder. Stop and lease loss are
+    terminal.
 
     A serving request states the selection that a scenario should serve, so its failure is not final: each round
     retries a failed current request of the desired payload once ``retry_delay_seconds`` of its automatic retry count
@@ -119,6 +128,7 @@ class ServedModelsPublisher(IntervalWorker):
         self.instance = instance
         self.instance_id = instance_id
         self.lease: ControlLeaseState | None = None
+        self.lease_renewed_at: float | None = None
         self.wait_for_control = wait_for_control
         self.stop_delay_seconds = stop_delay_seconds
         self.scenario_locks: dict[str, threading.Lock] = {}
@@ -147,6 +157,7 @@ class ServedModelsPublisher(IntervalWorker):
         lease = self.coordination.control_lease
         if self.wait_for_control:
             self.lease = wait_for_control_lease(lease, self.instance_id)
+            self.lease_renewed_at = time.time()
         else:
             self.lease = lease.acquire(self.instance_id, now=now)
             if self.lease is None:
@@ -154,6 +165,7 @@ class ServedModelsPublisher(IntervalWorker):
                 raise ReefError(
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
+            self.lease_renewed_at = clock(now)
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""
@@ -177,6 +189,7 @@ class ServedModelsPublisher(IntervalWorker):
         if self.held:
             self.coordination.control_lease.release(self.instance_id)
             self.lease = None
+            self.lease_renewed_at = None
 
     def run_round(self) -> None:
         """One round of the thread: ``run_once`` at the current time."""
@@ -244,12 +257,17 @@ class ServedModelsPublisher(IntervalWorker):
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
-            if not retry_failed:
-                failed = self.coordination.serving_requests.current_request(current.name)
-                if failed is not None and failed.state == "failed" and failed.ended_at is not None:
-                    count = automatic_retry_count(failed)
-                    if moment >= failed.ended_at + retry_delay_seconds(count):
-                        retry_failed, retries = True, count + 1
+            if not redeploy and not retry_failed:
+                existing = self.coordination.serving_requests.current_request(current.name)
+                if existing is not None and canonical_json(
+                    SERVE_KIND_CONTRACT.payload_of(existing).without_redeploy().to_json()
+                ) == canonical_json(desired.to_json()):
+                    if existing.state != "failed" or existing.ended_at is None:
+                        return
+                    count = automatic_retry_count(existing)
+                    if moment < existing.ended_at + retry_delay_seconds(count):
+                        return
+                    retry_failed, retries = True, count + 1
             request = self.coordination.serving_requests.request(
                 current.name,
                 desired,
@@ -284,20 +302,33 @@ class ServedModelsPublisher(IntervalWorker):
             )
 
     def run_once(self, *, now: float | None = None) -> bool:
-        """Renew the lease and hand every loaded scenario to the publish threads, which also retries the failed
-        requests that are due; return whether this instance holds the lease. The call does not wait for a publish."""
+        """Renew the lease when due and hand every loaded scenario to the publish threads, which also retries the
+        failed requests that are due; return whether this instance holds the lease. The call does not wait for a
+        publish.
+
+        Renewal runs when ``lease_renewed_at`` is absent, when ``now`` precedes ``lease_renewed_at``, or when at
+        least ``lease_seconds / 3`` elapsed since the last acquisition or renewal.
+        """
         moment = time.time() if now is None else now
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
-        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
-        if state is None or state.number != self.lease.number:
-            self.lease = None
-            self.stopped.set()
-            logger.error("control instance %s lost the control lease", self.instance_id)
-            self.instance.control_lease_lost()
-            return False
-        self.lease = state
+        renew_interval = self.coordination.control_lease.lease_seconds / 3
+        if (
+            self.lease_renewed_at is None
+            or moment < self.lease_renewed_at
+            or moment - self.lease_renewed_at >= renew_interval
+        ):
+            state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+            if state is None or state.number != self.lease.number:
+                self.lease = None
+                self.lease_renewed_at = None
+                self.stopped.set()
+                logger.error("control instance %s lost the control lease", self.instance_id)
+                self.instance.control_lease_lost()
+                return False
+            self.lease = state
+            self.lease_renewed_at = moment
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         for current in self.registry.loaded_scenarios():
             if current.name not in self.publishing:

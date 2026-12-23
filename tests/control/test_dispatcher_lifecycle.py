@@ -304,3 +304,42 @@ def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, mo
 
     assert dispatcher.closed is True
     assert dispatcher.lifecycle.publisher.held is False
+
+
+@pytest.mark.unit
+def test_scenario_serving_publishes_once_on_activate_and_set_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(),
+        live=two_trainer_live({name: ComponentJobs(name, tmp_path / "candidates") for name in (WEIGHTS, HARNESS)}),
+        local_artifact_dir=tmp_path / "artifacts",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(two_trainer_recipe()),
+    ) as dispatcher:
+        dispatcher.start()
+        current = dispatcher.lifecycle.registry.get_or_create("math")
+        root_id = current.artifact_status()[WEIGHTS]["active"]
+        assert root_id is not None
+        assert dispatcher.lifecycle.publisher is not None
+        calls: list[str] = []
+        real_publish = dispatcher.lifecycle.publisher.publish
+
+        def tracked_publish(scenario, **kwargs) -> None:
+            calls.append(scenario.name)
+            real_publish(scenario, **kwargs)
+
+        monkeypatch.setattr(dispatcher.lifecycle.publisher, "publish", tracked_publish)
+
+        dispatcher.serving.activate("math", root_id, WEIGHTS)
+        assert calls == ["math"]
+        calls.clear()
+        dispatcher.serving.set_served("math", {root_id: 100}, WEIGHTS)
+        assert calls == ["math"]
+        calls.clear()
+        dispatcher.serving.set_served("math", {})
+        assert calls == ["math"]
+        calls.clear()
+        dispatcher.lifecycle.scenario_committed(current)
+        assert calls == ["math"]

@@ -341,7 +341,7 @@ def renewed_after(store: Coordination, expires_at: float):
 
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
-    store = coordination()
+    store = coordination(lease_seconds=1.5)
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
@@ -401,7 +401,7 @@ def held() -> Iterator[HeldRegistry]:
 
 @pytest.mark.unit
 def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_lease(held: HeldRegistry) -> None:
-    store = coordination()
+    store = coordination(lease_seconds=1.5)
     instance = Instance()
     publisher = ServedModelsPublisher(
         held, store, instance, instance_id="control-1", stop_delay_seconds=60, interval_seconds=0.05
@@ -492,3 +492,76 @@ def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
         publisher.stop()
     finally:
         store.close()
+
+
+@pytest.mark.unit
+def test_steady_state_round_skips_serving_writes_and_throttles_lease_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = Runtime()
+    store = coordination(lease_seconds=300.0)
+    publisher = ServedModelsPublisher(
+        Registry(runtime), store, Instance(), instance_id="control-1", stop_delay_seconds=60
+    )
+    request_calls: list[tuple[bool, int]] = []
+    write_calls: list[int] = []
+    extend_calls: list[float] = []
+    real_request = store.serving_requests.request
+    real_write = store.database.write
+    real_extend = store.control_lease.extend
+
+    def tracked_request(scenario, payload, **kwargs):
+        request_calls.append((kwargs.get("retry_failed", False), kwargs.get("automatic_retries", 0)))
+        return real_request(scenario, payload, **kwargs)
+
+    def tracked_write(sequence):
+        write_calls.append(sequence)
+        return real_write(sequence)
+
+    def tracked_extend(instance_id, *, now=None):
+        extend_calls.append(now)
+        return real_extend(instance_id, now=now)
+
+    monkeypatch.setattr(store.serving_requests, "request", tracked_request)
+    monkeypatch.setattr(store.database, "write", tracked_write)
+    monkeypatch.setattr(store.control_lease, "extend", tracked_extend)
+
+    publisher.acquire(now=100.0)
+    assert publisher.lease_renewed_at == 100.0
+    assert published_round(publisher, now=100.0)
+    assert len(request_calls) == 1 and len(write_calls) == 1 and extend_calls == []
+
+    # Steady-state rounds before lease_seconds / 3 skip both serving writes and lease extensions.
+    assert published_round(publisher, now=101.0)
+    assert published_round(publisher, now=199.9)
+    assert len(request_calls) == 1 and len(write_calls) == 1 and extend_calls == []
+
+    # Renewal runs at lease_seconds / 3 and after a backward clock step.
+    assert published_round(publisher, now=200.0)
+    assert extend_calls == [200.0] and publisher.lease_renewed_at == 200.0
+    assert len(request_calls) == 1 and len(write_calls) == 1
+    assert published_round(publisher, now=150.0)
+    assert extend_calls == [200.0, 150.0] and publisher.lease_renewed_at == 150.0
+
+    # A failed matching request waits until its retry delay ends.
+    fail_current_request(store, now=150.0)
+    writes_after_fail = len(write_calls)
+    assert published_round(publisher, now=209.0)
+    assert len(request_calls) == 1 and len(write_calls) == writes_after_fail
+
+    # A payload change replaces an unrelated failed request without carrying retry flags.
+    runtime.artifact_id = "artifact-2"
+    assert published_round(publisher, now=209.5)
+    assert request_calls[-1] == (False, 0)
+    replaced = store.serving_requests.current_request("math")
+    assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
+
+    # A due automatic retry of the new matching payload runs once the delay elapses.
+    fail_current_request(store, now=209.5)
+    assert published_round(publisher, now=269.5)
+    assert request_calls[-1] == (True, 1)
+    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+
+    # Explicit redeploy bypasses the no-op early return.
+    publisher.publish(publisher.registry.scenario, redeploy=True, now=270.0)
+    assert len(request_calls) == 4
+    publisher.stop()
+    assert publisher.lease_renewed_at is None

@@ -46,7 +46,11 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.database import (
+    WORK_SEQUENCE,
+    PostgresCoordinationDatabase,
+    SQLiteCoordinationDatabase,
+)
 from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
 from reef.storage.sql.coordination.schema import ADDED_INDEXES
 from reef.storage.sql.coordination.served_models import SQLServedModels
@@ -1307,6 +1311,39 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
     with pytest.raises(ControlLeaseConflictError):
         table.request("s", WITHDRAWAL, control_lease_number=lease.number, now=12)
     assert table.current_request("s").id == other.id
+
+
+@pytest.mark.unit
+def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordination, monkeypatch):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table, queue = stores.served, stores.queue
+    payload = serve_payload("a")
+    first = table.request("s", payload, control_lease_number=lease.number, now=0)
+    writes: list[int] = []
+    real_write = table.database.write
+
+    def tracked_write(sequence):
+        writes.append(sequence)
+        return real_write(sequence)
+
+    monkeypatch.setattr(table.database, "write", tracked_write)
+    assert table.request("s", payload, control_lease_number=lease.number, now=1).id == first.id
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("s", payload, control_lease_number=lease.number + 1, now=2)
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("empty", payload, control_lease_number=lease.number + 1, now=2)
+    assert writes == []
+
+    item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=3)
+    queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=4)
+    writes.clear()
+    assert table.request("s", payload, control_lease_number=lease.number, now=5).id == first.id
+    assert writes == []
+    retried = table.request("s", payload, control_lease_number=lease.number, retry_failed=True, now=6)
+    assert retried.id != first.id and writes == [WORK_SEQUENCE]
 
 
 @pytest.mark.unit

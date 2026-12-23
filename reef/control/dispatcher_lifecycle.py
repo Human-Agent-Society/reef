@@ -188,30 +188,32 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.work.copy_for_owner(instance.name, just_loaded=True)
         self.local_workers.wake(instance)
 
-    def scenario_committed(self, instance: Scenario) -> None:
-        """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
-        the data service to copy the scenario's artifacts to artifact items, queue a record selection that reads the
-        commit, and finish the items of the requests that the commit consumed.
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
+        """Write what ``instance`` serves now to ``served_models`` when ``publish_served`` is true, ask the data
+        service to copy the scenario's artifacts to artifact items, queue a record selection that reads the commit,
+        and finish the items of the requests that the commit consumed.
 
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
         again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
-        self.publish_and_select(instance)
+        self.publish_and_select(instance, publish_served=publish_served)
         try:
             self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception("scenario %r: could not request the committed artifacts", instance.name)
 
-    def publish_and_select(self, instance: Scenario) -> None:
-        """Publish routes and resume selection independently of the data service's artifact copy."""
-        try:
-            if self.publisher is not None:
-                self.publisher.publish(instance)
-        except Exception:
-            logger.exception(
-                "scenario %r: the commit is durable, but its served models were not written", instance.name
-            )
+    def publish_and_select(self, instance: Scenario, *, publish_served: bool = True) -> None:
+        """Publish routes when ``publish_served`` is true, and resume selection independently of the data service's
+        artifact copy."""
+        if publish_served:
+            try:
+                if self.publisher is not None:
+                    self.publisher.publish(instance)
+            except Exception:
+                logger.exception(
+                    "scenario %r: the commit is durable, but its served models were not written", instance.name
+                )
         try:
             self.work.request_samples(instance, "commit")
             instance.refresh_requests()

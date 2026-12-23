@@ -6,12 +6,15 @@ import asyncio
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import sqlalchemy
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server, remote
-from tests.support.serving import take_inference_owner
+from tests.support.serving import published_round, take_inference_owner
 
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
@@ -20,6 +23,7 @@ from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, Se
 from reef.core.work.queue import NewWork
 from reef.data.serving_client import RemoteServingRequests
 from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.served_models import SQLServedModels
@@ -336,5 +340,60 @@ def test_control_owns_the_dedicated_start_across_the_queue_transport(tmp_path: P
                 resumed = await asyncio.to_thread(control.retry, work.queue, work.id)
                 assert resumed.state == "queued"
                 assert len(queue.items(work.queue)) == 1
+
+    asyncio.run(run())
+
+
+def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: Path) -> None:
+    class IdleInstance(ControlInstance):
+        def control_lease_lost(self) -> None:
+            return
+
+    scenario = SimpleNamespace(
+        name="demo",
+        runtime=SimpleNamespace(serves_requests=True),
+        serves=True,
+        artifact_status=lambda: {"weights": {"active": "a1", "training_start": None}},
+        serving_artifact_id=lambda: "a1",
+        artifact_selection=lambda: ArtifactSelection({"weights": "a1"}),
+        artifact_catalog=SimpleNamespace(served_beside=dict),
+        served_serving_config=dict,
+        named_model=None,
+    )
+
+    class SingleScenarioRegistry:
+        def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
+            return (scenario,)
+
+        def get_optional(self, name: str) -> SimpleNamespace | None:
+            return scenario if name == "demo" else None
+
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            lease = SQLControlLease(queue.database)
+            local = SQLServedModels(queue, lease)
+            with closing(remote(server, "control")) as control_queue:
+                control = RemoteServingRequests(control_queue)
+                store = Coordination(queue.database, control_queue, local, lease, serving_requests=control)
+                publisher = ServedModelsPublisher(
+                    SingleScenarioRegistry(),
+                    store,
+                    IdleInstance(),
+                    instance_id="control-1",
+                    stop_delay_seconds=60,
+                )
+                await asyncio.to_thread(publisher.acquire)
+                assert await asyncio.to_thread(published_round, publisher)
+                with queue.database.read() as connection:
+                    initial_receipts = connection.execute(
+                        sqlalchemy.select(sqlalchemy.func.count()).select_from(queue.database.tables.work_request)
+                    ).scalar_one()
+                assert initial_receipts == 1
+                assert await asyncio.to_thread(published_round, publisher)
+                with queue.database.read() as connection:
+                    after_receipts = connection.execute(
+                        sqlalchemy.select(sqlalchemy.func.count()).select_from(queue.database.tables.work_request)
+                    ).scalar_one()
+                assert after_receipts == 1
 
     asyncio.run(run())
