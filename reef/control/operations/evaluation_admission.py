@@ -68,10 +68,10 @@ QUEUE_OWNER = "evaluations-queue"
 class ModelNotReadyError(RequestStatusError):
     """The scenario will serve a model that it does not serve yet: its active version, or the active version with its
     serving config. An evaluation of the model that serves now would run on a route that is about to go. The same
-    request passes once inference has loaded the model."""
+    request passes once inference has loaded the model, so the error is retryable."""
 
     def __init__(self, message: str) -> None:
-        super().__init__(message, code="model_not_ready", status=409)
+        super().__init__(message, code="model_not_ready", status=409, retryable=True)
 
 
 @dataclass(frozen=True)
