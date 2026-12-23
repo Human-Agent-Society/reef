@@ -13,6 +13,7 @@ from reef.storage.data.items import ItemGroup
 from reef.storage.data.queries import check_sets
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.tables import batches
 
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
 #: scenario has this name.
@@ -96,12 +97,13 @@ class ItemSets(ScenarioHolds):
             wanted = sorted(set(names))
             if not wanted:
                 continue
-            for row in connection.execute(
-                select(holds.c.name, holds.c.scenario, holds.c.split).where(
-                    holds.c.owner == owner, holds.c.kind == kind, holds.c.name.in_(wanted)
-                )
-            ):
-                found.setdefault((kind, row.name), set()).add((row.scenario, row.split))
+            for chunk in batches(wanted):
+                for row in connection.execute(
+                    select(holds.c.name, holds.c.scenario, holds.c.split).where(
+                        holds.c.owner == owner, holds.c.kind == kind, holds.c.name.in_(chunk)
+                    )
+                ):
+                    found.setdefault((kind, row.name), set()).add((row.scenario, row.split))
         return found
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:

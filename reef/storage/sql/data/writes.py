@@ -396,6 +396,8 @@ class ItemWrites:
     def update_lists(
         self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
     ) -> tuple[StoredItem, ...]:
+        if not changes:
+            raise ValueError("a change of lists names at least one key")
         # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
         # one of these sets.
         named = {key: [*change.added, *change.removed] for key, change in changes.items()}
@@ -417,6 +419,8 @@ class ItemWrites:
         locks the scenarios whose uses can change."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return ()
         with self.database.transaction() as connection:
             # A new use gets its sequence here, so that a reader's cursor of use sequences misses none (RFC #1219).
             scenarios = patch.get("scenarios") if isinstance(patch, Mapping) else None
