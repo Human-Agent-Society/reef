@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 from reef.execution.executor.base import Executor
 from reef.inference.engines.control import EngineDescription, EngineSettings
 from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
-from reef.inference.engines.sglang.option_types import validate_router_options, validate_server_options
+from reef.inference.engines.sglang.option_types import coerce_option_values, validate_router_options, validate_server_options
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 
 #: The name of Reef's SGLang plugin entry point, which ``SGLANG_PLUGINS`` always lists.
@@ -55,6 +55,23 @@ class SGLangSettings(EngineSettings):
         if self.pause_mode not in {"in_place", "retract"}:
             raise ValueError(f"unknown SGLang pause mode: {self.pause_mode}")
         options = {key.replace("-", "_"): value for key, value in self.options.items()}
+        # The guards below read two booleans by identity. A quoted value
+        # ("true"/"false") reaches them as a string and would be rejected
+        # before the validation pass can convert it, so convert these two
+        # first and keep the converted values in ``self.options``.
+        boolean_keys = {
+            key: bool
+            for key in ("incremental_streaming_output", "disable_radix_cache")
+            if key in options
+        }
+        options = {
+            **options,
+            **coerce_option_values(
+                {key: options[key] for key in boolean_keys},
+                boolean_keys,
+                source="SGLang engine options",
+            ),
+        }
         if options.get("incremental_streaming_output", True) is not True:
             raise ValueError("Reef SGLang inference requires incremental_streaming_output=true")
         options["incremental_streaming_output"] = True
@@ -81,7 +98,11 @@ class SGLangSettings(EngineSettings):
         # router startup: an unquoted-key typo is reported here instead of after
         # the router has started (review). A machine without the SGLang runtime
         # installed skips this; startup validates again.
-        validate_server_options(self.options)
+        # ``tp-size``/``pp-size`` may be null as a placeholder; the engine
+        # computes them from the GPU count. They are not validated as ints.
+        validate_server_options(
+            {key: value for key, value in self.options.items() if not (key in {"tp_size", "pp_size"} and value is None)}
+        )
         validate_router_options(self.router_options)
 
     def _prefix_sharing_is_safe(self, options: dict[str, Any]) -> bool:

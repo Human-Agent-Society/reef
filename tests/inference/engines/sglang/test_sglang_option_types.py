@@ -22,6 +22,8 @@ class FakeServerArgs:
     mem_fraction_static: float = 0.9
     enable_memory_saver: bool = False
     cuda_graph_backend_prefill: str | None = None
+    tp_size: int = 1
+    pp_size: int = 1
 
 
 class FakeStructArgs:
@@ -160,6 +162,54 @@ def _fake_sglang_modules(monkeypatch, *, server_args: type, router_args: type):
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", server_module)
     monkeypatch.setitem(sys.modules, "sglang_router", types.ModuleType("sglang_router"))
     monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_module)
+
+
+def test_null_tp_and_pp_sizing_are_left_to_the_engine(monkeypatch):
+    """``tp-size``/``pp-size`` null is a placeholder, not an invalid int."""
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeServerArgs)
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        options={"tp-size": None, "pp-size": None},
+    )
+    assert settings.options["tp_size"] is None
+    assert settings.options["pp_size"] is None
+
+
+def test_configuration_loading_understands_quoted_booleans(monkeypatch):
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeServerArgs)
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        options={"incremental-streaming-output": "true"},
+    )
+    assert settings.options["incremental_streaming_output"] is True
+
+    with pytest.raises(ValueError, match="incremental_streaming_output=true"):
+        SGLangSettings(
+            model_path="Qwen/Qwen3-8B",
+            num_gpus=1,
+            gpus_per_engine=1,
+            gpus_per_node=1,
+            options={"incremental-streaming-output": "false"},
+        )
+
+
+def test_configuration_loading_understands_a_quoted_disable_radix_cache(monkeypatch):
+    _fake_sglang_modules(monkeypatch, server_args=FakeServerArgs, router_args=FakeServerArgs)
+    settings = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=1,
+        gpus_per_engine=1,
+        gpus_per_node=1,
+        pause_mode="retract",
+        options={"disable-radix-cache": "true"},
+    )
+    assert settings.options["disable_radix_cache"] is True
 
 
 def test_configuration_loading_validates_engine_option_types(monkeypatch):
