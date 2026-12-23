@@ -111,6 +111,7 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
         (1, False),
         (float("nan"), False),
         (float("inf"), False),
+        (10**400, False),
         (True, False),
     ],
 )

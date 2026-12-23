@@ -74,7 +74,13 @@ from reef.train.slime_backend.arguments import (
 )
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE, SlimeJobs, continued_rollout_id
+from reef.train.slime_backend.jobs import (
+    DRIVER_FILE,
+    DRIVER_RESULT_FILE,
+    TOO_MANY_ROLLOUTS_FAILED,
+    SlimeJobs,
+    continued_rollout_id,
+)
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 from reef.train.slime_backend.parameters import SlimeJobParameters
@@ -391,6 +397,10 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}, "
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
+        # A refusal is the job's result: a restart before the job recorded it must not run the job again.
+        earlier = read_json(directory / DRIVER_RESULT_FILE)
+        if earlier is not None and earlier.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
+            raise TooManyRolloutsFailedError(earlier["error"], earlier["metrics"])
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         with open(directory / DRIVER_LOG, "ab") as log:
@@ -418,7 +428,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 and isinstance(result.get("error"), str)
                 and isinstance(result.get("metrics"), Mapping)
             ):
-                if result.get("error_type") == "too_many_rollouts_failed":
+                if result.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
                     raise TooManyRolloutsFailedError(result["error"], result["metrics"])
                 raise JobFailedWithMetricsError(result["error"], result["metrics"])
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]

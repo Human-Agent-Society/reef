@@ -35,13 +35,14 @@ from reef.train.slime_backend.arguments import (
 from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
+    DRIVER_LOG,
     SCENARIO_FILE,
     SCENARIO_ROOTS,
     SERVING_LOG,
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
@@ -611,5 +612,33 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
             status.error == "TooManyRolloutsFailedError: too many rollouts failed: 1 of 2 (50%), over the limit of 25%"
         )
         assert status.metrics == metrics
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tmp_path, parsed) -> None:
+    metrics = {"rollout_rewards": {"task-0": [1.0]}, "failed_rollouts": 3, "trained_steps": 1}
+    component = Component(SETTINGS)
+    # The driver refused the job, and the component stopped before it recorded the job's result.
+    write_json(
+        component.job_directory("job-0") / DRIVER_RESULT_FILE,
+        {
+            "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
+            "error_type": TOO_MANY_ROLLOUTS_FAILED,
+            "metrics": metrics,
+        },
+    )
+    component.script = "import sys; print('a driver ran'); sys.exit(0)"
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component))
+        status = finished(component, "job-0")
+        assert status.state == "failed"
+        assert (
+            status.error == "TooManyRolloutsFailedError: too many rollouts failed: 3 of 4 (75%), over the limit of 50%"
+        )
+        assert status.metrics == metrics
+        assert not (component.job_directory("job-0") / DRIVER_LOG).exists()
     finally:
         component.close()

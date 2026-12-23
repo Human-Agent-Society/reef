@@ -30,7 +30,7 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
@@ -80,7 +80,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         except JobFailedWithMetricsError as exc:
             error_payload: dict[str, Any] = {"error": str(exc), "metrics": dict(exc.metrics)}
             if isinstance(exc, TooManyRolloutsFailedError):
-                error_payload["error_type"] = "too_many_rollouts_failed"
+                error_payload["error_type"] = TOO_MANY_ROLLOUTS_FAILED
             write_json(directory / DRIVER_RESULT_FILE, error_payload)
             raise
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})

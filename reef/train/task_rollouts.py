@@ -96,11 +96,9 @@ class HarborSettings:
         ):
             raise ValueError("verifier_timeout_reward must be a finite number or None")
         fraction = self.max_failed_fraction
+        # The range check also refuses NaN and infinity, and compares an int too large for a float exactly.
         if fraction is not None and (
-            isinstance(fraction, bool)
-            or not isinstance(fraction, (int, float))
-            or not math.isfinite(fraction)
-            or not 0 < fraction < 1
+            isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction < 1
         ):
             raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
 

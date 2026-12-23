@@ -38,6 +38,8 @@ ROLLOUT_FILE = "rollout.json"
 DRIVER_FILE = "driver.json"
 #: The metrics of a job whose driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
+#: The ``error_type`` of a ``DRIVER_RESULT_FILE`` whose driver refused the job (``TooManyRolloutsFailedError``).
+TOO_MANY_ROLLOUTS_FAILED = "too_many_rollouts_failed"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 
