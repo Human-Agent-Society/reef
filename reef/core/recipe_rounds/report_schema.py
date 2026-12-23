@@ -101,6 +101,23 @@ def check_report_body(body: Mapping[str, object], schema: Mapping[str, JsonValue
         check_schema_value(body, schema, "")
     except ReportCheckError as exc:
         raise ReportValidationError(str(exc)) from exc
+    except OverflowError as exc:
+        # The check reads an integer as a float, and a larger one has none.
+        raise ReportValidationError("an integer of the report is too large to check") from exc
 
 
-__all__ = ["check_report_body", "read_report_schema"]
+def request_body_schema(schema: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """The JSON Schema of the ``POST /reef/report`` bodies whose report ``schema`` takes. ``schema`` describes the
+    report without its ``agent_record_id``, which Reef removes before the check. So the result names that key wherever
+    ``schema`` limits the other keys of the body: beside ``additionalProperties``, in the options of ``anyOf`` too."""
+    body = dict(schema)
+    if isinstance(options := schema.get("anyOf"), list):
+        body["anyOf"] = [request_body_schema(option) for option in options if isinstance(option, dict)]
+    if schema.get("additionalProperties", True) is not True:
+        properties = schema.get("properties")
+        known = properties if isinstance(properties, dict) else {}
+        body["properties"] = {**known, "agent_record_id": {"type": "string"}}
+    return body
+
+
+__all__ = ["check_report_body", "read_report_schema", "request_body_schema"]

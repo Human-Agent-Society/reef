@@ -48,7 +48,7 @@ the response names them.
 A recipe can require some of these keys: its `report type <../user-guide/recipes/recipe-classes.rst#report>`__ checks
 ``score`` and its ``metadata`` fields. A running `recipe directory
 <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__ checks the body against its JSON
-Schema, before Reef drops a key. ``report_schema`` of `GET .../contract
+Schema, without ``agent_record_id`` and before Reef drops a key. ``report_schema`` of `GET .../contract
 <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that the scenario
 takes now. An identical retry of a stored report passes, whatever the schema says now.
 

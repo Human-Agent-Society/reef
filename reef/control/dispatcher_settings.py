@@ -12,6 +12,7 @@ from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.serving import ScenarioServing
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.store_changes import ScenarioWork
+from reef.core.recipe_rounds.report_schema import request_body_schema
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
@@ -43,7 +44,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
         (``Report.json_schema``) of the scenario's report type, or the one that its running recipe run stores
-        (``RecipeRun.report_schema``); ``allOf`` both when it has both, and ``None`` when it has neither. The run comes
+        (``RecipeRun.report_schema``, with ``agent_record_id``: ``request_body_schema``); ``allOf`` both when it has both, and ``None`` when it has neither. The run comes
         from the store, not from memory: the data service answers this too, and control changes the runs."""
         registry = self.work.access.registry
         with registry.lock_for(scenario):
@@ -58,7 +59,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 schema
                 for schema in (
                     None if current.report_type is None else current.report_type.json_schema(),
-                    None if run is None else run.report_schema,
+                    None if run is None or run.report_schema is None else request_body_schema(run.report_schema),
                 )
                 if schema is not None
             ]

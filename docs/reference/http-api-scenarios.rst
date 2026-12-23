@@ -314,8 +314,8 @@ requests.
        its report type, or that of the running `recipe directory
        <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__, or ``allOf`` both; null when
        there is none. It changes when a recipe run starts or ends, so read the contract again then. With
-       ``ReefClient.report(check=True)``, call ``contract`` for that: the client keeps the last one. Reef can
-       still refuse a valid body, for a rule between fields or for a reference.
+       ``ReefClient.report(check=True)``, call ``contract`` for that: the client keeps the last one. It does not
+       check ``allOf``; Reef does. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
    ``parameters_schema`` : object
        The JSON Schema of the job parameters, by sample kind.

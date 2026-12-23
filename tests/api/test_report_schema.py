@@ -8,9 +8,11 @@ import json
 from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from reef_client.client import ReportCheckError, check_schema_value
 from tests.api.test_domain_records import control_client, record_app, record_dispatchers
 from tests.api.test_recipe_directory_runs import AUTH, MANIFEST, RUNS, deployment
 from tests.support.recipe_sources import tar_gz
@@ -22,9 +24,10 @@ from reef.control.api.app import create_app
 from reef.control.recipe.round_store import RUN_KEY_PREFIX, scenario_recipe_runs
 from reef.control.recipe.sources import source_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.recipe_rounds.report_schema import read_report_schema
+from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema, request_body_schema
 from reef.data.record_client import RemoteRecords
 from reef.deploy.server import startup as assembly
+from reef.protocol.reports import ReportValidationError
 from reef.storage.sql.scenario.tasks import SQLTaskStore
 
 __all__ = ["record_dispatchers"]
@@ -57,7 +60,7 @@ async def report(client: TestClient, body: dict) -> tuple[int, dict]:
     return response.status, await response.json()
 
 
-async def report_schema(client: TestClient) -> object:
+async def report_schema(client: TestClient) -> Any:
     return (await (await client.get(CONTRACT, headers=AUTH)).json())["report_schema"]
 
 
@@ -107,7 +110,13 @@ def test_a_running_recipes_schema_checks_reports_from_its_start_to_its_end(tmp_p
         run_id = await start(client, source(closed))
         status, answer = await report(client, {"agent_record_id": "x", "scores": 1})
         assert (status, answer["error"]["message"]) == (400, "scores is not allowed")
-        # The ID of the record is no part of the report that the schema describes.
+        # The ID of the record is no part of the report that the schema describes. The contract names it, so that the
+        # check of ReefClient takes the same bodies.
+        body_schema = await report_schema(client)
+        assert body_schema["properties"] == {"metadata": {}, "agent_record_id": {"type": "string"}}
+        check_schema_value({"agent_record_id": "x", "metadata": {"a": 1}}, body_schema, "")
+        with pytest.raises(ReportCheckError, match="scores is not allowed"):
+            check_schema_value({"agent_record_id": "x", "scores": 1}, body_schema, "")
         assert (await report(client, {"agent_record_id": "x", "metadata": {"a": 1}}))[0] == 200
         assert (await client.post(f"{RUNS}/{run_id}/stop", headers=AUTH)).status == 200
         await start(client, source(None))
@@ -261,3 +270,19 @@ def test_the_recipes_that_train_on_a_score_require_it(tmp_path: Path, recipe: st
         assert (await report(client, {"score": 0, "metadata": {"step": 0}}))[0] == 200
 
     serve(deployment(tmp_path), run)
+
+
+@pytest.mark.unit
+def test_an_integer_that_has_no_float_is_a_refusal() -> None:
+    schema = {"properties": {"metadata": {"properties": {"n": {"type": "integer"}}}}}
+    check_report_body({"metadata": {"n": 10**300}}, schema)
+    with pytest.raises(ReportValidationError, match="too large"):
+        check_report_body({"metadata": {"n": 10**309}}, schema)
+
+
+@pytest.mark.unit
+def test_the_options_of_a_body_take_the_record_id_too() -> None:
+    closed = {"properties": {"score": {"type": "number"}}, "additionalProperties": False}
+    body = request_body_schema({"anyOf": [closed, {"required": ["feedback"]}]})
+    check_schema_value({"agent_record_id": "x", "score": 1}, body, "")
+    assert "agent_record_id" not in closed["properties"]
