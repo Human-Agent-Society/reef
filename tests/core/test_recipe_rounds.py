@@ -45,7 +45,9 @@ budget: {gpu_hours: 200, deadline: 2026-12-31T00:00:00Z}
 report: report.schema.json
 """
 BUDGET = RecipeBudget(gpu_hours=200.0, deadline=datetime(2026, 12, 31, tzinfo=UTC))
-NETWORK = RoundNetwork("https://recipe-api.reef.internal/v1", "https://llm-gateway.reef.internal")
+NETWORK = RoundNetwork(
+    "https://recipe-api.reef.internal/v1", "https://models.reef.internal/models", "https://llm-gateway.reef.internal"
+)
 
 
 def recipe_directory(root: Path, manifest: str = MANIFEST, *, tests: bool = True) -> Path:
@@ -145,13 +147,20 @@ def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     assert round_task.runs_tests
     assert task.config.agent.timeout_sec == 3600
     assert task.config.agent.network_mode == NetworkMode.ALLOWLIST
-    assert task.config.agent.allowed_hosts == ["recipe-api.reef.internal", "llm-gateway.reef.internal", "prm.internal"]
+    assert task.config.agent.allowed_hosts == [
+        "recipe-api.reef.internal",
+        "models.reef.internal",
+        "llm-gateway.reef.internal",
+        "prm.internal",
+    ]
     assert task.config.verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
-    # Only src calls the served model: the tests get neither its address nor its host.
+    # Only src calls models: the tests get neither their addresses nor their hosts.
     assert task.config.verifier.allowed_hosts == ["recipe-api.reef.internal"]
     assert task.config.environment.allowed_hosts == ["recipe-api.reef.internal"]
     assert task.config.solution.env["REEF_MODEL_GATEWAY_URL"] == "https://llm-gateway.reef.internal"
     assert "REEF_MODEL_GATEWAY_URL" not in task.config.verifier.env
+    assert task.config.solution.env["REEF_MODELS_URL"] == "https://models.reef.internal/models"
+    assert "REEF_MODELS_URL" not in task.config.verifier.env
     assert task.config.artifacts == ["/workspace/notes"]
     # The tokens and secrets are names of the trial process's variables, never their values.
     assert task.config.solution.env["REEF_RECIPE_TOKEN"] == "${REEF_RECIPE_SRC_TOKEN}"
@@ -264,7 +273,7 @@ def test_the_round_check_serves_nothing_when_the_tests_did_not_decide(tmp_path, 
 @pytest.mark.unit
 def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path):
     directory = recipe_directory(tmp_path)
-    local = RoundNetwork("http://127.0.0.1:8900", restricted=False)
+    local = RoundNetwork("http://127.0.0.1:8900", "http://127.0.0.1:8900/models", restricted=False)
 
     task = Task(
         write_round_task(directory, read_recipe_manifest(directory), context(), local, tmp_path / "round").directory
@@ -273,5 +282,7 @@ def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path
     assert task.config.agent.network_mode == NetworkMode.PUBLIC
     assert task.config.verifier.network_mode == NetworkMode.PUBLIC
     assert task.config.solution.env["REEF_RECIPE_API_URL"] == "http://127.0.0.1:8900"
+    assert task.config.solution.env["REEF_MODELS_URL"] == "http://127.0.0.1:8900/models"
+    assert "REEF_MODELS_URL" not in task.config.verifier.env
     # A scenario that serves no model gives src no address.
     assert "REEF_MODEL_GATEWAY_URL" not in task.config.solution.env

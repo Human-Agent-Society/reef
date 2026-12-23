@@ -4,7 +4,8 @@ Inference serving
 This page covers the ``inference`` section of the deployment file (``serve.yaml``) when SGLang or vLLM engines serve
 the trained weights: where the engines run, how scenarios share the GPUs, and how the engines answer chat requests.
 A deployment that trains no weights serves through a provider or one local engine (`What the deployment declares
-<configuration.rst#what-the-deployment-declares>`__).
+<configuration.rst#what-the-deployment-declares>`__). Every deployment can also `name models outside Reef`_ for the
+scripts of its recipes.
 
 A minimal example
 -----------------
@@ -86,6 +87,10 @@ the section.
      - object
      - ``{}``
      - How the engines answer chat requests (`Set the chat handler`_).
+   * - ``inference.models``
+     - object
+     - ``{}``
+     - The models outside Reef that recipe scripts call by name (`Name models outside Reef`_).
    * - ``inference.timeout-s``
      - number
      - ``300``
@@ -286,3 +291,37 @@ start each reply in reasoning unless the request turns thinking off. Such a mode
 
 For SGLang and vLLM, set ``force_reasoning: true`` for such a model only when every request thinks. With it, a
 reply to an ``enable_thinking: false`` request is all reasoning. Tinker has no ``force_reasoning``.
+
+Name models outside Reef
+------------------------
+
+``inference.models`` gives a name to a model at a provider, such as a judge. The ``src`` script of a recipe's round
+calls it by that name. Reef adds the address, the model ID and the key, so the script needs none of them.
+
+.. code:: yaml
+
+   inference:
+     models:
+       judge:
+         url: https://api.openai.com
+         model: gpt-5
+         api-key-env: OPENAI_API_KEY
+
+- A name has letters, digits, ``.``, ``_`` and ``-``, and starts with a letter or a digit. Reef refuses ``active`` and
+  ``served``.
+- An entry has the keys of ``harness.models`` (`The models <configuration-harness.rst#the-models>`__). ``timeout-s`` is
+  the time limit of a whole call, with its stream.
+- A script can call each entry with Chat Completions. Reef converts the call when ``api`` is ``anthropic`` or
+  ``responses`` (`the conversions <http-api-inference.rst#call-a-named-model>`__).
+- The process that serves inference reads ``api-key-env`` when it starts: ``reef serve``, or the inference service when
+  it runs on its own. It does not start when the variable has no value.
+- The setting is separate from ``harness.models``. The ``harness`` section starts the training of a harness, and only
+  its methods call its models. ``inference.models`` starts no training.
+
+.. warning::
+
+   The rounds of every scenario can call each of these models, and the provider bills the key of the entry. Reef does
+   not limit the number of calls.
+
+A script calls ``$REEF_MODELS_URL/judge/v1/chat/completions`` with its round token (`Call a named model
+<http-api-inference.rst#call-a-named-model>`__).

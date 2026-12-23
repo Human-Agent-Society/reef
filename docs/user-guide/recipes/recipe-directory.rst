@@ -341,6 +341,9 @@ Use the variables, not the paths:
    * - ``REEF_MODEL_GATEWAY_URL``
      - ``src`` only, when the scenario serves a model: where to `call it
        <../../reference/http-api-recipe-runs.rst#call-the-served-model>`__
+   * - ``REEF_MODELS_URL``
+     - ``src`` only: where to `call the models outside Reef
+       <../../reference/http-api-recipe-runs.rst#call-a-model-outside-reef>`__ that the deployment names
    * - Each name of ``src.secrets``
      - ``src`` only: its value
 
@@ -384,10 +387,15 @@ A new run starts with none of them.
 Network and secrets
 -------------------
 
-``src`` reaches Reef's round routes, the served model and the hosts of ``src.egress``. The tests reach the round
-routes only. Docker cannot enforce this: there, both scripts reach the whole network.
+``src`` reaches Reef's round routes, the served model, the models of ``inference.models`` and the hosts of
+``src.egress``. The tests reach the round routes only. Docker cannot enforce this: there, both scripts reach the whole
+network.
 
-``src.secrets`` names variables, such as ``OPENAI_API_KEY``. Set each one in the environment of the evaluation service,
+To call a model outside Reef, such as a judge, name it in `inference.models
+<../../reference/configuration-inference.rst#name-models-outside-reef>`__ of the deployment. Reef sends the call and
+keeps the provider's key.
+
+``src.secrets`` names variables, such as ``HF_TOKEN``. Set each one in the environment of the evaluation service,
 which is the process of ``reef serve`` when one process runs every service. A round fails when a variable is
 missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``.
 

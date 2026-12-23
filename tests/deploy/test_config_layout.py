@@ -21,7 +21,12 @@ from reef.config.layout import (
     translate_references,
 )
 from reef.config.loading import load_config
-from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
+from reef.config.parsing import (
+    check_component_sections,
+    mounted_recipe_settings,
+    normalize_service_config,
+    service_config_from_mapping,
+)
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
@@ -287,6 +292,11 @@ def test_a_refused_value_is_named_by_its_public_setting_and_the_file(tmp_path, p
     assert str(refused.value).startswith(f"config {path.resolve()}: ") and message in str(refused.value)
 
 
+def named_model(name, **entry):
+    """The section of a deployment file with the one model ``name`` in ``inference.models``."""
+    return {"inference": {"models": {name: {"model": "m", **entry}}}}
+
+
 @pytest.mark.parametrize(
     ("section", "message"),
     [
@@ -302,6 +312,15 @@ def test_a_refused_value_is_named_by_its_public_setting_and_the_file(tmp_path, p
             "harness.agent takes adapter, binary and timeout-s, not timeout-ss",
         ),
         ({"harness": {"agent": {"timeout-s": 30, "timeout_s": 30}}}, "harness.agent names timeout-s twice"),
+        (named_model("a/b", url="http://u"), "inference.models names a model 'a/b'; a name has letters, digits"),
+        (named_model("active", url="http://u"), "inference.models may not name a model 'active'"),
+        (named_model("served", url="http://u"), "inference.models may not name a model 'served'"),
+        (named_model("judge"), "inference.models.judge"),
+        (named_model("judge", url="u"), "inference.models.judge.url must be an absolute http or https URL"),
+        (named_model("judge", url="http://u", api="soap"), "inference.models.judge"),
+        (named_model("judge", url="http://u", token="t"), "inference.models.judge"),
+        (named_model("judge", url="http://u", **{"timeout-s": 0}), "inference.models.judge"),
+        (named_model("judge", url="http://u", **{"timeout-s": float("inf")}), "inference.models.judge"),
     ],
 )
 def test_a_key_that_no_component_reads_stops_the_deployment_before_any_process_starts(
@@ -312,10 +331,20 @@ def test_a_key_that_no_component_reads_stops_the_deployment_before_any_process_s
 
     monkeypatch.setattr(orchestrator, "_Stack", must_not_start)
     path = tmp_path / "serve.yaml"
-    path.write_text(yaml.safe_dump({"inference": {"upstream-url": "http://localhost:8000"}, **section}))
+    inference = {"upstream-url": "http://localhost:8000", **section.get("inference", {})}
+    path.write_text(yaml.safe_dump({**section, "inference": inference}))
     with pytest.raises(DeployConfigError) as refused:
         orchestrator._run_orchestrator(str(path))
     assert str(refused.value).startswith(f"config {path.resolve()}: {message}")
+
+
+def test_the_check_of_the_named_models_reads_no_environment(tmp_path):
+    """The process that serves inference reads the variable of a key, which can be another process."""
+    section = named_model("my-judge", url="https://provider.test", **{"api-key-env": "NO_SUCH_VARIABLE"})
+    section["inference"]["upstream-url"] = "http://localhost:8000"
+    settings = service_config_from_mapping(orchestrator.resolve_config(section, {}, tmp_path / "serve.yaml").config)
+    check_component_sections(settings)
+    assert settings.inference_models == section["inference"]["models"]
 
 
 def test_an_operation_that_reads_no_component_section_does_not_check_it(tmp_path):
@@ -388,6 +417,14 @@ def test_a_routing_flag_replaces_the_files_value_in_the_other_spelling(tmp_path)
         orchestrator.resolve_config(raw, {"reef.routing-deployment.sr_cpus": "2"}, tmp_path / "serve.yaml").config
     )
     assert settings.routing_deployment.sr_cpus == 2
+
+
+def test_a_flag_of_a_named_model_replaces_the_files_value_and_keeps_the_name(tmp_path):
+    raw = named_model("my-judge", url="http://u", **{"timeout-s": 30})
+    raw["inference"]["upstream-url"] = "http://localhost:8000"
+    resolved = orchestrator.resolve_config(raw, {"inference.models.my-judge.timeout_s": "60"}, tmp_path / "serve.yaml")
+    settings = service_config_from_mapping(resolved.config)
+    assert settings.inference_models == {"my-judge": {"model": "m", "url": "http://u", "timeout-s": 60}}
 
 
 def test_a_flag_does_not_hide_a_key_that_the_file_names_twice(tmp_path):

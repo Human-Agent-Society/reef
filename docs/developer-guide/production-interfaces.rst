@@ -521,6 +521,9 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
        APIs to it. Without ``upstream-api``, Reef itself calls the provider in ``openai`` when the list has it, and else
        in the first entry.
      - Empty: each call goes to the provider unchanged
+   * - ``inference.models``
+     - Models outside Reef by name, for the ``src`` scripts of recipe rounds. Reef adds the key
+     - Empty
    * - ``inference.serving-config``
      - The settings of a ``RuntimeFactory`` of your own
      - Empty
