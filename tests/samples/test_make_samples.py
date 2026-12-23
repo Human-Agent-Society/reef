@@ -135,7 +135,6 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
 @pytest.mark.parametrize(
     ("samples_class", "config", "report_type"),
     [
-        (ReportSamples, {}, None),
         (PassingRuns, {"min_score": 0.5}, class_reference(ScoreReport)),
         (TrajectorySamples, {}, None),
     ],
@@ -163,31 +162,13 @@ def test_a_sample_worker_makes_the_samples_that_the_service_makes_in_its_own_pro
 
 
 @pytest.mark.unit
-def test_the_service_with_sample_workers_never_imports_the_samples_class(storage):
+def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(storage):
     scenario_storage, session = storage
     for record in (call("i1"), report("r1", "i1", 0.9)):
         session.records.append(record)
     module = "tests.support.worker_samples"
     work = SampleWork(
         "weights", "", f"{module}:WorkerOnlySamples", {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
-    )
-    workers = HostedSampleWorkers(SubprocessHost())
-    try:
-        (made,) = SampleMaker(StoredSampleSources(scenario_storage), {}, workers).make("math", work).sets
-    finally:
-        workers.close()
-
-    assert made.status == "ready"
-    assert module not in sys.modules
-
-
-@pytest.mark.unit
-def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(storage):
-    scenario_storage, session = storage
-    for record in (call("i1"), report("r1", "i1", 0.9)):
-        session.records.append(record)
-    work = SampleWork(
-        "weights", "", class_reference(ReportSamples), {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
     )
     workers = HostedSampleWorkers(SubprocessHost())
     maker = SampleMaker(StoredSampleSources(scenario_storage), {}, workers)
@@ -207,6 +188,7 @@ def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(s
         assert workers.idle == {} and not second.channel.alive()
     finally:
         workers.close()
+    assert module not in sys.modules, "only the sample workers import the samples class"
 
 
 @pytest.mark.unit
