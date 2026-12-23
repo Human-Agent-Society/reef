@@ -712,10 +712,12 @@ class CurrentNames(SchemaStep):
         prefix = "samples:"
         keys = set(
             connection.execute(
-                select(item_sets.c.owner, item_sets.c.name).where(
+                select(item_sets.c.owner, item_sets.c.name)
+                .where(
                     item_sets.c.kind == "trajectory_set",
                     func.substr(item_sets.c.name, 1, len(prefix)) == prefix,
                 )
+                .distinct()
             ).tuples()
         )
         # A deleted trajectory keeps its sets in its metadata, and a restore puts it in them again.
@@ -726,15 +728,15 @@ class CurrentNames(SchemaStep):
             Column("kind", String(16)),
             Column("metadata_json", Text),
         )
-        for row in connection.execute(
+        for deleted in connection.execute(
             select(deleted_items.c.owner, deleted_items.c.metadata_json).where(
                 deleted_items.c.kind == "trajectory",
                 deleted_items.c.metadata_json.contains(f'"{prefix}', autoescape=True),
             )
         ):
             keys.update(
-                (row.owner, name)
-                for name in json.loads(row.metadata_json).get(SET_KEYS["trajectory_set"], ())
+                (deleted.owner, name)
+                for name in json.loads(deleted.metadata_json).get(SET_KEYS["trajectory_set"], ())
                 if name.startswith(prefix)
             )
         set_count = 0
@@ -746,6 +748,14 @@ class CurrentNames(SchemaStep):
                 select(stored_sets.c.source_key).where(*owned, stored_sets.c.name == key)
             ).first()
             if named is not None and named.source_key is not None:
+                logger.warning(
+                    "the data store upgrade left stored set %r of %r with its existing source key %r; "
+                    "future recorded samples will use a separate set for %r",
+                    key,
+                    owner,
+                    named.source_key,
+                    key,
+                )
                 continue
             attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
             if named is None and len(canonical_json(attributes).encode("utf-8")) > MAX_SET_ATTRIBUTES_BYTES:
