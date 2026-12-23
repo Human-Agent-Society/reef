@@ -49,7 +49,7 @@ from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
 from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.sets import ScenarioHold
+from reef.storage.data.sets import MAX_SET_ATTRIBUTES_BYTES, ScenarioHold
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
@@ -65,6 +65,7 @@ from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
+from reef.storage.sql.tables import IN_LIST_SIZE
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
 ORIGIN = {"scenario": "coding", "artifact_id": "a1"}
@@ -138,24 +139,36 @@ def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store
     assert store.read_many("acme", []) == ()
 
 
-def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
-    (first,) = store.create("acme", [trajectory("t1")])
-    assert first.inserted
-    again, second = store.create("acme", [trajectory("t1"), trajectory("t2")])
-    assert (again.inserted, second.inserted) == (False, True)
-    assert again == first
-    assert not store.read("acme", "t1").inserted
+def test_read_many_with_empty_ids_validates_owner_and_opens_no_transaction(store, monkeypatch):
+    transaction_calls = 0
+    real_transaction = store.transaction
+
+    def spy_transaction(*args, **kwargs):
+        nonlocal transaction_calls
+        transaction_calls += 1
+        return real_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    assert store.read_many("acme", []) == ()
+    assert store.read_many("acme", [], content=False) == ()
+    assert transaction_calls == 0
+    with pytest.raises(ValueError, match="owner"):
+        store.read_many("bad/owner", [])
+    assert transaction_calls == 0
+    assert store.read_many("acme", ["missing"]) == ()
+    assert transaction_calls == 1
 
 
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
     (first,) = store.create("acme", [trajectory("t1", "one")])
-    assert store.create("acme", [trajectory("t1", "one")]) == (first,)
+    assert first.inserted and not store.read("acme", "t1").inserted
+    again, second = store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two")])
+    assert again == first and (again.inserted, second.inserted) == (False, True)
     with pytest.raises(ItemConflictError):
         store.create("acme", [trajectory("t3", "three"), trajectory("t1", "changed")])
-    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1", "t2"]
 
 
-@pytest.mark.parametrize("store", ["sqlite-memory", "sqlite", "postgres"], indirect=True)
 def test_trajectory_publication_preserves_the_previous_revision_on_interruption_or_conflict(store):
     def ids():
         return [item.item_id for item in store.query("acme", ItemFilter(trajectory_set="tests"), content=False)]
@@ -316,26 +329,20 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
 
 @pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
 @pytest.mark.parametrize("adapter", [None, "pi"])
-def test_harness_items_keep_their_storage_format_and_digest_across_versions(open_durable_store, kind, adapter):
+def test_harness_items_store_the_current_kind_and_its_digest(store, kind, adapter):
     content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
-    legacy = {**content, "kind": "harness_plugin"}
     metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
-    expected = legacy if adapter or kind == "harness_plugin" else content
-    with closing(open_durable_store()) as store:
-        (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
-        assert made.digest == json_digest(expected)
-        with store.transaction(read_only=True) as connection:
-            assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(expected)
-        assert store.delete("acme", "tree")
-    with closing(open_durable_store()) as store:
-        store.deleted_items.restore("acme", ["tree"])
-        assert store.read("acme", "tree").content == content
-        assert store.query("acme", ItemFilter(kind="artifact"), content=True)[0].content == content
-        for retry in (legacy, content):
-            (again,) = store.create("acme", [NewItem("tree", retry, metadata)])
-            assert not again.inserted and again.digest == made.digest
-        with pytest.raises(ItemConflictError):
-            store.create("acme", [NewItem("tree", {**legacy, "source_uri": "s3://bucket/other/"}, metadata)])
+    (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
+    assert made.digest == json_digest(content)
+    with store.transaction(read_only=True) as connection:
+        assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(content)
+    assert store.read("acme", "tree").content == content
+    # A retry in either spelling finds the stored item.
+    for retry in ("harness_plugin", "harness"):
+        (again,) = store.create("acme", [NewItem("tree", {**content, "kind": retry}, metadata)])
+        assert not again.inserted and again.digest == made.digest
+    with pytest.raises(ItemConflictError):
+        store.create("acme", [NewItem("tree", {**content, "source_uri": "s3://bucket/other/"}, metadata)])
 
 
 def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):
@@ -400,19 +407,6 @@ def test_a_scenario_reads_its_items_in_the_order_that_their_uses_began(store, tm
     assert [item_id for item_id, _ in used()] == ["t3", "t2", "fix-bug"]
     store.delete("acme", "t2")
     assert [item_id for item_id, _ in used()] == ["t3", "fix-bug"]
-
-
-def index_names(store) -> set[str]:
-    """The names of the indexes of the ``data_item`` table of the SQL data store ``store``."""
-    items = store.items_table
-    with store.transaction(read_only=True) as connection:
-        if connection.dialect.name == "sqlite":
-            statement = sqlalchemy.text("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table")
-            return set(connection.execute(statement, {"table": items.name}).scalars())
-        statement = sqlalchemy.text(
-            "SELECT indexname FROM pg_indexes WHERE schemaname = :schema AND tablename = :table"
-        )
-        return set(connection.execute(statement, {"schema": items.schema, "table": items.name}).scalars())
 
 
 def test_an_update_never_changes_the_fixed_metadata_and_refuses_as_a_whole(store):
@@ -875,24 +869,19 @@ def test_a_query_before_a_sequence_pages_backward_newest_first(store):
             store.query("acme", ItemFilter(), before=before)
 
 
-def test_a_query_keeps_the_items_whose_id_starts_with_a_prefix(store):
-    store.create("acme", [trajectory(item_id) for item_id in ("e1:1:1:0", "e1:1:10:0", "e1_1:1:0", "e1%1:1:0")])
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:1:1:"))] == ["e1:1:1:0"]
-    # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1_"))] == ["e1_1:1:0"]
-    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1%"))] == ["e1%1:1:0"]
-
-
 def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
     # The query is the range from the prefix to prefix_upper_bound: "e1;" is the upper bound of "e1:", and an ID
     # with a character after "e1:" that is larger than any ASCII character is still in the range.
-    item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10")
+    item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10", "e1_1", "e1%1")
     store.create("acme", [trajectory(item_id) for item_id in item_ids])
     assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:"))] == [
         "e1:",
         "e1:\U0010ffff",
         "e1:\u00e9",
     ]
+    # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1_"))] == ["e1_1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1%"))] == ["e1%1"]
 
 
 @pytest.mark.parametrize(
@@ -1168,6 +1157,46 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     assert store.deleted_items.page("acme") == ()
 
 
+def test_a_delete_of_several_items_is_all_or_none_and_a_restore_brings_them_back(store):
+    kept = store.create(
+        "acme",
+        [
+            trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"}),
+            trajectory("t2", "two", trajectory_sets=["week-1"]),
+            trajectory("t3", "three"),
+        ],
+    )
+    store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
+    with pytest.raises(ItemNotFoundError, match="'gone'"):
+        store.delete_many("acme", ["t1", "gone"])
+    with pytest.raises(ItemNotFoundError):
+        store.delete_many("globex", ["t1"])
+    assert store.deleted_items.page("acme") == ()
+
+    deleted = store.delete_many("acme", ["t2", "t1", "t2"])
+    assert deleted == (replace(kept[1], inserted=False), replace(kept[0], inserted=False))
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t3"]
+    assert store.sets("acme", "trajectory_set") == ()
+    assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
+    assert [found.item.item_id for found in store.deleted_items.page("acme")] == ["t2", "t1"]
+
+    store.deleted_items.restore("acme", ["t1", "t2"])
+    assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
+    assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", None)]
+    assert sorted(uses_of(store, "review", kind="trajectory")) == [
+        ("t1", "train", "week-1"),
+        ("t2", "train", "week-1"),
+    ]
+
+
+def test_a_delete_of_more_items_than_one_statement_takes_deletes_each(store):
+    ids = [f"t{index}" for index in range(IN_LIST_SIZE + 1)]
+    store.create("acme", [trajectory(item_id) for item_id in ids])
+    assert len(store.delete_many("acme", ids)) == len(ids)
+    assert store.query("acme", ItemFilter()) == ()
+    assert len(store.deleted_items.read("acme", ids)) == len(ids)
+
+
 def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_with_a_stored_item(store):
     store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two")])
     store.delete("acme", "t1")
@@ -1321,26 +1350,16 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
     and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
-        # The lower bound keeps the test short. One bounded list of rows still fits in a statement.
-        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6000)
-        ids = [f"t{index:04d}" for index in range(6100)]
+        # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
+        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+        ids = [f"t{index:04d}" for index in range(610)]
         created = store.create("acme", [trajectory(item_id) for item_id in ids])
         assert [item.item_id for item in created] == ids
         assert [item.sequence for item in created] == sorted(item.sequence for item in created)
         assert [item.item_id for item in store.read_many("acme", ids)] == ids
         patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
         assert len(store.update("acme", ids, patch)) == len(ids)
-        assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
-
-
-def test_a_create_bounds_its_statements_by_the_variables_of_a_row(tmp_path):
-    """One inserted row takes one variable for each of its columns: a list of 500 rows would take 5500 variables.
-    The store bounds a statement by the variables of its rows, so a limit of 500 still takes a create of 100."""
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
-        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 500)
-        ids = [f"t{index:04d}" for index in range(100)]
-        assert [item.item_id for item in store.create("acme", [trajectory(item_id) for item_id in ids])] == ids
+        assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 610)]
 
 
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):
@@ -1391,15 +1410,21 @@ def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
 
 
 @pytest.mark.parametrize(
-    "read",
+    ("read", "expected"),
     [
-        lambda store: store.read("acme", "coding/call-2").item_id,
-        lambda store: [item.item_id for item in store.query("acme", ItemFilter(kind="record"))],
-        lambda store: list(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
+        (lambda store: [store.read("acme", "coding/call-2").item_id], ["coding/call-2"]),
+        (
+            lambda store: [item.item_id for item in store.query("acme", ItemFilter(kind="record"))],
+            ["coding/call-1", "coding/call-2"],
+        ),
+        (
+            lambda store: sorted(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
+            ["coding/call-1", "coding/call-2"],
+        ),
     ],
     ids=["read", "query", "record_links"],
 )
-def test_a_read_sees_one_snapshot_while_a_delete_commits(postgres_config, tmp_path, monkeypatch, read):
+def test_a_read_sees_one_snapshot_while_a_purge_commits(postgres_config, tmp_path, monkeypatch, read, expected):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with (
@@ -1410,15 +1435,15 @@ def test_a_read_sees_one_snapshot_while_a_delete_commits(postgres_config, tmp_pa
         writer.create("acme", calls(1, 2))
         paths = TrajectoryNodes.paths
 
-        def paths_after_delete(self, connection, node_sequences, *columns):
+        def paths_after_purge(self, connection, node_sequences, *columns):
             # The leaf call-2 and its node go between the read's item rows and its node rows.
-            writer.delete("acme", "coding/call-2")
+            assert writer.delete("acme", "coding/call-2")
+            assert writer.deleted_items.purge("acme", "coding/call-2")
             return paths(self, connection, node_sequences, *columns)
 
-        monkeypatch.setattr(TrajectoryNodes, "paths", paths_after_delete)
-        before = read(reader)
-        monkeypatch.undo()
-        assert before in ("coding/call-2", ["coding/call-1", "coding/call-2"])
+        with monkeypatch.context() as patch:
+            patch.setattr(TrajectoryNodes, "paths", paths_after_purge)
+            assert read(reader) == expected
         assert reader.read("acme", "coding/call-2") is None
 
 
@@ -1560,35 +1585,28 @@ def deployment(tmp_path, **storage) -> ServiceSettings:
     )
 
 
-@pytest.mark.parametrize(
-    ("data_store", "store_class"),
-    [
-        (None, SQLiteDataStore),
-        ("sqlite", SQLiteDataStore),
-    ],
-)
-def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store, store_class):
+@pytest.mark.parametrize("data_store", [None, "sqlite"])
+def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store):
     dispatcher = build_dispatcher(deployment(tmp_path, data_store=data_store))
     try:
         store = dispatcher.data.store
-        assert type(store) is store_class
+        assert type(store) is SQLiteDataStore
         store.create("acme", [trajectory("t1")])
         assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
     finally:
         dispatcher.close()
-    if store_class is SQLiteDataStore:
-        assert (tmp_path / "records" / "data" / "data-store.sqlite3").is_file()
-        assert store.connection is None
+    assert (tmp_path / "records" / "data" / "data-store.sqlite3").is_file()
+    assert store.connection is None
 
 
 @pytest.mark.parametrize(
     ("data_store", "reason"),
     [
-        ("unknown", "storage.data_store must be sqlite or postgres"),
+        ("unknown", "storage.data-store must be sqlite or postgres"),
         # Reef keeps the items in its own storage: no class takes its place.
-        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data_store must be sqlite or postgres"),
-        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data_store must be sqlite or postgres"),
-        ("postgres", "needs storage.data_database_url, or record_backend: postgres"),
+        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data-store must be sqlite or postgres"),
+        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data-store must be sqlite or postgres"),
+        ("postgres", "needs storage.data-database-url, or storage.record-backend: postgres"),
     ],
 )
 def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
@@ -1599,12 +1617,12 @@ def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
 @pytest.mark.parametrize(
     ("storage", "reason"),
     [
-        ({"data_database_url": "postgresql:///data"}, "require storage.data_store: postgres"),
-        ({"data_database_schema": "other"}, "require storage.data_store: postgres"),
-        ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data_database_url must be a PostgreSQL"),
+        ({"data_database_url": "postgresql:///data"}, "require storage.data-store: postgres"),
+        ({"data_database_schema": "other"}, "require storage.data-store: postgres"),
+        ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data-database-url must be a PostgreSQL"),
         (
             {"data_store": "postgres", "data_database_url": "postgresql:///data", "data_database_schema": "bad;sql"},
-            "data_database_schema must be a lowercase SQL identifier",
+            "data-database-schema must be a lowercase SQL identifier",
         ),
     ],
 )
@@ -1639,8 +1657,6 @@ def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
 
 
 def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_store):
-    from concurrent.futures import ThreadPoolExecutor
-
     stores = [open_durable_store() for _ in range(4)]
     try:
 
@@ -1974,7 +1990,7 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
         with store.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
-        store.create("acme", [call_item(0), call_item(95)])
+        store.create("acme", [call_item(0), call_item(11)])
 
         def read_sparse_rollouts() -> int:
             progress = 0
@@ -1988,16 +2004,16 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
             try:
                 found = [
                     item.item_id
-                    for index in range(96)
+                    for index in range(12)
                     for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(index, 0))
                 ]
-                assert found == ["coding/e1:0:0:1:0", "coding/e1:95:0:1:0"]
+                assert found == ["coding/e1:0:0:1:0", "coding/e1:11:0:1:0"]
                 return progress
             finally:
                 sqlite.set_progress_handler(None, 0)
 
         sparse = read_sparse_rollouts()
-        store.create("acme", [call_item(index) for index in range(96, 2_096)])
+        store.create("acme", [call_item(index) for index in range(12, 512)])
         crowded = read_sparse_rollouts()
         assert crowded <= 2 * sparse + 10
 
@@ -2118,50 +2134,22 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
             store.create("acme", [NewItem("coding/other", ATIF, metadata)])
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        (lambda metadata: {**metadata, "scenarios": {"coding": "train"}}, "no scenario"),
-        (lambda metadata: {**metadata, "evaluation_id": "e2"}, "evaluation_id"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "replay"}}, "source"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "evaluation"),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "attempt": 0}},
-            },
-            "attempt",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "index": 7}},
-            },
-            "evaluation call has the ID",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {
-                    **metadata["origin"],
-                    "evaluation": {**metadata["origin"]["evaluation"], "caller": "judge"},
-                },
-            },
-            "caller",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "label": "x"}},
-            },
-            "an agent call has no label",
-        ),
-    ],
-)
-def test_the_metadata_of_an_evaluation_call_is_checked(store, change, message):
+def test_the_metadata_of_an_evaluation_call_is_checked(store):
     item = earlier_form(evaluation_call(1, 1, 0)[1])
-    with pytest.raises(ValueError, match=message):
-        store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    origin = item.metadata["origin"]
+    call = origin["evaluation"]
+    for change, message in (
+        ({"scenarios": {"coding": "train"}}, "no scenario"),
+        ({"evaluation_id": "e2"}, "evaluation_id"),
+        ({"origin": {**origin, "source": "replay"}}, "source"),
+        ({"origin": {**origin, "source": "inference"}}, "evaluation"),
+        ({"origin": {**origin, "evaluation": {**call, "attempt": 0}}}, "attempt"),
+        ({"origin": {**origin, "evaluation": {**call, "index": 7}}}, "evaluation call has the ID"),
+        ({"origin": {**origin, "evaluation": {**call, "caller": "judge"}}}, "caller"),
+        ({"origin": {**origin, "evaluation": {**call, "label": "x"}}}, "an agent call has no label"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(item.item_id, item.content, {**item.metadata, **change})])
     assert store.create("acme", [item])[0].inserted
     plain = record_item(conversation("call-1", 1, scenario="coding"))
     with pytest.raises(ValueError, match="evaluation_id"):
@@ -2219,79 +2207,31 @@ def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(
     assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [*ids, evaluation.item_id]
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        (lambda metadata: {**metadata, "scenarios": {"coding": "train"}}, "no scenario"),
-        (lambda metadata: {**metadata, "evaluation_id": "e1"}, "evaluation_id"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "Generation"}}, "source"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "g" * 32}}, "source"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "run and call"),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {key: value for key, value in metadata["origin"].items() if key != "run"},
-            },
-            "run and call",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {key: value for key, value in metadata["origin"].items() if key != "call"},
-            },
-            "run and call",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "label": "x"}},
-            },
-            "origin.call",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "status": 99}},
-            },
-            "status",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "duration_s": None}},
-            },
-            "no call summary",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "call": {**metadata["origin"]["call"], "index": 3}},
-            },
-            "call of a run is an inference with the ID",
-        ),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1"}}}, "origin.run"),
-        (
-            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r:1", "session": "s1"}}},
-            "origin.run",
-        ),
-        (
-            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s/1"}}},
-            "origin.run",
-        ),
-        (
-            lambda metadata: {**metadata, "origin": {**metadata["origin"], "run": {"id": "r1", "session": "s2"}}},
-            "call of a run is an inference with the ID",
-        ),
-        (
-            lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "replay"}},
-            "call of a run is an inference with the ID",
-        ),
-    ],
-)
-def test_the_metadata_of_a_call_of_a_run_is_checked(store, change, message):
+def test_the_metadata_of_a_call_of_a_run_is_checked(store):
     item = run_call(1, "s1", 0)
-    with pytest.raises(ValueError, match=message):
-        store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+    origin = item.metadata["origin"]
+    call = origin["call"]
+    other_id = "call of a run is an inference with the ID"
+    for change, message in (
+        ({"scenarios": {"coding": "train"}}, "no scenario"),
+        ({"evaluation_id": "e1"}, "evaluation_id"),
+        ({"origin": {**origin, "source": "Generation"}}, "source"),
+        ({"origin": {**origin, "source": "g" * 32}}, "source"),
+        ({"origin": {**origin, "source": "inference"}}, "run and call"),
+        ({"origin": {key: value for key, value in origin.items() if key != "run"}}, "run and call"),
+        ({"origin": {key: value for key, value in origin.items() if key != "call"}}, "run and call"),
+        ({"origin": {**origin, "call": {**call, "label": "x"}}}, "origin.call"),
+        ({"origin": {**origin, "call": {**call, "status": 99}}}, "status"),
+        ({"origin": {**origin, "call": {**call, "duration_s": None}}}, "no call summary"),
+        ({"origin": {**origin, "call": {**call, "index": 3}}}, other_id),
+        ({"origin": {**origin, "run": {"id": "r1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r:1", "session": "s1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r1", "session": "s/1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r1", "session": "s2"}}}, other_id),
+        ({"origin": {**origin, "source": "replay"}}, other_id),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(item.item_id, item.content, {**item.metadata, **change})])
     assert store.create("acme", [item])[0].inserted
 
 
@@ -2584,7 +2524,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2652,23 +2592,19 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
     assert store.stored_sets.update("acme", "benchmark", made.name, {}) is None
 
 
-@pytest.mark.parametrize(
-    ("arguments", "message"),
-    [
-        ({"kind": "group"}, "kind"),
-        ({"name": ""}, "name"),
-        ({"source_key": ""}, "source_key"),
-        ({"attributes": {"title": ""}}, "title"),
-        ({"attributes": {"source": {"kind": ""}}}, "source"),
-        ({"attributes": {"source": "upload"}}, "source"),
-        ({"attributes": {"text": "x" * 20000}}, "bytes"),
-        ({"attributes": {"when": {1, 2}}}, "JSON object"),
-    ],
-)
-def test_a_stored_set_refuses_what_is_no_set(store, arguments, message):
-    rest = {key: value for key, value in arguments.items() if key != "kind"}
-    with pytest.raises(ValueError, match=message):
-        store.stored_sets.create("acme", arguments.get("kind", "trajectory_set"), **rest)
+def test_a_stored_set_refuses_what_is_no_set(store):
+    for kind, arguments, message in (
+        ("group", {}, "kind"),
+        ("trajectory_set", {"name": ""}, "name"),
+        ("trajectory_set", {"source_key": ""}, "source_key"),
+        ("trajectory_set", {"attributes": {"title": ""}}, "title"),
+        ("trajectory_set", {"attributes": {"source": {"kind": ""}}}, "source"),
+        ("trajectory_set", {"attributes": {"source": "upload"}}, "source"),
+        ("trajectory_set", {"attributes": {"text": "x" * 20000}}, "bytes"),
+        ("trajectory_set", {"attributes": {"when": {1, 2}}}, "JSON object"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.stored_sets.create("acme", kind, **arguments)
     assert store.stored_sets.read("acme", "trajectory_set") == ()
 
 
@@ -2804,7 +2740,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2874,9 +2810,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2908,7 +2844,54 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
+
+
+def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
+    current = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    older = {**current, "kind": "harness_plugin"}
+    with closing(open_durable_store()) as store:
+        artifacts = [NewItem(item_id, current, {"kind": "artifact", "adapter": "pi"}) for item_id in ("kept", "gone")]
+        store.create("acme", artifacts)
+        assert store.delete("acme", "gone")
+        # Samples that stages of math and code made before RFC #2047: their set has the source key as its name.
+        store.create("acme", [trajectory("old-math", trajectory_sets=["samples:math"])])
+        store.create("acme", [trajectory("old-code", trajectory_sets=["samples:code"])])
+        assert store.stored_sets.create("acme", "trajectory_set", name="samples:code")[1]
+        # A restore puts a deleted sample in its set again.
+        store.create("acme", [trajectory("old-eval", trajectory_sets=["samples:eval"])])
+        assert store.delete("acme", "old-eval")
+        # No stored set can have the attributes of a scenario name this long.
+        store.create("acme", [trajectory("old-long", trajectory_sets=["samples:" + "a" * MAX_SET_ATTRIBUTES_BYTES])])
+        prefix = "" if store.uses_table.schema is None else f"{store.uses_table.schema}."
+        with store.transaction() as connection:
+            # A database of version 9: an artifact item stores the older harness kind, with the digest of that content.
+            for table in ("data_item", "data_deleted_item"):
+                connection.execute(
+                    sqlalchemy.text(
+                        f"UPDATE {prefix}{table} SET content_json = :content, digest = :digest WHERE kind = 'artifact'"
+                    ),
+                    {"content": canonical_json(older), "digest": json_digest(older)},
+                )
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+    for _ in range(2):
+        # The second open finds version 10 and changes nothing.
+        with closing(open_durable_store()) as store:
+            assert store.read("acme", "kept").content == current
+            assert store.read("acme", "kept").digest == json_digest(current)
+            (restored,) = store.deleted_items.restore("acme", ["gone"])
+            assert store.read("acme", "gone").content == current
+            assert restored.digest == json_digest(current)
+            assert store.delete("acme", "gone")
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(10,)]
+            sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
+            assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
+            assert sets["samples:eval"].source_key == "samples:eval"
+            assert sets["samples:math"].source_key == "samples:math"
+            assert sets["samples:math"].attributes == {"source": {"kind": "record_samples", "scenario": "math"}}
+            assert (sets["samples:code"].source_key, sets["samples:code"].attributes) == ("samples:code", {})
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):

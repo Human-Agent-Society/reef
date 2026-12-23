@@ -40,8 +40,7 @@ implementations — override only what your algorithm needs):
        ``before_train`` before the worker trains the samples of a call, for
        families that keep state on the actor (a frozen teacher, for one).
     6. **train step**  — ``train``: critic→actor orchestration in the training
-       component; ``rollout_metrics`` for telemetry; ``finish_rollout`` after the
-       checkpoint is recorded.
+       component; ``rollout_metrics`` for telemetry.
 
 Stages 1-4 and 6 run in the training component's process (the Reef server).
 Stage 5 runs in Megatron workers that only receive a serialized ``args``
@@ -83,8 +82,8 @@ module, which imports torch. The class checks the form of each reference when
 Python defines it. The training service checks, without importing it, that the
 module's source file defines each function, when it resolves the algorithm
 (:meth:`SlimeAlgorithm.worker_function_problems`), so a misspelt reference
-fails at ``reef serve`` and not on a GPU. Each worker imports the functions
-when it starts.
+refuses the job when it is submitted, and does not fail on a GPU. Each worker
+imports the functions when it starts.
 
 The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
 module therefore imports the algorithm's module, which imports no torch, Ray or
@@ -258,7 +257,6 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         ``prepare_rollout``           — pre-training work in the training component.
         ``train``                     — critic→actor orchestration.
         ``rollout_metrics``           — telemetry after training.
-        ``finish_rollout``            — work after the job recorded a rollout's checkpoint.
         ``policy_gradient_weight``    — the loss's per-token weight, for score centering.
 
     The worker functions (each optional; a ``package.module:function`` reference to a function of the GPU workers):
@@ -565,6 +563,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         """Pre-training work in the training component (teacher scoring, etc.). Default: no-op."""
         return {}
 
+    def close(self) -> None:
+        """Release resources held by a bound algorithm instance. Default: no-op."""
+        return
+
     def configure_critic_args(self, critic_args: Namespace) -> None:
         """Adjust the critic role's args (lambda, freeze patterns, etc.). Default: no-op."""
         return
@@ -589,11 +591,6 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def rollout_metrics(self, rollout_data: dict[str, Any]) -> dict[str, Any]:
         """Return telemetry metrics after training. Default: none."""
         return {}
-
-    def finish_rollout(self, args: Namespace, rollout_id: int) -> None:
-        """Work in the training component after the job recorded the checkpoint of ``rollout_id``. Before that, the job
-        can still fail, and the next job then starts from an earlier checkpoint. Default: no-op."""
-        return
 
     # --- runtime binding ---
 

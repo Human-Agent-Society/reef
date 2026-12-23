@@ -177,6 +177,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert init["mode"] == "offline"
     assert init["resume"] == "allow"
     assert init["reinit"] == "create_new"
+    assert init["settings"] == {"console": "off"}
     assert init["group"] == "pg/math"
     assert init["name"] == "smoke-segment-0"
     assert init["config"] == {
@@ -339,6 +340,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
         WandbSettings(enabled=True, mode="offline"),
         model=None,
         training_config={},
+        client=_StubClient(),
     ).correlation_metrics(_context())
     assert default_group["experiment/group"] == "math"
 
@@ -360,11 +362,15 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert config.tags == ("baseline", "cpu")
     assert config.active is True
 
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take api_key;"):
         WandbSettings.from_mapping({"enabled": True, "api_key": "must-not-be-accepted"})
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings: group, name"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take group, name;"):
         WandbSettings.from_mapping({"group": "legacy", "name": "legacy"})
     assert WandbSettings.from_mapping({"enabled": True, "mode": " "}).mode == "online"
+    hyphens = WandbSettings.from_mapping({"group-prefix": "g", "name-prefix": "n", "upload-checkpoints": True})
+    assert (hyphens.group_prefix, hyphens.name_prefix, hyphens.upload_checkpoints) == ("g", "n", True)
+    with pytest.raises(ValueError, match=r"observability\.wandb names name-prefix twice, in both spellings"):
+        WandbSettings.from_mapping({"name-prefix": "a", "name_prefix": "a"})
     with pytest.raises(ValueError, match="tags must be a list of strings"):
         WandbSettings.from_mapping({"tags": "baseline"})
     # The constructor checks the same conditions as the section reader.
@@ -380,12 +386,18 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
         _event(commit_number=1, run_step=0),
         metrics={
             "train/loss": 0.25,
-            "train_steps": [{"train/loss": 0.5, "train/step": 0}, {"train/loss": 0.4, "train/step": 1}],
+            # Slime's own "train/step" is not monotonic when rollouts have varying step counts, so no row takes it.
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.5, "train/step": 76}, {"train/loss": 0.4, "train/step": 1}],
         },
     )
     second = dataclasses.replace(
         _event(commit_number=2, run_step=1),
-        metrics={"train/loss": 0.2, "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}]},
+        metrics={
+            "train/loss": 0.2,
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}],
+        },
     )
 
     tracker.record(first)
@@ -399,6 +411,7 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     assert [row["step/step"] for row in step_rows] == [0, 1, 2, 3, 4]
     assert [row["step/loss"] for row in step_rows] == pytest.approx([0.5, 0.4, 0.3, 0.25, 0.22])
     assert [row["reef/commit_number"] for row in step_rows] == [1, 1, 2, 2, 2]
+    assert [row["train/step"] for row in job_rows] == [0, 1]
     assert rows.index(job_rows[0]) == 2 and rows.index(job_rows[1]) == 6
     assert "train_steps" not in job_rows[0] and "step/loss" not in job_rows[0]
     assert run.summary["reef/optimizer_steps"] == 5
@@ -419,28 +432,6 @@ def test_wandb_optimizer_step_counter_resumes_from_the_run_summary() -> None:
     step_rows = [m for m, _ in client.runs[0].logged if "step/step" in m]
     assert [row["step/step"] for row in step_rows] == [40]
     assert client.runs[0].summary["reef/optimizer_steps"] == 41
-
-
-@pytest.mark.unit
-def test_backend_train_step_in_metrics_never_overrides_the_run_step_axis() -> None:
-    # Slime drains its own "train/step" (rollout_id * num_steps_per_rollout +
-    # step_id) up with the job metrics; it is not monotonic when rollouts have
-    # varying step counts, so the job row must keep the context's run_step.
-    client = _StubClient()
-    tracker = _tracker(client)
-    event = dataclasses.replace(
-        _event(commit_number=3, run_step=2),
-        metrics={"train/loss": 0.2, "train/step": 76, "train_steps": [{"train/loss": 0.3, "train/step": 76}]},
-    )
-
-    tracker.record(event)
-
-    run = client.runs[0]
-    rows = [metrics for metrics, _ in run.logged]
-    job_row = next(row for row in rows if "train/loss" in row and "step/loss" not in row)
-    assert job_row["train/step"] == 2
-    step_row = next(row for row in rows if "step/loss" in row)
-    assert step_row["step/step"] == 0
 
 
 def test_operational_metrics_use_wall_time_without_advancing_the_training_axis() -> None:
@@ -581,3 +572,44 @@ def test_the_run_of_a_context_is_named_with_its_page_while_the_run_is_open() -> 
     failed = _tracker(_StubClient(fail_init=True))
     failed.record(_event())
     assert failed.experiment_run(_context()) is None
+
+
+@pytest.mark.unit
+def test_initialize_run_releases_console_writes_and_disables_wandb_console(monkeypatch) -> None:
+    import io
+    import sys
+
+    wandb = pytest.importorskip("wandb")
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    original_stdout_write = stdout.write
+    original_stderr_write = stderr.write
+    console_capture._patch(stdout, {})
+    console_capture._patch(stderr, {})
+    assert stdout.write.__code__.co_name == "write_with_callbacks"
+    assert stderr.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    init_calls: list[dict[str, object]] = []
+    writes_during_init: list[tuple[object, object]] = []
+
+    def fake_init(**kwargs):
+        writes_during_init.append((sys.stdout.write, sys.stderr.write))
+        init_calls.append(kwargs)
+        return _StubRun(config=kwargs.get("config"))
+
+    monkeypatch.setattr(wandb, "init", fake_init)
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="offline"),
+        model="Qwen/test",
+        training_config={},
+    )
+    tracker.record(_event())
+
+    assert writes_during_init == [(original_stdout_write, original_stderr_write)]
+    assert stdout.write == original_stdout_write
+    assert stderr.write == original_stderr_write
+    assert init_calls[0]["settings"] == {"console": "off"}

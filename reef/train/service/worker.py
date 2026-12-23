@@ -220,32 +220,42 @@ class TrainingJobWorker(QueueWorker):
 
         No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
         other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
-        ``lost_runs``. The queue row stays locked while the worker cancels the run and reads its resources
-        (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the resources of a
-        later attempt. The resources stay when the item finished and no other known run scope finished it: the next
-        job can continue on them. The caller releases the returned resources and then clears ``releasing_runs``.
+        ``lost_runs``. The queue row stays locked while the worker confirms the cancellation and reads the run's
+        resources (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the
+        resources of a later attempt. The slow writes of the cancellation run before and after that, because the row
+        lock can block every other writer of the queue. The resources stay when the item finished and no other known
+        run scope finished it: the next job can continue on them. The caller releases the returned resources and then
+        clears ``releasing_runs``.
         """
         with self.lost_runs_lock:
             if job_id not in self.lost_runs or job_id in self.releasing_runs:
                 # Another slot of this worker has checked the run, or releases it now.
                 return None
+            if self.can_adopt_run(self.queue.read(JOBS_QUEUE, job_id)):
+                return None
             resources: object | None = None
-            with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
-                other_scope = (
-                    self.run_scope is not None
-                    and current is not None
-                    and current.run_scope is not None
-                    and self.run_scope != current.run_scope
-                )
-                if current is not None and not current.final and not other_scope:
+            with (
+                self.component.cancellation(job_id) as cancellation,
+                self.queue.locked_item(JOBS_QUEUE, job_id) as current,
+            ):
+                # Control can have retried the job, or added it again, since the first look.
+                if self.can_adopt_run(current):
                     return None
-                self.component.cancel(job_id)
-                if current is None or current.state == "failed" or other_scope:
+                cancellation.confirm()
+                if current is None or current.state == "failed" or self.has_other_scope(current):
                     resources = self.component.job_resources(job_id)
             self.lost_runs.remove(job_id)
             if resources is not None:
                 self.releasing_runs.add(job_id)
         return resources
+
+    def can_adopt_run(self, current: WorkItem | None) -> bool:
+        """Whether an attempt of the item ``current`` holds the local run of its job, or can still take it over."""
+        return current is not None and not current.final and not self.has_other_scope(current)
+
+    def has_other_scope(self, current: WorkItem) -> bool:
+        """Whether the last attempt of ``current`` is known to reach other runs than this worker."""
+        return None not in (self.run_scope, current.run_scope) and self.run_scope != current.run_scope
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.
@@ -301,9 +311,12 @@ class TrainingJobWorker(QueueWorker):
                     try:
                         self.checks.validate(job.scenario, job.component, Path(checkpoint.artifact_path))
                     except (ValueError, ReefError) as exc:
-                        with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
+                        with (
+                            self.component.cancellation(job.job_id) as cancellation,
+                            self.queue.locked_item(JOBS_QUEUE, item.id) as current,
+                        ):
                             self.check_job_claim(item, current)
-                            self.component.cancel(job.job_id)
+                            cancellation.confirm()
                         # A person reads the records of a refused job first.
                         self.store_records(item, job)
                         raise ItemFailedError(

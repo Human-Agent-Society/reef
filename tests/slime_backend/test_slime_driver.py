@@ -162,6 +162,22 @@ def parsed(tmp_path, monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def exit_calls(monkeypatch) -> list[tuple[Any, ...]]:
+    """What ``driver.main`` leaves to call at the exit of its process: each function with its arguments.
+
+    Some tests run ``driver.main`` in their own process, whose exit status it must not change.
+    """
+    calls: list[tuple[Any, ...]] = []
+
+    def _unregister(function: Callable[..., object]) -> None:
+        calls[:] = [call for call in calls if call[0] != function]
+
+    registry = types.SimpleNamespace(register=lambda *call: calls.append(call), unregister=_unregister)
+    monkeypatch.setattr(driver, "atexit", registry)
+    return calls
+
+
 def sft_job(component: SlimeTrainingComponent, job_id: str = "job-0", start: str | None = None) -> TrainingJob:
     return TrainingJob(
         job_id,
@@ -216,7 +232,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
 
 
 #: A driver that saves rollout 0 in the save root and Megatron root that it parses from the deployment's arguments
-#: in its own working directory, the job's directory, as ``start_slime_runner`` does.
+#: in its own working directory, the job's directory, as ``SlimeWorkers.start`` does.
 PARSING_DRIVER = """
 import json, sys
 from pathlib import Path
@@ -577,10 +593,25 @@ class Runner:
         if Path("failing-close").exists():
             raise RuntimeError("the workers did not end")
 
+class SlimeWorkers:
+    # Before the start there is nothing to release.
+    is_released, has_closed, runner = True, False, None
+
+    def start(self, settings, job, directory, *, serving):
+        self.is_released = False
+        self.runner = Runner(settings, job, directory)
+        return self.runner
+
+    def close(self):
+        if not self.has_closed:
+            self.has_closed = True
+            if self.runner is not None:
+                self.runner.close()
+            self.is_released = True
+
 runner = types.ModuleType("reef.train.slime_backend.runner")
-runner.start_slime_runner = lambda settings, job, directory, *, serving: Runner(settings, job, directory)
+runner.SlimeWorkers = SlimeWorkers
 runner.dispose_component_serving = None
-runner.WorkerReleaseError = type("WorkerReleaseError", (RuntimeError,), {})
 sys.modules[runner.__name__] = runner
 from reef.train.slime_backend import driver
 driver.main()
@@ -887,6 +918,64 @@ def test_a_cancel_while_the_driver_starts_leaves_no_failure(stepped, monkeypatch
     # The driver ended before it started workers, and the next job gets a new one.
     assert not (stepped.root / "driver-events").exists()
     assert ran(stepped, sft_job(stepped, "job-1")).state == "finished"
+
+
+#: ``driver.main`` over a start that takes workers and fails after Ray replaced the handler of SIGTERM. One SIGTERM
+#: arrives just before ``main`` changes the handler, and another one before the next line of ``main``.
+TWICE_INTERRUPTED_DRIVER = """
+import signal, sys, types
+
+signals, set_handler = [], signal.signal
+
+def interrupt():
+    signals.append(signal.SIGTERM)
+    signal.raise_signal(signal.SIGTERM)
+
+def interrupt_then_set(signum, handler):
+    if not signals:
+        interrupt()
+    return set_handler(signum, handler)
+
+def interrupt_next_line(frame, event, argument):
+    if frame.f_code is not driver.main.__code__:
+        return None
+    if event == "line" and len(signals) == 1:
+        interrupt()
+    return interrupt_next_line
+
+class SlimeWorkers:
+    is_released = True
+
+    def start(self, settings, job, directory, *, serving):
+        self.is_released = False
+        set_handler(signal.SIGTERM, lambda signum, frame: sys.exit(signum))
+        signal.signal = interrupt_then_set
+        raise RuntimeError("the workers did not start")
+
+    def close(self):
+        self.is_released = True
+
+runner = types.ModuleType("reef.train.slime_backend.runner")
+runner.SlimeWorkers = SlimeWorkers
+runner.dispose_component_serving = None
+sys.modules[runner.__name__] = runner
+from reef.train.slime_backend import driver
+sys.settrace(interrupt_next_line)
+driver.main()
+"""
+
+
+@pytest.mark.unit
+def test_no_driver_starts_after_repeated_signals_prevented_the_release(stepped, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(stepped, "script", TWICE_INTERRUPTED_DRIVER)
+        failed = ran(stepped, sft_job(stepped))
+    # Ray's handler gave the status 15, which would claim a release.
+    assert failed.state == "failed" and f"exited with {RELEASE_FAILED_EXIT_STATUS};" in failed.error
+
+    refused = ran(stepped, sft_job(stepped, "job-1"))
+    assert refused.state == "failed" and "driver of job job-0 did not confirm the release" in refused.error
+    assert not (stepped.root / "driver-events").exists()
 
 
 @pytest.mark.unit
@@ -1615,9 +1704,7 @@ def test_the_actor_and_the_critic_read_the_jobs_copy_of_the_overrides(role_confi
     changed = write_rates(2e-6, 4e-6)
 
     calls: dict[str, Any] = {}
-    monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
-    )
+    replace_runner(monkeypatch, lambda settings, serving: Runner(settings, calls, serving))
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     driver.main([str(directory)])
 
@@ -1730,12 +1817,10 @@ def test_an_algorithm_that_can_choose_the_overrides_gets_the_deployments_path(
         component.close()
 
     calls: dict[str, Any] = {}
-    monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
-    )
+    replace_runner(monkeypatch, lambda settings, serving: Runner(settings, calls, serving))
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     driver.main([str(directory)])
-    # The arguments of the workers, as start_slime_runner makes them from the settings that the driver gives it.
+    # The arguments of the workers, as SlimeWorkers.start makes them from the settings that the driver gives it.
     args, _, _ = argument_module.job_slime_arguments(
         calls["settings"],
         objective_loss_family(job.parameters["objective"]),
@@ -2239,6 +2324,17 @@ class Runner:
         self.calls["closed"] = True
 
 
+def replace_runner(patch: pytest.MonkeyPatch, make_runner: Callable[[SlimeSettings, bool], Runner]) -> None:
+    """Let ``SlimeWorkers.start`` take only the runner of ``make_runner``, which gets the settings and ``serving``."""
+
+    def _start(workers, settings, job, directory, *, serving):
+        workers.is_released = False
+        workers.runner = make_runner(settings, serving)
+        return workers.runner
+
+    patch.setattr(slime_runner.SlimeWorkers, "start", _start)
+
+
 def job_directory(root: Path, data: JobData, rollout: bool) -> Path:
     directory = root / "reef-jobs" / "job-0"
     start = root / "reef-starts" / "base"
@@ -2269,9 +2365,7 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     tmp_path, monkeypatch, task_job, session
 ):
     calls: dict[str, Any] = {}
-    monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
-    )
+    replace_runner(monkeypatch, lambda settings, serving: Runner(settings, calls, serving))
     (tmp_path / "add").mkdir()
     data = JobData("tasks", (TaskSample(tmp_path / "add"),)) if task_job else batch_for(0)
     directory = job_directory(tmp_path, data, task_job)
@@ -2301,9 +2395,7 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
         def run(self, job, directory):
             raise RuntimeError("the workers died")
 
-    monkeypatch.setattr(
-        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Failing(settings, calls)
-    )
+    replace_runner(monkeypatch, lambda settings, serving: Failing(settings, calls))
     directory = job_directory(tmp_path, batch_for(0), False)
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
@@ -2319,12 +2411,15 @@ def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, c
                 raise SystemExit("the workers did not end")
             raise RuntimeError("the workers did not end")
 
-    def start(settings, job, directory, *, serving):
+    def start(workers, settings, job, directory, *, serving):
+        workers.is_released = False
         if released_by == "the failed start":
-            raise slime_runner.WorkerReleaseError("the workers did not end")
-        return Unreleased(settings, {})
+            workers.resources = Unreleased(settings, {})
+            raise RuntimeError("the workers did not start")
+        workers.runner = Unreleased(settings, {})
+        return workers.runner
 
-    monkeypatch.setattr(driver, "start_slime_runner", start)
+    monkeypatch.setattr(slime_runner.SlimeWorkers, "start", start)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     with pytest.raises(SystemExit) as exited:
         driver.main([str(job_directory(tmp_path, batch_for(0), False))])
@@ -2339,33 +2434,42 @@ def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_relea
     tmp_path, monkeypatch, owner, moment
 ):
     previous, set_handler = signal.getsignal(signal.SIGTERM), signal.signal
-    sent: list[str] = []
+    events: list[str] = []
 
     def send() -> None:
-        sent.append(moment)
+        events.append("signal")
         signal.raise_signal(signal.SIGTERM)
 
     def send_then_set(signum, handler):
         # Python runs the old handler for a signal that arrived just before the change.
+        monkeypatch.setattr(signal, "signal", set_handler)
         send()
         return set_handler(signum, handler)
 
-    def start(settings, job, directory, *, serving):
+    class Unreleased:
+        def close(self):
+            events.append("release")
+            raise RuntimeError("the workers did not end")
+
+    def start(workers, settings, job, directory, *, serving):
+        workers.is_released, workers.resources = False, Unreleased()
         if owner == "Ray":
             set_handler(signal.SIGTERM, lambda signum, frame: sys.exit(signum))
         if moment == "before the handler changes":
             monkeypatch.setattr(signal, "signal", send_then_set)
         else:
             monkeypatch.setattr("traceback.print_exc", send)
-        raise slime_runner.WorkerReleaseError("the workers did not end")
+        raise RuntimeError("the workers did not start")
 
-    monkeypatch.setattr(driver, "start_slime_runner", start)
+    monkeypatch.setattr(slime_runner.SlimeWorkers, "start", start)
     try:
         with pytest.raises(SystemExit) as exited:
             driver.main([str(job_directory(tmp_path, batch_for(0), False))])
     finally:
         set_handler(signal.SIGTERM, previous)
-    assert exited.value.code == RELEASE_FAILED_EXIT_STATUS and sent == [moment]
+    assert exited.value.code == RELEASE_FAILED_EXIT_STATUS
+    # The signal prevented no attempt of the release.
+    assert events == (["signal", "release"] if moment == "before the handler changes" else ["release", "signal"])
 
 
 @pytest.mark.unit
@@ -2380,11 +2484,22 @@ def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_relea
         ("failed start", 1),
         ("signal during the start", signal.SIGTERM),
         ("failed release of a failed start", RELEASE_FAILED_EXIT_STATUS),
-        ("signal before the runner is assigned", RELEASE_FAILED_EXIT_STATUS),
+        ("signal before the driver gets the runner", signal.SIGTERM),
+        # The signal at each line is then a second one, before or after the first.
+        ("signal as the driver handles a failed start", 1),
     ],
 )
-def test_a_signal_at_any_line_claims_no_release_that_did_not_run(tmp_path, monkeypatch, ending, status, ray_status):
+def test_a_signal_at_any_line_claims_no_release_that_did_not_run(
+    tmp_path, monkeypatch, exit_calls, ending, status, ray_status
+):
     events: list[str] = []
+    set_handler = signal.signal
+
+    def send_then_set(signum, new_handler):
+        # Python runs the old handler for a signal that arrived just before the change.
+        monkeypatch.setattr(signal, "signal", set_handler)
+        signal.raise_signal(signal.SIGTERM)
+        return set_handler(signum, new_handler)
 
     class EndingRunner(Runner):
         def run(self, job, directory):
@@ -2397,29 +2512,30 @@ def test_a_signal_at_any_line_claims_no_release_that_did_not_run(tmp_path, monke
         def close(self):
             events.append("release")
 
-    def start(settings, job, directory, *, serving):
+    class Resources:
+        """What the start took before its runner."""
+
+        def close(self):
+            if ending == "failed release of a failed start":
+                raise RuntimeError("the workers did not end")
+            events.append("release")
+
+    def start(workers, settings, job, directory, *, serving):
         events.append("start")
+        workers.is_released, workers.resources = False, Resources()
         if ray_status is not None:
             signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(ray_status))
-        if ending == "failed release of a failed start":
-            raise slime_runner.WorkerReleaseError("the workers did not end")
-        if ending in ("failed start", "signal during the start"):
-            # As start_slime_runner does before it raises the error or the SystemExit of a signal.
-            events.append("release")
-            if ending == "failed start":
-                raise RuntimeError("the workers did not start")
+        if ending == "signal as the driver handles a failed start":
+            monkeypatch.setattr(signal, "signal", send_then_set)
+            raise RuntimeError("the workers did not start")
+        if ending in ("failed start", "failed release of a failed start"):
+            raise RuntimeError("the workers did not start")
+        if ending == "signal during the start":
             signal.raise_signal(signal.SIGTERM)
-        return EndingRunner(settings, {})
-
-    class InterruptedReturn:
-        """``start`` with a signal after it returned, so the error does not come from ``start`` and no one has the
-        runner."""
-
-        __code__ = start.__code__
-
-        def __call__(self, *arguments, **options):
-            start(*arguments, **options)
+        workers.runner = EndingRunner(settings, {})
+        if ending == "signal before the driver gets the runner":
             signal.raise_signal(signal.SIGTERM)
+        return workers.runner
 
     def send_at_line(frame, event, argument):
         """Send SIGTERM before the line number ``line`` of those that ``driver.main`` runs after the start."""
@@ -2432,13 +2548,17 @@ def test_a_signal_at_any_line_claims_no_release_that_did_not_run(tmp_path, monke
                 signal.raise_signal(signal.SIGTERM)
         return send_at_line
 
-    is_lost = ending == "signal before the runner is assigned"
-    monkeypatch.setattr(driver, "start_slime_runner", InterruptedReturn() if is_lost else start)
+    monkeypatch.setattr(slime_runner.SlimeWorkers, "start", start)
+    can_release = ending != "failed release of a failed start"
+    # Only Ray's handler raises at a second signal, which can then prevent the release.
+    can_prevent = ending == "signal as the driver handles a failed start" and ray_status is not None
+    prevented: list[int] = []
     directory = job_directory(tmp_path, batch_for(0), False)
     handler, trace = signal.getsignal(signal.SIGTERM), sys.gettrace()
     try:
         for line in itertools.count(1):
             events.clear()
+            exit_calls.clear()
             monkeypatch.setattr(sys, "stdin", io.StringIO(""))
             sys.settrace(send_at_line)
             try:
@@ -2451,12 +2571,23 @@ def test_a_signal_at_any_line_claims_no_release_that_did_not_run(tmp_path, monke
                 exited = 1
             finally:
                 sys.settrace(trace)
-            assert "release" in events or exited == RELEASE_FAILED_EXIT_STATUS, f"line {line} exits with {exited}"
+            if exit_calls:
+                # This call ends the process, whatever its status was.
+                [(function, exited)] = exit_calls
+                assert function is os._exit
+            released = events.count("release")
+            if can_prevent and released == 0:
+                prevented.append(line)
+            else:
+                assert released == int(can_release), f"line {line} exits with {exited}"
+            # A signal at no line prevents a true report of the release.
+            assert (exited != RELEASE_FAILED_EXIT_STATUS) is (released == 1), f"line {line} exits with {exited}"
             if "signal" not in events:
                 # The driver ended before this line, so no signal changed its status.
                 break
     finally:
-        signal.signal(signal.SIGTERM, handler)
-    if ending == "signal during the start" and ray_status is not None:
+        set_handler(signal.SIGTERM, handler)
+    assert bool(prevented) is can_prevent
+    if ending.startswith("signal") and ending != "signal during the job" and ray_status is not None:
         status = ray_status
     assert line > 5 and exited == status

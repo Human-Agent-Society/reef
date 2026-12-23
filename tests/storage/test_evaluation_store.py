@@ -366,19 +366,12 @@ def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(o
         assert evaluations.read("new").stop_reason == "rollouts_lost"
 
 
-def test_evaluations_survive_a_restart(open_durable_storage):
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        session.evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
-        session.evaluations.finish("e1", result=RESULT, finished_at=12.0)
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        assert session.evaluations.read("e1").result == RESULT
-
-
 def test_upgrade_adds_digest_storage_and_archive_keeps_it_scoped(open_durable_storage):
     pinned = replace(REQUEST, task_names=("add",), task_digests=("1" * 64,))
     with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
         evaluations = session.evaluations
-        old = evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        old = evaluations.finish("old", result=RESULT, finished_at=12.0)
         with evaluations.database._transaction(write=True) as connection:
             connection.execute(DropTable(evaluations.digests))
     with closing(open_durable_storage()) as storage:

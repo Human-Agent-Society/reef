@@ -37,7 +37,7 @@ The Reef server: its address, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host. The src script of a recipe run's round calls the model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host. The src script of a recipe run's round calls the model that its scenario serves at this URL too (default: reef.recipe-api-url). Other recipes ignore it.
 
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
@@ -46,13 +46,13 @@ The Reef server: its address, authentication and scenario limits.
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
    ``reef.recipe-host`` : plugin : unset
-       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config path), which a recipe's pipeline.source names.
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: in_process refuses it.
 
    ``reef.recipe-sources`` : plugin : unset
-       Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none.
+       Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if it sets them, else the deployment keeps none and refuses a recipe run.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset refuses the start of a recipe run.
 
    ``reef.recipe-harbor`` : string : harbor
        The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
@@ -204,7 +204,10 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
 
    ``data.url`` : string : unset
-       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens.
+       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback or in data.plain-http-hosts.
+
+   ``data.plain-http-hosts`` : list : []
+       Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or wildcard. The reads then send their token and get their answers over the network in plain text, so name only a host inside a private network that you trust. Empty allows loopback only.
 
    ``data.credentials`` : plugin : unset
        Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
@@ -275,11 +278,11 @@ Request providers and engines that serve trained weights.
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
 
-   ``inference.upstream-api`` : string : openai
-       Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
+   ``inference.upstream-api`` : string : openai, else the first of ``inference.upstream-apis``
+       The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, it is an entry of that list: by default openai when the list has it, else the first entry.
 
    ``inference.upstream-apis`` : list : []
-       Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). With openai in the list, Reef converts calls in the other dialects to it.
+       The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). With openai in the list, Reef converts calls in the other dialects to it.
 
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.
@@ -519,7 +522,7 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
 
    ``harness`` : object : unset
-       The harness section as a JSON/YAML object on the command line; its keys are listed below.
+       The harness section as a JSON or YAML object on the command line.
 
 **harness.**
 
@@ -532,16 +535,16 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        The harness binary; none installs the adapter's pinned one.
 
    ``harness.models`` : object : {}
-       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout_s, and api_key or api_key_env. The name served is refused.
+       The methods' own models by name: url, model, optional api (openai, responses or anthropic), timeout-s, api-key or api-key-env, and metadata. The name served is refused.
 
    ``harness.model-metadata`` : object : {}
-       Model metadata by exact model name: context_window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
+       Model metadata by exact model name: context-window, a positive token count, and reasoning, a boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as codex. Without an entry for the model, such an adapter's binding reads the provider's /models.
 
    ``harness.state-dir`` : string : .reef/harness
        The directory of each scenario's history and job records. A relative path resolves against the working directory of the Reef process.
 
    ``harness.agent`` : object : unset
-       The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
+       The coding agent a method runs: adapter, binary and timeout-s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
 
 Sandboxes
 ~~~~~~~~~
@@ -704,7 +707,7 @@ Experiment tracking and record tracing.
    ``observability.tracing`` : object : {}
        Record tracing over OpenTelemetry, as a JSON/YAML object.
 
-**observability.wandb.** These keys take underscores only.
+**observability.wandb.**
 
 .. container:: config
 
@@ -717,11 +720,11 @@ Experiment tracking and record tracing.
    ``observability.wandb.entity`` : string : unset
        W&B entity (user or team) of the runs. Reef needs it to give the URL of an offline run.
 
-   ``observability.wandb.group_prefix`` : string : unset
-       Prefix of each scenario's W&B group. The group is <group_prefix>/<scenario>; without a prefix it is the scenario name.
+   ``observability.wandb.group-prefix`` : string : unset
+       Prefix of each scenario's W&B group. The group is <group-prefix>/<scenario>; without a prefix it is the scenario name.
 
-   ``observability.wandb.name_prefix`` : string : unset
-       Start of each run name in place of the scenario name. A run is named <name_prefix>-segment-<N>.
+   ``observability.wandb.name-prefix`` : string : unset
+       Start of each run name in place of the scenario name. A run is named <name-prefix>-segment-<N>.
 
    ``observability.wandb.tags`` : list : []
        W&B tags of every run.
@@ -732,10 +735,10 @@ Experiment tracking and record tracing.
    ``observability.wandb.directory`` : string : unset
        Directory of the local W&B run files. Reef creates it.
 
-   ``observability.wandb.upload_checkpoints`` : boolean : false
+   ``observability.wandb.upload-checkpoints`` : boolean : false
        Upload the files of each committed checkpoint as a W&B artifact.
 
-**observability.tracing.** These keys take underscores only.
+**observability.tracing.**
 
 .. container:: config
 
@@ -751,7 +754,7 @@ Experiment tracking and record tracing.
    ``observability.tracing.headers`` : object : unset
        Other request headers for the tracing backend, as a mapping of strings. Authorization is refused here; use observability.tracing.authorization.
 
-   ``observability.tracing.service_name`` : string : reef
+   ``observability.tracing.service-name`` : string : reef
        The service.name resource attribute of the spans.
 
 Recipe file

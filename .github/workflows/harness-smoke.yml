@@ -244,9 +244,9 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/dsh
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@deepseek-ai/dsh@0.1.2-alpha.5
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@deepseek-ai/dsh@0.3.0-rc.4
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh@0.1.2-alpha.5
+        run: npm install --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh@0.3.0-rc.4
       - run: python -m pytest tests/smoke/test_real_dsh.py
         env:
           REEF_REAL_DSH_BINARY: ${{ runner.temp }}/dsh/node_modules/.bin/dsh

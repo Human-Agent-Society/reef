@@ -64,6 +64,25 @@ def test_report_accepts_and_echoes_client_agent_record_id(dispatcher_stack) -> N
 
 
 @pytest.mark.unit
+def test_a_report_answer_names_the_keys_that_reef_dropped(dispatcher_stack) -> None:
+    async def run() -> None:
+        dispatcher = dispatcher_stack.enter_context(
+            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+        )
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            receipt = {"agent_record_id": "r-1", "scenario": HEADERS["x-reef-scenario"], "request_type": "report"}
+            known = await client.post("/reef/report", json=_report(agent_record_id="r-1"), headers=HEADERS)
+            assert known.status == 200 and await known.json() == receipt
+            misspelled = {**_report(agent_record_id="r-1"), "scores": 1.0, "artifact_id": "a-1"}
+            # The dropped keys are not stored, so the request is a retry of the first one.
+            dropped = await client.post("/reef/report", json=misspelled, headers=HEADERS)
+            assert dropped.status == 200, await dropped.text()
+            assert await dropped.json() == {**receipt, "ignored_fields": ["artifact_id", "scores"]}
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_report_rejects_non_string_agent_record_id_without_storing(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(

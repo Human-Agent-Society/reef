@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 import tests
 from tests.support.grouped_pg import PgAlgorithm
-from tests.support.recipe_files import OPD_MOUNT, SDPO_MOUNT, load_recipe_config, mounted_recipe
+from tests.support.recipe_files import SDFT_MOUNT, load_recipe_config, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -17,11 +17,12 @@ from tests.support.runtime_stubs import (
     job_sized_stages,
     live_objects,
 )
+from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
+from tests.support.step_recipe import StepJobData, StepRecipe, StepReport
+from tests.support.threshold_pipeline import ThresholdJobData
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
-from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.config.parsing import service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import recipe_config_from_mapping
@@ -45,6 +46,7 @@ from reef.train.jobs.base import NoJobData
 from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
@@ -78,21 +80,20 @@ def sao_recipe(section: dict) -> WeightTrainingRecipe:
     )
 
 
-def tttd_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings:
+def step_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings:
     return pipeline_stages(
-        TTTDRecipe,
+        StepRecipe,
         {"samples": {"config": {"groups_per_step": groups_per_step, "rollouts_per_group": rollouts_per_group}}},
     )
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("spec", [OpenClawRLRecipe.pipeline_spec(), SAO_STAGES, TTTDRecipe.pipeline_spec()])
-def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(spec) -> None:
+def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do() -> None:
     for key in ("max_staleness", "max-staleness"):
         with pytest.raises(
             PluginConfigError, match=r"max_staleness was removed.*Remove the key.*recipe\.algorithm\.max-artifact-lag"
         ):
-            job_sized_stages(spec, {"samples": {"config": {key: 0}}})
+            job_sized_stages(SAO_STAGES, {"samples": {"config": {key: 0}}})
 
 
 @pytest.mark.unit
@@ -131,7 +132,7 @@ def test_an_sao_recipe_file_takes_its_lag_bound_from_its_algorithm_section() -> 
 
 @pytest.mark.unit
 def test_control_keeps_the_lag_bound_out_of_the_jobs() -> None:
-    recipe = load_recipe(OpenClawRLRecipe, {"algorithm": {"max-artifact-lag": 4, "lambda-alpha": "1.5"}}, {})
+    recipe = load_recipe(SlimeBuiltinRecipe, {"algorithm": {"max-artifact-lag": 4, "lambda-alpha": "1.5"}}, {})
     parameters = recipe.parameters_by_kind("slime")
     assert parameters["trajectory"]["algorithm_options"] == {"lambda-alpha": "1.5"}
 
@@ -144,23 +145,9 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
     assert recipe_class_for("harness_evolve") is None
 
 
-def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
-    mappings = {
-        recipe_type.__name__: resolve_objective(
-            recipe_type.default_parameters("slime")["trajectory"]["objective"]
-        ).loss_family
-        for recipe_type in (OpenClawRLRecipe, TTTDRecipe)
-    }
-
-    assert mappings == {
-        "OpenClawRLRecipe": "openclawrl",
-        "TTTDRecipe": "tttd",
-    }
-
-
 def test_dotted_reference_resolves_an_external_recipe_class() -> None:
     assert recipe_class_for("reef.control.recipe.base:Recipe") is Recipe
-    assert recipe_class_for("recipes.openclawrl.recipe:OpenClawRLRecipe") is OpenClawRLRecipe
+    assert recipe_class_for(SLIME_BUILTIN_RECIPE) is SlimeBuiltinRecipe
 
 
 @pytest.mark.parametrize(
@@ -182,11 +169,11 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
     [
         (Recipe(), "recipe", NoJobData, None, None),
         (
-            OpenClawRLRecipe(
-                pipeline_stages=pipeline_stages(OpenClawRLRecipe, {"jobs": {"config": {"buffer_size": 3}}}),
+            SlimeBuiltinRecipe(
+                pipeline_stages=pipeline_stages(SlimeBuiltinRecipe, {"jobs": {"config": {"buffer_size": 3}}}),
             ),
-            "openclawrl",
-            OpenClawRLJobData,
+            "slime_builtin",
+            ThresholdJobData,
             "openclawrl",
             None,
         ),
@@ -198,11 +185,11 @@ def test_dotted_recipe_rejects_bad_references(reference: str, match: str) -> Non
             ScoredRolloutReport,
         ),
         (
-            TTTDRecipe(pipeline_stages=tttd_grid(2, 3)),
+            StepRecipe(pipeline_stages=step_grid(2, 3)),
+            "step",
+            StepJobData,
             "tttd",
-            TTTDJobData,
-            "tttd",
-            TTTDGroupedRolloutReport,
+            StepReport,
         ),
     ],
 )
@@ -223,7 +210,7 @@ def test_concrete_recipe_builds_its_processor_objective_and_report_type(
     assert trainer.pipeline.context.report_type is report_type
 
 
-def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None:
+def test_recipe_build_resolves_its_declared_objective_in_a_fresh_process() -> None:
     # A service process never imports the Slime driver: the objective resolves through the recipe class's
     # declaration alone. In-process tests cannot pin this (a sibling test may have imported the objective's module
     # for the whole session), hence the subprocess.
@@ -233,15 +220,15 @@ def test_tttd_build_resolves_its_declared_objective_in_a_fresh_process() -> None
             "-c",
             (
                 f"import sys; sys.path.insert(0, {str(Path(tests.__file__).parent.parent)!r})\n"
-                "from recipes.tttd import TTTDRecipe\n"
+                "from tests.support.step_recipe import StepRecipe\n"
                 "from tests.support.records import memory_records\n"
                 "from reef.control.recipe.stages import PipelineSettings\n"
                 "from tests.support.runtime_stubs import STUB_ROOT, live_objects\n"
                 "grid = {'samples': {'config': {'groups_per_step': 1, 'rollouts_per_group': 3}},"
                 " 'jobs': {'config': {'job_samples': 3}}}\n"
-                "stages = PipelineSettings.from_setting(grid, spec=TTTDRecipe.pipeline_spec(), environ={})\n"
+                "stages = PipelineSettings.from_setting(grid, spec=StepRecipe.pipeline_spec(), environ={})\n"
                 "from tests.support.trainers import recipe_trainer\n"
-                "recipe = TTTDRecipe(pipeline_stages=stages)\n"
+                "recipe = StepRecipe(pipeline_stages=stages)\n"
                 "trainer = recipe_trainer(recipe, live_objects(), 'math', memory_records('math'), root=STUB_ROOT)\n"
                 "objective = trainer.pipeline.context.job_parameters['trajectory']['objective']\n"
                 "assert objective == 'tttd'\n"
@@ -278,16 +265,8 @@ def _turn_inference(agent_record_id: str, tokens: list[int], log_prob: float) ->
     [
         (sao_recipe({}), {}),
         (
-            TTTDRecipe(pipeline_stages=tttd_grid(1, 3)),
-            {
-                "algorithm": "tttd",
-                "step": 0,
-                "group": 0,
-                "rollout": 0,
-                "groups_per_step": 1,
-                "rollouts_per_group": 3,
-                "comparison_set": "tttd-step-0-group-0",
-            },
+            StepRecipe(pipeline_stages=step_grid(1, 3)),
+            {"step": 0, "group": 0, "rollout": 0},
         ),
     ],
 )
@@ -312,58 +291,9 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
     assert "r1" not in pipeline.classic_recipe.stage.releasable_record_ids()
 
 
-def test_openclawrl_recipe_never_trains_on_reports() -> None:
-    # The judging lives inside the pipeline's samples stage: a report is consumed
-    # held for retention only — terminal on sight, releasable, never a candidate.
-    trainer = recipe_trainer(
-        OpenClawRLRecipe(pipeline_stages=pipeline_stages(OpenClawRLRecipe, {})),
-        live_objects(),
-        "math",
-        memory_records("math"),
-        root=STUB_ROOT,
-    )
-    pipeline = trainer.pipeline
-    pipeline.push(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.REPORT,
-            agent_record_id="r1",
-            payload={"score": 1.0, "references": ["i1"]},
-            references=("i1",),
-        )
-    )
-    assert not pipeline.ready(1)
-    decision = pipeline.classic_recipe.stage.releasable_record_ids()
-    assert "r1" in decision
-    assert "r1" in decision
-    trainer.close()
-
-
-def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
-    recipe = build_recipe(
-        "recipes.tttd.recipe:TTTDRecipe",
-        {"REEF_TRAINER_URL": "http://trainer:8901", "REEF_TRAINER_TOKEN": "secret"},
-        config={"pipeline": {"samples": {"config": {"groups_per_step": 2, "rollouts_per_group": 3}}}},
-    )
-
-    assert isinstance(recipe, TTTDRecipe)
-    samples = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.samples
-    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (2, 3)
-
-
-def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
-    # The step grid is the samples stage's config, not the recipe's.
-    with pytest.raises(RecipeConfigError, match="does not consume"):
-        build_recipe(
-            "recipes.tttd.recipe:TTTDRecipe",
-            {},
-            config={"data": {"groups_per_step": 2}},
-        )
-
-
 def test_training_recipe_requires_its_training_component() -> None:
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
-        check_recipe_objects(build_recipe("recipes.tttd.recipe:TTTDRecipe", {}), LiveObjects())
+        check_recipe_objects(build_recipe("tests.support.step_recipe:StepRecipe", {}), LiveObjects())
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -381,9 +311,9 @@ class SlimeOnlyRecipe(WeightTrainingRecipe):
         # A backend that runs only its built-in algorithms runs no class of a recipe.
         (f"{__name__}:ClassAlgorithmRecipe", None, "and none for a backend that runs only its built-in algorithms"),
         (f"{__name__}:ClassAlgorithmRecipe", "tinker", None),
-        # A recipe that names no algorithm class runs on such a backend: TTTD names the built-in tttd.
-        ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
-        ("recipes.tttd.recipe:TTTDRecipe", None, None),
+        # A recipe that names no algorithm class runs on such a backend: the test recipe names the built-in tttd.
+        ("tests.support.step_recipe:StepRecipe", "tinker", None),
+        ("tests.support.step_recipe:StepRecipe", None, None),
         ("reef.plugins.samples:WeightTrainingRecipe", None, None),
     ],
 )
@@ -408,17 +338,17 @@ SLIME_NAMES = "opd, openclawrl, opsd, sao, sdft, sdpo, sft, slime_dataset, tttd"
 @pytest.mark.parametrize(
     ("facts", "recipe", "objective", "message"),
     [
-        # OpenClaw-RL's recipe names the built-in openclawrl, which only Slime has.
+        # The recipe names the built-in openclawrl, which only Slime has.
         (
             TINKER_FACTS,
-            "recipes.openclawrl.recipe:OpenClawRLRecipe",
+            SLIME_BUILTIN_RECIPE,
             None,
             (
-                r"OpenClawRLRecipe cannot train on the tinker training backend: unknown tinker objective "
+                r"SlimeBuiltinRecipe cannot train on the tinker training backend: unknown tinker objective "
                 r"'openclawrl': the built-in ones are group_mean_baseline, sft, tttd;"
             ),
         ),
-        (SLIME_FACTS, "recipes.openclawrl.recipe:OpenClawRLRecipe", None, None),
+        (SLIME_FACTS, SLIME_BUILTIN_RECIPE, None, None),
         # SDPO's recipe file (None) with another job-parameters.objective.
         (
             TINKER_FACTS,
@@ -428,9 +358,9 @@ SLIME_NAMES = "opd, openclawrl, opsd, sao, sdft, sdpo, sft, slime_dataset, tttd"
         ),
         (SLIME_FACTS, None, "sdpo", None),
         (SLIME_FACTS, None, "sdpoo", f"unknown slime objective 'sdpoo': the built-in ones are {SLIME_NAMES};"),
-        # TTTD's built-in algorithm is on both backends.
-        (TINKER_FACTS, "recipes.tttd.recipe:TTTDRecipe", None, None),
-        (SLIME_FACTS, "recipes.tttd.recipe:TTTDRecipe", None, None),
+        # The built-in tttd is on both backends.
+        (TINKER_FACTS, "tests.support.step_recipe:StepRecipe", None, None),
+        (SLIME_FACTS, "tests.support.step_recipe:StepRecipe", None, None),
         # Mount imports no class reference: the backend imports it when it checks the job.
         (TINKER_FACTS, None, "my_methods.losses:MyLoss", None),
     ],
@@ -441,7 +371,7 @@ def test_mount_refuses_an_algorithm_name_that_the_training_backend_does_not_have
     built = (
         build_recipe(recipe, {})
         if recipe is not None
-        else mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
+        else mounted_recipe(SDFT_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
     )
     live = LiveObjects(runtime=StubInferenceRuntime(), training=facts)
     if message is None:
@@ -456,13 +386,13 @@ def test_mount_checks_no_name_on_a_backend_that_checks_each_jobs_objective(objec
     # A backend whose names depend on each job, such as one whose jobs each name a training image, states no names:
     # it checks the objective when it admits the job.
     live = live_objects(StubTrainingComponent(algorithm_backend=None, builtin_algorithms=None))
-    check_recipe_objects(mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}}), live)
+    check_recipe_objects(mounted_recipe(SDFT_MOUNT, {"data": {"job_parameters": {"objective": objective}}}), live)
 
 
 def test_recipe_config_routes_sections_to_their_consumers() -> None:
     settings = recipe_config_from_mapping(
         {
-            "implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe",
+            "implementation": SLIME_BUILTIN_RECIPE,
             "pipeline": {"jobs": {"config": {"buffer_size": 4}}},
             "model": {"path": "/models/qwen"},
         }
@@ -523,47 +453,25 @@ def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, 
     assert runtime.provider_key == "test-minimax-key"
 
 
-def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
+@pytest.mark.parametrize(
+    ("recipe_type", "group_id", "loss_family"),
+    [(SlimeBuiltinRecipe, None, "openclawrl"), (StepRecipe, "0", "tttd")],
+)
+def test_a_recipes_objective_prepares_its_jobs_for_its_loss_family(
+    recipe_type: type[WeightTrainingRecipe], group_id: str | None, loss_family: str
+) -> None:
     # Both driver selection and batch preparation use the same method binding.
-    from dataclasses import replace
-
-    from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
-
-    first = policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5)
-    second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
-    third = first.with_metadata(source_agent_record_id="i3", reward=1.0)
-    checked = set()
-    for recipe_type in (OpenClawRLRecipe, TTTDRecipe):
-        objective = recipe_type.default_parameters("slime")["trajectory"]["objective"]
-        expected_family = resolve_objective(objective).loss_family
-        assert recipe_type.pipeline_spec().jobs is not NoJobData
-        if recipe_type is TTTDRecipe:
-            batch = JobData(
-                "b",
-                tuple(
-                    replace(sample, group_id=str(index))
-                    for index, group in enumerate(((first, second, third),))
-                    for sample in group
-                ),
-            )
-        else:
-            batch = JobData(
-                "b",
-                (
-                    first,
-                    second,
-                ),
-            )
-        algorithm = resolve_objective(objective)
-        signal = algorithm.prepare_job(batch, {})
-        assert signal.action == "train"
-        assert algorithm.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == expected_family
-        checked.add(recipe_type.__name__)
-    assert checked == {"OpenClawRLRecipe", "TTTDRecipe"}
+    sample = replace(policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5), group_id=group_id)
+    others = (("i2", 1.5), ("i3", 1.0))
+    more = tuple(sample.with_metadata(source_agent_record_id=name, reward=reward) for name, reward in others)
+    batch = JobData("b", (sample, *more))
+    algorithm = resolve_objective(recipe_type.default_parameters("slime")["trajectory"]["objective"])
+    assert algorithm.loss_family == loss_family
+    assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == loss_family
+    assert algorithm.prepare_job(batch, {}).action == "train"
 
 
-def test_opd_recipe_file_uses_configured_runtime() -> None:
-    recipe = mounted_recipe(OPD_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
+def test_a_recipe_file_uses_the_configured_job_size() -> None:
+    recipe = mounted_recipe(SDFT_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

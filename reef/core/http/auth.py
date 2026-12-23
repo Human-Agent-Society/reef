@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
+from reef.core.http.errors import translate_http_error
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -486,7 +487,12 @@ def create_authentication_middleware(
             and request.path not in ("/healthz", "/readyz")
             and not request_authorized(request, accepted, evaluation_accepted)
         ):
-            raise web.HTTPUnauthorized(text="invalid service token")
+            # This middleware runs outside error translation, so it answers in the same form.
+            refusal = web.HTTPUnauthorized(text="invalid service token")
+            answer = translate_http_error(request, refusal)
+            if answer is None:
+                raise refusal
+            return answer
         # Without tokens, authentication is off, and every client holds the service's credential.
         request[SERVICE_CREDENTIAL] = not accepted or TOKEN_DIGEST in request
         return await handler(request)

@@ -47,13 +47,6 @@ def test_render_matches_the_golden_tree() -> None:
     assert render(SOURCE) == golden
 
 
-def test_terminus_folds_commands_into_a_second_skill_root() -> None:
-    files = render(SOURCE)
-    # Both roots carry a SKILL.md, and the renderer synthesized frontmatter on each.
-    assert files["terminus/skills/notes/SKILL.md"].startswith("---\nname: notes\n")
-    assert files["terminus-commands/summarize/SKILL.md"].startswith("---\nname: summarize\n")
-
-
 def test_terminus_rejects_config_keys_that_are_not_constructor_arguments() -> None:
     with pytest.raises(
         RenderError, match=r"key 'tmux_pane_width' in terminus/config\.json: each key must be a Terminus 2 argument"

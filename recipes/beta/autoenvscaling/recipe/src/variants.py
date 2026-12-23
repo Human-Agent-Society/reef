@@ -462,4 +462,4 @@ class Variants:
 
 def is_model_not_ready(refusal: ReefClientError) -> bool:
     """Whether Reef refuses an evaluation of the model that serves, because its active version has not loaded yet."""
-    return refusal.status == 409 and refusal.body.startswith("model_not_ready:")
+    return refusal.status == 409 and refusal.code == "model_not_ready"

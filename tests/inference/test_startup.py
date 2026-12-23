@@ -58,6 +58,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
+from reef.inference.api.service import RegisteredScenarios
 from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,
@@ -187,7 +188,9 @@ def startup(tmp_path):
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    inference = build_inference_app(coordination, storage, FixedEngineClients(Answer()), tokens=None)
+    inference = build_inference_app(
+        coordination, storage, FixedEngineClients(Answer()), tokens=None, scenarios=RegisteredScenarios(backends)
+    )
     try:
         yield control, worker, runtime, inference
     finally:
@@ -477,7 +480,9 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
             try:
                 assert await asyncio.to_thread(runtime.entered.wait, 30)
                 await asyncio.wait_for(asyncio.to_thread(control.lifecycle.delete_scenario, "math"), 2)
-                assert (await client.get(STATUS)).status == 404
+                deleted = await client.get(STATUS)
+                assert deleted.status == 404
+                assert (await deleted.json())["error"]["code"] == "scenario_not_found"
                 with pytest.raises(ScenarioDeletedError):
                     control.lifecycle.create_scenario("math")
             finally:
@@ -1011,7 +1016,9 @@ def served_scenarios(tmp_path, recipe, live, *scenarios, models=None):
             )
         while worker.run_once():
             pass
-        inference = build_inference_app(coordination, storage, FixedEngineClients(Answer()), tokens=None)
+        inference = build_inference_app(
+            coordination, storage, FixedEngineClients(Answer()), tokens=None, scenarios=RegisteredScenarios(backends)
+        )
         yield coordination, storage, inference
     finally:
         worker.stop()
@@ -1547,12 +1554,13 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     assert control.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
-def deployment(tmp_path, runtime):
+def deployment(tmp_path, runtime, backends=None):
     """Control and an inference worker on the record and coordination files of ``tmp_path``, as one start of the
-    service has them."""
+    service has them. ``backends`` is the artifact store that a start before this one left."""
     recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
-    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    if backends is None:
+        backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     control = assemble_dispatcher(
         backends,
@@ -1582,7 +1590,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
 
     restarted_runtime = PausedRuntime()
     restarted_runtime.release.set()
-    restarted, restarted_worker = deployment(tmp_path, restarted_runtime)
+    restarted, restarted_worker = deployment(tmp_path, restarted_runtime, worker.backends)
     try:
         routes = restarted.coordination.served_models
         assert not restarted.lifecycle.registry.get_or_create("math").serves

@@ -9,7 +9,13 @@ from reef.storage.data.sync import ScenarioUses
 
 
 class DataStoreUnavailableError(ServiceUnavailableError):
-    """The deployment has no data store, so it serves no data route."""
+    """The deployment has no data store, so it serves no data route.
+
+    Its code is ``data_store_unavailable``. It is not retryable: the deployment config must change first.
+    """
+
+    code = "data_store_unavailable"
+    retryable = False
 
 
 @dataclass(frozen=True)

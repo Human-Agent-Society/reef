@@ -12,9 +12,16 @@ from dataclasses import replace
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.core.work.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
+from reef.core.work.inference import (
+    CACHE_SECONDS,
+    SERVE_KIND_CONTRACT,
+    WITHDRAWAL,
+    ServePayload,
+    ServeRequest,
+    automatic_retry_count,
+)
 from reef.execution.workers import IntervalWorker
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
@@ -244,12 +251,17 @@ class ServedModelsPublisher(IntervalWorker):
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
-            if not retry_failed:
-                failed = self.coordination.serving_requests.current_request(current.name)
-                if failed is not None and failed.state == "failed" and failed.ended_at is not None:
-                    count = automatic_retry_count(failed)
-                    if moment >= failed.ended_at + retry_delay_seconds(count):
-                        retry_failed, retries = True, count + 1
+            if not redeploy and not retry_failed:
+                existing = self.coordination.serving_requests.current_request(current.name)
+                if existing is not None and canonical_json(
+                    SERVE_KIND_CONTRACT.payload_of(existing).without_redeploy().to_json()
+                ) == canonical_json(desired.to_json()):
+                    if existing.state != "failed" or existing.ended_at is None:
+                        return
+                    count = automatic_retry_count(existing)
+                    if moment < existing.ended_at + retry_delay_seconds(count):
+                        return
+                    retry_failed, retries = True, count + 1
             request = self.coordination.serving_requests.request(
                 current.name,
                 desired,

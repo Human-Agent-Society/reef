@@ -145,10 +145,11 @@ class SlimeJobs(LocalJobComponent):
         self.facts.check_import_start(artifact_dir)
         return published_start(artifact_dir)
 
-    def job_parameters(self, parameters: Mapping[str, Any]) -> SlimeJobParameters:
+    def job_parameters(self, parameters: Mapping[str, Any], *, is_submitted: bool = False) -> SlimeJobParameters:
         """``parameters`` as a value. ``ValueError``: a parameter is unknown or malformed, the objective does not
-        resolve (``resolve_objective``), or the objective refuses the scheduling."""
-        job_parameters = SlimeJobParameters.from_parameters(parameters)
+        resolve (``resolve_objective``), or the objective refuses the scheduling. ``is_submitted`` is that of
+        ``SlimeJobParameters.from_parameters``."""
+        job_parameters = SlimeJobParameters.from_parameters(parameters, is_submitted=is_submitted)
         resolve_objective(job_parameters.objective).validate_scheduling(job_parameters.scheduling)
         return job_parameters
 

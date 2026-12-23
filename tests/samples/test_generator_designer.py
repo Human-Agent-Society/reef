@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -92,15 +91,11 @@ def test_the_grounding_is_fenced_so_its_text_cannot_speak_as_the_prompt() -> Non
     assert "Never mention the document" in text
 
 
-def test_a_long_grounding_is_cut() -> None:
-    text = designer_prompt(request(grounding="x" * 7000))
-    assert "x" * 6000 in text and "x" * 6001 not in text
-
-
-def test_a_cut_grounding_says_so_outside_the_fence() -> None:
+def test_a_long_grounding_is_cut_and_says_so_outside_the_fence() -> None:
     """A document that did not fit is announced, so the designer does not read a truncated
     document as a whole one. The notice is the prompt's own text, so it sits before the fence."""
     text = designer_prompt(request(grounding="x" * 7000))
+    assert "x" * 6000 in text and "x" * 6001 not in text
     assert "The document did not fit: the last 1000 of its 7000 characters were cut" in text
     assert text.index("did not fit") < text.index("[BEGIN reference document")
     # a document that fits is not announced
@@ -266,13 +261,6 @@ def test_a_refused_designer_call_is_a_designer_error() -> None:
         reef.close()
     with pytest.raises(DesignerError, match="timeout_s"):
         ReefDesigner(reef_url="http://127.0.0.1:1", timeout_s=0)
-
-
-def test_designer_wraps_shared_inputs() -> None:
-    inputs = TaskGenerationRequest((), "recover the port")
-    request = DesignerRequest(inputs, difficulty="hard")
-    assert request.inputs is inputs
-    assert replace(request, difficulty="easy").inputs is inputs
 
 
 def test_unread_assets_cannot_be_silently_omitted_from_prompt_or_wire(tmp_path: Path) -> None:

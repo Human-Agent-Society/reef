@@ -21,6 +21,8 @@ docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 
 mkdir -p "$SDPO_RUN_DIR"
 [ -f "$SDPO_RUN_DIR/token" ] || openssl rand -hex 16 > "$SDPO_RUN_DIR/token"
 export REEF_TOKEN="$(cat "$SDPO_RUN_DIR/token")"
+# The address of this host in a round's container. Docker on Linux does not give the default name to it.
+export SDPO_RECIPE_API_URL="${SDPO_RECIPE_API_URL:-http://host.docker.internal:$REEF_PORT}"
 # The stage calls Reef from inside the task container, not from this host.
 export REEF_SERVICE_URL="http://host.docker.internal:$REEF_PORT"
 
@@ -48,8 +50,12 @@ for _ in $(seq 1 720); do
 done
 [ "$ready" = 1 ] || { echo "run.sh: Reef did not become ready; see $SDPO_RUN_DIR/reef.log" >&2; exit 1; }
 
-# The rollout's scenario mounts the recipe file, which trains with the sdpo algorithm.
-python -m reef scenario mount "$REEF_SCENARIO" "$PWD/recipe.yaml" --url "http://127.0.0.1:$REEF_PORT"
+# The rollout's scenario runs the SDPO recipe directory. A run of an earlier start of this script continues.
+reef_url="http://127.0.0.1:$REEF_PORT"
+if ! python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null | grep -q '"state": "running"'; then
+  python -m reef recipe run "$REEF_SCENARIO" "$PWD/../../recipe" --model "$SDPO_MODEL_PATH" \
+      --config "@$PWD/config.json" --url "$reef_url"
+fi
 
 # The rollout, in an ephemeral uv environment: reef-eval with Harbor, the
 # reef-client protocol, and this directory's harness package.

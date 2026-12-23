@@ -259,7 +259,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
                         headers={"Authorization": "Bearer public-service-token"},
                     )
                     assert response.status == 503
-                    assert await response.text() == "Inference startup status is unavailable."
+                    assert (await response.json())["error"]["message"] == "Inference startup status is unavailable."
 
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)

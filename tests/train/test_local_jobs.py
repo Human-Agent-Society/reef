@@ -243,6 +243,25 @@ def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
 
 
 @pytest.mark.unit
+def test_a_cancellation_without_its_confirmation_or_after_a_result_changes_nothing(tmp_path, make_component):
+    component = make_component(tmp_path)
+    for job_id in ("a", "b"):
+        component.submit(training_job(job_id))
+    directory = component.job_directory("a")
+    with component.cancellation("a"):
+        pass
+    assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
+
+    with component.cancellation("a") as cancellation:
+        # Another process of the same jobs directory ends the job after the cancellation was prepared.
+        write_json(directory / RESULT_FILE, {"state": "finished", "metrics": {}})
+        cancellation.confirm()
+    assert component.status("a").state == "finished"
+    # No prepared result stays in the job's directory.
+    assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
+
+
+@pytest.mark.unit
 def test_a_component_with_concurrent_jobs_runs_its_jobs_at_the_same_time(tmp_path, make_component):
     component = make_component(tmp_path, gated=True, concurrent=True)
     component.start_jobs()

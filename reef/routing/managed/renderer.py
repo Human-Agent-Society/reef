@@ -368,7 +368,7 @@ def render_external(manifest_path: Path, output_file: Path, settings: RoutingDep
     for a managed deployment), or for settings of another lifecycle.
     """
     if settings.lifecycle != "external":
-        raise ValueError("render needs reef.routing_deployment.lifecycle: external")
+        raise ValueError("render needs reef.routing-deployment.lifecycle: external")
     snapshot = RoutingSnapshot.load(manifest_path)
     if snapshot.semantic_router_image is None:
         raise ValueError(EXTERNAL_IMAGE_MESSAGE)

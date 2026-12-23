@@ -60,6 +60,8 @@ class ItemReads:
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return ()
         with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
             # One query for the rows, and one segment read for the content of all of them.
             rows = self.database.rows(connection, owner, unique_ids, content=content)

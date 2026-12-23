@@ -61,7 +61,7 @@ def interpolate_environment(config: Mapping[str, Any], config_path: str | Path) 
         details = "\n".join(f"  {name} ({', '.join(locations)})" for name, locations in missing.items())
         raise DeployConfigError(
             f"config {config_path}: missing or empty required environment variables:\n{details}\n"
-            "Set these variables before running reef serve, or override the corresponding config fields."
+            "Set these variables, or give these fields another value."
         )
     return resolved
 
@@ -123,6 +123,8 @@ def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dic
             config, repeated = _load_yaml_document(handle)
     except yaml.YAMLError as exc:
         raise DeployConfigError(f"config {path} is not valid YAML: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise DeployConfigError(f"config {path} is not a text file: {exc}") from exc
     except OSError as exc:
         raise DeployConfigError(f"cannot read config {path}: {exc.strerror}") from exc
     if config is None:
@@ -141,7 +143,7 @@ COOKBOOK_PACKAGE = "recipes"
 def recipe_source_root(config_path: str | Path) -> Path | None:
     """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
 
-    A scenario mounts a recipe such as ``recipes.tttd.recipe:TTTDRecipe``, whose package is not pip-installed: the
+    A scenario mounts a recipe such as ``recipes.beta.reefine.recipe:ReefineRecipe``, whose package is not pip-installed: the
     ``recipes/`` cookbook ships at the root of the source checkout, beside its ``pyproject.toml`` and above the
     deployment file that serves it. Walk up from the file to the nearest project root that holds the package and
     return it, so ``reef serve`` can put it on the import path of every process. A ``recipes`` package below the

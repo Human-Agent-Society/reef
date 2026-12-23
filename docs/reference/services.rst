@@ -210,6 +210,8 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
        the serving fields of the served component; ``{}`` when the scenario sets none.
    ``redeploy`` : integer
        left out unless a person asked to deploy the engines again; then a number that makes the request new, so that the engines start again for the same selection.
+   ``model`` : string
+       the non-empty model that the scenario named when it was created. Left out for a scenario that uses the deployment's model.
 
 **Result**
 
@@ -867,9 +869,9 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
    ``config`` : object
        the recipe's config with the run's config merged in.
    ``start_artifact`` : string or null
-       the artifact that the round starts from.
+       the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
    ``serving_artifact`` : string or null
-       the artifact that serves when the round starts.
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
    ``history`` : list of object
        a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
    ``carry`` : string or null

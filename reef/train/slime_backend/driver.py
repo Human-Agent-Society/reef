@@ -7,8 +7,8 @@ component's Slime serving session, which holds the rollout engines and their
 GPUs across jobs; a driver of another job does so while a session runs, and
 otherwise places the job with Slime's own placement and starts no engines
 (``--rollout-num-gpus=0``). The driver starts the workers with the loss family
-of the job's objective and trains the job with ``SlimeJobRunner``
-(``start_slime_runner``), which records its checkpoints in the directory, and writes the job's metrics to
+of the job's objective (``SlimeWorkers``) and trains the job with ``SlimeJobRunner``,
+which records its checkpoints in the directory, and writes the job's metrics to
 ``driver-result.json``, with the seconds since the driver started (``driver_uptime_s``).
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
@@ -16,6 +16,7 @@ that job's directory and log and trains on the same workers. On EOF or SIGTERM i
 placement or detaches from the serving session. The exit status is then 0 after EOF and the signal's number, 15,
 after SIGTERM. After a failed job or start, the driver releases them too, logs the error and exits with status 1.
 When the release fails or does not run to its end, it logs the error and exits with ``RELEASE_FAILED_EXIT_STATUS``.
+Only a complete release takes that status away, so repeated signals that prevent the release keep it.
 
 ``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records under ``LEASE``: the component runs it when it closes.
@@ -23,6 +24,7 @@ save root records under ``LEASE``: the component runs it when it closes.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import signal
@@ -46,7 +48,7 @@ from reef.train.slime_backend.jobs import (
     ROLE_CONFIG_FILE,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.runner import WorkerReleaseError, dispose_component_serving, start_slime_runner
+from reef.train.slime_backend.runner import SlimeWorkers, dispose_component_serving
 from reef.train.slime_backend.settings import settings_from_json
 
 #: How long the disposal of the serving session may take, in seconds.
@@ -86,26 +88,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         settings = replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES))
 
     closing = False
-    # Whether no worker of this driver can still run. Only then can the exit status be 0, 1 or 15.
-    released = True
+    # Made before the start, so the driver releases what an interrupted start took.
+    workers = SlimeWorkers()
+    # Ray's handler raises 15 or 1 at each signal, so repeated signals can end ``main`` before the release. Until the
+    # workers are released, this call replaces every exit status. It runs no Python code that a signal could interrupt.
+    atexit.register(os._exit, RELEASE_FAILED_EXIT_STATUS)
 
     def stop(signum: int, frame: FrameType | None) -> None:
-        # A signal must not interrupt the release. One before it ends the driver with the status of a failed release,
-        # which the end of ``main`` replaces only after a confirmed one.
+        # The first signal ends the driver, and no later one interrupts the release. The signal gives the status of a
+        # failed release, which the end of ``main`` replaces only after a complete one.
+        nonlocal closing
         if not closing:
+            closing = True
             raise SystemExit(RELEASE_FAILED_EXIT_STATUS)
 
     try:
-        # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
-        signal.signal(signal.SIGTERM, stop)
-        # The component blocked SIGTERM at the process's start, so a signal that it sent since arrives now.
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
-        released = False
-        runner = None
         try:
-            runner = start_slime_runner(settings, job, directory, serving=serving)
-            # Ray can install a handler of its own while the runner starts, and it raises 15 or 1. No ``try`` starts
-            # between the two calls: CPython 3.12 does not protect the line of a nested ``try``.
+            # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
+            signal.signal(signal.SIGTERM, stop)
+            # The component blocked SIGTERM at the process's start, so a signal that it sent since arrives now.
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
+            runner = workers.start(settings, job, directory, serving=serving)
+            # Ray can install a handler of its own while the runner starts, and it raises 15 or 1.
             signal.signal(signal.SIGTERM, stop)
             while True:
                 metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
@@ -121,31 +125,31 @@ def main(argv: Sequence[str] | None = None) -> None:
                 runner.prepare_next_job()
         finally:
             closing = True
-            # Restore our handler before inspecting a failed start. Ray's handler can interrupt that check.
+            # After a failed start, Ray's handler can still be there, and it would interrupt the release.
             signal.signal(signal.SIGTERM, stop)
-            if runner is not None:
-                runner.close()
-                released = True
-            else:
-                # A failed start cleans up before raising unless it reports WorkerReleaseError. A signal between
-                # return and assignment leaves no runner and no start frame, so release remains unconfirmed.
-                error = sys.exception()
-                if error is not None and not isinstance(error, WorkerReleaseError):
-                    frames = traceback.walk_tb(error.__traceback__)
-                    released = any(frame.f_code is start_slime_runner.__code__ for frame, _ in frames)
+            workers.close()
     except BaseException as exc:
-        closing = True
-        if not released:
-            try:
-                # The traceback also shows the error of a failed job, which this status replaces.
-                traceback.print_exc()
-            finally:
-                # Ray's handler can still raise a status that would say that the driver released its workers.
-                raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
+        try:
+            closing = True
+            signal.signal(signal.SIGTERM, stop)
+            # A signal just before the release above prevented it. After that release, this call does nothing.
+            workers.close()
+        finally:
+            if not workers.is_released:
+                try:
+                    # ``os._exit`` flushes nothing. The traceback also shows the error of a failed job, which this
+                    # status replaces.
+                    sys.stdout.flush()
+                    traceback.print_exc()
+                finally:
+                    raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
         if isinstance(exc, SystemExit) and exc.code == RELEASE_FAILED_EXIT_STATUS:
             # ``stop`` raised it, and the release ended since.
             raise SystemExit(signal.SIGTERM) from exc
         raise
+    finally:
+        if workers.is_released:
+            atexit.unregister(os._exit)
 
 
 def read_job(directory: Path) -> TrainingJob:

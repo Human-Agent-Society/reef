@@ -24,7 +24,8 @@ from __future__ import annotations
 import json
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -442,6 +443,23 @@ class TrainingBackendFacts(ABC):
         return True
 
 
+class JobCancellation:
+    """A cancellation that takes effect when ``confirm`` runs (``TrainingComponent.cancellation``).
+
+    Values: ``component`` runs the job ``job_id``.
+    Purpose: the training worker decides to cancel a run while it holds the job's queue row. A component whose
+    ``cancel`` waits for a disk or a lock gives its own subclass, whose ``confirm`` is short.
+    """
+
+    def __init__(self, component: TrainingComponent, job_id: str) -> None:
+        self.component = component
+        self.job_id = job_id
+
+    def confirm(self) -> None:
+        """Cancel the job as ``TrainingComponent.cancel`` does."""
+        self.component.cancel(self.job_id)
+
+
 class TrainingComponent(ABC):
     """A training backend that runs whole jobs with its framework's own training loop.
 
@@ -568,13 +586,24 @@ class TrainingComponent(ABC):
     def cancel(self, job_id: str) -> None:
         """Stop the job, which then reports ``failed``; nothing for an unknown or ended job."""
 
+    @contextmanager
+    def cancellation(self, job_id: str) -> Iterator[JobCancellation]:
+        """A cancellation of the job for the block. Its ``confirm`` cancels the job. Without it, the job runs on.
+
+        The training worker locks the job's queue row inside the block and calls ``confirm`` while it holds the row.
+        A component whose ``cancel`` is slow does the slow work before and after the ``yield``. The default prepares
+        nothing, and ``confirm`` calls ``cancel``.
+        """
+        yield JobCancellation(self, job_id)
+
     def job_resources(self, job_id: str) -> object | None:
         """The resources now retained for a continuation of ``job_id``, or None when there are none, the default.
 
         The value identifies one allocation for one attempt. Resources that the component retains later for the same
         job ID are another value, and so are the same resources after a repeated ``submit`` of the job. The worker
-        calls this after ``cancel`` when a checkpoint is rejected or no attempt continues a failed or lost one, even if
-        the job already finished. The worker holds the job's queue row, so the call must not wait for a release.
+        calls this after it confirmed a ``cancellation`` when a checkpoint is rejected or no attempt continues a failed
+        or lost one, even if the job already finished. The worker holds the job's queue row, so the call must not wait
+        for a release.
         """
         return None
 

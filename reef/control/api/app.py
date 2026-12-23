@@ -10,6 +10,7 @@ import os
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,12 +31,15 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
+from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
@@ -101,9 +105,16 @@ def own_dispatcher(app: web.Application, dispatcher: Dispatcher) -> None:
 async def routed_routes_only(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
 ) -> web.StreamResponse:
-    """Answer 404 for every route a routed deployment does not serve, before the route runs."""
+    """Answer 404 in the JSON error body for every route a routed deployment does not serve, before acceptance."""
     if (request.method, request.path) not in ROUTED_PUBLIC_ROUTES:
-        raise web.HTTPNotFound(text=f"{request.method} {request.path} is not served by a routed deployment")
+        raise raised_answer(
+            error_response(
+                404,
+                "not_found",
+                f"{request.method} {request.path} is not served by a routed deployment",
+                retryable=False,
+            )
+        )
     return await handler(request)
 
 
@@ -222,6 +233,20 @@ def create_harness_app(
     return app
 
 
+@dataclass(frozen=True)
+class DirectoryScenarios(KnownScenarios):
+    """The scenarios that control's registry has loaded or registered (``ScenarioDirectory.has``).
+
+    Values: ``directory`` is the dispatcher's scenario directory. Purpose: the ``KnownScenarios`` of the inference
+    replica that control's own process runs.
+    """
+
+    directory: ScenarioDirectory
+
+    def has(self, scenario: str) -> bool:
+        return self.directory.has(scenario)
+
+
 def register_routed_chat(app: web.Application, *, request_handling: RequestHandling) -> None:
     async def chat(request: web.Request) -> web.StreamResponse:
         return await serve_routed_chat(
@@ -232,7 +257,8 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
         )
 
-    app.router.add_post("/v1/chat/completions", chat)
+    # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
+    app.setdefault(MODEL_ROUTES, set()).add(app.router.add_post("/v1/chat/completions", chat))
 
 
 def check_routing_settings(
@@ -510,6 +536,8 @@ def create_app(
 
         app.on_shutdown.append(stop_taking_work)
     if routing is not None:
+        # Before managed acceptance so unsupported writes still answer 404 JSON while stopping,
+        # while model error translation stays inside the managed root lease.
         app.middlewares.insert(1, routed_routes_only)
         app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
@@ -529,6 +557,7 @@ def create_app(
                 for_codex=harness_adapter(dispatcher.live) == "codex",
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
+                scenarios=DirectoryScenarios(dispatcher.scenarios),
             )
         else:
             replica = None

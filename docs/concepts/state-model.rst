@@ -1,8 +1,9 @@
 State Model: Records, Artifacts, and Operations
-==============================================
+===============================================
 
-This page explains what a scenario's state holds, in which order a commit changes it, and what recovery
-guarantees. It is for authors of storage or artifact backends, and for debugging recovery.
+A scenario's state is what Reef keeps of it across a restart. This page explains what the state holds, in which order
+a commit changes it, and what recovery guarantees. It is for authors of storage or artifact backends, and for
+debugging recovery.
 
 .. note::
 
@@ -13,7 +14,7 @@ guarantees. It is for authors of storage or artifact backends, and for debugging
 The parts of the state
 ----------------------
 
-A scenario's state is its records, its artifacts and the commits that changed them.
+A scenario's state is its records, its artifacts, the commits that changed them, and its recipe runs.
 
 .. list-table::
    :header-rows: 1
@@ -34,11 +35,14 @@ A scenario's state is its records, its artifacts and the commits that changed th
    * - Commit
      - One numbered entry in the scenario's commit history. It holds one operation, such as a training step, an
        activation or an import.
+   * - Recipe run
+     - One run of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__: its config, its rounds and the
+       state that its scripts keep. After a restart, a running run goes on.
 
 Two things are separate from the active selection:
 
 - Publishing to the repository does not change the active selection.
-- A snapshot's revision is not an artifact ID.
+- A snapshot is one state of the repository, with a revision. The revision is not an artifact ID.
 
 Retention removes record bodies. Recovery cannot rebuild an evicted body.
 
@@ -65,7 +69,9 @@ What you can rely on
 - Training runs outside the transaction. A retried job reuses its result or reconciles its progress. Unsaved
   optimizer work can run again (`checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__).
 - Prepare-and-commit cycles run one at a time. External effects must still be idempotent or recoverable.
-- Expected commit numbers do not replace the single active control writer. Several trainers need durable history.
+- One control process at a time may write a scenario's commits. The expected commit number finds a conflict, but it
+  is no lease.
+- A scenario that trains several components needs a store that survives a restart.
 
 Where the contracts are
 -----------------------

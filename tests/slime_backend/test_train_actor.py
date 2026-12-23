@@ -258,7 +258,7 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
         return actor
 
     def train_rollout(actor, rollout_id: int, *steps: bool) -> bytes:
-        """Train, save and finish one rollout as the runner does, and return the kept copy that it leaves."""
+        """Train and save one rollout as the runner does, and return the kept copy that it leaves."""
         actor.train_actor(
             rollout_id,
             {
@@ -269,13 +269,11 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
                 "steps": steps,
             },
         )
-        # Until the runner recorded the checkpoint, the kept copy is the one of the pass before the training.
-        trained = torch.load(kept_copy, weights_only=True)
-        assert (trained["trained_rollout"], trained["trained_rollout_skipped"]) == (rollout_id, False)
+        kept = torch.load(kept_copy, weights_only=True)
+        assert kept["trained_rollout"] == rollout_id
+        # Only a skipped rollout leaves the copy from before its move.
+        assert (kept["moved_at"] == opsd_worker.BEFORE_MOVE) is not any(steps)
         actor.save_model(rollout_id, force_sync=True)
-        assert torch.load(kept_copy, weights_only=True)["moved_at"] == trained["moved_at"]
-        OpsdAlgorithm().finish_rollout(actor.args, rollout_id)
-        assert torch.load(kept_copy, weights_only=True)["trained_rollout_skipped"] is not any(steps)
         return kept_copy.read_bytes()
 
     kept_copy = tmp_path / "opsd-self-teacher" / "rank-0.pt"
@@ -290,12 +288,14 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
     # The copy moves toward 2.0 once. It moves again only after rollout 2, which trained the weights to 3.0.
     assert self_teacher_weights == [1.0, 1.5, 1.5, 2.25]
 
-    # A new worker that loads rollout 1 or 2 has the self-teacher that the live worker had in the next rollout.
-    kept_copy.write_bytes(after_skipped)
-    train_rollout(started_actor(1, weight=2.0, trained_samples=8), 2, True)
+    # A new worker that loads rollout 1 or 2 has the self-teacher that the live worker had in the next rollout. It
+    # loads rollout 0 if the training service refused the checkpoint of the skipped rollout 1.
+    for loaded_rollout in (1, 0):
+        kept_copy.write_bytes(after_skipped)
+        train_rollout(started_actor(loaded_rollout, weight=2.0, trained_samples=8), 2, True)
     kept_copy.write_bytes(after_updated)
     train_rollout(started_actor(2, weight=3.0, trained_samples=16), 3, True)
-    assert self_teacher_weights[4:] == [1.5, 2.25]
+    assert self_teacher_weights[4:] == [1.5, 1.5, 2.25]
 
 
 @pytest.mark.unit

@@ -49,8 +49,9 @@ Manages the scenarios and runs their training in the background.
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, its runs,
+    and the loop that opens and decides their rounds. For a recipe class: the contract, its loading, and the decision
+    interface between control and the recipe.
 
 ### Domain
 
@@ -102,8 +103,8 @@ Shared building blocks that the layers above use.
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: shared report subclasses.
   - `tasks/`: data types of Harbor tasks.
-  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the Harbor task of one round,
-    and the result of the round's tests.
+  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the JSON Schema of the
+    reports that it takes, the Harbor task of one round, and the result of the round's tests.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
   and the standard library. `records.py` describes recorded requests. `reports.py` defines

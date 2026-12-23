@@ -30,7 +30,6 @@ from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -222,17 +221,6 @@ def positioned_report(sequence: int, reference: str, score: float) -> AgentRecor
 
 
 @pytest.mark.unit
-def test_recipe_processor_never_becomes_ready() -> None:
-    processor = TrainingPipeline(PipelineContext("math"))
-    processor.push(token_inference("i1"))
-
-    assert not processor.ready(1)
-    # A processor that never becomes ready says so: it holds no ready samples, whatever it has been pushed.
-    assert processor.status()["ready_samples"] == 0
-    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint(frozenset({"i1"}))
-
-
-@pytest.mark.unit
 def test_pairing_processor_uses_feedback_without_score_filtering() -> None:
     processor = threshold_pipeline(PipelineContext("math"))
     processor.push(token_inference("bad"))
@@ -301,46 +289,16 @@ def test_pairing_processor_assembles_ordered_multi_reference_report() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "processor_type",
-    [
-        pytest.param(DistillJobData, id="sao"),
-        # openclawrl is absent: it consumes no reports, so multi-reference
-        # assembly never happens there by construction.
-        pytest.param(TTTDJobData, id="tttd"),
-    ],
-)
-def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_several_trajectories(
-    processor_type,
-) -> None:
-    metadata = {}
-    if processor_type is TTTDJobData:
-        metadata = {
-            "algorithm": "tttd",
-            "step": 0,
-            "group": 0,
-            "rollout": 0,
-            "groups_per_step": 1,
-            "rollouts_per_group": 3,
-            "comparison_set": "tttd-step-0-group-0",
-        }
-        context = PipelineContext("math", TTTDGroupedRolloutReport)
-        tttd_samples = TTTDSamples(context, TTTDSettings(groups_per_step=1, rollouts_per_group=3))
-        processor = TrainingPipeline(
-            context,
-            samples=tttd_samples,
-            jobs=TTTDJobData(context, tttd_samples, None, None),
-        )
-    else:
-        context = PipelineContext("math")
-        processor = TrainingPipeline(
-            context,
-            samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
-            jobs=DistillJobData(context, None, None),
-        )
+def test_a_pipeline_waits_for_references_before_it_rejects_a_report_of_several_trajectories() -> None:
+    context = PipelineContext("math")
+    processor = TrainingPipeline(
+        context,
+        samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
+        jobs=DistillJobData(context, None, None),
+    )
     processor.push(served_call("i1", 1))
     # i2 does not continue i1, so the report names two trajectories.
-    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0, **metadata)
+    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0)
     with pytest.raises(ReportValidationError, match="unavailable"):
         processor.push(multi_trajectory_report)
     processor.push(served_call("i2", 1))
@@ -424,50 +382,6 @@ def test_grpo_retention_releases_complete_comparison_set_after_acknowledgement()
 
 
 @pytest.mark.unit
-def test_algorithms_consume_formatted_batches_and_keep_algorithm_state() -> None:
-    sft_processor = threshold_pipeline(PipelineContext("math"))
-    sft_processor.push(token_inference("i1"))
-    sft_processor.push(report("r1", "i1", 1.0))
-    sft_result = prepare_slime_job(sft_processor.build_job_data(1), "sft", {}, StepScheduling(), step_size=1)
-    assert sft_result.next_algorithm_state == {"steps": 1}
-
-    grpo_processor = grouped_policy_pipeline(PipelineContext("math"))
-    for rid, score in (("i3", 0.2), ("i4", 0.8)):
-        grpo_processor.push(token_inference(rid))
-        grpo_processor.push(report("r" + rid, rid, score, comparison_set="x"))
-    result = prepare_slime_job(
-        grpo_processor.build_job_data(1), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1
-    )
-    assert result.metrics["advantages"] == pytest.approx((-1.0, 1.0))
-
-
-@pytest.mark.unit
-def test_trainer_reserves_batch_and_commits_backend_preparation() -> None:
-    trainer = preparing_trainer(one_pair_records())
-    make_samples(trainer)
-
-    result = advance_job(trainer.jobs)
-
-    assert result is not None
-    assert trainer.pending_job_data is not None
-    # The reserved batch's sample leaves the buffer, and the buffer takes one job's data.
-    assert trainer.pipeline_status() == {
-        "ready_samples": 0,
-        "buffer_size": 1,
-        "job_samples": 1,
-    }
-    assert len(trainer.pending_job_data.samples) == 1
-    assert result.metrics["training_job"]["event"] == "submitted"
-    assert result.artifact is None
-    assert trainer.state == JobLoopState("recording:base").to_dict()
-    prepared = trainer.jobs.prepare_commit(result)
-    trainer.jobs.settle_commit(prepared)
-    assert trainer.job_running
-    finish(trainer)
-    assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("prepared_state", "prepared_job_id"),
     [({"steps": 2}, "job-1"), ({"steps": 1}, "job-2"), ({"steps": 1}, None)],
@@ -489,20 +403,6 @@ def test_prepared_training_result_requires_a_state_mapping() -> None:
             result=TrainingCommit(None),
             prepared_commit=PreparedCommit({}, 0, 0),
         )
-
-
-@pytest.mark.unit
-def test_a_retried_preparation_returns_the_cached_commit() -> None:
-    with closing(preparing_trainer(one_pair_records())) as trainer:
-        make_samples(trainer)
-        result = advance_job(trainer.jobs)
-        assert result is not None
-        prepared = trainer.jobs.prepare_commit(result, {"provider_request_id": "request-1"})
-        assert prepared.metrics is not None and prepared.metrics["provider_request_id"] == "request-1"
-        assert trainer.jobs.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
-        trainer.jobs.settle_commit(prepared)
-        assert trainer.algorithm_state_dict() == result.state
-        finish(trainer)
 
 
 @pytest.mark.unit

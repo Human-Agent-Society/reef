@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
+from tests.support.git_lfs import fake_git_lfs
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
@@ -33,6 +34,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
+from reef.control.workers import work_retention
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -68,6 +70,8 @@ from reef.train.service.job_queue import (
     scenario_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+
+__all__ = ["fake_git_lfs"]
 
 WAIT_SECONDS = 10.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
@@ -348,6 +352,10 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     queue.take(JOBS_QUEUE, "training-0", [job_kind("old-release")])
     entry = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
     queue.append_progress(JOBS_QUEUE, "old", "training-0", entry, number=0)
+    current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
+    queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
+    # The listing shows only the checkpoints of the current form, also after the item is quarantined below.
+    assert scenario_jobs(queue, "s")[0]["checkpoints"] == [current]
 
     state = JobLoopState("steps:base", (RunningJob("old", "steps:base"),))
     ended = JobLoopState.from_dict(loop.poll(state).result.state)
@@ -359,7 +367,7 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     assert queue.read(JOBS_QUEUE, "old").state == "failed"
     assert view.status("old").state == "failed"
     view.cancel("old")
-    assert [listed["id"] for listed in scenario_jobs(queue, "s")] == ["old"]
+    assert [(listed["id"], listed["checkpoints"]) for listed in scenario_jobs(queue, "s")] == [("old", [current])]
 
     # The trainer goes on: its next job is checked and runs.
     submit(view, job("next"))
@@ -892,8 +900,13 @@ def test_a_queue_outage_keeps_the_finished_run_until_no_attempt_can_use_it(
     monkeypatch.setattr(component, "release_job_resources", released.append)
     try:
         with monkeypatch.context() as outage:
-            for operation in ("finish", "fail", "locked_item"):
-                outage.setattr(queue, operation, Mock(side_effect=OSError(f"no answer to {operation}")))
+
+            def lose_the_queue(*arguments, **options):
+                for operation in ("fail", "read", "locked_item"):
+                    outage.setattr(queue, operation, Mock(side_effect=OSError(f"no answer to {operation}")))
+                raise OSError("no answer to finish")
+
+            outage.setattr(queue, "finish", lose_the_queue)
             # The check of the run fails too, and does not replace the error of the queue.
             with pytest.raises(OSError, match="no answer to fail"):
                 worker.run_once()
@@ -908,6 +921,95 @@ def test_a_queue_outage_keeps_the_finished_run_until_no_attempt_can_use_it(
         assert released == expected and not worker.lost_runs
         assert component.status("j1").state == "finished"
     finally:
+        worker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cause", ["cancelled attempt", "refused checkpoint"])
+def test_the_slow_writes_of_a_cancellation_block_no_other_queue_writer(tmp_path, monkeypatch, cause):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = HeldSteps(tmp_path / "jobs")
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        registered_backends(tmp_path / "artifacts"),
+        checks=RefuseSecondStep() if cause == "refused checkpoint" else ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.02,
+    )
+    worker_thread, fsync = threading.current_thread(), os.fsync
+    written: list[bool] = []
+
+    def cancel_attempt(job_id: str) -> Mapping[str, Any]:
+        queue.cancel(JOBS_QUEUE, job_id, "cancelled")
+        return {"step": 1}
+
+    def write_during_the_sync(descriptor: int) -> None:
+        if threading.current_thread() is worker_thread:
+            other = NewWork(CHECKS_QUEUE, f"other-{len(written)}", "s", "training_check:steps", {"check": "archive"})
+            writer = threading.Thread(target=queue.append, args=(other,), daemon=True)
+            writer.start()
+            # SQLite has one writer. Its write would wait here for a queue row that the worker holds.
+            writer.join(WAIT_SECONDS)
+            written.append(not writer.is_alive())
+        fsync(descriptor)
+
+    if cause == "cancelled attempt":
+        monkeypatch.setattr(component, "job_progress", cancel_attempt)
+    monkeypatch.setattr(os, "fsync", write_during_the_sync)
+    try:
+        assert worker.run_once()
+        assert component.status("j1").error == "cancelled" and not worker.lost_runs
+        assert written and all(written)
+    finally:
+        component.release.set()
+        worker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_adopted", [False, True])
+def test_a_job_that_is_retried_during_the_slow_writes_of_its_cancellation_runs_on(tmp_path, monkeypatch, is_adopted):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = HeldSteps(tmp_path / "jobs")
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        registered_backends(tmp_path / "artifacts"),
+        checks=ACCEPT_ALL,
+        worker_id="training",
+    )
+    released: list[str] = []
+    monkeypatch.setattr(component, "release_job_resources", released.append)
+    worker_thread, fsync = threading.current_thread(), os.fsync
+
+    def retry_during_the_sync(descriptor: int) -> None:
+        if threading.current_thread() is worker_thread:
+            monkeypatch.setattr(os, "fsync", fsync)
+            # The worker found the job cancelled, and holds neither its row nor its result yet.
+            assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
+            if is_adopted:
+                # Another service shares the jobs directory, and so the run.
+                assert queue.take(JOBS_QUEUE, "other", [job_kind("steps")], run_scope=component.run_scope) is not None
+        fsync(descriptor)
+
+    try:
+        lost = queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope)
+        component.submit(job("j1"))
+        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+        monkeypatch.setattr(os, "fsync", retry_during_the_sync)
+        worker.check_lost_runs(lost)
+        assert queue.read(JOBS_QUEUE, "j1").state == ("assigned" if is_adopted else "queued")
+        assert component.status("j1").state == "running" and not released and worker.lost_runs == {"j1"}
+
+        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+        worker.check_lost_runs()
+        assert component.status("j1").error == "cancelled" and released == ["j1"] and not worker.lost_runs
+    finally:
+        component.release.set()
         worker.stop()
 
 
@@ -1085,14 +1187,12 @@ def test_the_sweep_discards_the_stored_checkpoints_of_an_ended_job_that_no_commi
     ],
 )
 def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
-    deleted: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    deleted: str, tmp_path: Path, fake_git_lfs: None
 ) -> None:
     """The delete of a scenario cancels the jobs that it finds in the queue, and the cycle that added a job after
     that look cancels it when it returns. Here the cycle's process stopped in between, so the job stays queued
     after the delete. The worker finds no registration of the scenario, when it takes the job or after it stored
     for a delete that ended meanwhile: it cancels the job, which records nothing, and discards what it stored."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     remote = tmp_path / "artifacts.git"
     control = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "control", cache_dir=tmp_path / "c-cache")
     root = tmp_path / "root"
@@ -1179,10 +1279,8 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
 
 @pytest.mark.integration
 def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_git_lfs: None
 ) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     backends = GitLFSRepositoryBackend.factory(
         tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
     )
@@ -1210,20 +1308,12 @@ def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
     assert backends.local_scenarios() == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_reachable", [True, False], ids=("scenario exists", "artifact store away"))
 def test_a_job_fails_with_the_error_of_its_store(
     is_reachable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    backends = GitLFSRepositoryBackend.factory(
-        tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
-    )
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / "config.json").write_text("{}")
-    backends("s").register(Artifact.local(root), metadata={})
+    backends = registered_backends(tmp_path / "artifacts")
 
     def fails(*_: object) -> None:
         if not is_reachable:
@@ -1233,7 +1323,7 @@ def test_a_job_fails_with_the_error_of_its_store(
     def lookup_fails(scenario: str) -> bool:
         raise ArtifactPublicationError("command failed: git ls-remote")
 
-    monkeypatch.setattr(GitLFSContents, "store", fails)
+    monkeypatch.setattr(backends("s").contents, "store", fails)
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
@@ -1347,8 +1437,8 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
-        kept = discard_ended_content(queue, backends, ended_before=now - 100, give_up_before=now - 200)
-        return queue.maintenance.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
+        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        return sweeper.sweep()
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
     assert sweep(ended_at + 101) == 2
@@ -1368,7 +1458,6 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     queue.cancel(JOBS_QUEUE, "c", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "c").ended_at
     assert sweep(ended_at + 101) == 0 and sweep(ended_at + 201) == 1
-    assert sweeper.sweep() == 0
 
 
 class UnansweringMaintenance:
@@ -1440,18 +1529,6 @@ def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_pat
     queue.cancel(JOBS_QUEUE, "j1", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "j1").ended_at
     assert discard_ended_content(queue, NoStore(), ended_before=ended_at + 1, give_up_before=0.0) == ()
-
-
-@pytest.mark.unit
-def test_the_job_listing_shows_only_checkpoints_of_the_current_form(tmp_path):
-    queue = memory_coordination(lease_seconds=30).work_queue
-    queue.append(NewWork(JOBS_QUEUE, "old", "s", job_kind("steps"), JobPayload.of(job("old")).to_json()))
-    queue.take(JOBS_QUEUE, "training-0", [job_kind("steps")])
-    old = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
-    queue.append_progress(JOBS_QUEUE, "old", "training-0", old, number=0)
-    current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
-    queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
-    assert job_json(queue.read(JOBS_QUEUE, "old"))["checkpoints"] == [current]
 
 
 @pytest.mark.unit

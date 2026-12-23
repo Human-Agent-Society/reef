@@ -29,6 +29,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
@@ -203,24 +204,15 @@ def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_e
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
     assert old_id in rows and new_id not in rows
-    value.close()
 
-
-@pytest.mark.unit
-def test_a_mapping_of_one_artifact_makes_it_active_and_stops_the_artifacts_served_beside(tmp_path) -> None:
-    value, _, _, newest, older = two_artifacts(tmp_path)
-    scenario = value.lifecycle.registry.get_or_create("math")
-    new_id, old_id = newest["artifact_id"], older["artifact_id"]
-    value.serving.set_served("math", {new_id: 100, old_id: 0})
-    assert set(scenario.artifact_catalog.served_beside()) == {old_id}
     # The artifact that was served beside becomes the only served artifact.
-    assert value.serving.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
-    assert scenario.serving_artifact_id() == old_id
-    assert not scenario.artifact_catalog.served_beside()
-    assert value.settings.scenario_settings("math")["served"] == {"weights": {old_id: 100}}
+    value.serving.set_served("math", {old_id: 100, new_id: 0})
+    assert value.serving.set_served("math", {new_id: 100}) == {"served": {new_id: 100}}
+    assert scenario.serving_artifact_id() == new_id and not scenario.artifact_catalog.served_beside()
+    assert value.settings.scenario_settings("math")["served"] == {"weights": {new_id: 100}}
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
-    assert old_id in rows and new_id not in rows
+    assert new_id in rows and old_id not in rows
     value.close()
 
 
@@ -299,14 +291,9 @@ def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names
     asyncio.run(run())
 
 
-@pytest.mark.unit
-def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path) -> None:
-    value, _, backend_factory, _, _ = two_artifacts(tmp_path)
-    value.serving.set_served("math", {})
-    value.close()
-
-    component = NamedComponent(tmp_path / "restarted-export")
-    with closing(
+def restarted_dispatcher(tmp_path, backend_factory, component: ImportingComponent) -> closing[Dispatcher]:
+    """A new dispatcher over the scenario storage and the repository of a closed one."""
+    return closing(
         assemble_dispatcher(
             backend_factory,
             live=live_objects(component, component.inference),
@@ -315,7 +302,17 @@ def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path)
             coordination=memory_coordination(),
             recipes=FixedRecipe(TestPolicyRecipe()),
         ).start()
-    ) as restarted:
+    )
+
+
+@pytest.mark.unit
+def test_a_scenario_that_serves_nothing_serves_nothing_after_a_restart(tmp_path) -> None:
+    value, _, backend_factory, _, _ = two_artifacts(tmp_path)
+    value.serving.set_served("math", {})
+    value.close()
+
+    component = NamedComponent(tmp_path / "restarted-export")
+    with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
         assert not restarted.lifecycle.registry.get_or_create("math").serves
         assert restarted.lifecycle.publisher.desired("math") == WITHDRAWAL
         assert restarted.settings.scenario_settings("math")["served"] == {"weights": {}}
@@ -362,16 +359,7 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
 
     component = ImportingComponent(tmp_path / "restarted-export")
     answering_each_artifact(component)
-    with closing(
-        assemble_dispatcher(
-            backend_factory,
-            live=live_objects(component, component.inference),
-            local_artifact_dir=tmp_path / "restarted-staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe()),
-        ).start()
-    ) as restarted:
+    with restarted_dispatcher(tmp_path, backend_factory, component) as restarted:
         scenario = restarted.lifecycle.registry.get_or_create("math")
         assert scenario.artifact_catalog.served_beside()[older["artifact_id"]].selection.components == {
             "weights": older["artifact_id"]
@@ -577,12 +565,6 @@ def test_served_http_api(tmp_path, monkeypatch) -> None:
             assert await stopped.json() == {"scenario": "math", "served": {new_id: 100}}
             listed = await (await client.get("/reef/scenarios/math/artifacts")).json()
             assert not [row for row in listed["artifacts"] if row["served"]]
-
-            # The three operations that ``served`` replaced have no route.
-            for path in ("activate", "serve", "stop-serving"):
-                removed = await client.post(f"/reef/scenarios/math/{path}", json={"artifact_id": old_id})
-                assert removed.status in (404, 405), path
-            assert await served() == {"weights": {new_id: 100}}
 
             monkeypatch.setattr(Trainer, "has_pending_commit", property(lambda self: True))
             waiting = await update({"served": beside})

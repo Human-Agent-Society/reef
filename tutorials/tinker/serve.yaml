@@ -1,9 +1,17 @@
-# Four short rollouts and one optimizer step; synthetic smoke rewards, not an evaluation. smoke.py mounts the recipe
-# file beside it, recipe.yaml, on the scenario that it creates.
+# Four short rollouts and one optimizer step; synthetic smoke rewards, not an evaluation. smoke.py runs the
+# recipe directory recipes/tttd/recipe on the scenario that it creates.
 reef:
   host: 127.0.0.1
   port: 8900
-  tokens: ["${REEF_TOKEN}"]
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps the uploaded recipe directory here.
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_TINKER_STATE_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here. Docker Desktop gives the
+  # host this name; see the README for Linux.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: ${REEF_TINKER_STATE_DIR}/stack
   # The in-process Tinker runtime downloads tokenizer files and saves the initial
   # checkpoint before /healthz answers; the 30s default is too short on a cold cache.
@@ -19,7 +27,7 @@ training:
     lora-rank: 32
     learning-rate: 0.00004
     kl-coef: 0.1
-    # One optimizer step over the whole grid: groups-per-step x rollouts-per-group samples.
+    # One optimizer step over the whole grid: groups_per_step x rollouts_per_group samples.
     batch-size: 4
 storage:
   artifact-repository: ${REEF_TINKER_STATE_DIR}/artifacts.git

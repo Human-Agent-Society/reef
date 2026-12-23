@@ -26,7 +26,7 @@ from reef.control.recipe.channel import (
     stages_json,
     write_frame,
 )
-from reef.control.recipe.host import CHILD_VARIABLES, InProcessHost, SubprocessHost, recipe_host
+from reef.control.recipe.host import CHILD_VARIABLES, TLS_TRUST_VARIABLES, InProcessHost, SubprocessHost, recipe_host
 from reef.control.recipe.interface.events import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -127,6 +127,8 @@ def test_a_recipe_in_its_own_process_gets_no_variable_of_controls_environment() 
 
 def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch) -> None:
     monkeypatch.setenv("REEF_SECRET_FOR_THE_TEST", "do-not-pass")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/custom-ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/etc/ssl/custom-certs")
     channel = SubprocessHost().start(stages(PrintingSamples), PipelineContext("s"))
     try:
         # A line that the recipe's code printed went to stderr, so the frames still read.
@@ -139,7 +141,42 @@ def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch)
     assert not channel.alive()
     environment = SubprocessHost.child_environment()
     assert "REEF_SECRET_FOR_THE_TEST" not in environment
+    assert "SSL_CERT_FILE" not in environment
+    assert "SSL_CERT_DIR" not in environment
     assert set(environment) <= {*CHILD_VARIABLES, "PYTHONPATH"}
+    tls_environment = SubprocessHost.child_environment(include_tls_trust=True)
+    assert "REEF_SECRET_FOR_THE_TEST" not in tls_environment
+    assert tls_environment["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
+    assert tls_environment["SSL_CERT_DIR"] == "/etc/ssl/custom-certs"
+    assert set(tls_environment) <= {*CHILD_VARIABLES, *TLS_TRUST_VARIABLES, "PYTHONPATH"}
+
+
+def test_subprocess_host_forwards_tls_trust_only_with_data_service_reads(monkeypatch) -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    captured: list[bool] = []
+
+    class RecordingSubprocessHost(SubprocessHost):
+        def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
+            captured.append(include_tls_trust)
+            raise RecipeHostError("stop before spawning")
+
+    host = RecordingSubprocessHost()
+    reads = DataServiceReads("https://data.example.test", StaticDataServiceCredentials("token"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    assert captured == [False, True]
+
+
+def test_a_recipe_in_its_own_process_takes_the_plain_http_hosts_of_the_deployment() -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    credentials = StaticDataServiceCredentials("token")
+    reads = DataServiceReads("http://cell-data.reef.svc", credentials, http_hosts=frozenset({"cell-data.reef.svc"}))
+    channel = SubprocessHost().start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    channel.close()
 
 
 def test_a_config_that_the_recipe_refuses_stops_its_start() -> None:
@@ -187,13 +224,13 @@ def test_the_deployment_names_its_recipe_host() -> None:
     assert isinstance(recipe_host("in_process"), InProcessHost)
     assert recipe_host({"module": "subprocess", "config": {"timeout_seconds": 5}}).timeout_seconds == 5.0
     for setting, message in (
-        ("elsewhere", r"unknown reef\.recipe_host 'elsewhere'"),
+        ("elsewhere", r"unknown reef\.recipe-host 'elsewhere'"),
         ({"module": "subprocess", "config": {"timeout_seconds": 0}}, "timeout_seconds, a positive number"),
         ({"module": "in_process", "config": {"x": 1}}, "x"),
     ):
         with pytest.raises(PluginConfigError, match=message):
             recipe_host(setting)
-    with pytest.raises(PluginConfigError, match=r"reef\.recipe_host"):
+    with pytest.raises(PluginConfigError, match=r"reef\.recipe-host"):
         ServiceSettings(recipe_host="elsewhere")
 
 

@@ -485,18 +485,20 @@ class ArtifactBackend(Plugin, ABC):
                 self._builds.pop(scenario)
             removal.ended.set()
 
-    def has_registration(self, scenario: str) -> bool:
+    def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
         """Whether the store holds the registration of ``scenario``, which ``RepositoryBackend.register`` writes,
-        found without making the scenario's backend. A miss is remembered for a few seconds."""
+        found without making the scenario's backend. A miss is remembered for a few seconds unless ``fresh`` is
+        true."""
         now = monotonic()
         with self._lock:
             backend = self._backends.get(scenario)
-            miss_expires_at = self._registration_misses.get(scenario)
-            if miss_expires_at is not None:
-                if miss_expires_at > now:
-                    self._registration_misses.move_to_end(scenario)
-                    return False
-                self._registration_misses.pop(scenario, None)
+            if not fresh:
+                miss_expires_at = self._registration_misses.get(scenario)
+                if miss_expires_at is not None:
+                    if miss_expires_at > now:
+                        self._registration_misses.move_to_end(scenario)
+                        return False
+                    self._registration_misses.pop(scenario, None)
 
         registered = (
             backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
@@ -514,8 +516,11 @@ class ArtifactBackend(Plugin, ABC):
     def list_registrations(self) -> tuple[str, ...]:
         """The name of each scenario whose registration the store holds. Control loads these scenarios when it
         starts."""
+        # One listing of the store names most scenarios. Only a backend that it leaves out is asked: a store in memory
+        # lists none, and a scenario can register after the listing.
+        persisted = set(self.persisted_registrations())
         with self._lock:
-            backends = dict(self._backends)
+            backends = {name: backend for name, backend in self._backends.items() if name not in persisted}
         loaded: set[str] = set()
         for name, backend in backends.items():
             registered = False
@@ -532,7 +537,7 @@ class ArtifactBackend(Plugin, ABC):
                 raise failure
             if registered:
                 loaded.add(name)
-        return tuple(sorted(loaded | set(self.persisted_registrations())))
+        return tuple(sorted(loaded | persisted))
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Forget the scenario's backend and move its durable registration aside; what was archived, by name.

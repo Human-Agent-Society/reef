@@ -250,6 +250,14 @@ class DataStore(ABC):
     @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
 
+    def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Delete the items ``item_ids`` of ``owner`` as ``delete`` does, in one transaction, and return them, each
+        once, in the order given, without content. An unknown ID is an ``ItemNotFoundError``; nothing changes then.
+
+        SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``delete``.
+        """
+        raise NotImplementedError("the data store does not support deletes of several items")
+
     @abstractmethod
     def delete_scenario(self, owner: str, scenario: str) -> int: ...
 

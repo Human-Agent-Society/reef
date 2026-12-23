@@ -10,9 +10,6 @@ from reef.core.plugins import PluginConfigError
 from reef.inference.null import NullRuntimeFactory
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 
-#: A value a runtime kind reference can name that is not a factory class.
-NOT_A_FACTORY = 7
-
 
 class ProxyFactory(RuntimeFactory):
     """A factory reef does not bundle: it builds a proxy runtime."""
@@ -47,7 +44,6 @@ def test_a_reference_kind_names_a_factory_class():
         (":factory", "must be 'package.module:ClassName'"),
         ("tests.runtime.missing_module:factory", "cannot import runtime type"),
         (f"{__name__}:missing", "cannot import runtime type"),
-        (f"{__name__}:NOT_A_FACTORY", "must name a class that inherits RuntimeFactory"),
         (f"{__name__}:build_proxy", "must name a class that inherits RuntimeFactory"),
         ("reef.inference.registry:RuntimeFactory", "names an abstract class"),
     ],

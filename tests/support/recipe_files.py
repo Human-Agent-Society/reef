@@ -2,8 +2,8 @@
 
 A recipe file makes SFT, the generated-task method or a distillation algorithm from ``WeightTrainingRecipe``: it
 names the report type, the samples and jobs classes, and the job parameters. ``SFT_MOUNT``,
-``GENERATED_TASKS_MOUNT``, ``SDFT_MOUNT``, ``OPD_MOUNT`` and ``SDPO_MOUNT`` are the recipe objects that a scenario
-mounts (``ScenarioSettings.recipe``); ``sft_recipe``, ``generated_task_recipe`` and ``mounted_recipe`` load the same
+``GENERATED_TASKS_MOUNT`` and ``SDFT_MOUNT`` are the recipe objects that a scenario mounts
+(``ScenarioSettings.recipe``); ``sft_recipe``, ``generated_task_recipe`` and ``mounted_recipe`` load the same
 recipes from a flat config, with the test's keys merged over the file's.
 """
 
@@ -49,26 +49,6 @@ SDFT_MOUNT: Mapping[str, Any] = {
     "report": "reef.plugins.samples:TeacherContextReport",
     "config": {"job_parameters": {"objective": "sdft"}},
     "pipeline": {"samples": {"module": "reef.samples.distill:DemonstrationSamples"}},
-}
-
-#: The recipe file of the built-in ``opd`` algorithm: the teacher scores the student's own sequence.
-OPD_MOUNT: Mapping[str, Any] = {
-    "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "reef.plugins.samples:TeacherContextReport",
-    "config": {"job_parameters": {"objective": "opd"}},
-    "pipeline": {"samples": {"module": "recipes.opd.samples:StudentSequenceSamples"}},
-}
-
-#: The recipe file of the built-in ``sdpo`` algorithm: a sampling grid, with a correct sibling's reply as each
-#: teacher's demonstration.
-SDPO_MOUNT: Mapping[str, Any] = {
-    "implementation": WEIGHT_TRAINING_RECIPE,
-    "report": "recipes.sdpo.report:GridRolloutReport",
-    "config": {"job_parameters": {"objective": "sdpo"}},
-    "pipeline": {
-        "samples": {"module": "recipes.sdpo.samples:GridSamples"},
-        "jobs": {"module": "recipes.sdpo.jobs:SiblingDemonstrationJobData"},
-    },
 }
 
 

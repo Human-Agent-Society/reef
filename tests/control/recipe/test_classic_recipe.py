@@ -10,11 +10,10 @@ from pathlib import Path
 
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
-from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
+from tests.support.recipe_files import sft_recipe
 from tests.support.sample_entries import grouped, request_entries
 from tests.support.trajectories import recorded_trajectory
 
-from recipes.sdpo.report import GridRolloutReport
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import SubprocessHost
 from reef.control.recipe.interface.events import (
@@ -26,7 +25,7 @@ from reef.control.recipe.interface.events import (
 )
 from reef.core.activation import MadeArtifact
 from reef.core.training_request import TrainingRequest
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.testing import OfflinePipeline
@@ -72,47 +71,6 @@ def demonstrations(pipeline: OfflinePipeline) -> None:
         pipeline.report([receipt], metadata={"teacher_context": f"The answer is {run + 1}."})
 
 
-def sdpo() -> OfflinePipeline:
-    config = {
-        "pipeline": {
-            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 2}},
-            "jobs": {"config": {"job_samples": 2}},
-        }
-    }
-    return OfflinePipeline(mounted_recipe(SDPO_MOUNT, config), backend="slime", scenario="science")
-
-
-def sdpo_steps(pipeline: OfflinePipeline) -> None:
-    """Two steps of one group of two rollouts; the second rollout of each step answers correctly."""
-    for step in range(2):
-        for rollout in range(2):
-            name = f"s{step}r{rollout}"
-            pipeline.push(
-                AgentRecord.create(
-                    scenario=pipeline.scenario,
-                    request_type=RequestType.INFERENCE,
-                    agent_record_id=name,
-                    artifact_id="slime-v3",
-                    payload={
-                        "messages": [{"role": "user", "content": f"Question {step}?"}],
-                        "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer {name}"}}]},
-                    },
-                )
-            )
-            body = GridRolloutReport(
-                step=step, group=0, rollout=rollout, score=float(rollout), teacher_context=""
-            ).to_dict(references=(name,))
-            pipeline.push(
-                AgentRecord.create(
-                    scenario=pipeline.scenario,
-                    request_type=RequestType.REPORT,
-                    agent_record_id=f"report-{name}",
-                    references=(name,),
-                    payload=body,
-                )
-            )
-
-
 def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None]) -> list[AgentRecord]:
     """The records that ``script`` makes in ``pipeline``, in the order the pipeline read them."""
     script(pipeline)
@@ -122,11 +80,15 @@ def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("make", "script"),
-    [(minimal, runs), (sft, demonstrations), (sdft, demonstrations), (sdpo, sdpo_steps)],
-    ids=["minimal", "sft", "sdft", "sdpo"],
+    ("make", "script", "host"),
+    [
+        pytest.param(minimal, runs, "in-process", id="minimal"),
+        pytest.param(sft, demonstrations, "in-process", id="sft"),
+        pytest.param(sdft, demonstrations, "in-process", id="sdft"),
+        # ``test_recipe_host`` runs sft in another process.
+        pytest.param(minimal, runs, "subprocess", id="minimal-subprocess"),
+    ],
 )
-@pytest.mark.parametrize("host", ["in-process", "subprocess"])
 def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script, host):
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)

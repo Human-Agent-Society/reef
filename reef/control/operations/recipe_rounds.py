@@ -1,16 +1,18 @@
 """What the routes of a scenario's recipe runs and of their rounds do (RFC #2370).
 
-``start_recipe_run``, ``read_recipe_run`` and ``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round
-token opens the current round, in its phase. The runs and rounds themselves are kept by
+``check_recipe_run`` checks a run before anything changes; ``start_recipe_run``, ``read_recipe_run`` and
+``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round token opens the current
+round, in its phase. The runs and rounds themselves are kept by
 ``reef.control.recipe.round_store``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal
 
-from reef.control.recipe.directory import read_recipe_directory
+from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.round_access import current_round, require_stage
 from reef.control.recipe.round_store import (
@@ -22,6 +24,7 @@ from reef.control.recipe.round_store import (
     scenario_recipe_runs,
 )
 from reef.control.recipe.round_training import train_action_progress
+from reef.control.recipe.sources import RecipeSources, check_source_digest
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
@@ -32,6 +35,26 @@ from reef.storage.coordination.work_queue import WorkQueue
 
 #: The rounds that the answer of one run holds: the newest ones.
 ANSWERED_ROUNDS = 20
+
+
+@dataclass(frozen=True)
+class RecipeRunStart:
+    """A recipe run that passed every check and has not started.
+
+    Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``directory`` its checked
+    recipe directory, with the run's config merged in (``read_recipe_directory``).
+
+    Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it. Construction
+    checks the types and the form of the digest; ``check_recipe_run`` checks both against the deployment.
+    """
+
+    source: str
+    directory: RecipeDirectory
+
+    def __post_init__(self) -> None:
+        check_source_digest(self.source)
+        if not isinstance(self.directory, RecipeDirectory):
+            raise TypeError("a recipe run start's directory is a RecipeDirectory")
 
 
 class RoundPermissionError(RequestStatusError):
@@ -63,34 +86,53 @@ def require_phase(credential: RoundCredential, phase: Literal["src", "tests"], a
         raise RoundPermissionError(f"only {phase} may {action}")
 
 
-def start_recipe_run(
-    access: ScenarioAccess, live: LiveObjects, scenario: str, body: Mapping[str, JsonValue]
-) -> RecipeRun:
-    """Start a run of the recipe directory that ``body`` names on ``scenario``.
+def run_sources(live: LiveObjects) -> RecipeSources:
+    """The recipe sources of a deployment that can run a recipe directory. ``NotImplementedError``, which HTTP
+    answers with 501, names the setting that is missing: no round of a run could start without it."""
+    if live.recipe_sources is None:
+        raise NotImplementedError("this deployment keeps no recipe sources: set reef.recipe-sources")
+    if live.recipe_api_url is None:
+        raise NotImplementedError("this deployment gives a round no address of Reef: set reef.recipe-api-url")
+    return live.recipe_sources
 
-    ``body`` holds ``source``, the digest of a recipe source, and optionally ``config``, an object merged into the
-    manifest's ``config``. The manifest is read and checked first (``read_recipe_directory``); a refused one raises
-    ``ValueError``, and a scenario that runs a recipe ``RunConflictError``.
+
+def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRunStart:
+    """Read and check the recipe run that ``body`` asks for on ``scenario``, which need not exist, and start nothing.
+
+    ``body`` is an object with ``source``, the digest of a recipe source, and optionally ``config``, an object merged
+    into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one, and
+    ``NotImplementedError`` for a deployment without a setting that each run needs (``run_sources``).
     """
+    if not isinstance(body, Mapping):
+        raise ValueError("a recipe run is an object with source and config")
     unknown = sorted(set(body) - {"source", "config"})
     if unknown:
         raise ValueError(f"a recipe run takes source and config, not {unknown}")
+    sources = run_sources(live)
     try:
-        manifest = read_recipe_directory(
+        directory = read_recipe_directory(
             body.get("source"),
             body.get("config", {}),
-            live.recipe_sources,
+            sources,
             component_objectives(live),
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+    return RecipeRunStart(str(body["source"]), directory)
+
+
+def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStart) -> RecipeRun:
+    """Start the checked run ``start`` on ``scenario``. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
+    ``RunConflictError`` for one that runs a recipe."""
+    manifest = start.directory.manifest
     with access.locked(scenario) as current:
         return scenario_recipe_runs(current).start(
-            str(body["source"]),
+            start.source,
             manifest.target,
             manifest.config,
             actions=manifest.permissions.actions,
             objectives=manifest.permissions.objectives,
+            report_schema=start.directory.report_schema,
         )
 
 
@@ -98,7 +140,7 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
     """The run ``run_id`` of ``scenario`` as its route answers it: the run, and in ``rounds`` its newest rounds, at
     most ``ANSWERED_ROUNDS``, in increasing order.
 
-    A round holds its record (``RoundRecord.document``) with two more keys. ``decision`` is the round's summary with
+    A round holds its record (``RoundRecord.answer``) with two more keys. ``decision`` is the round's summary with
     the tests' metrics and reason, or None until the round is decided. ``training`` is the progress of the training
     for whose end the next round waits (``TrainingProgress.document``), with the error of a failed job, or None when
     the round waits for none or Reef keeps nothing of it any more. ``MissingResourceError`` for an unknown run.
@@ -119,7 +161,7 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
             key = None if record.resume is None else record.resume.done
             training = None if key is None else train_action_progress(current, queue, run_id, key, history)
             rounds.append(
-                record.document()
+                record.answer()
                 | {
                     "decision": None if summary is None else summary.document(for_tests=True),
                     "training": None if training is None else training.document(),

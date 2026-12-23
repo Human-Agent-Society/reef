@@ -1,6 +1,7 @@
 """A Slime driver's Ray session and its placement group, which Slime makes and splits."""
 
 import sys
+import threading
 import types
 
 import pytest
@@ -131,7 +132,9 @@ def test_closing_waits_until_ray_removed_the_placement_group(ray_session, monkey
 def test_a_removal_that_ray_does_not_confirm_fails_after_the_rest_of_the_cleanup(
     ray_session, monkeypatch, answer, failure, error
 ):
-    monkeypatch.setattr(resources, "REMOVAL_TIMEOUT_S", 0)
+    # The time for the removal is over after the first answer.
+    clock = iter([0.0, resources.REMOVAL_TIMEOUT_S])
+    monkeypatch.setattr(resources, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
     ray_session.answers, ray_session.failure = [answer], failure
     owned = component_resources()
     owned.start()
@@ -141,6 +144,39 @@ def test_a_removal_that_ray_does_not_confirm_fails_after_the_rest_of_the_cleanup
     with pytest.raises(RuntimeError, match=error):
         owned.close()
     assert ray_session.events == ["connect", "reserve", "release", "check", "retire-processes", "disconnect"]
+
+
+def test_a_ray_request_that_does_not_return_prevents_no_other_cleanup(ray_session, monkeypatch):
+    returned = threading.Event()
+    monkeypatch.setattr(resources, "REMOVAL_TIMEOUT_S", 0)
+    monkeypatch.setattr(resources.ray.util, "placement_group_table", lambda group: returned.wait())
+    owned = component_resources()
+    owned.start()
+    owned._nodes = ["node"]
+    monkeypatch.setattr(owned, "_retire_processes", lambda: ray_session.event("retire-processes"))
+    try:
+        with pytest.raises(RuntimeError, match="did not confirm the removal"):
+            owned.close()
+        assert ray_session.events == ["connect", "reserve", "release", "retire-processes", "disconnect"]
+    finally:
+        returned.set()
+
+
+def test_a_signal_during_the_reservation_leaves_a_session_that_closing_disconnects(ray_session, monkeypatch):
+    def interrupt(args):
+        ray_session.event("reserve")
+        # SIGTERM raises SystemExit in the driver, for example while Slime waits for free GPUs.
+        raise SystemExit(15)
+
+    monkeypatch.setattr(sys.modules["slime.ray.placement_group"], "create_placement_groups", interrupt)
+    owned = component_resources()
+    with pytest.raises(SystemExit):
+        owned.start()
+    owned._nodes = ["node"]
+    monkeypatch.setattr(owned, "_retire_processes", lambda: ray_session.event("retire-processes"))
+    owned.close()
+    # Ray removes a group whose handle Slime did not return when the session that made it ends.
+    assert ray_session.events == ["connect", "reserve", "retire-processes", "disconnect"]
 
 
 def test_closing_neither_removes_nor_checks_the_placements_of_the_serving_session(ray_session, monkeypatch):

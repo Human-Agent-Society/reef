@@ -81,6 +81,9 @@ What it trains
 
 - Each report references exactly one recorded request. The target is the report's ``metadata.teacher_context``,
   or the recorded response.
+- A report without its target does not train: its demonstration is missing or blank, its request has no recorded reply,
+  or it references several requests. The reports after it train. Reef logs a warning with the report's ID and the
+  reason, in the process that makes the samples.
 - Scores do not filter or weight the targets, so report only what should train.
 - Targets still train after new weights serve.
 
@@ -90,8 +93,8 @@ Configuration
 These keys are in the recipe file:
 
 - ``recipe.samples.target``: ``demonstration`` (default) or ``response``.
-- ``recipe.samples.max_tokens``: the longest rendered segment, prompt included, that trains. 0 sets no limit.
-- ``recipe.jobs.job_samples`` (required), and ``recipe.config.job_parameters``
+- ``recipe.samples.max-tokens``: the longest rendered segment, prompt included, that trains. 0 sets no limit.
+- ``recipe.jobs.job-samples`` (required), and ``recipe.config.job-parameters``
   (`job parameters <../../developer-guide/write-a-recipe.rst#the-job>`__).
 
 To train on whole conversations,
@@ -101,8 +104,9 @@ To train on whole conversations,
   ``metrics.extra.finish_reason`` is a truncation (``length``, ``max_tokens``, ``max_output_tokens``,
   ``model_context_window_exceeded``), ``abort``, ``content_filter``, ``refusal``, ``error``, ``failed`` or
   ``cancelled``. These turns stay in the conversation as context. A turn without a finish reason trains.
-- Reef refuses images.
-- A trajectory with a segment over ``max_tokens`` does not train. SFT skips untrainable ones with a warning.
+- A turn can hold a JPEG, PNG, GIF or WebP image as a base64 ``data:`` URI, when the deployment's training backend
+  trains on images. Otherwise Reef refuses the upload (400).
+- A trajectory with a segment over ``max-tokens`` does not train. SFT skips untrainable ones with a warning.
 
 Results and code
 ----------------

@@ -30,7 +30,7 @@ class TttdAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
     the class by its built-in name. A job trains its data once. An optimizer step can hold a part of a comparison
     set (``rollout_unit`` is ``sample``).
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` gives. The training
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that a job of ``recipes/tttd`` gives. The training
     service calls ``prepare_job`` once for each job. Each worker imports the two functions that the class names: the
     KL penalty on the advantages (``token_advantages``), and the loss (``loss``).
 

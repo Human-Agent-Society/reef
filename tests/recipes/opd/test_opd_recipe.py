@@ -1,24 +1,21 @@
 """The OPD recipe directory: what Reef makes of the reports of the served model's calls, without a GPU.
 
 The recipe's script registers the reports, each with a teacher that reads the student's own sequence, and trains the
-``opd`` objective. These tests check that a round makes the samples that the recipe file of the math example makes
-(``recipes/opd/examples/math/recipe.yaml``), on the same records, and that the recipe's default job is the one that
-the recipe file asks for.
+``opd`` objective. These tests check the samples that a round makes, and that the recipe's config fits the one of the
+math example (``recipes/opd/examples/math/config.json``).
 """
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
+import json
 from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
-from tests.support.round_scripts import ServedReef, registered_trajectories, run_round
+from tests.support.round_scripts import REPLY, ServedReef, accept_reports, registered_trajectories, run_round
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.testing import OfflinePipeline
-from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
+from reef.core.trajectory.rendering import TeacherRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OPD = REPO_ROOT / "recipes" / "opd"
@@ -26,57 +23,22 @@ RECIPE = OPD / "recipe"
 MATH = OPD / "examples" / "math"
 
 
-@pytest.fixture
-def reference(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
-    """The math example's recipe file of Reef's built-in OPD classes, on its deployment."""
-    for name, value in {
-        "OPD_MODEL_PATH": "/models/student",
-        "OPD_TEACHER_PATH": "/models/teacher",
-        "OPD_RUN_DIR": "/tmp/reef-opd-recipe-test",
-        "REEF_TOKEN": "test-token",
-    }.items():
-        monkeypatch.setenv(name, value)
-    return offline_pipeline(MATH / "serve.yaml", MATH / "recipe.yaml")
-
-
-def question_of(trajectory) -> str:
-    return trajectory["steps"][0]["message"]
-
-
-def as_number(value):
-    """``value``, or the number that a text value spells."""
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return value
-    return value
-
-
 @pytest.mark.integration
-def test_a_round_makes_the_samples_that_the_recipe_file_of_the_example_makes(
-    reference, reef: ServedReef, tmp_path: Path
+def test_a_round_gives_each_student_call_a_teacher_that_reads_its_own_sequence(
+    reef: ServedReef, tmp_path: Path
 ) -> None:
-    for index in range(3):
-        receipt = reference.call([{"role": "user", "content": f"What is {index} + 30?"}], f"It is {index + 30}.")
-        reference.report([receipt], metadata={"teacher_context": ""})
-    for record in reference.records.values():
-        reef.dispatcher.records.accept_record(replace(record, scenario="s"))
-    expected = sorted((sample.trajectory for sample in reference.samples()), key=question_of)
-
+    accept_reports(reef.dispatcher, 3, metadata={"teacher_context": ""})
     run_id = run_round(tmp_path, reef, "opd", {"job_samples": 3, "max_teacher_tokens": 32768})
-    trajectories = sorted(registered_trajectories(reef, run_id, "round-0-reports-0"), key=question_of)
-    assert len(trajectories) == 3
-    # The same student calls and rewards, and the same teacher request: no messages, so the teacher reads the student's sequence.
-    assert [trajectory["steps"] for trajectory in trajectories] == [trajectory["steps"] for trajectory in expected]
-    assert [trajectory["extra"]["reef"]["teacher"] for trajectory in trajectories] == [
-        trajectory["extra"]["reef"]["teacher"] for trajectory in expected
+    trajectories = registered_trajectories(reef, run_id, "round-0-reports-0")
+    reply = REPLY["choices"][0]["message"]["content"]
+    assert sorted([step["message"] for step in trajectory["steps"]] for trajectory in trajectories) == [
+        [f"What is {number} + 4?", reply] for number in range(3)
     ]
-    assert [trajectory["extra"]["reef"]["reward"] for trajectory in trajectories] == [
-        trajectory["extra"]["reef"]["reward"] for trajectory in expected
-    ]
-    teacher = trajectories[0]["extra"]["reef"]["teacher"]
-    assert (teacher["messages"], teacher["max_tokens"]) == (None, 32768)
+    for trajectory in trajectories:
+        # No messages: the teacher reads the student's sequence, token for token. Its distribution is the training
+        # signal, so the reward is 0.
+        assert trajectory["extra"]["reef"]["teacher"] == TeacherRequest(max_tokens=32768).as_json()
+        assert trajectory["extra"]["reef"]["reward"] == 0.0
 
 
 @pytest.mark.integration
@@ -105,7 +67,7 @@ def test_a_report_that_cannot_train_is_left_out(reef: ServedReef, tmp_path: Path
 
 
 @pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_its_default_job_is_the_example_s(reference) -> None:
+def test_the_recipe_directory_reads_as_reef_reads_it_and_takes_the_config_of_the_example() -> None:
     manifest = read_recipe_manifest(RECIPE)
     assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
         "opd",
@@ -116,12 +78,11 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_default_job_is_the_
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("opd",)
     assert 'reef-client>=0.13"' in (RECIPE / "environment" / "Dockerfile").read_text()
-    # One job is one optimizer step of the example's batch.
-    asked = reference.pipeline.context.job_parameters["trajectory"]
-    assert manifest.config["job_samples"] == int(asked["options"]["global-batch-size"])
-    # Without algorithm_options, a job gets the opd algorithm's defaults: the options that the example sets.
+    # Without algorithm_options, a job gets the opd algorithm's defaults: the method's options.
     assert manifest.config["job_parameters"] == {}
-    defaults = {field.name.replace("_", "-"): field.default for field in fields(OpdSettings)}
-    assert {key: as_number(value) for key, value in asked["algorithm_options"].items()} == {
-        key: as_number(defaults[key]) for key in asked["algorithm_options"]
-    }
+    example = json.loads((MATH / "config.json").read_text())
+    assert set(example) <= set(manifest.config)
+    assert set(example["job_parameters"]) == {"options"}
+    # One job is one optimizer step of the example's batch.
+    assert example["job_samples"] == manifest.config["job_samples"]
+    assert example["job_samples"] == example["job_parameters"]["options"]["global-batch-size"]
