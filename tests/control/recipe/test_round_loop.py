@@ -492,6 +492,32 @@ def test_round_loop_skips_idle_scenarios_and_closed_runs_in_steady_state(tmp_pat
 
 
 @pytest.mark.integration
+def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_misses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher, _, _, first_run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        runs = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s"))
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs.end(first_run, "stopped", "done")
+            real_write = runs.store.write_state_document
+
+            def stop_after_one_write(*, key: str, document: str) -> None:
+                real_write(key=key, document=document)
+                raise OSError("control stopped")
+
+            monkeypatch.setattr(runs.store, "write_state_document", stop_after_one_write)
+            with pytest.raises(OSError, match="control stopped"):
+                runs.start(first_run.source, "weights", {})
+            monkeypatch.undo()
+        # Each stored run stays in the open index, so a run that ran is never invisible to the loop and to a start.
+        assert {run.run_id for run in runs.runs()} <= {run.run_id for run in runs.open_runs()}
+        assert runs.running() is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Path) -> None:
     import threading
 

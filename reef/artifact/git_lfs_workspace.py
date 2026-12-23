@@ -679,7 +679,7 @@ class GitWorkspace:
             objects = self.clone_dir / ".git" / "lfs" / "objects"
             objects.mkdir(parents=True, exist_ok=True)
             self.client.run(
-                ("git", "update-index", "--index-info"),
+                ("git", "update-index", "-z", "--index-info"),
                 cwd=self.clone_dir,
                 environment=environment,
                 input_text=self.link_lfs_objects(root, lfs_paths, objects),
@@ -757,7 +757,8 @@ class GitWorkspace:
             if blob is None:
                 blob = self.client.run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=pointer)
                 pointer_blobs[pointer] = blob
-            entries.append(f"{'100755' if mode & stat.S_IXUSR else '100644'} {blob}\t{path}\n")
+            # NUL ends each record (``update-index -z``), so a path may hold a newline or start with a quote.
+            entries.append(f"{'100755' if mode & stat.S_IXUSR else '100644'} {blob}\t{path}\0")
         return "".join(entries)
 
     def commit(self, message: str) -> str:

@@ -539,6 +539,7 @@ class GenerationRunner:
         # The files of the published tasks, read once: each candidate that this attempt publishes adds its own.
         published_digests = {stored.files_digest for stored in task_store.tasks()}
         source_cache: dict[str, tuple[str, ...]] = {}
+        publication = asyncio.Lock()
 
         async def publish_or_reject(index: int) -> None:
             candidate = candidates[index]
@@ -554,17 +555,19 @@ class GenerationRunner:
                 task_store.reject_task(generation=job.generation, index=index, reason="; ".join(validation.errors))
             else:
                 try:
-                    split = await asyncio.to_thread(
-                        assigned_split,
-                        task_store,
-                        task,
-                        seed=self.split_seed,
-                        eval_fraction=self.eval_fraction,
-                        source_cache=source_cache,
-                    )
-                    task_store.publish_task(generation=job.generation, index=index, split=split)
-                    published_digests.add(candidate.files_digest)
-                    source_cache[candidate.files_digest] = split_source_ids(task)
+                    # One split and its publication at a time: the next split reads the tasks that this one published.
+                    async with publication:
+                        split = await asyncio.to_thread(
+                            assigned_split,
+                            task_store,
+                            task,
+                            seed=self.split_seed,
+                            eval_fraction=self.eval_fraction,
+                            source_cache=source_cache,
+                        )
+                        task_store.publish_task(generation=job.generation, index=index, split=split)
+                        published_digests.add(candidate.files_digest)
+                        source_cache[candidate.files_digest] = split_source_ids(task)
                 except (TaskConflictError, TaskSplitConflictError) as conflict:
                     task_store.reject_task(generation=job.generation, index=index, reason=str(conflict))
 

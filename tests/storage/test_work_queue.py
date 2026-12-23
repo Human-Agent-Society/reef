@@ -116,6 +116,20 @@ def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, 
         assert SQLWorkQueue(database).take("jobs", "w1", ["training_job:tinker"]).id == "j1"
 
 
+@pytest.mark.integration
+def test_a_sqlite_read_transaction_keeps_one_snapshot_while_another_process_commits(tmp_path) -> None:
+    with (
+        closing(SQLiteCoordinationDatabase(tmp_path / "c")) as reading,
+        closing(SQLiteCoordinationDatabase(tmp_path / "c")) as writing,
+    ):
+        SQLWorkQueue(writing).append(job("j1"))
+        with SQLWorkQueue(reading).read_transaction() as snapshot:
+            assert snapshot.read("jobs", "j1") is not None
+            SQLWorkQueue(writing).append(job("j2"))
+            assert snapshot.read("jobs", "j2") is None
+        assert SQLWorkQueue(reading).read("jobs", "j2") is not None
+
+
 @pytest.mark.unit
 def test_prefix_state_counts_include_only_the_requested_items_and_top_level_boolean_marker(open_coordination):
     queue = open_coordination().queue

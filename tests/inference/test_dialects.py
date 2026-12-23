@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp import web
@@ -434,6 +434,20 @@ def test_an_engine_abort_keeps_its_name(path):
     backend = ChatBackend()
     backend.choice = {"index": 0, "finish_reason": "abort", "message": {"role": "assistant", "content": "par"}}
     assert inference_aborted(send(backend, path))
+
+
+def test_a_streamed_abort_after_extra_whitespace_is_still_an_abort():
+    async def chunks():
+        yield b'data:  {"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]}\n\n'
+
+    async def read() -> None:
+        exchange = dialects.ChatExchange(cast(Any, None), InferenceArtifact("a1"))
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError) as raised:
+        asyncio.run(read())
+    assert raised.value.status == 409
 
 
 def test_the_requested_log_probabilities_come_back():

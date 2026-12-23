@@ -418,7 +418,7 @@ def test_postgres_commit_table_keeps_identical_retries_and_rejects_different_con
         assert commits.records() == (committed(),)
 
 
-def test_sqlite_read_settings_reuses_cached_db_and_uses_wal_normal(tmp_path, monkeypatch):
+def test_sqlite_read_settings_reuses_cached_db_and_keeps_wal_with_full_sync(tmp_path, monkeypatch):
     from reef.storage.data.local_tasks import LocalTaskFileStore
     from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
     from reef.storage.sql.data.store import SQLiteDataStore
@@ -446,17 +446,17 @@ def test_sqlite_read_settings_reuses_cached_db_and_uses_wal_normal(tmp_path, mon
             other.write_settings(ScenarioSettings(owner="beta"))
             with other._transaction(write=False) as conn:
                 assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one().lower() == "wal"
-                assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+                assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
         assert storage.read_settings("math").owner == "beta"
         storage.archive("math")
     finally:
         storage.close()
 
     with closing(SQLiteCoordinationDatabase(tmp_path / "coord")) as coord, coord.read() as conn:
-        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
     with (
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
         closing(SQLiteDataStore(tmp_path / "data", files)) as data,
         data.transaction(read_only=True) as conn,
     ):
-        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2

@@ -162,10 +162,11 @@ class ScenarioRecipeRuns:
         return self.write(replace(stored, state=state, reason=reason))
 
     def write(self, run: RecipeRun) -> RecipeRun:
-        """Store ``run`` under its ID, index it as open, and return it."""
+        """Index ``run`` as open, store it under its ID, and return it. The index entry comes first: a stop between the
+        two writes leaves an entry without a run, which ``open_runs`` skips, never a run that no entry finds."""
         self.ensure_open_index()
-        self.store.write_state_document(key=f"{RUN_KEY_PREFIX}{run.run_id}", document=json.dumps(run.document()))
         self.store.write_state_document(key=f"{OPEN_RUN_KEY_PREFIX}{run.run_id}", document="1")
+        self.store.write_state_document(key=f"{RUN_KEY_PREFIX}{run.run_id}", document=json.dumps(run.document()))
         note_runs_changed(self.scenario)
         return run
 

@@ -44,10 +44,15 @@ async def handle():
         asyncio.run(other())
     async def inner():
         time.sleep(1)
+    class Result:
+        value = asyncio.run(fetch())
+        def method(self):
+            asyncio.run(other())
 """,
         "reef/example.py",
     )
-    assert [finding.line for finding in findings] == [5, 6, 7, 10, 12, 13, 14, 16, 19, 20, 21, 25]
+    # A class suite runs on the event loop at once; a method body runs when it is called.
+    assert [finding.line for finding in findings] == [5, 6, 7, 10, 12, 13, 14, 16, 19, 20, 21, 25, 27]
 
 
 def test_ruff_version_matches_pre_commit_and_pyproject() -> None:

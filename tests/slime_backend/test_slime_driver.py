@@ -683,6 +683,15 @@ def test_can_keep_workers_distinguishes_startup_no_load_optim_from_actor_overrid
 
         monkeypatch.setattr(slime_component, "role_arguments", actor_resets_optimizer)
         assert component.can_keep_workers(job) is False
+
+        # A checkpoint saved without optimizer state restarts Adam on new workers, so live workers are not reused.
+        def actor_saves_no_optimizer(args: Any, _role: str) -> Any:
+            override = types.SimpleNamespace(**vars(args))
+            override.no_save_optim = True
+            return override
+
+        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_no_optimizer)
+        assert component.can_keep_workers(job) is False
     finally:
         component.close()
 

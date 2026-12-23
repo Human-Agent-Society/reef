@@ -135,6 +135,13 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
         if stored is None:
             added.append(line)
     queue.logs.append(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
+    if added:
+        # The append keeps the first line of each number, and no lock orders two appends: a concurrent request with
+        # other content for a number of this batch can have won. Read the batch back to report that conflict.
+        kept = queue.logs.read(item.queue, item.id, attempt, after=added[0].number - 1, limit=len(lines))
+        stored_lines = {line.number: line for line in kept}
+        if any(stored_lines.get(line.number, line) != line for line in added):
+            raise WorkConflictError("log number already has different content")
     return {"next_number": lines[-1].number, "truncated": lines[-1].number >= MAX_LOG_LINES}
 
 

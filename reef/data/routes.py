@@ -318,8 +318,9 @@ def queue_request(
         return 200, encode_response(read_tasks(queue, name, action, body))
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
-    if action in ("heartbeat", "logs"):
-        # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts.
+    if action == "logs" or (action == "heartbeat" and "expected_revision" not in body):
+        # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts. A heartbeat that
+        # names a revision runs in the request transaction below, which keeps its check and its write together.
         reply = worker_operation(queue, name, item_id, action, body, secret)
         result = with_leases(reply, action, secret, replay_queue=None)
         return 200, encode_response(result)
@@ -335,13 +336,15 @@ def queue_request(
     while True:
         if action == "claims":
             _, claim_kinds, _, _, _ = parse_claim_request(queue, CONTRACTS[name], body)
-            if not has_active_receipt(queue, request_id) and not queue.has_claimable(
+            # Look for work first and for a receipt after it: a request of the same key that commits between the two
+            # looks has its receipt seen, so this one replays it instead of answering that nothing came.
+            if not queue.has_claimable(
                 name, claim_kinds, exclude_item_ids=excluded_item_ids
-            ):
+            ) and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
         elif action == "requeue-expired":
             check_fields(body)
-            if not has_active_receipt(queue, request_id) and not queue.maintenance.has_expired():
+            if not queue.maintenance.has_expired() and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
         previous_excluded = len(excluded_item_ids)
         operation = partial(

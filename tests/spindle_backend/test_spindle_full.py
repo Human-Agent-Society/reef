@@ -435,6 +435,45 @@ def test_checkpoint_upload_caches_base_files_on_volume_and_cleans_staging(tmp_pa
 
 
 @pytest.mark.unit
+def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_path, monkeypatch) -> None:
+    import sys
+
+    volume = tmp_path / "volume"
+    reloads: list[tuple[str, str | None]] = []
+
+    class Volume:
+        def __init__(self, name: str, environment: str | None) -> None:
+            self.name, self.environment = name, environment
+
+        def reload(self) -> None:
+            # A checkpoint that another container committed appears at the reload.
+            reloads.append((self.name, self.environment))
+            checkpoint = volume / "step-2" / "model-7"
+            checkpoint.mkdir(parents=True)
+            (checkpoint / "model.safetensors").write_bytes(b"trained")
+
+    fake_modal = SimpleNamespace(
+        Volume=SimpleNamespace(from_name=lambda name, *, environment_name: Volume(name, environment_name))
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    base = tmp_path / "base"
+    base.mkdir()
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo, revision, allow_patterns: str(base))
+
+    class Hub:
+        def create_repo(self, repo, *, private, exist_ok):
+            pass
+
+        def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
+            return SimpleNamespace(oid="b" * 40)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", Hub)
+    upload = checkpoint_upload("checkpoints", "research")
+    assert upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://m/weights/step-2") == "b" * 40
+    assert reloads == [("checkpoints", "research")]
+
+
+@pytest.mark.unit
 def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monkeypatch) -> None:
     import sys
 

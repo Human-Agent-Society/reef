@@ -429,6 +429,43 @@ def test_a_tree_with_symlinks_is_committed_on_its_parent_after_an_older_snapshot
 
 
 @pytest.mark.integration
+def test_a_root_with_a_linked_directory_registers_the_files_of_its_target(tmp_path: Path, fake_git_lfs: None) -> None:
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    target = tmp_path / "docs"
+    target.mkdir()
+    (target / "rules.md").write_text("linked rules")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "docs").symlink_to(target, target_is_directory=True)
+    registered = backend.register(Artifact.local(root), metadata={})
+    materialized = backend.materialize(registered).local_path
+    assert materialized is not None
+    assert (materialized / "docs" / "rules.md").read_text() == "linked rules"
+    assert not (materialized / "docs").is_symlink()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("name", ['"quoted.safetensors', "line\nbreak.safetensors"])
+def test_a_weight_file_whose_name_git_would_quote_registers_and_materializes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # The real Git LFS configures the clean filter, so the file is ingested as an LFS object by Reef itself.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / name).write_bytes(b"weights")
+    materialized = backend.materialize(backend.register(Artifact.local(root), metadata={})).local_path
+    assert materialized is not None
+    assert (materialized / name).read_bytes() == b"weights"
+
+
+@pytest.mark.integration
 def test_a_snapshot_is_fetched_once_for_each_clone(tmp_path: Path, fake_git_lfs: None) -> None:
     remote, work, cache = tmp_path / "artifacts.git", tmp_path / "work", tmp_path / "cache"
     writer = GitLFSRepositoryBackend("scenario", remote, work_dir=tmp_path / "writer", cache_dir=cache)
@@ -1952,7 +1989,8 @@ def test_artifact_backend_does_not_hold_global_lock_across_workspace_lock(tmp_pa
     factory("beta").register(root_tree(tmp_path / "root-b", {"b.txt": "b"}), metadata={})
     assert isinstance(backend_a, GitLFSRepositoryBackend)
 
-    with backend_a._workspace.lock, ThreadPoolExecutor(max_workers=3) as pool:
+    # The pool is entered first, so a failed check releases the lock before the pool joins a worker that waits on it.
+    with ThreadPoolExecutor(max_workers=3) as pool, backend_a._workspace.lock:
         other = pool.submit(factory, "beta")
         has_reg = pool.submit(factory.has_registration, "alpha")
         listing = pool.submit(factory.list_registrations)

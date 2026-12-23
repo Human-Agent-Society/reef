@@ -416,8 +416,9 @@ class SlimeTrainingComponent(SlimeJobs):
 
         They can when such a job trains as the next rollout of ``job`` would. Some workers keep weights or reset
         optimizer state in ways that would make a difference: Slime's old actor, a reference model that Slime updates
-        from the trained weights, an explicit actor ``no_load_optim`` override in ``--megatron-config-path``, and
-        what the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment, the algorithm
+        from the trained weights, an explicit actor ``no_load_optim`` override in ``--megatron-config-path``, a
+        checkpoint saved without optimizer state (``no_save_optim``), which new workers load without one, and what
+        the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment, the algorithm
         (``configure_backend_args``) or the actor's overrides (``role_arguments``) select the first three, so the
         check reads the arguments that the job's actor workers get after clearing Slime's automatic startup-weight
         ``no_load_optim`` value. Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm
@@ -437,6 +438,8 @@ class SlimeTrainingComponent(SlimeJobs):
             and {family.at_worker_start, family.before_train} <= known_functions
             and not args.keep_old_actor
             and not args.no_load_optim
+            # A checkpoint without optimizer state starts Adam again on new workers: the live workers keep theirs.
+            and not args.no_save_optim
             and args.ref_update_interval is None
         )
 

@@ -74,10 +74,12 @@ def enable_wal(connection: Connection, database: str, *, timeout_seconds: float,
 def configure_sqlite_wal(
     connection: Connection, database: str, *, timeout_seconds: float, retry_seconds: float
 ) -> None:
-    """Enable WAL mode and low-latency SQLite pragmas on ``connection``."""
+    """Enable WAL mode and low-latency SQLite pragmas on ``connection``. ``synchronous`` stays ``FULL``: with
+    ``NORMAL``, WAL can lose a committed transaction to an OS crash or a power loss, and the stores promise durable
+    writes."""
     enable_wal(connection, database, timeout_seconds=timeout_seconds, retry_seconds=retry_seconds)
     for pragma in (
-        "PRAGMA synchronous = NORMAL",
+        "PRAGMA synchronous = FULL",
         "PRAGMA busy_timeout = 30000",
         "PRAGMA temp_store = MEMORY",
         "PRAGMA cache_size = -16384",

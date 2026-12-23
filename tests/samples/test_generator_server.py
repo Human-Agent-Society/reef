@@ -1192,3 +1192,26 @@ def test_generator_server_caches_hashes_and_evicts_on_delete(tmp_path: Path, mon
         assert reads == 1
 
     run_with(built, body)
+
+
+def test_a_failed_task_delete_keeps_the_hash_of_the_task_that_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+
+    def refused_rmtree(path: Path, *_args: object) -> None:
+        raise PermissionError(f"cannot remove {path}")
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        monkeypatch.setattr(server_module.shutil, "rmtree", refused_rmtree)
+        with pytest.raises(GeneratorError, match=r"\(500\)"):
+            await client.call("DELETE", f"/tasks/{first.name}")
+        monkeypatch.undo()
+        # The task is still there, so a copy of it under another name is still a duplicate.
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(replace(server_module.read_harbor_task(first.path), name="second-copy"))
+
+    run_with(built, body)

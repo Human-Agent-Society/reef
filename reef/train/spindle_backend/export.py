@@ -116,7 +116,7 @@ class ModalCheckpointExporter(CheckpointExporter):
             memory=16384,
             timeout=int(self.timeout_s),
             serialized=True,
-        )(checkpoint_upload())
+        )(checkpoint_upload(self.volume, self.environment))
         modal_error: type[BaseException] = modal.exception.Error
         stack = contextlib.ExitStack()
         try:
@@ -160,7 +160,9 @@ class ModalCheckpointExporter(CheckpointExporter):
         return HuggingFaceRevision(self.repo, commit)
 
 
-def checkpoint_upload() -> Callable[[str, str, str, str, str, str], str]:
+def checkpoint_upload(
+    volume: str | None = None, environment: str | None = None
+) -> Callable[[str, str, str, str, str, str], str]:
     """The function that commits a checkpoint's weights and the base's other files to a repo, on Modal.
 
     ``upload(mount, directory, repo, base_repo, base_commit, state_path)`` reads ``directory`` of the checkpoint
@@ -169,6 +171,10 @@ def checkpoint_upload() -> Callable[[str, str, str, str, str, str], str]:
     ``base_repo@base_commit`` so warm exports skip ``snapshot_download``. It returns the commit SHA, and raises
     ``FileNotFoundError`` when the directory holds no safetensors. It is a nested function so that Modal pickles it
     by value: the container has huggingface_hub, and no Reef.
+
+    With ``volume``, the name of the mounted checkpoint Volume in the Modal ``environment``, each call first reloads
+    the Volume: a warm container of the reused app session sees only the checkpoints committed before its last
+    reload otherwise. Without it, the call reads ``mount`` as it is, as a test does.
     """
 
     def upload(mount: str, directory: str, repo: str, base_repo: str, base_commit: str, state_path: str) -> str:
@@ -181,6 +187,10 @@ def checkpoint_upload() -> Callable[[str, str, str, str, str, str], str]:
 
         from huggingface_hub import HfApi, snapshot_download
 
+        if volume is not None:
+            import modal
+
+            modal.Volume.from_name(volume, environment_name=environment).reload()
         source = Path(mount) / directory
         weights = [
             path

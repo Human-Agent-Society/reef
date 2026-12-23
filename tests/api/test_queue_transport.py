@@ -321,6 +321,31 @@ def test_worker_can_flush_logs_after_completion_but_cannot_replace_history(tmp_p
     asyncio.run(run())
 
 
+def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict(tmp_path, monkeypatch):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
+                await asyncio.to_thread(control.append, job())
+                claim = await asyncio.to_thread(training.take, "jobs", "worker-1", [KIND])
+                assert claim is not None
+                line = WorkLogLine(0, 123.5, "INFO", "training", "step 1")
+                other = replace(line, message="other")
+                real_append = local.logs.append
+
+                def overtaken(queue, item_id, attempt, lines, **options):
+                    # Another request with other content for the same number commits between the check and the write.
+                    monkeypatch.setattr(local.logs, "append", real_append)
+                    real_append(queue, item_id, attempt, [other], **options)
+                    real_append(queue, item_id, attempt, lines, **options)
+
+                monkeypatch.setattr(local.logs, "append", overtaken)
+                with pytest.raises(WorkConflictError):
+                    await asyncio.to_thread(training.logs.append, "jobs", claim.id, 1, [line])
+                assert await asyncio.to_thread(control.logs.read, "jobs", claim.id, 1) == (other,)
+
+    asyncio.run(run())
+
+
 def test_control_cannot_coalesce_two_trainers_or_write_untyped_annotations(tmp_path):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local):

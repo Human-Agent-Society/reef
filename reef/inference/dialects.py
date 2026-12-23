@@ -28,7 +28,7 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.inference.anthropic import strip_billing_header_blocks
-from reef.inference.chat_streaming import sse_failure_from_payload
+from reef.inference.chat_streaming import sse_failure, sse_failure_from_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
@@ -461,7 +461,8 @@ class ChatExchange(httpx.AsyncBaseTransport):
                     if data == SSE_DONE:
                         yield frame
                         return
-                    problem = sse_failure_from_payload(frame, event)
+                    # Data that is not an object here can still be JSON after whitespace: let ``sse_failure`` parse it.
+                    problem = sse_failure(frame) if event is None else sse_failure_from_payload(frame, event)
                     if problem is not None:
                         status = 409 if problem == INFERENCE_ABORT_ERROR else 502
                         raise UpstreamStatusError(problem, status=status)

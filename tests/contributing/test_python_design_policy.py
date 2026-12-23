@@ -255,9 +255,22 @@ class Box:
     def __post_init__(self) -> None:
         object.__setattr__(self, "value", int(self.value))
 """
+    deferred = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Box:
+    value: int
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reset", lambda: object.__setattr__(self, "value", 2))
+"""
     findings = policy.inspect_source(bad, "reef/core/box.py")
     assert [finding.code for finding in findings] == ["PYD006"]
     assert policy.inspect_source(good, "reef/core/box.py") == []
+    # A lambda that an initializer installs runs later: its body has no initializer's exemption.
+    assert [(finding.code, finding.line) for finding in policy.inspect_source(deferred, "reef/core/box.py")] == [
+        ("PYD006", 8)
+    ]
 
 
 def test_post_init_setattr_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys) -> None:

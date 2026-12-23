@@ -266,6 +266,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 self._workspace.orphan_checkout()
                 self._workspace.replace_tree(root.local_path)
                 cache_source = self._workspace.clone_dir
+                # A linked directory is now a directory of files: commit and cache those files, not the link.
+                paths = tuple(path for path in self._workspace.source_files(cache_source) if path not in files)
             else:
                 cache_source = root.local_path
             # Identical roots registered in the same second still need distinct snapshot revisions.

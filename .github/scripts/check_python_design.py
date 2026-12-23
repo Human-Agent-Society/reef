@@ -198,6 +198,14 @@ class DesignVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_function(node)
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        # Defaults run where the lambda is made; its body runs when it is called, outside any initializer.
+        for default in (*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)):
+            self.visit(default)
+        self.function_stack.append("<lambda>")
+        self.visit(node.body)
+        self.function_stack.pop()
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.scopes.append((node.name, "class"))
         self.generic_visit(node)

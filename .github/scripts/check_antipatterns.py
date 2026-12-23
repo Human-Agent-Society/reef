@@ -84,10 +84,10 @@ def _direct_async_calls(func: ast.AsyncFunctionDef, predicate: Callable[[ast.Cal
 
     def visit(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            # Decorators, defaults and class bases run in the enclosing scope; their bodies do not.
+            # Decorators, defaults, class bases and class suites run in the enclosing scope; function bodies do not.
             outer: list[ast.AST]
             if isinstance(node, ast.ClassDef):
-                outer = [*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)]
+                outer = [*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords), *node.body]
             else:
                 outer = [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
                 if not isinstance(node, ast.Lambda):

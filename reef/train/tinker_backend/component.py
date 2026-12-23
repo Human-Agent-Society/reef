@@ -418,9 +418,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             kl_coef=parameters.kl_coef,
         )
         try:
-            for (first, last), (checkpoint, metrics) in zip(ranges, slice_results, strict=True):
+            for first, last in ranges:
+                # Check before the next slice trains: a slice that trained keeps its checkpoint during a stop.
                 if self.stopping(directory):
                     break
+                checkpoint, metrics = next(slice_results)
                 schedule_state = None if schedule is None else schedule.advanced(last)
                 # Only the job's last checkpoint has trained all the data that the objective's next state is for.
                 final = last == len(steps)

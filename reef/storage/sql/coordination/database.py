@@ -298,6 +298,9 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
                     # Another process can hold the file: take the write lock now, within the busy timeout, so a
                     # read never has to upgrade to a write, which SQLite refuses at once under contention.
                     self.open.exec_driver_sql("BEGIN IMMEDIATE")
+                elif repeatable_read:
+                    # The driver begins no transaction for a SELECT: without BEGIN, each read sees its own snapshot.
+                    self.open.exec_driver_sql("BEGIN")
                 yield self.open
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
