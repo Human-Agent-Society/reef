@@ -56,6 +56,7 @@ from reef.samples.distill import student_call
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, report_score
 from reef.storage.data.items import NewItem
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import StoredSet, check_set_attributes
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
@@ -240,7 +241,9 @@ def register_set(
             stored = rounds.set_plan(key)
             if stored is not None and stored.request != fingerprint:
                 raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
-            if stored is not None and data.query(owner, kind="trajectory", trajectory_set=stored.set_name, limit=1):
+            if stored is not None and data.query(
+                owner, ItemFilter(kind="trajectory", trajectory_set=stored.set_name), limit=1
+            ):
                 # Another call wrote the items of its plan meanwhile: that plan holds, and this call writes none.
                 plan, trajectories = stored, []
             else:
@@ -275,7 +278,7 @@ def items_written(data: DataStore, owner: str, plan: SetPlan) -> bool:
     """Whether the items of ``plan`` are written. One transaction writes them, so either all are, or none is. A plan of
     no item is written as soon as it is kept."""
     return plan.trajectory_count == 0 or bool(
-        data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1)
+        data.query(owner, ItemFilter(kind="trajectory", trajectory_set=plan.set_name), limit=1)
     )
 
 

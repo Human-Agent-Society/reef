@@ -29,6 +29,7 @@ from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.item_kinds import task_partition
+from reef.storage.data.queries import ItemFilter
 from reef.train.jobs.base import Jobs
 
 TOKEN = "task-upload-test-token"
@@ -286,7 +287,7 @@ def test_an_invalid_task_create_is_refused_and_stores_nothing(tmp_path: Path) ->
                 response = await client.post(tasks_url(), headers=GZIP, data=body)
                 assert response.status == 400, reason
                 assert reason in await response.text()
-            assert dispatcher.data.store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", ItemFilter(kind="task")) == ()
 
     try:
         asyncio.run(run())
@@ -313,13 +314,13 @@ def test_a_body_over_the_archive_setting_is_refused_and_a_task_over_a_file_limit
             assert "task 'task' breaks a limit: The task directory has 3 entries. The limit is 2." in (
                 await response.text()
             )
-            assert dispatcher.data.store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", ItemFilter(kind="task")) == ()
             # A small gzip body can unpack to far more bytes than the data service takes on its disk.
             monkeypatch.setattr("reef.control.operations.tasks.MAX_ARCHIVE_UNPACKED_BYTES", 8)
             response = await client.post(tasks_url(), headers=GZIP, data=archive(tmp_path, "task-a"))
             assert response.status == 400
             assert "the archive unpacks to more than 8 bytes" in await response.text()
-            assert dispatcher.data.store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", ItemFilter(kind="task")) == ()
 
     try:
         asyncio.run(run())

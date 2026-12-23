@@ -53,6 +53,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.trajectories import TrajectorySamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
@@ -536,7 +537,7 @@ def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
     produced = trainer.data.produce_samples(selection)
     assert produced.record_sequences == (1, 2) and selection.reports[-1] == (2, 1)
     store = trainer.pipeline.store.store
-    (item,) = store.data.query(store.owner, kind="trajectory", group=("stored_by_task", "task-1"))
+    (item,) = store.data.query(store.owner, ItemFilter(kind="trajectory", group=("stored_by_task", "task-1")))
     assert item.metadata["read_by_task"] == "task-1"
     assert trainer.pipeline.selection_task is None, "the task ends with the step"
     # A step outside a task names no task.

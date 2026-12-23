@@ -54,6 +54,7 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.samples.generator.client import WrittenTask
+from reef.storage.data.queries import ItemFilter
 
 SRC = RECIPE / "src"
 #: The agent that writes one task, sees its check pass, and ends.
@@ -178,7 +179,7 @@ def task_of(rounds: Rounds, item: str) -> dict[str, bytes]:
 
 def registered(rounds: Rounds) -> list[str]:
     """The items of the variants that the run stored."""
-    items = rounds.store.query(SCENARIO, kind="task", content=False)
+    items = rounds.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     return [item.item_id for item in items if "-variant-" in item.item_id]
 
 

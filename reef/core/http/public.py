@@ -33,6 +33,8 @@ ROUTES = MappingProxyType(
         "artifact_imports.post_import_artifact": Route("POST", "/reef/scenarios/{scenario}/artifacts"),
         "data.post_create": Route("POST", DATA),
         "data.get_query": Route("GET", DATA),
+        "data.post_read": Route("POST", DATA + "/read"),
+        "data.post_count": Route("POST", DATA + "/count"),
         "data.post_create_trajectories": Route("POST", DATA + "/trajectories"),
         "data.post_create_tasks": Route("POST", DATA + "/tasks"),
         "data.put_replace_task": Route("PUT", DATA + "/tasks/{item_id}"),

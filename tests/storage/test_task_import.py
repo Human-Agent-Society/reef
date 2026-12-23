@@ -17,6 +17,7 @@ from reef.core.tasks.split import TaskSplit, TaskSplitError
 from reef.protocol.samples import TaskSample
 from reef.storage.data.items import ItemConflictError
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.task_import import DataScenarioStorage, TaskImport, TaskImportError
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -68,7 +69,7 @@ def test_each_open_imports_the_manifest_as_items_that_the_scenario_uses(tmp_path
     task_import = TaskImport(path, root)
     with data_storage(tmp_path, task_import) as storage:
         assert imported(storage) == [("a-task", "train"), ("b-task", "train"), ("c-task", "eval")]
-        items = storage.data.query("math", kind="task")
+        items = storage.data.query("math", ItemFilter(kind="task"))
         assert [(item.item_id, item.scenarios) for item in items] == [
             ("a-task", {"math": "train"}),
             ("b-task", {"math": "train"}),
