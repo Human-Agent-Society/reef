@@ -788,6 +788,11 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     with pytest.raises(ReefClientError, match="action_conflict"):
         step()
 
+    # The legacy plain-text prefix also waits on rollback to an older Control.
+    legacy = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+    _, slot, step = calibrating(legacy, [1.0, 0.0, 1.0, 0.0])
+    assert step() == "calibrates" and slot["calibration"]["waits"] == 1
+
 
 @pytest.mark.unit
 def test_a_calibration_starts_again_when_another_version_serves(calibrating: Callable[..., Any]) -> None:

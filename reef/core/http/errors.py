@@ -246,7 +246,9 @@ async def log_refusal(request: web.Request, response: web.StreamResponse) -> Non
     """
     request_id = response.headers.get("X-Request-ID")
     if request_id is not None and response.status >= 400:
-        logger.info("%s %s answered HTTP %d (request %s)", request.method, request.path, response.status, request_id)
+        logger.warning(
+            "%s %r answered HTTP %d (request %s)", request.method, request.path, response.status, request_id
+        )
 
 
 @web.middleware

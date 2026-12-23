@@ -178,13 +178,18 @@ def read_examples(
 def reef_refusal(refusal: ReefClientError) -> tuple[str, str]:
     """The code and the message of Reef's JSON error body ``{"error": {"code", "message", ...}, "request_id"}``.
 
-    A body of another form gives an empty code and the whole body as the message.
+    Recognizes the legacy ``model_not_ready:`` text prefix for rollback compatibility. Any other body gives an empty
+    code and the whole body as the message.
     """
     try:
         body = json.loads(refusal.body)
     except ValueError:
+        if refusal.body.startswith("model_not_ready:"):
+            return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
         return "", refusal.body
     error = body.get("error") if isinstance(body, dict) else None
     if isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
         return error["code"], error["message"]
+    if refusal.body.startswith("model_not_ready:"):
+        return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
     return "", refusal.body
