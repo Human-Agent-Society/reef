@@ -11,7 +11,7 @@ holds. No aiohttp types appear here. ``reef.control.api.routes.data`` adapts it 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from reef.control.data_access import DataAccess
@@ -41,21 +41,14 @@ def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterat
         after = page[-1].sequence
 
 
-def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
-    """The item IDs of the tasks of each benchmark of ``benchmarks`` that ``owner`` stores, in the order stored."""
-    return {
-        benchmark: tuple(item.item_id for item in benchmark_task_items(store, owner, benchmark))
-        for benchmark in benchmarks
-    }
-
-
 def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
-    """The collection ``name`` of ``owner``, and the tasks of each of its benchmarks (``collection_benchmarks``,
-    ``benchmark_tasks``); ``CollectionNotFoundError`` for an unknown name."""
+    """The collection ``name`` of ``owner``, and the item IDs of the tasks of each of its benchmarks
+    (``collection_benchmarks``) in the order stored; ``CollectionNotFoundError`` for an unknown name. One query
+    reads the tasks of all the benchmarks (``DataStore.benchmark_item_ids``)."""
     stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-    return stored[name], benchmark_tasks(store, owner, collection_benchmarks(stored, name))
+    return stored[name], store.benchmark_item_ids(owner, collection_benchmarks(stored, name))
 
 
 def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -238,7 +231,6 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 __all__ = [
     "add_to_scenario",
     "benchmark_task_items",
-    "benchmark_tasks",
     "collection_tasks",
     "delete_collection",
     "hold_set",
