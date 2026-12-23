@@ -436,7 +436,8 @@ class Campaign:
     def run_locked(self) -> None:
         history = self.history()
         # run.sh makes the scenario when it starts the recipe, so a fresh scenario may have its first artifact.
-        if len(history) > 1 and not self.args.resume:
+        # An update that does not serve yet is no part of the history, but it is one that this campaign did not make.
+        if len(self.artifacts()) > 1 and not self.args.resume:
             raise RuntimeError("Use a fresh scenario, or --resume with its original output directory")
         if len(history) > self.args.steps + 1:
             raise RuntimeError("Scenario has more updates than the declared campaign")

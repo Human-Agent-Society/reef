@@ -375,6 +375,20 @@ def test_a_failed_job_ends_the_campaign(monkeypatch, campaign_args):
         Campaign(campaign_args).run()
 
 
+@pytest.mark.parametrize("unserved_reads", [0, 1])
+def test_a_new_campaign_refuses_a_scenario_with_an_update(monkeypatch, campaign_args, unserved_reads):
+    from recipes.opd.examples.math import run
+
+    service = CampaignService()
+    service.created_scenarios.append(campaign_args.scenario)
+    # Another client's update, which serves already or waits for the next round.
+    service.updates, service.unserved_reads = 1, 2 * unserved_reads
+    monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
+    with pytest.raises(RuntimeError, match="Use a fresh scenario"):
+        Campaign(campaign_args).run()
+    assert service.inference_calls == 0 and not service.reports
+
+
 def test_an_ended_recipe_run_ends_the_wait_with_its_reason():
     from recipes.opd.examples.math.run import check_recipe_run
 
