@@ -467,7 +467,6 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
 
             response, page = await async_wait_for_value(
                 proposing_page,
-                timeout_seconds=5.0,
                 interval_seconds=0.05,
                 message="the request page did not show the proposing state",
             )
@@ -531,7 +530,6 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
 
             response, page = await async_wait_for_value(
                 settled_page,
-                timeout_seconds=10.0,
                 interval_seconds=0.05,
                 message="the request page did not stop refreshing",
             )

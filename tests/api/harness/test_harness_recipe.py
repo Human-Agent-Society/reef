@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import (
     COMPONENT,
     MODEL,
@@ -70,7 +72,6 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -106,7 +107,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent

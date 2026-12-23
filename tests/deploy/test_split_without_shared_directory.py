@@ -30,6 +30,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import changed_rules, harness_recipe
 from tests.support.harness_service import report_records
 from tests.support.policy_recipe import TestPolicyRecipe
@@ -48,7 +49,6 @@ from reef.control.operations.harness import harness_import, harness_manifest, ha
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.scenario.registration import ItemStart
 from reef.control.workers.work_retention import EndedWorkSweeper

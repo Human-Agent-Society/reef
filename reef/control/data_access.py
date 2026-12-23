@@ -18,7 +18,8 @@ class DataAccess:
 
     Values: ``store`` is the deployment's data store, or None for a deployment without one; ``queue`` is the work
     queue that carries the data syncs and transfers; ``scenarios`` checks the scenarios that the items name;
-    ``refuses_images`` is whether the deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``).
+    ``trained_modalities`` is what the deployment's weight jobs can train on, or None without weight training
+    (``reef.control.scenario.live_objects.trained_modalities``).
 
     Purpose: assembly supplies one value per deployment to data routes, evaluation admission and data workers.
     """
@@ -26,7 +27,7 @@ class DataAccess:
     store: DataStore | None
     queue: WorkQueue
     scenarios: ScenarioUses
-    refuses_images: bool = False
+    trained_modalities: frozenset[str] | None = None
 
     def require_store(self) -> DataStore:
         """The data store; ``DataStoreUnavailableError`` for a deployment without one."""

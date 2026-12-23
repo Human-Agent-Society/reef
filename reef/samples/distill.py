@@ -5,9 +5,9 @@ request is the samples class's policy (:meth:`DistillSamples.teacher_request`: a
 nothing). A sample is the student's call as an ATIF trajectory with the teacher's request in its metadata
 (``reef.core.trajectory.rendering.TeacherRequest``); the teacher reads its request followed by the
 student's reply tokens verbatim. When the teacher reads the student's own sequence, the training component can
-use the token IDs recorded at inference. When the teacher context comes from other samples of the same job data,
-as a correct sibling's reply does in SDPO, the jobs class writes the request in ``make_job_data``, or a recipe's
-round script writes it with each record of its set (``register_set``).
+use the token IDs recorded at inference. When the teacher context comes from other records of the same job, as a
+correct sibling's reply does in SDPO, a recipe's round script writes the request with each record of its set
+(``register_set``).
 
 ``DemonstrationSamples`` makes one sample of each report: its teacher reads the student's request with the report's
 demonstration added, and the ``sdft`` algorithm trains the samples.

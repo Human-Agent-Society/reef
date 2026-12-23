@@ -1,13 +1,15 @@
 """The round script of the ACE recipe directory, run as Reef runs it: by the real round loop, against a Reef app with a
 pi harness and a scripted model.
 
-The first test gives the same recorded runs and the same model replies to Reef's built-in harness method ``ace`` and
-to the recipe, and compares what they ask the model, the harness that they write and the playbook. The other tests
+The first test compares what the recipe asks the model, the harness that it writes and the playbook with
+``data/built_in_jobs.json``. That file holds the jobs of Reef's built-in harness method ``ace`` on the same runs and
+replies, before Reef removed the method (its last version on ``main`` is that of commit 4f14e4653). The other tests
 cover what only a round has: a failed attempt, a version that does not serve, and records that retention removed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,8 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe, job_services
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
@@ -51,20 +52,16 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
-from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
-from reef.protocol.samples import TrajectorySample
-from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext, ReportSamples, report_score
-from reef.train.harness_backend.contract import HarnessJob
-from reef.train.harness_backend.methods.ace.algorithm import ACE, SECTIONS, ACESettings
-from reef.train.harness_backend.workspace import Workspace
 
 ACE_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "ace"
 RECIPE = ACE_DIRECTORY / "recipe"
+#: The jobs of the built-in method on the runs and the replies of ``test_the_rounds_do_what_the_built_in_method_did``:
+#: for each job, what it asked the Reflector and the Curator (``asked_texts``), its notes, its ``rules.md``, and its
+#: playbook without the job of each bullet.
+BUILT_IN_JOBS = Path(__file__).with_name("data") / "built_in_jobs.json"
 TOKEN = "service-token"
 #: A harness of a person without rules.
 WITHOUT_RULES = {"config/primary.json": PI_SEED.files["config/primary.json"]}
@@ -385,78 +382,18 @@ def two_branches(name: str) -> tuple[AgentRecord, ...]:
     )
 
 
-class RecordingModel(ModelBinding):
-    """The model of the built-in method: it answers ``replies`` in order and keeps the messages of each call."""
-
-    def __init__(self) -> None:
-        super().__init__(base_url="http://127.0.0.1:9", model="served", api_key="dummy")
-        object.__setattr__(self, "replies", [])
-        object.__setattr__(self, "asked", [])
-
-    def chat(self, messages, **params):
-        self.asked.append([dict(message) for message in messages])
-        return self.replies.pop(0)
-
-
-class BuiltInAce:
-    """The built-in method ``ace``, run job by job on the runs of reports: its harness ``tree`` and ``playbook`` are
-    those of the last job."""
-
-    def __init__(self, tmp_path: Path, tree: HarnessTree, settings: ACESettings) -> None:
-        self.tmp_path, self.tree, self.settings = tmp_path, tree, settings
-        self.model = RecordingModel()
-        self.state: dict[str, str] = {}
-        self.step = 0
-
-    def sample(self, rounds: AceRounds, report_id: str) -> TrajectorySample:
-        """The trace that the harness recipe makes of the report ``report_id`` (``ReportSamples``). Reef takes no
-        report that references a call inside the trajectory of another one, so only a shared start can repeat a call.
-        """
-        records = rounds.current.records
-        stored = records.read_for_audit("s", report_id)
-        assert stored is not None
-        trajectories = [records.trajectory("s", reference) for reference in stored.item.references]
-        calls = list(dict.fromkeys(call for trajectory in trajectories for call in trajectory))
-        read = records.read_many("s", calls)
-        context = ReportContext(stored.item, report_score(stored.item), tuple(read[call] for call in calls), None)
-        made = ReportSamples(PipelineContext(scenario="s", report_type=None)).make_sample(context)
-        assert isinstance(made, TrajectorySample)
-        return made
-
-    def job(self, rounds: AceRounds, reports: list[str], *replies: str) -> dict[str, Any]:
-        """The notes of the next job, on the runs of ``reports``."""
-        self.step += 1
-        self.model.replies.extend(replies)
-        workspace = Workspace.create(
-            self.tmp_path / f"step-{self.step}",
-            history_dir=self.tmp_path / "history",
-            step=self.step,
-            tree=self.tree,
-            descriptor=get_adapter("pi"),
-            tasks=(),
-            repeats=0,
-            task_directories=False,
-            samples=[self.sample(rounds, name) for name in reports],
-            state_files=self.state,
-        )
-        ACE(self.settings).run(HarnessJob(workspace, job_services(workspace, ModelBindings(served=self.model))))
-        assert self.model.replies == []
-        self.tree, self.state = workspace.tree(), workspace.state_files()
-        return dict(workspace.read_output().notes)
-
-    @property
-    def playbook(self) -> dict[str, Any]:
-        """The playbook without the job of each bullet, which the method does not read."""
-        saved = json.loads(self.state["playbook.json"])
-        for bullet in saved["bullets"]:
-            bullet.pop("step")
-        return saved
-
-
-def without_random_words(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``messages`` with the random word of each block of untrusted text replaced."""
-    marks = re.compile(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}")
-    return [{**message, "content": marks.sub(r"[\1 \2 WORD", message["content"])} for message in messages]
+def asked_texts(requests: list[tuple[str, dict[str, Any]]]) -> list[dict[str, str]]:
+    """What each request asks, and of which role: the user message, with the random word of each block of untrusted text
+    replaced and a long run of ``x`` counted. The system message must be the prompt of the role."""
+    prompts = {(RECIPE / "src" / "prompts" / f"{role}.md").read_text(): role for role in ("reflector", "curator")}
+    asked = []
+    for _, body in requests:
+        system, user = body["messages"]
+        assert (system["role"], user["role"]) == ("system", "user")
+        text = re.sub(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}", r"[\1 \2 WORD", user["content"])
+        text = re.sub(r"x{100,}", lambda found: f"({len(found[0])} times x)", text)
+        asked.append({"role": prompts[system["content"]], "text": text})
+    return asked
 
 
 def script_playbook(rounds: AceRounds) -> dict[str, Any]:
@@ -475,14 +412,11 @@ def script_playbook(rounds: AceRounds) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-def test_the_rounds_do_what_the_built_in_method_does(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path
-) -> None:
+def test_the_rounds_do_what_the_built_in_method_did(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
     ace = rounds(job_samples=2, max_bullets=3, base_rules=BASE_RULES)
-    built_in = BuiltInAce(tmp_path / "built-in", HarnessTree({"rules.md": BASE_RULES}), ACESettings(max_bullets=3))
     # The first round has no report: it gives the empty harness the base rules.
     assert ace.passed().candidates == (ace.serving(),)
-    assert ace.tree() == built_in.tree.files
+    assert ace.tree() == {"rules.md": BASE_RULES}
 
     secret = "Log in with sk-" + "0" * 24 + "."
     batches: list[tuple[list[tuple[AgentRecord, ...]], list[str]]] = [
@@ -518,37 +452,38 @@ def test_the_rounds_do_what_the_built_in_method_does(
             ["no lesson", "no lesson"],
         ),
     ]
-    for sessions, replies in batches:
+    for (sessions, replies), built_in in zip(batches, json.loads(BUILT_IN_JOBS.read_text()), strict=True):
         ace.accept(*(record for records in sessions for record in records))
         model.requests.clear()
-        built_in.model.asked.clear()
         served = ace.serving()
-        notes = built_in.job(ace, [records[-1].agent_record_id for records in sessions], *replies)
         record = ace.passed(*replies)
 
-        asked = [without_random_words(body["messages"]) for _, body in model.requests]
-        assert asked == [without_random_words(messages) for messages in built_in.model.asked]
+        assert asked_texts(model.requests) == built_in["asked"]
         assert {path for path, _ in model.requests} == {"/v1/chat/completions"}
-        assert ace.notes() == {**notes, "skipped_more": 0, "refusal": None}
-        assert ace.tree() == built_in.tree.files
-        assert script_playbook(ace) == built_in.playbook
+        assert ace.notes() == {**built_in["notes"], "skipped_more": 0, "refusal": None}
+        assert ace.tree() == {"rules.md": built_in["rules"]}
+        assert script_playbook(ace) == built_in["playbook"]
         # Each batch that changed the rules serves a new version, and the other one keeps the version.
         assert (record.candidates == ()) == (ace.serving() == served) == (set(replies) == {"no lesson"})
-    assert [bullet["id"] for bullet in built_in.playbook["bullets"]] == ["ace-00001", "ace-00005", "ace-00006"]
 
 
 @pytest.mark.unit
 def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() -> None:
-    prompts = Path(sys.modules[ACE.__module__].__file__ or "").with_name("prompts")
-    for name in ("reflector.md", "curator.md"):
-        assert (RECIPE / "src" / "prompts" / name).read_text() == (prompts / name).read_text()
-    config, settings = read_recipe_manifest(RECIPE).config, ACESettings()
-    assert tuple(config["sections"]) == settings.sections == SECTIONS
-    assert (config["max_bullets"], config["prune_margin"]) == (settings.max_bullets, settings.prune_margin)
-    assert config["max_traces_per_step"] == settings.max_traces_per_step
-    assert f"{config['base_rules']}\n" == BASE_RULES == (ACE_DIRECTORY / "examples" / "seed" / "rules.md").read_text()
-    recipe = yaml.safe_load((ACE_DIRECTORY / "examples" / "recipe.yaml").read_text())
-    assert recipe["recipe"]["config"]["evolution"]["method"]["config"].items() >= {"max_bullets": 100}.items()
+    digests = {
+        "reflector.md": "3c3c054b7b17bb724ccf62b98b2b75f595346bafea72e175ff965e9ed70662bc",
+        "curator.md": "d5ed0616cb7325769041ca894cc5fbdfb25e747e7862c6b391bbb0dc0ce23065",
+    }
+    for name, digest in digests.items():
+        assert hashlib.sha256((RECIPE / "src" / "prompts" / name).read_bytes()).hexdigest() == digest
+    config = read_recipe_manifest(RECIPE).config
+    assert config["sections"] == [
+        "Strategies and insights",
+        "Code and commands",
+        "Common mistakes to avoid",
+        "Others",
+    ]
+    assert (config["max_bullets"], config["prune_margin"], config["max_traces_per_step"]) == (100, 2, 0)
+    assert f"{config['base_rules']}\n" == BASE_RULES
 
 
 @pytest.mark.integration

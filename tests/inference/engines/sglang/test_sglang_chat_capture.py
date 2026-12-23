@@ -11,12 +11,13 @@ from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support import tokenizers
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 
-from recipes.openclawrl.turns import main_turn_message, turn_request_messages
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.core.serving import ServedArtifact
+from reef.core.trajectory.atif import exchange_messages
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
@@ -29,7 +30,6 @@ from reef.inference.chat_streaming import (
 )
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -1804,7 +1804,7 @@ def test_streaming_openai_tool_arguments_are_not_duplicated_when_json_spacing_di
 
 
 @pytest.mark.unit
-def test_openclaw_reads_canonical_anthropic_exchange_from_private_training_block() -> None:
+def test_a_recorded_anthropic_exchange_reads_from_its_private_training_block() -> None:
     canonical_messages = [{"role": "user", "content": "hello"}]
     canonical_message = {"role": "assistant", "content": "answer"}
     payload = {
@@ -1821,8 +1821,7 @@ def test_openclaw_reads_canonical_anthropic_exchange_from_private_training_block
         },
     }
 
-    assert main_turn_message(payload) == canonical_message
-    assert turn_request_messages(payload) == canonical_messages
+    assert exchange_messages(payload) == (canonical_messages, [canonical_message])
 
 
 @pytest.mark.unit

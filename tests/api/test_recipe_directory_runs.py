@@ -175,14 +175,14 @@ def test_recipe_sources_take_either_form_of_a_reference_and_a_bad_one_stops_star
 def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tmp_path: Path) -> None:
     sources = DirectorySources(tmp_path / "sources")
     manifest = MANIFEST.replace(b"version:", b"target: harness\nversion:").replace(
-        b"permissions: {actions: [train]}", b"permissions: {actions: [train], objectives: [gepa]}"
+        b"permissions: {actions: [train]}", b"permissions: {actions: [train], objectives: [reefine]}"
     )
     data = directory_source(manifest)
     sources.put(source_digest(data), data)
     components = {"weights": frozenset({"sft"}), "harness": HarnessFacts.builtin_algorithms}
     # The harness methods are the harness target's objectives; the weights backend's names are not.
     assert read_recipe_directory(source_digest(data), {}, sources, components).target == "harness"
-    with pytest.raises(RecipeConfigError, match=r"names \['gepa'\], which the harness backend does not have"):
-        read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"ace"})})
+    with pytest.raises(RecipeConfigError, match=r"names \['reefine'\], which the harness backend does not have"):
+        read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"another"})})
     # A backend that lists no names checks each job's objective itself.
     assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).target == "harness"

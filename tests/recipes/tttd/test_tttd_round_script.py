@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.recipe.round_store import scenario_recipe_rounds
 from reef.core.trajectory.atif import trajectory_reward
@@ -134,3 +135,12 @@ def test_a_rollout_that_continues_an_earlier_call_trains_its_own_reply_alone(ree
     replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
     assert [step.get("is_copied_context", False) for step in replies] == [True, False]
     assert (trajectory_reward(sample), sample.group_id) == (0.9, "step-0-group-1")
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "tttd"
+    config = {"groups_per_step": 1, "rollouts_per_group": 3}
+    size = 3
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"step": batch, "group": 0, "rollout": place, **self.config}

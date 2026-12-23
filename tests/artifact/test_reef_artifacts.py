@@ -222,8 +222,106 @@ def test_a_build_that_fails_leaves_the_next_call_to_build_again(pool: ThreadPool
     assert second.result(60) is factory("held") and factory.builds["held"] == 2
 
 
+class LocalState(HeldBuilds):
+    """As ``HeldBuilds`` for the scenario ``demo``, with local state beside the store: each build makes it once its own
+    event of ``releases`` is set, and a build whose number is in ``failing`` raises after that. ``state`` holds the
+    numbers of the builds whose state is there. A removal waits for ``remove``."""
+
+    def __init__(self) -> None:
+        super().__init__("demo")
+        self.starts = [threading.Event() for _ in range(3)]
+        self.releases = [threading.Event() for _ in range(3)]
+        self.failing: set[int] = set()
+        self.state: set[int] = set()
+        self.removing, self.remove = threading.Event(), threading.Event()
+        self.remove.set()
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        number = self.builds[scenario]
+        self.builds[scenario] += 1
+        self.starts[number].set()
+        assert self.releases[number].wait(60)
+        self.state.add(number)
+        if number in self.failing:
+            raise ArtifactSourceError("the repository does not answer")
+        return InMemoryRepositoryBackend(scenario)
+
+    def forget_local_state(self, scenario: str) -> None:
+        self.removing.set()
+        assert self.remove.wait(60)
+        self.state.clear()
+
+
 @pytest.mark.unit
-def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: ThreadPoolExecutor) -> None:
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_build_that_a_delete_did_not_wait_for_removes_its_local_state(pool: ThreadPoolExecutor, fails: bool) -> None:
+    factory = LocalState()
+    if fails:
+        factory.failing.add(0)
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    factory.forget_scenario("demo")
+    factory.removing.clear()
+    factory.remove.clear()
+    factory.releases[0].set()
+    # The build made its state after the delete, and removes it. A call that comes now waits for the removal.
+    assert factory.removing.wait(60) and factory.state == {0}
+    later = pool.submit(factory, "demo")
+    factory.releases[1].set()
+    assert not factory.starts[1].wait(0.1)
+    factory.remove.set()
+    if fails:
+        with pytest.raises(ArtifactSourceError):
+            build.result(60)
+    else:
+        assert build.result(60) is not later.result(60)
+    assert later.result(60) is factory("demo") and factory.state == {1}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first", ["the build", "the cleanup"])
+def test_a_build_leaves_the_local_state_of_the_cleanup_that_opened_the_deleted_scenario(
+    pool: ThreadPoolExecutor, first: str
+) -> None:
+    factory = LocalState()
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    cleanup = pool.submit(factory.open_deleted, "demo")
+    assert factory.starts[1].wait(60)
+    # Another service of the process learns of the delete while the cleanup opens the scenario.
+    factory.forget_scenario("demo")
+    ends = [(0, build), (1, cleanup)]
+    for number, call in ends if first == "the build" else reversed(ends):
+        factory.releases[number].set()
+        call.result(60)
+    assert factory.state == {0, 1} and factory("demo") is cleanup.result() is not build.result()
+    factory.forget_scenario("demo")
+    assert factory.state == set() and factory.local_scenarios() == ()
+
+
+@pytest.mark.unit
+def test_a_build_that_fails_for_the_cleanup_leaves_no_local_state(pool: ThreadPoolExecutor) -> None:
+    factory = LocalState()
+    factory.failing.add(1)
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    cleanup = pool.submit(factory.open_deleted, "demo")
+    assert factory.starts[1].wait(60)
+    factory.releases[0].set()
+    build.result(60)
+    assert factory.state == {0}
+    factory.releases[1].set()
+    with pytest.raises(ArtifactSourceError):
+        cleanup.result(60)
+    assert factory.state == set() and factory.local_scenarios() == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: ThreadPoolExecutor, fails: bool) -> None:
     started, release = threading.Event(), threading.Event()
 
     class SlowMetadata(InMemoryRepositoryBackend):
@@ -232,7 +330,9 @@ def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: Threa
         def metadata(self) -> Mapping[str, object] | None:
             started.set()
             assert release.wait(60)
-            raise ArtifactPublicationError("the clone is gone")
+            if fails:
+                raise ArtifactPublicationError("the clone is gone")
+            return {}
 
     class Backends(TestArtifactBackend):
         def build_backend(self, scenario: str) -> RepositoryBackend:
@@ -250,10 +350,13 @@ def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: Threa
     finally:
         release.set()
     assert listed.result(60) == ()
-    # The error of a scenario that exists is raised.
+    # The answer of a scenario that exists counts, and its error is raised.
     factory("slow")
-    with pytest.raises(ArtifactPublicationError, match="the clone is gone"):
-        factory.list_registrations()
+    if fails:
+        with pytest.raises(ArtifactPublicationError, match="the clone is gone"):
+            factory.list_registrations()
+    else:
+        assert factory.list_registrations() == ("slow",)
 
 
 @pytest.mark.unit

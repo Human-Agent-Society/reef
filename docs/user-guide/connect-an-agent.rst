@@ -178,7 +178,7 @@ whole loop.
 A coding agent
 --------------
 
-Use this way for Claude Code, Codex, OpenCode or pi, with a scenario that mounts a harness recipe. One command
+Use this way for Claude Code, Codex, OpenCode or pi, with a scenario that runs a harness recipe. One command
 connects the agent. From then on, the agent sends its model calls through Reef and loads the harness that the
 scenario serves.
 
@@ -187,12 +187,13 @@ You need three things:
 - A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
   ``--provider`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
   files.
-- A scenario that mounts a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
+- A scenario that runs a harness recipe: it mounts a recipe file, or runs a recipe directory. The model behind Reef must answer the agent's API (`The adapters`_).
 - A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
 
-The ReasoningBank example has both files (`Evolve a harness: ReasoningBank <evolve-your-harness-memory.rst>`__).
-Its deployment file expects a model server at ``http://127.0.0.1:8000``, and its recipe file names the model
-``qwen3-8b``. ``--provider openai`` and ``mount --model`` put Reef in front of OpenAI instead. In the first terminal,
+`ReasoningBank <../../recipes/reasoning_bank/README.md>`__ gives the agent a memory that it builds from its own work, with
+no scores from you. It has the deployment file and a recipe directory, whose rounds need Docker on the host of Reef.
+The deployment file expects a model server at ``http://127.0.0.1:8000``. ``--provider openai`` puts Reef in front of
+OpenAI instead, and ``--model`` names the model. In the first terminal,
 from the checkout root, with the environment active:
 
 .. code:: bash
@@ -200,13 +201,13 @@ from the checkout root, with the environment active:
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
    reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai
 
-In a second terminal, from the checkout root, with the environment active, mount the recipe on ``demo`` and connect
-pi:
+In a second terminal, from the checkout root, with the environment active, start the recipe on ``demo`` and
+connect pi:
 
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
-   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --model gpt-4o-mini --url "$REEF_URL"
+   reef recipe run demo recipes/reasoning_bank/recipe --model gpt-4o-mini --url "$REEF_URL"
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
 

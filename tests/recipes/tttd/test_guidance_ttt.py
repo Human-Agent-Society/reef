@@ -4,8 +4,12 @@ import asyncio
 import importlib
 import json
 import logging
+import socket
 import sys
 import threading
+import urllib.error
+from collections.abc import Sequence
+from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -14,6 +18,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
+from tests.support.polling import wait_until
+from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples.guidance_ttt.harness import (
     ExecutionBackend,
@@ -33,10 +41,12 @@ from recipes.tttd.examples.guidance_ttt.harness.prompts import (
 )
 from recipes.tttd.examples.guidance_ttt.harness.puct import rank_archive_nodes
 from recipes.tttd.examples.guidance_ttt.harness.run_controller import (
+    GuidanceRunController,
     GuidanceRunIdentity,
     GuidanceRunStateError,
     GuidanceRunStateStore,
     GuidanceTrainingTimeoutError,
+    SearchHarness,
     StatusTrainingProgress,
     TrainingJobOutcome,
     TrainingPosition,
@@ -44,7 +54,6 @@ from recipes.tttd.examples.guidance_ttt.harness.run_controller import (
     read_json,
     require_step_success,
     scenario_status,
-    wait_for_training_step,
     write_json,
 )
 from recipes.tttd.examples.guidance_ttt.harness.scorer import JudgeResult, JudgeScorer, Scorer, extract_solution_code
@@ -413,125 +422,136 @@ TRAIN_METRICS = {
 }
 
 
-def _job_commits(*, end_event: str = "finished", rollout_id: int = 0, error: str | None = None) -> list[dict]:
-    """The three commits of one job: its submission, its checkpoint and its end."""
-    job = {"job_id": "job-1", "backend": "slime"}
-    end = {**job, "event": end_event, **({} if error is None else {"error": error})}
-    return [
-        {"commit_number": 1, "metrics": {"training_job": {**job, "event": "submitted"}}},
-        {
-            "commit_number": 2,
-            "metrics": {**TRAIN_METRICS, "selected": True, "training_job": {**job, "event": "checkpoint", "step": 1}},
-        },
-        {"commit_number": 3, "metrics": {"rollout_id": rollout_id, "training_job": end}},
-    ]
+def _progress(training: ServedTraining, *, timeout_s: float = 60) -> StatusTrainingProgress:
+    return StatusTrainingProgress(training.url, SCENARIO, token=TOKEN, timeout_s=timeout_s, poll_interval_s=0.05)
 
 
-def _wait(statuses, commits=_job_commits, *, timeout_s: float = 1, expected_rollout_id: int = 0):
-    statuses = iter(statuses)
-    return wait_for_training_step(
-        status=lambda: scenario_status(next(statuses), "guidance-run"),
-        commits=lambda after_commit_number: commits(),
-        after=TrainingPosition(0, 0, None),
-        expected_rollout_id=expected_rollout_id,
-        timeout_s=timeout_s,
-        poll_interval_s=0,
-    )
+def _run_job(training: ServedTraining, progress: StatusTrainingProgress) -> TrainingPosition:
+    """Report step 0, and return the position of its job while it runs."""
+    training.report_step(0)
+    wait_until(lambda: progress.position().running_job_id is not None)
+    return progress.position()
 
 
-def test_training_wait_returns_the_checkpoint_once_the_job_ended() -> None:
-    running = _reef_status(commit_number=1, training_job={"job_id": "job-1"})
-    ended = _reef_status(commit_number=3, finished_jobs=1, served_artifact_id="artifact-1")
+@pytest.mark.integration
+def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    assert (before.finished_jobs, before.running_job_id) == (0, None)
+    assert before.served_artifact_id
 
-    outcome = _wait([_reef_status(), running, ended])
+    running = _run_job(training, progress)
+    job_id = training.component.running_job().job_id
+    assert (running.finished_jobs, running.running_job_id) == (0, job_id)
+    training.component.finish(TRAIN_METRICS, {"rollout_id": 0})
+    outcome = progress.wait_for_step(after=before, expected_rollout_id=0)
 
-    assert outcome == TrainingJobOutcome(
-        job_id="job-1",
-        rollout_id=0,
-        checkpoint_metrics=_job_commits()[1]["metrics"],
-        position=TrainingPosition(3, 1, None),
-        served_artifact_id="artifact-1",
-    )
+    assert progress.sampled_artifacts(["i0-0", "i0-1"]) == {before.served_artifact_id}
+    assert (outcome.job_id, outcome.rollout_id) == (job_id, 0)
+    assert outcome.checkpoint_metrics.items() >= TRAIN_METRICS.items()
+    assert (outcome.position.finished_jobs, outcome.position.running_job_id) == (1, None)
+    assert outcome.position.commit_number > before.commit_number
+    # The next round serves the checkpoint.
+    assert outcome.artifact_id != before.served_artifact_id
+    assert progress.position(outcome.artifact_id).served_artifact_id == outcome.artifact_id
+    # An artifact that is not the awaited one, such as one that an operator activated, does not end the wait.
+    with pytest.raises(GuidanceTrainingTimeoutError, match=f"serves {outcome.artifact_id} after"):
+        _progress(training, timeout_s=0.2).position(before.served_artifact_id)
 
 
-def test_training_wait_fails_on_a_failed_job_or_the_wrong_rollout() -> None:
-    ended = _reef_status(commit_number=3, finished_jobs=1)
+@pytest.mark.integration
+def test_training_wait_fails_on_a_failed_job(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    _run_job(training, progress)
+    training.component.fail("RuntimeError: out of memory")
 
-    with pytest.raises(RuntimeError, match="job-1 failed: RuntimeError: out of memory"):
-        _wait([ended], lambda: _job_commits(end_event="failed", error="RuntimeError: out of memory"))
+    with pytest.raises(RuntimeError, match="failed: RuntimeError: out of memory"):
+        progress.wait_for_step(after=before, expected_rollout_id=0)
+
+
+@pytest.mark.integration
+def test_training_wait_fails_on_the_wrong_rollout(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    _run_job(training, progress)
+    training.component.finish(TRAIN_METRICS, {"rollout_id": 4})
+
     with pytest.raises(RuntimeError, match="saved rollout 4, expected 0"):
-        _wait([ended], lambda: _job_commits(rollout_id=4))
+        progress.wait_for_step(after=before, expected_rollout_id=0)
 
 
-def test_training_wait_fails_when_tttd_reports_the_expected_step_failure() -> None:
-    failed = _reef_status(
-        failed_steps=[
-            {
-                "step": 1,
-                "reason": "mixed_artifact_ids",
-                "artifact_ids": ["artifact-old", "artifact-new"],
-            }
-        ],
-    )
+@pytest.mark.integration
+def test_the_position_waits_for_an_artifact_that_serves(training: ServedTraining) -> None:
+    unknown = StatusTrainingProgress(training.url, "unknown", token=TOKEN, timeout_s=0.2, poll_interval_s=0.05)
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"step 1 failed \(mixed_artifact_ids\).*artifact-old.*artifact-new",
-    ):
-        _wait([failed], expected_rollout_id=1)
+    with pytest.raises(GuidanceTrainingTimeoutError, match="'unknown' serves no artifact"):
+        unknown.position()
 
 
-def test_training_wait_fails_on_reef_training_error() -> None:
+@pytest.mark.unit
+def test_the_position_asks_again_when_the_status_does_not_come_in_time() -> None:
+    """Reef may hold the status back while an engine starts: only the progress's own timeout ends the wait."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        progress = StatusTrainingProgress(url, SCENARIO, timeout_s=0.3, poll_interval_s=0.01, request_timeout_s=0.1)
+        with pytest.raises(GuidanceTrainingTimeoutError, match="serves no artifact"):
+            progress.position()
+
+
+@pytest.mark.integration
+def test_training_wait_fails_on_reef_training_error(training: ServedTraining) -> None:
     """Issue #344: a failure before the job must not look like a step still in progress."""
-    body = _reef_status(error="guidance-run: RuntimeError: failed before the training job was submitted")
+    body = {
+        **_progress(training).get_json("/reef/status"),
+        "error": "s: RuntimeError: failed before the training job was submitted",
+    }
 
     with pytest.raises(RuntimeError, match="failed before the training job was submitted"):
-        _wait([body], timeout_s=0.01)
+        scenario_status(body, SCENARIO)
 
 
-def test_training_wait_deadline_is_not_a_builtin_timeout(monkeypatch) -> None:
-    monotonic = iter([0.0, 0.0, 2.0])
-    monkeypatch.setattr(
-        "recipes.tttd.examples.guidance_ttt.harness.run_controller.time.monotonic",
-        lambda: next(monotonic),
-    )
+@pytest.mark.integration
+def test_training_wait_deadline_is_not_a_builtin_timeout(training: ServedTraining) -> None:
+    progress = _progress(training, timeout_s=0.2)
+    before = progress.position()
+    _run_job(training, progress)
 
-    with pytest.raises(GuidanceTrainingTimeoutError, match="rollout 11 did not complete after 1s") as raised:
-        _wait([_reef_status(commit_number=1, training_job={"job_id": "job-1"})], expected_rollout_id=11)
+    with pytest.raises(GuidanceTrainingTimeoutError, match=r"rollout 11 did not complete after 0\.2s") as raised:
+        progress.wait_for_step(after=before, expected_rollout_id=11)
 
     assert not isinstance(raised.value, TimeoutError)
 
 
-def _reef_status(
-    *,
-    error: str | None = None,
-    failed_steps: list[dict] | None = None,
-    commit_number: int = 0,
-    finished_jobs: int = 0,
-    training_job: dict | None = None,
-    served_artifact_id: str | None = None,
-) -> dict:
-    return {
-        "error": error,
-        "preload_errors": {},
-        "scenarios": {
-            "guidance-run": {
-                "commit_number": commit_number,
-                "training_job": training_job,
-                "finished_jobs": finished_jobs,
-                "served_artifact_id": served_artifact_id,
-                "pipeline": {"failed_steps": failed_steps or []},
-            }
-        },
-    }
+def test_a_read_after_the_sampling_is_asked_again_while_reef_fails(monkeypatch) -> None:
+    answers: list[object] = [TimeoutError(), 503, urllib.error.URLError("reset"), {"artifact_id": "a"}]
+
+    def get_json(self: StatusTrainingProgress, path: str) -> object:
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(path, answer, "refused", Message(), None)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(StatusTrainingProgress, "get_json", get_json)
+    progress = StatusTrainingProgress("http://127.0.0.1:1", SCENARIO, timeout_s=30, poll_interval_s=0)
+    assert progress.sampled_artifacts(["r"]) == {"a"} and not answers
+    # A refusal is final, and so is the progress's timeout.
+    answers.append(404)
+    with pytest.raises(urllib.error.HTTPError):
+        progress.sampled_artifacts(["r"])
+    progress.timeout_s = 0
+    answers.append(503)
+    with pytest.raises(urllib.error.HTTPError):
+        progress.sampled_artifacts(["r"])
 
 
-def test_status_progress_reads_reef_over_http(monkeypatch) -> None:
+def test_status_progress_reads_each_page_of_the_commits(monkeypatch) -> None:
     from recipes.tttd.examples.guidance_ttt.harness import run_controller
 
-    commits = _job_commits()
+    commits = [{"commit_number": number, "metrics": None} for number in (1, 2, 3)]
     pages = {
-        "/reef/status": {"error": None, "scenarios": {}},
         "/reef/scenarios/guidance-run/commits?after_commit_number=0&limit=100": {
             "commits": commits[:2],
             "next_after_commit_number": 2,
@@ -563,10 +583,8 @@ def test_status_progress_reads_reef_over_http(monkeypatch) -> None:
     monkeypatch.setattr(run_controller.urllib.request, "urlopen", urlopen)
     progress = StatusTrainingProgress("http://127.0.0.1:8900/", "guidance-run", token="reef-local")
 
-    # A scenario the status does not list yet has not trained.
-    assert progress.position() == TrainingPosition(0, 0, None)
     assert progress.commits_after(0) == commits
-    assert seen == [("Bearer reef-local", 30.0)] * 3
+    assert seen == [("Bearer reef-local", 30.0)] * 2
 
     with pytest.raises(ValueError, match="training timeout"):
         StatusTrainingProgress("http://127.0.0.1:8900", "guidance-run", timeout_s=0)
@@ -662,8 +680,8 @@ def _outcome(**metrics) -> TrainingJobOutcome:
         job_id="job-1",
         rollout_id=0,
         checkpoint_metrics={**TRAIN_METRICS, **metrics},
-        position=TrainingPosition(3, 1, None),
-        served_artifact_id="artifact-1",
+        artifact_id="artifact-1",
+        position=TrainingPosition(3, 1, None, "artifact-1"),
     )
 
 
@@ -700,11 +718,17 @@ def _identity(**overrides) -> GuidanceRunIdentity:
 
 def test_guidance_resume_state_round_trips_and_fails_closed_on_a_changed_run(tmp_path: Path) -> None:
     store = GuidanceRunStateStore(tmp_path / "state", _identity())
-    store.save(next_step=3, step_summaries=[{"step": 2}], extra={"prompt_mode": "summary_only"})
+    store.save(
+        next_step=3,
+        trained_artifact_id="artifact-3",
+        step_summaries=[{"step": 2}],
+        extra={"prompt_mode": "summary_only"},
+    )
 
     saved = store.load()
     assert saved is not None
     assert saved["next_step"] == 3
+    assert saved["trained_artifact_id"] == "artifact-3"
     assert saved["step_summaries"] == [{"step": 2}]
     assert saved["prompt_mode"] == "summary_only"
     assert read_json(store.resume_path) == saved
@@ -725,6 +749,84 @@ def test_guidance_committed_archive_is_the_only_resume_source(tmp_path: Path) ->
     store.restore_working_library()
 
     assert read_json(store.working_library_path)["step"] == 1
+
+
+class _OneJobProgress(TrainingProgress):
+    """One job for each step, whose artifacts ``artifact-1``, ``artifact-2`` and so on serve while ``serves`` is true."""
+
+    def __init__(self) -> None:
+        self.jobs = 0
+        self.serves = False
+        self.awaited: list[str | None] = []
+        #: An artifact that an operator activates while the next step samples.
+        self.activated: str | None = None
+
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        return {f"artifact-{self.jobs}"} | ({self.activated} if self.activated else set())
+
+    def position(self, artifact_id: str | None = None) -> TrainingPosition:
+        self.awaited.append(artifact_id)
+        if artifact_id is not None and not self.serves:
+            raise GuidanceTrainingTimeoutError(f"{artifact_id} does not serve")
+        return TrainingPosition(self.jobs, self.jobs, None, f"artifact-{self.jobs}")
+
+    def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
+        self.jobs += 1
+        ended = TrainingPosition(self.jobs, self.jobs, None, after.served_artifact_id)
+        return TrainingJobOutcome(
+            f"job-{self.jobs}", expected_rollout_id, TRAIN_METRICS, f"artifact-{self.jobs}", ended
+        )
+
+
+def _one_job_controller(
+    store: GuidanceRunStateStore, progress: _OneJobProgress, sampled: list[int]
+) -> GuidanceRunController:
+    """A controller whose steps are added to ``sampled``."""
+    write_json(store.working_library_path, {"nodes": {}})
+
+    class Harness(SearchHarness):
+        def run_step(self, step: int) -> list[SimpleNamespace]:
+            sampled.append(step)
+            valid = SimpleNamespace(valid=True)
+            return [
+                SimpleNamespace(reward=r, verification=valid, guidance_format_ok=True, agent_record_id=f"{step}-{r}")
+                for r in range(8)
+            ]
+
+    return GuidanceRunController(
+        harness=Harness(),
+        library=SimpleNamespace(snapshot=lambda: {"nodes": {}}),
+        progress=progress,
+        state_store=store,
+        resume_extra={},
+        emit=lambda _event: None,
+    )
+
+
+def test_a_step_that_two_artifacts_sampled_is_not_saved(tmp_path: Path) -> None:
+    store, progress = GuidanceRunStateStore(tmp_path / "state", _identity()), _OneJobProgress()
+    progress.activated = "rollback"
+    with pytest.raises(GuidanceRunStateError, match=r"\['artifact-0', 'rollback'\] sampled step 0"):
+        _one_job_controller(store, progress, []).run(1)
+    assert store.load() is None and not store.committed_library_path.exists()
+
+
+def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_path: Path) -> None:
+    store = GuidanceRunStateStore(tmp_path / "state", _identity())
+    sampled: list[int] = []
+    progress = _OneJobProgress()
+    controller = _one_job_controller(store, progress, sampled)
+    with pytest.raises(GuidanceTrainingTimeoutError, match="artifact-1 does not serve"):
+        controller.run(2)
+    # The next run waits for that artifact, and does not sample step 0 again.
+    progress.serves, progress.awaited = True, []
+    outcome = controller.run(2)
+    assert (outcome.start_step, outcome.next_step, outcome.served_artifact_id) == (1, 2, "artifact-2")
+    assert (sampled, progress.awaited) == ([0, 1], ["artifact-1", "artifact-2"])
+    # After the last step too: the run only waits, and ends without another step.
+    again = controller.run(2)
+    assert (again.results, again.next_step, again.served_artifact_id) == ((), 2, "artifact-2")
+    assert sampled == [0, 1]
 
 
 def _harbor_agent_module(monkeypatch):
@@ -779,26 +881,27 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
 
     monkeypatch.setattr(agent_module, "JudgeScorer", _Scorer)
 
-    checkpoint_root = tmp_path / "checkpoints" / "megatron"
-    checkpoint_root.mkdir(parents=True)
-    (checkpoint_root / "latest_checkpointed_iteration.txt").write_text("1")
-
     class _Progress(TrainingProgress):
         def __init__(self, *args, **kwargs) -> None:
             assert args == ("http://127.0.0.1:8900", "guidance-smoke")
             assert kwargs["token"] == "reef-local"
 
-        def position(self) -> TrainingPosition:
-            return TrainingPosition(0, 0, None)
+        def position(self, artifact_id: str | None = None) -> TrainingPosition:
+            if artifact_id is None:
+                return TrainingPosition(0, 0, None, "artifact-0")
+            return TrainingPosition(4, 1, None, artifact_id)
+
+        def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+            return {"artifact-0" for _ in agent_record_ids}
 
         def wait_for_step(self, *, after, expected_rollout_id):
-            assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None), 0)
+            assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None, "artifact-0"), 0)
             return TrainingJobOutcome(
                 job_id="job-1",
                 rollout_id=0,
                 checkpoint_metrics={**TRAIN_METRICS, "train/grad_norm": 0.5, "train/global_batch_size": 2},
-                position=TrainingPosition(3, 1, None),
-                served_artifact_id="artifact-1",
+                artifact_id="artifact-1",
+                position=TrainingPosition(3, 1, None, "artifact-0"),
             )
 
     monkeypatch.setattr(agent_module, "StatusTrainingProgress", _Progress)
@@ -846,7 +949,7 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
     assert "/workspace/solution.cpp" in environment.commands[0]
     reef = context.metadata["reef"]
     assert reef["agent_record_ids"] == ["receipt-1"]
-    assert (reef["start_step"], reef["next_step"]) == (0, 1)
+    assert (reef["start_step"], reef["next_step"], reef["served_artifact_id"]) == (0, 1, "artifact-1")
     assert reef["step_summaries"][0]["sampled_rollouts"] == 2
     assert reef["step_summaries"][0]["well_formed_guidance"] == 1
     resumed = GuidanceRunStateStore(

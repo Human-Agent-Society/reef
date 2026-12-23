@@ -75,7 +75,6 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "user-guide/connect-an-agent.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
-      "user-guide/evolve-your-harness-memory.rst",
     ],
   },
   {
@@ -117,14 +116,14 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/tttd/README.md",
       "../recipes/openclawrl/README.md",
       "../recipes/meta_harness/README.md",
+      "../recipes/ace/README.md",
+      "../recipes/reasoning_bank/README.md",
       // The examples of the built-in algorithms: weight training, then harness evolution
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",
       "../recipes/sdpo/README.md",
       "../recipes/opd/README.md",
       "../recipes/gepa/README.md",
-      "../recipes/ace/README.md",
-      "../recipes/reasoning_bank/README.md",
       // The templates for a new recipe and a new example
       "../recipes/minimal/README.md",
       "../recipes/basic/README.md",
@@ -651,7 +650,7 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":
-    "A harness recipe from its ideas to its code, with GEPA.",
+    "A harness recipe directory from its ideas to its code, with GEPA.",
   "user-guide/evolve-your-model":
     "A weight recipe from its ideas to its code, with SDFT.",
   "user-guide/connect-an-agent":

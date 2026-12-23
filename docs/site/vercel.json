@@ -762,12 +762,22 @@
     },
     {
       "source": "/docs/developer-guide/example-reasoning-bank",
-      "destination": "/docs/user-guide/evolve-your-harness-memory",
+      "destination": "/docs/user-guide/recipes/reasoning-bank",
       "permanent": true
     },
     {
       "source": "/docs/developer-guide/example-reasoning-bank/",
-      "destination": "/docs/user-guide/evolve-your-harness-memory/",
+      "destination": "/docs/user-guide/recipes/reasoning-bank/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/evolve-your-harness-memory",
+      "destination": "/docs/user-guide/recipes/reasoning-bank",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/evolve-your-harness-memory/",
+      "destination": "/docs/user-guide/recipes/reasoning-bank/",
       "permanent": true
     }
   ]

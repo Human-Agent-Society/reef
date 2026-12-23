@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
@@ -25,7 +26,6 @@ from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 TOKEN = "service-token"

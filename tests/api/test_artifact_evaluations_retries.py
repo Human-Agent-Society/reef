@@ -56,6 +56,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
@@ -345,10 +346,11 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
             assert (await client.post(f"{route}/retry", headers=AUTH)).status == 202
             if expire_completed:
                 # The queue lost the scored rollout of the running evaluation: the next settle fails the evaluation,
-                # and no rollout runs on (issue #1888).
-                queue.maintenance.delete_final(finished_before=cutoff)
+                # and no rollout runs on (issue #1888). The results thread can do so before the rollout finishes.
                 item = await taken(queue)
-                queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
+                queue.maintenance.delete_final(finished_before=cutoff)
+                with contextlib.suppress(WorkLeaseLostError):
+                    queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
                 lost = await finished(client, evaluation_id)
                 assert (lost["state"], lost["error"]) == ("failed", ROLLOUTS_LOST_ERROR)
                 assert all(item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))

@@ -5,20 +5,26 @@ import os
 import runpy
 import subprocess
 import sys
+import threading
+import time
 from argparse import Namespace
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from tests.support.config_helpers import offline_pipeline
+from reef_client import ReefClient
+from tests.support.config_helpers import load_deployment
+from tests.support.openai_stub import StubOpenAI
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, TOKEN, ServedReef, accept_reports
+from tests.support.running_rounds import RunningRounds
+from tests.support.serving import wait_for_serving
 
 from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
-from recipes.opd.examples.math.run import Campaign, boxed_answer
-from recipes.opd.samples import StudentSequenceSamples
-from reef.core.reports.teacher_context import TeacherContextReport
-from reef.deploy.scenario_cli import read_recipe_file
-from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.train.jobs.distill import DistillJobData
+from recipes.opd.examples.math.run import Campaign, boxed_answer, served_history
+from reef.config.parsing import service_config_from_mapping
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "examples" / "math" / "serve.yaml"
 ROUTING_TUTORIAL = Path(__file__).resolve().parents[3] / "tutorials" / "semantic-router" / "opd"
@@ -83,8 +89,12 @@ def test_evaluation_never_submits_training_reports(tmp_path) -> None:
     assert [call[2]["max_tokens"] for call in campaign.client.calls] == [64000, 64000]
 
 
+#: The clock of the driver with short waits between two reads of the service.
+SHORT_WAITS = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: time.sleep(0.02))
+
+
 class CampaignService:
-    """A small service double with report deduplication and observable commits."""
+    """A small service double whose recipe trains two reports in one job, and serves its artifact a little later."""
 
     def __init__(self, failure=None):
         self.failure = failure
@@ -93,8 +103,13 @@ class CampaignService:
         self.reports = {}
         self.pending = []
         self.commits = []
+        #: The updates that serve, and the reads of the artifacts until a trained one serves.
         self.updates = 0
+        self.unserved_reads = 0
+        self.job_state = "finished"
         self.inference_calls = 0
+        #: The reads of the status until the engines of a new scenario answer; they refuse calls before.
+        self.starting_reads = 2
 
     def fail_once(self, point):
         if self.failure == point:
@@ -110,6 +125,8 @@ class CampaignService:
             return {"scenario": payload["name"]}, {}
         if scenario not in self.created_scenarios:
             raise ReefClientError(404, "No scenario")
+        if self.starting_reads:
+            raise ReefClientError(503, "The inference engine is starting.")
         evaluation = payload["max_tokens"] == 4
         if evaluation:
             assert "return_token_ids" not in payload
@@ -133,15 +150,26 @@ class CampaignService:
         if path.endswith("/artifacts"):
             if not self.created_scenarios:
                 raise ReefClientError(404, "No scenario")
+            serving = self.updates
+            if self.unserved_reads:
+                self.unserved_reads -= 1
+                serving -= 1
             rows = [
-                {
-                    "artifact_id": f"r{i}",
-                    "operation": "training" if i else "creation",
-                    "active": i == self.updates,
-                }
+                {"artifact_id": f"r{i}", "operation": "training" if i else "creation", "active": i == serving}
                 for i in range(self.updates + 1)
             ]
             return {"artifacts": list(reversed(rows))}
+        if path.endswith("/inference/status"):
+            if self.starting_reads:
+                self.starting_reads -= 1
+                return {"artifact_id": f"r{self.updates}", "state": "starting"}
+            return {"artifact_id": f"r{self.updates}", "state": "ready"}
+        if path.endswith("/recipe-runs"):
+            return {"runs": [{"run_id": "run", "state": "running"}]}
+        if path.endswith("/recipe-runs/run"):
+            asked = {"state": self.job_state, "error": "out of memory"}
+            played = [{"training": asked}] if self.reports or self.job_state == "queued" else []
+            return {"rounds": [{"training": None}, *played]}
         if "/records/" in path:
             return self.records[path.rsplit("/", 1)[-1]]
         if "/commits?" in path:
@@ -150,8 +178,7 @@ class CampaignService:
             # Force the submission and its checkpoint onto separate pages.
             page = self.commits[after : after + 1]
             return {"commits": page, "next_after_commit_number": after + 1 if after + 1 < len(self.commits) else None}
-        assert path == "/reef/status"
-        return {}
+        raise AssertionError(f"unexpected read of {path}")
 
     def report(self, scenario, payload, *, references):
         identifier = payload["agent_record_id"]
@@ -160,27 +187,19 @@ class CampaignService:
             assert self.reports[identifier] == saved
         else:
             self.reports[identifier] = saved
-            sample = consumed_sample_id(stage_item_id(scenario, f"{identifier}:0"))
-            self.pending.extend([identifier, *references, sample])
-            if len(self.pending) == 6:
+            self.pending.append(identifier)
+            if len(self.pending) == 2:
                 step = self.updates + 1
-                for event, version, consumed in (
-                    ("submitted", self.updates, self.pending),
-                    ("checkpoint", step, []),
-                    ("finished", step, []),
-                ):
-                    self.commits.append(
-                        {
-                            "commit_number": len(self.commits) + 1,
-                            "operation": "training",
-                            "operation_verified": True,
-                            "activated": event == "checkpoint",
-                            "components": {"weights": f"r{version}"},
-                            "consumed_ids": consumed,
-                            "metrics": {"training_job": {"event": event, "job_id": f"job-{step}"}},
-                        }
-                    )
-                self.updates = step
+                request = {"samples": [f"recipe-round/set-{step}/{name}.0" for name in self.pending]}
+                for event, version in (("submitted", step - 1), ("checkpoint", step), ("finished", step - 1)):
+                    job = {"event": event, "job_id": f"job-{step}"}
+                    metrics = {"training_job": job}
+                    if event == "submitted":
+                        metrics["training_request"] = request
+                    self.commits.append({"components": {"weights": f"r{version}"}, "metrics": metrics})
+                # The next round of the recipe serves the artifact.
+                self.commits.append({"components": {"weights": f"r{step}"}, "metrics": None})
+                self.updates, self.unserved_reads = step, 1
                 self.pending = []
         # The service accepted the report even when the HTTP response is lost.
         self.fail_once(f"report-{len(self.reports)}")
@@ -232,6 +251,7 @@ def test_the_shipped_stack_takes_run_sh_batches_of_64_prompts_by_four_samples(ca
 def test_campaign_resumes_without_retraining_or_resampling_finished_batches(monkeypatch, campaign_args, failure):
     from recipes.opd.examples.math import run
 
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
     service = CampaignService(failure)
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(ConnectionError, match="Injected disconnect"):
@@ -241,8 +261,8 @@ def test_campaign_resumes_without_retraining_or_resampling_finished_batches(monk
     assert service.updates == 2
     for step in (1, 2):
         saved = json.loads((campaign_args.output / f"commit-{step:04d}.json").read_text())
-        offset = 3 * (step - 1)
-        assert saved == {"consumed": service.commits[offset], "activated": service.commits[offset + 1]}
+        offset = 4 * (step - 1)
+        assert saved == {"submitted": service.commits[offset], "checkpoint": service.commits[offset + 1]}
     assert len(service.reports) == 4
     assert service.inference_calls == 10
     metrics = [json.loads(line) for line in (campaign_args.output / "metrics.jsonl").read_text().splitlines()]
@@ -275,6 +295,7 @@ def test_partial_collection_recovers_only_missing_samples_and_torn_last_line(mon
     from recipes.opd.examples.math import run
 
     service = CampaignService()
+    service.starting_reads = 0
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     # The inference routes answer only a scenario that exists; ``run`` creates it before the first sample.
     service.post("/reef/scenarios", campaign_args.scenario, {"name": campaign_args.scenario})
@@ -293,10 +314,13 @@ def test_partial_collection_recovers_only_missing_samples_and_torn_last_line(mon
 def test_resume_rejects_incomplete_historical_evaluation(monkeypatch, campaign_args):
     from recipes.opd.examples.math import run
 
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
     service = CampaignService("report-2")
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(ConnectionError):
         Campaign(campaign_args).run()
+    # The first update serves before the driver resumes.
+    service.unserved_reads = 0
     path = campaign_args.output / "eval-0000.jsonl"
     path.write_text(path.read_text().splitlines()[0] + "\n")
     campaign_args.resume = True
@@ -307,75 +331,156 @@ def test_resume_rejects_incomplete_historical_evaluation(monkeypatch, campaign_a
 
 
 @pytest.mark.parametrize(
-    "mismatch",
-    [
-        "record",
-        "foreign_sample",
-        "missing_sample",
-        "reuse_record",
-        "reuse_sample",
-        "job",
-        "missing_job",
-        "previous_weights",
-        "weights",
-        "no_activation",
-    ],
+    "mismatch", ["samples", "other_samples", "job", "missing_job", "two_jobs", "previous_weights", "weights"]
 )
 def test_resume_rejects_a_different_batch_or_checkpoint(monkeypatch, campaign_args, mismatch):
     from recipes.opd.examples.math import run
 
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
     service = CampaignService("report-2")
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(ConnectionError):
         Campaign(campaign_args).run()
-    submission, checkpoint, finished = service.commits
-    ids = submission["consumed_ids"]
-    if mismatch == "record":
-        ids[1] = "unrelated-receipt"
-    elif mismatch == "foreign_sample":
-        ids[2] = consumed_sample_id(stage_item_id("other", f"{ids[0]}:0"))
-    elif mismatch == "missing_sample":
-        ids.pop()
-    elif mismatch == "reuse_record":
-        finished["consumed_ids"] = [ids[1]]
-    elif mismatch == "reuse_sample":
-        finished["consumed_ids"] = [ids[2]]
+    submission, checkpoint, finished, _ = service.commits
+    if mismatch == "samples":
+        submission["metrics"]["training_request"]["samples"].pop()
+    elif mismatch == "other_samples":
+        # Another campaign's batch: as many samples, from the same artifact.
+        submission["metrics"]["training_request"]["samples"] = ["recipe-round/set-1/a.0", "recipe-round/set-1/b.0"]
     elif mismatch == "job":
         checkpoint["metrics"]["training_job"]["job_id"] = "different-job"
     elif mismatch == "missing_job":
-        checkpoint["metrics"] = {}
+        checkpoint["metrics"] = None
+    elif mismatch == "two_jobs":
+        finished.update(checkpoint)
     elif mismatch == "previous_weights":
         submission["components"]["weights"] = "wrong-weights"
-    elif mismatch == "weights":
-        checkpoint["components"]["weights"] = "wrong-weights"
     else:
-        checkpoint["activated"] = False
+        checkpoint["components"]["weights"] = "wrong-weights"
     campaign_args.resume = True
-    with pytest.raises(RuntimeError, match="exact batch"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"training job that made r1|job that made r1 did not train exactly the 2 given reports from r0",
+    ):
         Campaign(campaign_args).run()
     assert service.updates == 1
 
 
-def test_an_older_commit_can_publish_the_batch_it_consumed(campaign_args):
-    from recipes.opd.examples.math.run import report_id
+def test_a_failed_job_ends_the_campaign(monkeypatch, campaign_args):
+    from recipes.opd.examples.math import run
 
-    campaign = Campaign(campaign_args)
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
     service = CampaignService()
-    campaign.client = service
-    commit = {
-        "commit_number": 1,
-        "operation": "training",
-        "activated": True,
-        "components": {"weights": "r1"},
-        "consumed_ids": ["receipt", report_id(campaign_args.scenario, "receipt")],
-    }
-    service.commits.append(commit)
-    history = [{"artifact_id": "r0"}, {"artifact_id": "r1"}]
-    with pytest.raises(RuntimeError, match="exact batch"):
-        campaign.verify_update(1, [{"receipt": "receipt"}] * 2, history)
-    campaign.verify_update(1, [{"receipt": "receipt"}], history)
-    saved = json.loads((campaign_args.output / "commit-0001.json").read_text())
-    assert saved == {"consumed": commit, "activated": commit}
+    service.job_state = "failed"
+    monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
+    with pytest.raises(RuntimeError, match="Training failed: out of memory"):
+        Campaign(campaign_args).run()
+
+
+@pytest.mark.parametrize("training", ["serves", "waits to serve", "submitted", "asked for"])
+def test_a_new_campaign_refuses_a_scenario_that_trained(monkeypatch, campaign_args, training):
+    from recipes.opd.examples.math import run
+
+    service = CampaignService()
+    service.created_scenarios.append(campaign_args.scenario)
+    # Another client's training, at each point from the round's request to the artifact that serves.
+    if training in ("serves", "waits to serve"):
+        service.updates, service.unserved_reads = 1, 2 if training == "waits to serve" else 0
+    elif training == "submitted":
+        service.commits.append({"metrics": {"training_job": {"event": "submitted", "job_id": "job-1"}}})
+    else:
+        service.job_state = "queued"
+    monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
+    with pytest.raises(RuntimeError, match="Use a fresh scenario"):
+        Campaign(campaign_args).run()
+    assert service.inference_calls == 0 and not service.reports
+
+
+def test_an_ended_recipe_run_ends_the_wait_with_its_reason():
+    from recipes.opd.examples.math.run import check_recipe_run
+
+    ended = {"run_id": "run", "state": "failed", "reason": "the round script exited with 1"}
+    client = SimpleNamespace(get=lambda _: {"runs": [ended]})
+    with pytest.raises(RuntimeError, match="run run failed: the round script exited with 1"):
+        check_recipe_run(client, "s")
+
+
+def test_an_artifact_serves_once_the_engines_answer_with_it():
+    from reef_client import ReefClientError
+
+    from recipes.opd.examples.math.run import serves
+
+    status = {"artifact_id": "r0", "state": "ready"}
+    client = SimpleNamespace(get=lambda _: status)
+    # The history may name r1 already, while the engines still answer with r0.
+    assert serves(client, "s") and serves(client, "s", "r0") and not serves(client, "s", "r1")
+
+    def refuse(code):
+        def get(_):
+            raise ReefClientError(code, "refused")
+
+        return SimpleNamespace(get=get)
+
+    assert not serves(refuse(503), "s", "r1")
+    with pytest.raises(ReefClientError):
+        serves(refuse(401), "s", "r1")
+
+
+def test_only_artifacts_that_served_are_history():
+    created = {"artifact_id": "r0", "operation": "creation", "active": True}
+    first = {"artifact_id": "r1", "operation": "training", "active": False}
+    second = {"artifact_id": "r2", "operation": "training", "active": False}
+    assert served_history([]) == []
+    assert served_history([first, created]) == [created]
+    served = {**created, "active": False}
+    assert served_history([{**first, "active": True}, served]) == [served, {**first, "active": True}]
+    for rows in ([second, first, created], [first, served], [{**first, "operation": "import"}, created]):
+        with pytest.raises(RuntimeError, match="one update that waits to serve"):
+            served_history(rows)
+
+
+@pytest.fixture
+def opd_service(tmp_path):
+    """A Reef app with a stub trainer that runs the rounds of the OPD recipe, two samples a job, on the scenario ``s``,
+    and an engine that answers the calls."""
+    engine = StubOpenAI()
+    thread = threading.Thread(target=engine.serve_forever, daemon=True)
+    thread.start()
+    reef = ServedReef(tmp_path / "reef", model_url=f"http://127.0.0.1:{engine.server_port}")
+    try:
+        reef.dispatcher.lifecycle.create_scenario("s")
+        wait_for_serving(reef.dispatcher, "s")
+        with RunningRounds(tmp_path, reef, "opd", {"job_samples": 2}):
+            yield reef
+    finally:
+        reef.close()
+        engine.shutdown()
+        engine.server_close()
+        thread.join()
+
+
+@pytest.mark.integration
+def test_the_campaign_trains_each_batch_with_the_rounds_of_the_recipe(
+    monkeypatch, campaign_args, opd_service: ServedReef
+) -> None:
+    from recipes.opd.examples.math import run
+
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
+    monkeypatch.setenv("REEF_TOKEN", TOKEN)
+    campaign_args.url = f"http://127.0.0.1:{opd_service.served.port}"
+    campaign_args.scenario, campaign_args.model, campaign_args.timeout = "s", "active", 60
+    Campaign(campaign_args).run()
+
+    # Two updates, each one job on the two samples that the artifact before it made.
+    assert [len(job.samples) for job in opd_service.batches] == [2, 2]
+    metrics = [json.loads(line) for line in (campaign_args.output / "metrics.jsonl").read_text().splitlines()]
+    versions = [row["artifact_id"] for row in metrics]
+    assert [row["step"] for row in metrics] == [0, 1, 2] and len(set(versions)) == 3
+    for step in (1, 2):
+        rows = (campaign_args.output / f"train-{step:04d}.jsonl").read_text().splitlines()
+        assert {json.loads(row)["artifact_id"] for row in rows} == {versions[step - 1]}
+        saved = json.loads((campaign_args.output / f"commit-{step:04d}.json").read_text())
+        assert saved["checkpoint"]["components"]["weights"] == versions[step]
 
 
 def test_campaign_prevents_two_drivers_for_one_output(monkeypatch, campaign_args):
@@ -416,6 +521,7 @@ def test_baseline_eval_reuses_an_earlier_evaluation_and_samples_only_for_trainin
 ):
     from recipes.opd.examples.math import run
 
+    monkeypatch.setattr(run, "time", SHORT_WAITS)
     service = CampaignService()
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     earlier = tmp_path / "earlier-eval-0000.jsonl"
@@ -466,51 +572,41 @@ def test_baseline_eval_reuses_an_earlier_evaluation_and_samples_only_for_trainin
     assert fresh.inference_calls == 0
 
 
-@pytest.mark.unit
-def test_the_recipe_file_names_the_opd_algorithm_and_its_stages(monkeypatch) -> None:
-    for name, value in {"OPD_MODEL_PATH": "/models/student", "OPD_TEACHER_PATH": "/models/teacher"}.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setenv("OPD_RUN_DIR", "/tmp/reef-opd-recipe-test")
-    # The stack binds every address, so it needs a token to start.
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    pipeline = offline_pipeline(EXAMPLE_CONFIG)
-
-    assert pipeline.recipe.report_type is TeacherContextReport
-    classic = pipeline.pipeline.classic_recipe
-    assert isinstance(classic.samples, StudentSequenceSamples)
-    assert isinstance(classic.jobs, DistillJobData)
-    # On-policy: a sample of an artifact that no longer serves does not train.
-    assert pipeline.recipe.max_artifact_lag == 0
-    # Every sample kind gets the job parameters: Slime's built-in opd algorithm with its options.
-    parameters = pipeline.pipeline.context.job_parameters
-    assert set(parameters) == {"trajectory", "task"}
-    assert parameters["trajectory"]["objective"] == "opd"
-    assert parameters["trajectory"]["algorithm_options"] == {
-        "teacher": "separate",
-        "teacher-update-rate": "0",
-        "divergence": "reverse",
-        "top-k": "1",
-        "importance-sampling-cap": "0",
-    }
-
-
-@pytest.mark.unit
-def test_routing_tutorial_matches_the_scenario_sample_ids_in_the_submission(monkeypatch) -> None:
-    monkeypatch.setenv("OPD_ROUTING_SCENARIO", "routing-test")
+@pytest.fixture
+def routing_driver(monkeypatch):
+    """The names of the routing tutorial's driver, ``run_steps.py``, for the scenario ``s``."""
+    monkeypatch.setenv("OPD_ROUTING_SCENARIO", "s")
     monkeypatch.syspath_prepend(str(ROUTING_TUTORIAL))
     with patch.dict(sys.modules):
         sys.modules.pop("bridge", None)
-        driver = runpy.run_path(str(ROUTING_TUTORIAL / "run_steps.py"))
-    service = CampaignService()
-    consumed = set()
-    for receipt in ("receipt-1", "receipt-2"):
-        consumed.update(driver["report_student"](service, receipt))
+        yield runpy.run_path(str(ROUTING_TUTORIAL / "run_steps.py"))
 
-    assert consumed == set(service.commits[0]["consumed_ids"])
+
+@pytest.mark.integration
+def test_the_routing_tutorial_waits_until_the_artifact_of_its_reports_serves(
+    routing_driver, opd_service: ServedReef
+) -> None:
+    client = ReefClient(f"http://127.0.0.1:{opd_service.served.port}", token=TOKEN)
+    before = routing_driver["weights"](client)
+    first = before[-1]["artifact_id"]
+    accept_reports(opd_service.dispatcher, 2, artifact_id=first, metadata={"teacher_context": ""})
+    history, job = routing_driver["await_update"](client, before, ["r0", "r1"], 60)
+
+    assert len(history) == 2 and history[-1]["active"]
+    assert job["submitted"]["components"]["weights"] == first
+    assert job["checkpoint"]["components"]["weights"] == history[-1]["artifact_id"]
+    # The recipe leaves out a report with a text for the teacher, so the next job trains one sample of two reports.
+    for name, context in (("left-out", "Answer: 4"), ("taken", "")):
+        called = replace(inference(name, scenario="s", response=REPLY), artifact_id=history[-1]["artifact_id"])
+        opd_service.dispatcher.records.accept_record(called)
+        sent = report(f"report-{name}", name, scenario="s", metadata={"teacher_context": context})
+        opd_service.dispatcher.records.accept_record(sent)
+    with pytest.raises(RuntimeError, match="did not train exactly the 2 given reports"):
+        routing_driver["await_update"](client, history, ["report-left-out", "report-taken"], 60)
 
 
 @pytest.mark.unit
-def test_the_routing_tutorial_serves_the_example_deployment_and_mounts_a_four_sample_recipe(
+def test_the_routing_tutorial_serves_the_example_deployment_and_trains_four_samples_a_job(
     tmp_path, monkeypatch
 ) -> None:
     models = {}
@@ -519,33 +615,30 @@ def test_the_routing_tutorial_serves_the_example_deployment_and_mounts_a_four_sa
         models[name].mkdir()
         (models[name] / "config.json").write_text("{}")
     run = tmp_path / "run"
-    paths = {
+    environment = {
         "OPD_MODEL_PATH": str(models["student"]),
         "OPD_TEACHER_PATH": str(models["teacher"]),
         "OPD_RUN_DIR": str(run),
+        "OPD_RECIPE_API_URL": "http://172.17.0.1:8900",
+        "REEF_TOKEN": "test-token",
     }
-    environment = {**os.environ, **paths, "REEF_TOKEN": "test-token", "REEF_PYTHON": sys.executable}
     subprocess.run(
         ["bash", str(ROUTING_TUTORIAL / "serve-native.sh"), "--config-only"],
-        env=environment,
+        env={**os.environ, **environment, "REEF_PYTHON": sys.executable},
         check=True,
         capture_output=True,
         timeout=60,
     )
-    for name, value in {**paths, "REEF_TOKEN": "test-token"}.items():
+    for name, value in environment.items():
         monkeypatch.setenv(name, value)
-    # The deployment is the example's: Reef assembles its processes, so it holds no recipe and no hyperparameter.
-    pipeline = offline_pipeline(run / "serve.yaml", run / "recipe.yaml")
+    # The deployment is the example's: it serves and trains the student, scores with the teacher, and runs recipes.
+    settings = service_config_from_mapping(load_deployment(run / "serve.yaml"))
+    assert settings.teacher_model_path == str(models["teacher"])
+    assert settings.recipe_api_url == "http://172.17.0.1:8900"
 
-    # The driver mounts the recipe file on the native scenario, which serves and trains the student.
-    assert read_recipe_file(run / "recipe.yaml").model == str(models["student"])
-    classic = pipeline.pipeline.classic_recipe
-    assert isinstance(classic.samples, StudentSequenceSamples)
-    assert classic.samples.settings.max_teacher_tokens == 2048
+    config = json.loads((run / "config.json").read_text())
     # One job is one optimizer step of the four student samples of an update.
-    assert pipeline.pipeline.facts.job_samples == 4
-    parameters = pipeline.pipeline.context.job_parameters["trajectory"]
-    assert parameters["objective"] == "opd"
-    options = parameters["options"]
+    assert (config["job_samples"], config["max_teacher_tokens"]) == (4, 2048)
+    options = config["job_parameters"]["options"]
     assert (options["rollout-batch-size"], options["global-batch-size"]) == (4, 4)
     assert (options["rollout-max-response-len"], options["rollout-max-context-len"]) == (256, 2048)

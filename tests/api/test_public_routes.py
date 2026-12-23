@@ -9,6 +9,7 @@ from collections.abc import Iterable
 import pytest
 from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -25,7 +26,6 @@ from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS
 from reef.inference.contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 #: Each public route by its method and its template as the aiohttp router writes it: each parameter is ``{name}``.

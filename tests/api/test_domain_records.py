@@ -9,6 +9,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
@@ -26,7 +27,6 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

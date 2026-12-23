@@ -25,15 +25,18 @@ pip install -e .
 ./run.sh
 ```
 
-`run.sh` starts Reef, and after Reef answers, mounts `recipe.yaml` on the task's scenario
-(`reef scenario mount tttd-<task> recipe.yaml`). It then runs `run.py`, which prints `rollout reward: ...` when the
-step is committed. Nothing has to be exported first except `TTTD_TASK`: the other files write out the values they use.
+`run.sh` starts Reef. After Reef answers, it runs the recipe directory `recipes/tttd/recipe` on the task's scenario,
+`tttd-<task>`, with `config.json` ([`start_recipe.py`](../start_recipe.py) does what `reef recipe run` does). It then
+runs `run.py`, which prints `rollout reward: ...` when the weights of the step serve. Nothing has to be exported first except `TTTD_TASK`: the other files write out the values they use.
 
 - **GPUs.** `run.sh` sets the local GPU pool to `CUDA_VISIBLE_DEVICES=0,1,2,3` by default; set it at launch to use
   other GPUs. `training.config.num_gpus` sets the actor's GPUs and `inference.num-gpus` the engines'. Training and
   serving never share a GPU.
 - **Ray.** Reef starts and stops the Ray runtime: you need no `ray start` and no fixed Ray port. To use an existing
   cluster, set `RAY_ADDRESS`. Its nodes then control GPU visibility, and Reef leaves it running on exit.
+- **Docker.** Each round of the recipe runs in a container on this host. The container calls Reef at the host's IP, so
+  Reef listens on every address of the host, with a random token that `run.sh` keeps in `work/<task>/token`. Run the
+  example on a network that you trust.
 - **Memory.** With less than 256 GiB of host memory for the 8 × 64 grid, reduce the evaluator concurrency, or the
   run can stall or stop.
 
@@ -48,10 +51,11 @@ TTTD_TASK=circle_packing_26 ./run.sh
 `run.sh` gives each task its own scenario and `work/<task>/` state directory, and sizes the memory limits for it. The
 packing tasks need a longer context (`32768`) on the same GPUs, so they get a smaller token budget per GPU.
 
-The step grid has one source: `groups-per-step` and `rollouts-per-group` under `recipe.samples` in `recipe.yaml`.
+The step grid has one source: `groups_per_step` and `rollouts_per_group` in `config.json`.
 `harness/harbor_agent.py` reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends exactly
-the coordinates that Reef waits for. Slime's `global-batch-size` must equal their product. It is under
-`recipe.config.job-parameters.options` in `recipe.yaml`.
+the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
+`rollout-batch-size` must equal the groups, `n-samples-per-prompt` the rollouts per group, and `global-batch-size`
+their product.
 
 A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
 that a short completion is not spent in the reasoning channel before it writes a program. Give the training
@@ -60,22 +64,32 @@ component the same value, so that it renders each rollout as the engine served i
 - on Slime, `apply-chat-template-kwargs: '{"enable_thinking": false}'` in `training.options`;
 - on Tinker, `chat-template-kwargs: {enable_thinking: false}` in `training.options`.
 
-> **Note:** Reef requires at least three rollouts per group. With two different scores, the winner's advantage can
+> **Note:** The recipe requires at least three rollouts per group. With two different scores, the winner's advantage can
 > approach one trillion. Three rollouts test the path but do not train well: a step that must mean something needs
 > several per group.
 
 ### Train on Tinker
 
 `serve-tinker.yaml` runs the same method with Tinker, which trains and samples the model remotely (see the
-[Tinker guide](../../../../docs/user-guide/production.rst#train-with-tinker)). It needs no GPU, Ray, or model download
-on this machine. It keeps the paper's LoRA, Adam, KL and sampling settings, with the reduced 2 x 3 grid for one step.
+[Tinker guide](../../../../docs/user-guide/production.rst#train-with-tinker)). It needs Docker, and no GPU, Ray, or
+model download on this machine. It keeps the paper's LoRA, Adam, KL and sampling settings, with the reduced 2 x 3 grid for one step.
 
-1. Export `TINKER_API_KEY` and `TTTD_STATE_DIR`, and set `TTTD_STACK=serve-tinker.yaml` for the harness.
+1. Export `TINKER_API_KEY`, `TTTD_STATE_DIR` (an absolute path) and `REEF_TOKEN` (a token that you choose), and set
+   `TTTD_STACK=serve-tinker.yaml` for the harness.
 2. Start `python -m reef serve -c serve-tinker.yaml`.
-3. Mount `recipe-tinker.yaml` on the task's scenario.
-4. Run `run.py` as `run.sh` does.
+3. In a second terminal with the same variables, start the recipe directory:
 
-Raise `rollouts-per-group` before you read the update. Tinker's `batch-size` is the rollouts in one
+   ```bash
+   python ../start_recipe.py tttd-erdos-min-overlap --model Qwen/Qwen3-8B --config config-tinker.json
+   ```
+
+4. Run `python run.py`.
+
+`serve-tinker.yaml` gives the rounds' containers the address `http://host.docker.internal:8900`, a name that Docker
+Desktop knows. On Linux, set `reef.host` to `0.0.0.0` and `reef.recipe-api-url` to an address of the host that a
+container reaches, such as `http://172.17.0.1:8900`, and use a random token.
+
+Raise `rollouts_per_group` before you read the update. Tinker's `batch-size` is the rollouts in one
 optimizer step. It must not be more than the rollouts of the grid; equal to the grid, it trains one step per grid.
 
 ### Restart and resume
@@ -86,11 +100,15 @@ problem needs its own directory, so the two cannot mix.
 `work/erdos_min_overlap/tttd-search-state.json` records a pending archive right after a search step. It marks the
 archive committed only after Reef's durable training transaction advances the scenario and serves a new artifact.
 
-- A restart with the same scenario, task instruction, and sampling settings resumes that paired state.
+- A restart with the same scenario, task instruction, and sampling settings resumes that paired state. The run of the
+  recipe goes on too, with the config that it started with. `start_recipe.py` stops when the config file changed.
+- `start_recipe.py` does not start a second run after one that ended, because a new run would train the steps of the
+  scenario again. Use a new state directory then.
 - A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.
 - Reef's scenario step is the check. When a correctly restored step serves another artifact (for example, after an
   operator activated one), the controller records that artifact.
-- The controller refuses a state file of an older format. Start a fresh scenario.
+- The controller refuses a state file of an older format. Start a fresh scenario. A state directory of an earlier
+  version of this example, which mounted a recipe file, does not go on either.
 
 Use a fresh scenario for each discovery problem: TTT-Discover fine-tunes on one test problem; it does not learn a
 general task policy.
@@ -152,8 +170,8 @@ method holds the four integration changes in one place:
    scenario already serves. Omit it to use the active artifact.
 2. Keep the returned `agent_record_id` as the receipt of the generation.
 3. After the evaluator computes a reward, send a Reef report that references that exact receipt.
-4. Include the rollout group's `comparison_set`, so that the samples class of the scenario can build grouped
-   training data.
+4. Give the rollout's place in the step's grid as the report's metadata, so that the recipe can train each group as a
+   comparison set.
 
 The runtime flow is:
 
@@ -164,12 +182,13 @@ PUCT chooses G parents
   -> Reef records each provider exchange and the adapter that answered, without tokens
   -> sandbox executes each generated program; the official verifier gives rewards
   -> harness reports every reward against its exact inference receipt
-  -> TTTDSamples waits for the complete G × R step; TTTDJobData removes constant groups
+  -> a round of the recipe waits for the complete G × R step, removes constant groups and starts the training job
   -> the training component renders each rollout with the model's chat template
   -> Slime prepares adaptive-beta entropic leave-one-out advantages from the reserved job data
   -> Slime applies frozen-base token KL and un-clipped importance sampling
   -> Megatron performs one optimizer step and synchronizes weights to SGLang
   -> valid children update the local PUCT archive
+  -> the next round of the recipe serves the job's artifact
   -> the Harbor controller waits for the durable scenario commit and the new served artifact
   -> the post-step PUCT archive is atomically paired with that committed artifact
 ```
@@ -341,10 +360,9 @@ Packing 32 at step 50.
 
 ![W&B metrics from the two packing runs](results/formal-8x64-v3-packing/wandb_training_metrics.png)
 
-New runs also record the grid reward distribution and constant-group filtering
-counts under the `tttd` W&B namespace. Each `tttd_step_committed` event includes
-the archive size and best reward. These fields were added after the two formal
-packing runs and are not present in their stored W&B history.
+Each `tttd_step_committed` event of a new run includes the archive size and best
+reward. These fields were added after the two formal packing runs and are not
+present in their stored W&B history.
 
 The [circle-packing overview](results/formal-8x64-v3-packing/README.md) contains
 the combined W&B history, verified configurations, generated programs,
@@ -369,9 +387,9 @@ harness/              agent harness (PUCT search + Reef adapter)
   run_controller.py     training barrier + paired PUCT resume state
   harbor_agent.py       Harbor BaseAgent (imports harbor package)
 serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
-recipe.yaml           its TTT-Discover recipe and step grid, which run.sh mounts on the task's scenario
+config.json           the step grid and Slime's job options, with which run.sh runs ../../recipe
 serve-tinker.yaml     the same method on Tinker's hosted LoRA training, no local GPU
-recipe-tinker.yaml    its TTT-Discover recipe, with the reduced grid
+config-tinker.json    its step grid, the reduced one
 run.py                one reef-eval rollout owning the complete TTT trajectory
 run.sh                starts the reef training stack, then runs run.py
 pyproject.toml        makes the harness importable

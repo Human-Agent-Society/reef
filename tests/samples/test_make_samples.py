@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import pytest
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
 from tests.support.interface_control import MemoryControl
 from tests.support.scored_runs import PassingRuns, ScoreReport
 
@@ -39,7 +40,6 @@ from reef.samples.reports import ReportSamples
 from reef.samples.service.making import QueuedSampleSets, SampleMaker, StoredSampleSources, set_to_make
 from reef.samples.service.worker import SampleProducers, SamplesWorker
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import NoJobData
 

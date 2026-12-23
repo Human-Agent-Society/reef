@@ -595,6 +595,18 @@ trains. A component that reads the files itself must check ``format``. With Reef
 ``job_data_rows`` gives each line once with its ``repeat``, so that a component converts it once and repeats it by index.
 ``job_data_samples`` and ``read_job_data`` give a trajectory as often as it trains.
 
+A job with a trajectory that holds an image has format 4. ``job.json`` has the integer 4 as ``format`` and always has
+``line_count``, and a line can have ``repeat`` as in format 3. Each image that trains is a base64 ``data:`` URI in the
+``source.path`` of its ATIF part. A component must train on the images of a trajectory, leave the trajectory out, or
+refuse the job. It must not train on the text without the image. ``trained_turns`` raises ``ValueError`` for a
+trajectory with an image, unless the caller sets ``keep_images``. The protocol of the training job defines
+the modalities, ``text`` and ``image``, in ``reef.protocol.training.modalities``. ``reef.protocol.training.images`` says
+which images can train. ``TrainingJob.data.modalities`` is what the job's data holds, and
+``TrainingBackendFacts.modalities`` is what the backend's jobs can train on: ``text`` alone by default. With ``image``,
+control accepts trajectory items with images. Reef refuses a job with another modality before the backend gets it. A
+backend whose jobs name a training image refuses, in ``check_job``, a job with a modality that its image does not
+state.
+
 ``reef.plugins.training_backend`` reads the format without a data store:
 
 - ``job_header(directory)`` returns the header as a ``WrittenJobData``. It raises ``ValueError`` for another format,
@@ -658,7 +670,8 @@ the two hosted backends.
        ``group_mean_baseline`` and ``tttd`` (TTT-Discover). Refuses a job with ``algorithm_options``, so a recipe file for it sets no
        ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
-       `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
+       `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, needs Docker, and
+       costs Tinker credits.
    * - ``spindle_full``
      - A Spindle service that you deploy on Modal
      - ``reef-infra[tinker]`` and ``reef-infra[modal]``
@@ -1135,7 +1148,7 @@ its keys can name optional classes.
      - Nothing; a raise refuses the executor for this adapter
 
 **Setting.** ``harness.adapter`` in the deployment file, ``serve.yaml``, names the adapter; the default is ``pi``
-(`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
+(`serve.yaml <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__):
 
 .. code:: yaml
 

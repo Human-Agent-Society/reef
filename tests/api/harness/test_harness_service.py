@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import PI_SEED, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import harness_repository
 
@@ -20,7 +21,6 @@ from reef.control.api.app import create_harness_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
-from reef.control.scenario.factory import FixedRecipe
 from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination

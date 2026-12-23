@@ -11,13 +11,13 @@ import asyncio
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.records import memory_records
 
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "idempotency"}

@@ -12,18 +12,23 @@ A recipe directory, such as the ``minimal`` recipe, has no recipe file: ``reef r
 A minimal file
 --------------
 
-This recipe file (``recipe.yaml``) trains Qwen3-8B with the TTT-Discover recipe of the cookbook:
+This recipe file (``recipe.yaml``) trains Qwen3-8B with the built-in ``sft`` algorithm on the scored rollouts that
+clients report:
 
 .. code:: yaml
 
    model: Qwen/Qwen3-8B  # the model that the scenario serves and trains
    recipe:
-     implementation: recipes.tttd.recipe:TTTDRecipe
-     samples:
-       groups-per-step: 1  # the grid of one step: one group of four rollouts
-       rollouts-per-group: 4
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:ScoredRolloutReport  # a report holds one rollout and its score
+     config:
+       job-parameters:
+         objective: sft
      jobs:
-       job-samples: 4  # one job is the whole grid
+       job-samples: 4  # one job is four rollouts
+   pipeline:
+     samples:
+       module: reef.plugins.samples:ScoredRolloutSamples  # each scored rollout is one sample
 
 Mount it on the scenario ``demo`` of a running Reef:
 
@@ -74,7 +79,7 @@ The model
 
    model: code-student
    recipe:
-     implementation: recipes.tttd.recipe:TTTDRecipe
+     implementation: reef.plugins.samples:WeightTrainingRecipe
 
 - On a provider, Reef sends each of the scenario's requests under this name. The deployment file keeps the
   provider's address and key, ``inference.upstream-url`` and its key.
@@ -300,8 +305,8 @@ evaluation. Control gives these settings to each job of the recipe.
 The harness itself, with its adapter, models and executor, is in the deployment file's ``harness`` section (`The
 harness section <../../reference/configuration-harness.rst>`__).
 
-This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file of GEPA's example
-<../../../recipes/gepa/examples/aime/recipe.yaml>`__ is a complete model.
+This recipe file (``recipe.yaml``) evolves a harness with a method of your own. The `recipe file of Reefine's example
+<../../../recipes/beta/reefine/examples/configs/recipe.yaml>`__ is a complete model.
 
 .. code:: yaml
 
@@ -311,18 +316,18 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
        evolution:
          seed: seed
          method:
-           module: gepa
-           config: {minibatch_size: 3}
+           module: methods.add_tool:AddTool
+           config: {max_tools: 3}
          evaluation:
            tasks: []
-           scorer: harness.aime:AIMEAnswerScorer
+           scorer: methods.scoring:ExactAnswer
            policy: compare
            statistic: mean
 
 Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
-or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name (``ace``, ``gepa``,
-``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its ``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
-policy than ``compare`` on the ``mean``.
+or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name
+(``reefine``), or any ``HarnessAlgorithm`` by its ``package.module:ClassName``. The method can check the recipe file when
+it loads, and refuse one that it cannot run.
 
 - A relative ``seed`` resolves against the working directory of the Reef process.
 - A seed change applies only to new scenarios.

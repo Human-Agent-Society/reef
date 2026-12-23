@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from threading import Lock
 
 import pytest
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.artifact.backend import ArtifactBackend
@@ -43,7 +44,6 @@ from reef.samples.service.worker import SamplesWorker
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.manager import ManagerAction, ManagerView, TrainingManager
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker

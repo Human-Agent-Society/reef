@@ -134,8 +134,8 @@ The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectiv
 training backend, so an algorithm subclasses the class of its backend: ``TinkerAlgorithm`` (Tinker and Spindle) or
 ``SlimeAlgorithm``. For both backends, write one class for each, and name them together:
 ``algorithm = (MySlimeAlgorithm, MyTinkerAlgorithm)``. A built-in algorithm that both backends hold, such as
-TTT-Discover's ``tttd``, is named by its name: ``algorithm = "tttd"``
-(`recipe.py <../../recipes/tttd/recipe.py>`__). A recipe with a class for one backend only cannot run a deployment
+TTT-Discover's ``tttd``, is named by its name: ``algorithm = "tttd"``.
+A recipe with a class for one backend only cannot run a deployment
 file of the other: delete the example directory of that backend from your recipe package, or the test of the
 example deployment files fails with ``the recipe's algorithm has a class for tinker (...), and none for slime``.
 

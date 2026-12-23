@@ -151,9 +151,6 @@ may call it at once. Control then sends its record sets to the samples service i
 never waits for the model, and the samples service makes that many samples of one item at once, each on its own
 thread. ``make_samples`` of such a class may block; it must be safe to call from several threads at once.
 
-OpenClaw-RL uses all three (`samples.py <../../../recipes/openclawrl/samples.py>`__): a turn ends when its next turn
-arrives, and a judge scores it by that next turn.
-
 Jobs
 ----
 
@@ -260,13 +257,13 @@ runs. ``recipe.algorithm`` of the recipe file sets its options, which each job c
   score is ``success-reward-threshold`` or more, and has no target below it. The algorithm writes no hint: the
   samples come with it.
 - ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
-  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ names it).
+  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ trains it).
 - ``group_mean_baseline`` on Tinker: each trajectory's advantage is its reward minus the mean reward of its group, on
   Tinker's importance-sampling loss. In a task job, the rollouts of one task form one group. The advantage is not
   divided by the group's standard deviation, so rewards that differ a little give small advantages. A job whose
   groups each have equal rewards trains nothing. The algorithm has no options.
 - ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
-  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
+  (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ trains it).
 - ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
   (`SAO <../../../recipes/sao/README.md>`__).
 - Base classes to subclass on Tinker (`losses.py <../../../reef/train/tinker_backend/objectives/losses.py>`__):
@@ -296,9 +293,9 @@ Harness algorithm
 - ``job_samples`` is the number of runs that one job of the method reads, or None for any number. The harness recipe
   gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` or ``recipe.jobs.buffer-size``
   of another size.
-- Reef's built-in methods are ``ace``, ``gepa``, ``reasoning_bank`` and ``reefine``
+- Reef's built-in method is ``reefine``
   (`reef/train/harness_backend/methods/ <../../../reef/train/harness_backend/methods/__init__.py>`__). A recipe names
-  one by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
+  it by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
 - Write only files that a part of the adapter takes: ``workspace.host()["parts"]`` lists them.
 - An unchanged tree skips the job. An exception fails the job, and Reef keeps none of its changes.
 - Take the models and the coding agent from ``job.services``. Wrap trace text in ``untrusted_text``. Keep

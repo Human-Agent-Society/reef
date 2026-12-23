@@ -1,10 +1,11 @@
 """Durable step orchestration for Guidance-TTT runs.
 
 One search step is one Reef training job. The controller runs a step only
-after the previous job has ended: it samples ``G x R`` guidance rollouts,
-waits on Reef's HTTP status until the job that trains them ends, checks that
-the LoRA optimizer really consumed the reserved batch, and only then pairs the
-post-step archive with that committed step.
+after the artifact of the previous job serves: it samples ``G x R`` guidance
+rollouts, waits on Reef's HTTP status until the job that trains them ended,
+checks that the LoRA optimizer really consumed the reserved batch, and only then
+pairs the post-step archive with that committed step. The next round of the recipe
+serves the job's artifact, and the controller waits for it before the next step.
 
 Nothing here is task specific. The Harbor agent supplies the harness, the
 archive, and the run settings; ``run()`` returns the rollouts and the per-step
@@ -17,6 +18,7 @@ import json
 import math
 import shutil
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -70,12 +72,16 @@ class TrainingProgress(ABC):
     """Reef's training of one scenario, seen from the harness."""
 
     @abstractmethod
-    def position(self) -> TrainingPosition:
-        """Where the scenario's training stands now."""
+    def position(self, artifact_id: str | None = None) -> TrainingPosition:
+        """Where the scenario's training stands, once ``artifact_id`` serves, or any artifact without one."""
 
     @abstractmethod
     def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
         """Wait until the scenario finished the one training job that follows ``after``."""
+
+    @abstractmethod
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        """The IDs of the artifacts that answered the calls ``agent_record_ids``."""
 
 
 @dataclass(frozen=True)
@@ -84,15 +90,16 @@ class TrainingPosition:
 
     ``commit_number`` is the number of the scenario's newest commit and ``finished_jobs``
     the number of training jobs that ended, both non-negative ints.
-    ``running_job_id`` is the running job's ID, a non-empty string, or ``None``
-    while no job runs. A scenario that the status does not list yet has not
-    trained: ``TrainingPosition(0, 0, None)``. The controller reads it before
-    a step and waits for the job after it.
+    ``running_job_id`` is the ID of a running job, the first when several run, or
+    ``None`` while no job runs. ``served_artifact_id`` is the ID of the artifact that
+    answers the scenario's requests, or ``None`` before one serves. The controller reads
+    the position before a step, and waits for the job after it and until the job's artifact serves.
     """
 
     commit_number: int
     finished_jobs: int
     running_job_id: str | None
+    served_artifact_id: str | None
 
     def __post_init__(self) -> None:
         for name, value in (("commit_number", self.commit_number), ("finished_jobs", self.finished_jobs)):
@@ -100,19 +107,23 @@ class TrainingPosition:
                 raise RuntimeError(f"Reef returned an invalid {name}: {value!r}")
         if self.running_job_id is not None and (not isinstance(self.running_job_id, str) or not self.running_job_id):
             raise RuntimeError(f"Reef returned an invalid running training job: {self.running_job_id!r}")
+        served = self.served_artifact_id
+        if served is not None and (not isinstance(served, str) or not served):
+            raise RuntimeError(f"Reef returned an invalid served artifact ID: {served!r}")
 
     @classmethod
     def from_status(cls, status: Mapping[str, Any]) -> TrainingPosition:
         """Read one scenario's status block; a block without job fields is not a job-loop trainer."""
-        if "training_job" not in status or "finished_jobs" not in status:
+        if "training_jobs" not in status or "finished_jobs" not in status:
             raise RuntimeError(f"Reef reports no training job state for the scenario: {status!r}")
-        job = status["training_job"]
-        if job is not None and not isinstance(job, Mapping):
-            raise RuntimeError(f"Reef returned an invalid training job: {job!r}")
+        jobs = status["training_jobs"]
+        if not isinstance(jobs, list) or not all(isinstance(job, Mapping) and job.get("job_id") for job in jobs):
+            raise RuntimeError(f"Reef returned invalid training jobs: {jobs!r}")
         return cls(
             commit_number=status.get("commit_number"),
             finished_jobs=status["finished_jobs"],
-            running_job_id=None if job is None else job.get("job_id"),
+            running_job_id=jobs[0]["job_id"] if jobs else None,
+            served_artifact_id=status.get("served_artifact_id"),
         )
 
 
@@ -124,23 +135,25 @@ class TrainingJobOutcome:
     the job saved, a non-negative int. ``checkpoint_metrics`` are the metrics
     Reef committed for the checkpoint: Slime's training metrics (for example
     ``train/grad_norm``) and the evaluation and selection result.
+    ``artifact_id`` is the non-empty ID of the artifact that the checkpoint made.
     ``position`` is the scenario's training after the job, with no job
-    running. ``served_artifact_id`` is the ID of the artifact that serves the
-    scenario's requests then, as the status reports it, or ``None``. ``wait_for_training_step`` makes the value and the
-    controller reads it.
+    running; the job's artifact may not serve yet. ``wait_for_training_step`` makes the
+    value and the controller reads it.
     """
 
     job_id: str
     rollout_id: int
     checkpoint_metrics: Mapping[str, Any]
+    artifact_id: str
     position: TrainingPosition
-    served_artifact_id: str | None
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
             raise RuntimeError(f"Reef returned an invalid training job ID: {self.job_id!r}")
         if not isinstance(self.rollout_id, int) or isinstance(self.rollout_id, bool) or self.rollout_id < 0:
             raise RuntimeError(f"training job {self.job_id} reported an invalid rollout ID: {self.rollout_id!r}")
+        if not isinstance(self.artifact_id, str) or not self.artifact_id:
+            raise RuntimeError(f"training job {self.job_id} reported an invalid artifact ID: {self.artifact_id!r}")
         if self.position.running_job_id is not None:
             raise RuntimeError(f"training job {self.job_id} ended while job {self.position.running_job_id} runs")
 
@@ -173,9 +186,21 @@ class StatusTrainingProgress(TrainingProgress):
         self.poll_interval_s = float(poll_interval_s)
         self.request_timeout_s = float(request_timeout_s)
 
-    def position(self) -> TrainingPosition:
-        status = self.scenario_status()
-        return TrainingPosition(0, 0, None) if status is None else TrainingPosition.from_status(status)
+    def position(self, artifact_id: str | None = None) -> TrainingPosition:
+        deadline = time.monotonic() + self.timeout_s
+        served: str | None = None
+        while time.monotonic() < deadline:
+            status = self.scenario_status()
+            if status is not None:
+                position = TrainingPosition.from_status(status)
+                served = position.served_artifact_id
+                if served is not None and artifact_id in (None, served):
+                    return position
+            time.sleep(self.poll_interval_s)
+        raise GuidanceTrainingTimeoutError(
+            f"scenario {self.scenario!r} serves {served or 'no artifact'} after {self.timeout_s:g}s, "
+            f"expected {artifact_id or 'any artifact'}"
+        )
 
     def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
         return wait_for_training_step(
@@ -187,8 +212,21 @@ class StatusTrainingProgress(TrainingProgress):
             poll_interval_s=self.poll_interval_s,
         )
 
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        records = f"/reef/scenarios/{urllib.parse.quote(self.scenario, safe='')}/records"
+        return {
+            self.wait_for_json(f"{records}/{urllib.parse.quote(record_id, safe='')}").get("artifact_id")
+            for record_id in agent_record_ids
+        }
+
     def scenario_status(self) -> dict[str, Any] | None:
-        return scenario_status(self.get_json("/reef/status"), self.scenario)
+        """The scenario's status; ``None`` while Reef does not list the scenario, or does not answer in time: the
+        status of a LoRA scenario waits while its engine starts. The callers ask again until their own timeout."""
+        try:
+            body = self.get_json("/reef/status")
+        except TimeoutError:
+            return None
+        return scenario_status(body, self.scenario)
 
     def commits_after(self, commit_number: int) -> list[dict[str, Any]]:
         """Every commit of the scenario after ``commit_number``, in commit number order."""
@@ -196,7 +234,7 @@ class StatusTrainingProgress(TrainingProgress):
         commits: list[dict[str, Any]] = []
         after_commit_number: int | None = commit_number
         while after_commit_number is not None:
-            page = self.get_json(
+            page = self.wait_for_json(
                 f"{path}?{urllib.parse.urlencode({'after_commit_number': after_commit_number, 'limit': 100})}"
             )
             entries = page.get("commits")
@@ -205,6 +243,21 @@ class StatusTrainingProgress(TrainingProgress):
             commits.extend(dict(entry) for entry in entries)
             after_commit_number = page.get("next_after_commit_number")
         return commits
+
+    def wait_for_json(self, path: str) -> Mapping[str, Any]:
+        """``get_json``, asked again until the progress's timeout while Reef does not answer, or answers an error of
+        its own (5xx). A step that sampled its rollouts must not end on such a failure: its job may train already."""
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            try:
+                return self.get_json(path)
+            except urllib.error.HTTPError as error:
+                if error.code < 500 or time.monotonic() >= deadline:
+                    raise
+            except (TimeoutError, urllib.error.URLError):
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(self.poll_interval_s)
 
     def get_json(self, path: str) -> Mapping[str, Any]:
         request = urllib.request.Request(self.service_url + path)
@@ -228,9 +281,8 @@ def wait_for_training_step(
 ) -> TrainingJobOutcome:
     """Wait for the one training job that follows ``after`` to end, and read its checkpoint.
 
-    The step is done when the commit number advanced past ``after``, one more
-    job finished, and no job runs. The scenario's training error, a TTTD step
-    failure of ``expected_rollout_id``, and a failed job raise ``RuntimeError``.
+    The job ended when the commit number advanced past ``after``, one more
+    job finished, and no job runs. The scenario's training error and a failed job raise ``RuntimeError``.
     """
     expected_jobs = after.finished_jobs + 1
     deadline = time.monotonic() + timeout_s
@@ -238,12 +290,6 @@ def wait_for_training_step(
     while time.monotonic() < deadline:
         last_status = status()
         if last_status is not None:
-            failure = failed_training_step(last_status, expected_rollout_id)
-            if failure is not None:
-                raise RuntimeError(
-                    f"TTTD step {expected_rollout_id} failed ({failure['reason']}) because its reports span "
-                    f"artifacts {failure['artifact_ids']!r}"
-                )
             position = TrainingPosition.from_status(last_status)
             if position.finished_jobs > expected_jobs:
                 raise RuntimeError(f"Reef finished {position.finished_jobs} training jobs, expected {expected_jobs}")
@@ -252,12 +298,7 @@ def wait_for_training_step(
                 and position.finished_jobs == expected_jobs
                 and position.commit_number > after.commit_number
             ):
-                return finished_job_outcome(
-                    commits(after.commit_number),
-                    position,
-                    last_status.get("served_artifact_id"),
-                    expected_rollout_id,
-                )
+                return finished_job_outcome(commits(after.commit_number), position, expected_rollout_id)
         if poll_interval_s:
             time.sleep(poll_interval_s)
     raise GuidanceTrainingTimeoutError(
@@ -268,35 +309,35 @@ def wait_for_training_step(
 def finished_job_outcome(
     commits: Sequence[Mapping[str, Any]],
     position: TrainingPosition,
-    served_artifact_id: str | None,
     expected_rollout_id: int,
 ) -> TrainingJobOutcome:
     """The outcome of the one job that ended in ``commits``; a failed job or a missing checkpoint raises."""
-    events: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+    events: list[tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]] = []
     for commit in commits:
         metrics = commit.get("metrics")
         job = metrics.get("training_job") if isinstance(metrics, Mapping) else None
         if isinstance(job, Mapping):
-            events.append((job, metrics))
-    ended = [(job, metrics) for job, metrics in events if job.get("event") in ("finished", "failed")]
+            events.append((job, metrics, commit))
+    ended = [(job, metrics) for job, metrics, _ in events if job.get("event") in ("finished", "failed")]
     if len(ended) != 1:
         raise RuntimeError(f"expected one training job to end, found {[job for job, _ in ended]!r}")
     job, end_metrics = ended[0]
     if job["event"] == "failed":
         raise RuntimeError(f"Reef training job {job.get('job_id')} failed: {job.get('error')}")
     checkpoints = [
-        metrics
-        for event, metrics in events
+        (metrics, commit["components"]["weights"])
+        for event, metrics, commit in events
         if event.get("event") == "checkpoint" and event.get("job_id") == job["job_id"]
     ]
     if len(checkpoints) != 1:
         raise RuntimeError(f"training job {job['job_id']} saved {len(checkpoints)} checkpoints, expected one")
+    checkpoint_metrics, artifact_id = checkpoints[0]
     outcome = TrainingJobOutcome(
         job_id=job["job_id"],
         rollout_id=end_metrics.get("rollout_id"),
-        checkpoint_metrics=dict(checkpoints[0]),
+        checkpoint_metrics=dict(checkpoint_metrics),
+        artifact_id=artifact_id,
         position=position,
-        served_artifact_id=served_artifact_id,
     )
     if outcome.rollout_id != expected_rollout_id:
         raise RuntimeError(
@@ -324,25 +365,6 @@ def scenario_status(body: Mapping[str, Any], scenario: str) -> dict[str, Any] | 
     if not isinstance(status, Mapping):
         raise RuntimeError(f"Reef returned an invalid status for {scenario!r}: {status!r}")
     return dict(status)
-
-
-def failed_training_step(status: Mapping[str, Any], step: int) -> dict[str, Any] | None:
-    """Return this step's terminal failure in the status's ``pipeline`` object, if present."""
-    pipeline = status.get("pipeline")
-    failed_steps = pipeline.get("failed_steps") if isinstance(pipeline, Mapping) else None
-    if not isinstance(failed_steps, list):
-        raise RuntimeError(f"Reef returned invalid pipeline status: {status!r}")
-    for failure in failed_steps:
-        if (
-            not isinstance(failure, Mapping)
-            or not isinstance(failure.get("reason"), str)
-            or not failure["reason"]
-            or not isinstance(failure.get("artifact_ids"), list)
-        ):
-            raise RuntimeError(f"Reef returned invalid pipeline status: {status!r}")
-        if failure.get("step") == step:
-            return dict(failure)
-    return None
 
 
 def require_step_success(
@@ -436,7 +458,16 @@ class GuidanceRunStateStore:
     def commit_library(self) -> None:
         atomic_copy(self.working_library_path, self.committed_library_path)
 
-    def save(self, *, next_step: int, step_summaries: Sequence[Mapping[str, Any]], extra: Mapping[str, Any]) -> None:
+    def save(
+        self,
+        *,
+        next_step: int,
+        trained_artifact_id: str,
+        step_summaries: Sequence[Mapping[str, Any]],
+        extra: Mapping[str, Any],
+    ) -> None:
+        """Keep that the steps before ``next_step`` are done, the last of which trained ``trained_artifact_id``. A
+        resumed run waits until that artifact serves."""
         write_json(
             self.resume_path,
             {
@@ -444,6 +475,7 @@ class GuidanceRunStateStore:
                 **asdict(self.identity),
                 **dict(extra),
                 "next_step": next_step,
+                "trained_artifact_id": trained_artifact_id,
                 "step_summaries": [dict(summary) for summary in step_summaries],
             },
         )
@@ -457,7 +489,6 @@ class GuidanceRunController:
     library: Any
     progress: TrainingProgress
     state_store: GuidanceRunStateStore
-    checkpoint_root: Path
     resume_extra: Mapping[str, Any]
     emit: Callable[[Mapping[str, Any]], None]
 
@@ -471,9 +502,11 @@ class GuidanceRunController:
 
         saved = self.state_store.load()
         start_step = int(saved["next_step"]) if saved else 0
-        if start_step >= total_steps:
+        # A run whose steps are all done only waits for the artifact of the last one, and returns no new results.
+        if start_step > total_steps:
             raise GuidanceRunStateError(f"run already completed {start_step} steps; requested total is {total_steps}")
-        position = self.progress.position()
+        # A state of an earlier release names no artifact: any served one goes on then.
+        position = self.progress.position(saved.get("trained_artifact_id") if saved else None)
         if position.running_job_id is not None:
             raise GuidanceRunStateError(
                 f"Reef is still running training job {position.running_job_id}; resume after it ends"
@@ -485,13 +518,19 @@ class GuidanceRunController:
 
         step_summaries = [dict(summary) for summary in (saved or {}).get("step_summaries", [])]
         all_results: list[Any] = []
-        served_artifact_id: str | None = None
         for step in range(start_step, total_steps):
             started_at = time.monotonic()
             self.emit({"event": "guidance_step_started", "step": step})
             results = tuple(self.harness.run_step(step))
+            # The recipe trains a step that one artifact sampled, and leaves out a mixed one: no job would come. An
+            # operator who activates another artifact during the step mixes it.
+            sampled = self.progress.sampled_artifacts([result.agent_record_id for result in results])
+            if len(sampled) > 1:
+                raise GuidanceRunStateError(
+                    f"the artifacts {sorted(map(str, sampled))} sampled step {step}, which does not train: another "
+                    "artifact was activated during the step"
+                )
             outcome = self.progress.wait_for_step(after=position, expected_rollout_id=step)
-            position = outcome.position
             grouped_rewards = [
                 [result.reward for result in results[offset : offset + rollouts]]
                 for offset in range(0, len(results), rollouts)
@@ -500,7 +539,7 @@ class GuidanceRunController:
                 any(reward != rewards[0] for reward in rewards[1:]) for rewards in grouped_rewards
             )
             valid_rollouts = sum(result.verification.valid for result in results)
-            # The TTTD samples class keeps one group on an otherwise fully
+            # The recipe trains one group of an otherwise fully
             # constant step so the frozen-base KL transaction remains
             # well-defined. Mirror that cardinality in the qualification
             # checks instead of claiming that the trainer consumed no data.
@@ -514,8 +553,6 @@ class GuidanceRunController:
                 lora_rank=identity.lora_rank,
                 allow_zero_signal=nonconstant_groups == 0,
             )
-            if not (self.checkpoint_root / "latest_checkpointed_iteration.txt").is_file():
-                raise RuntimeError(f"durable Megatron checkpoint is missing under {self.checkpoint_root}")
 
             snapshot = self.library.snapshot()
             best_node = snapshot["nodes"].get(snapshot.get("best_node_id")) or {}
@@ -536,19 +573,21 @@ class GuidanceRunController:
             self.state_store.commit_library()
             self.state_store.save(
                 next_step=step + 1,
+                trained_artifact_id=outcome.artifact_id,
                 step_summaries=step_summaries,
                 extra=self.resume_extra,
             )
-            served_artifact_id = outcome.served_artifact_id or served_artifact_id
             all_results.extend(results)
             self.emit({"event": "guidance_step_committed", **summary})
+            # The step is saved, so a run that stops in this wait goes on from here.
+            position = self.progress.position(outcome.artifact_id)
 
         return GuidanceRunOutcome(
             results=tuple(all_results),
             start_step=start_step,
             next_step=total_steps,
             step_summaries=tuple(step_summaries),
-            served_artifact_id=served_artifact_id,
+            served_artifact_id=position.served_artifact_id,
         )
 
 
@@ -585,7 +624,6 @@ __all__ = [
     "TrainingPosition",
     "TrainingProgress",
     "atomic_copy",
-    "failed_training_step",
     "finished_job_outcome",
     "read_json",
     "require_step_success",

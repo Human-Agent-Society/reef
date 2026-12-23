@@ -2,11 +2,6 @@
 
 Each subpackage is one method, a ``HarnessAlgorithm`` with the code and the prompts that only it uses:
 
-- ``ace``: ACE, Agentic Context Engineering (arXiv:2510.04618). A playbook of lessons in the agent's rules.
-- ``gepa``: GEPA, reflective prompt evolution (arXiv:2507.19457). Pareto parent selection and reflective rewrites
-  of one text file.
-- ``reasoning_bank``: ReasoningBank (arXiv:2509.25140). The agent's finished runs become memory items, served as
-  skills.
 - ``reefine``: Reefine (beta). A person's requests answered with changes to a coding harness.
 
 A recipe's ``evolution.method`` names a method by its built-in name (``BUILTIN_METHODS``), or names any other
@@ -25,9 +20,6 @@ from reef.train.harness_backend.contract import HarnessAlgorithm
 #: The built-in methods by name, as references.
 BUILTIN_METHODS: Mapping[str, str] = MappingProxyType(
     {
-        "ace": "reef.train.harness_backend.methods.ace.algorithm:ACE",
-        "gepa": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
-        "reasoning_bank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
         "reefine": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     }
 )

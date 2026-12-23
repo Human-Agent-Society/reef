@@ -103,6 +103,8 @@ def _discover_example_deployments() -> list[Path]:
 EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
 
 
+#: The recipe directory of each tutorial deployment that runs one.
+TUTORIAL_RECIPES = {"tutorials/tinker/serve.yaml": REPO_ROOT / "recipes" / "tttd" / "recipe"}
 #: The recipe files that ``recipe_file_for`` writes; they last as long as the test process.
 RECIPE_FILES = tempfile.TemporaryDirectory(prefix="reef-config-test-recipes-")
 
@@ -113,15 +115,16 @@ def recipe_file_for(config_path: Path) -> Path:
     It is the recipe file beside the deployment (``recipe_file_of``), also when that file does not exist. A
     deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
     recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
-    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it. So the
-    recipe file is Reef's generic weight recipe with these job parameters. A recipe directory without objectives
-    trains no weights, so its deployment has no recipe file.
+    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it
+    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight
+    recipe with these job parameters. A recipe directory without objectives trains no weights, so its deployment has
+    no recipe file. A tutorial runs the recipe directory that ``TUTORIAL_RECIPES`` names.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
     beside = recipe_file_of(config_path)
     # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
-    directory = next(
+    directory = TUTORIAL_RECIPES.get(_config_id(config_path)) or next(
         (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
     )
     if beside.is_file() or directory is None:
@@ -129,7 +132,8 @@ def recipe_file_for(config_path: Path) -> Path:
     manifest = read_recipe_manifest(directory)
     if not manifest.permissions.objectives:
         return beside
-    run_config = config_path.with_name("config.json")
+    own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
+    run_config = own_config if own_config.is_file() else config_path.with_name("config.json")
     config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
     (objective,) = manifest.permissions.objectives
     recipe = {
@@ -240,21 +244,22 @@ _CONFIG_ENV = {
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
     "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
     "REEF_CONTINUAL_ENVS_MODEL_PATH": "/root/models/Qwen3.5-9B",
+    "OPD_RECIPE_API_URL": "http://host.docker.internal:8900",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
+    "REEF_INFERENCE_HOST": "127.0.0.1",
     "REEF_TOKEN": "config-test-token",
     "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
     "SDPO_MODEL_PATH": "/root/models/Qwen3-8B",
+    "SDPO_RECIPE_API_URL": "http://host.docker.internal:28902",
     "SDPO_RUN_DIR": "/tmp/reef-config-test/sdpo",
     "SDFT_LR_DECAY_ITERS": "252",
     "SDFT_MODEL_PATH": "/root/models/Qwen2.5-7B-Instruct",
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
-    "ACE_MODEL": "config-test-model",
     "REEFINE_MODEL": "config-test-model",
     "REEF_MODEL": "config-test-model",
-    "REEF_WORK": "/tmp/reef-config-test/ace-servelearnbench",
     "SAO_BATCH": "128",
     "SAO_CKPT_DIR": "/tmp/reef-config-test/sao-checkpoints",
     "SAO_ROLLOUT_GPUS": "8",
@@ -529,7 +534,6 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
-        "recipes/ace/examples/servelearnbench/serve.yaml",
         "recipes/gepa/examples/aime/rounds/serve.yaml",
         "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",

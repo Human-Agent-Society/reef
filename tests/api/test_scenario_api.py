@@ -8,6 +8,8 @@ from unittest.mock import ANY
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.records import report, token_inference
@@ -25,7 +27,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
 from reef.control.scenario.registration import ModelStart
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -41,7 +42,7 @@ from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
 from reef.storage.data.queries import ItemFilter
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content
 from reef.train.service.worker import TrainingJobWorker
@@ -88,9 +89,53 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
     rows = dispatcher.scenarios.list()
     names = [row["scenario"] for row in rows]
     assert names == ["a", "b"]
+    assert [row["owner"] for row in rows] == ["a", "b"]
     assert all(row["loaded"] and row["components"] for row in rows)
     assert all("release_id" not in row and "content_id" not in row for row in rows)
     assert all("recipe" not in row for row in rows)
+
+
+@pytest.mark.unit
+def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            assert (await client.post("/reef/scenarios", json={"name": "alpha"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "beta", "owner": "acme"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "gamma", "owner": "acme"})).status == 201
+            record_files = {path.name for path in (tmp_path / "records").glob("*.sqlite3")}
+
+            all_rows = (await (await client.get("/reef/scenarios")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in all_rows] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            empty_filter = (await (await client.get("/reef/scenarios?owner=")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in empty_filter] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            default_owner = (await (await client.get("/reef/scenarios?owner=alpha")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in default_owner] == [("alpha", "alpha")]
+
+            acme_rows = (await (await client.get("/reef/scenarios?owner=acme")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in acme_rows] == [("beta", "acme"), ("gamma", "acme")]
+
+            assert await (await client.get("/reef/scenarios?owner=beta")).json() == {"scenarios": []}
+            assert await (await client.get("/reef/scenarios?owner=unknown")).json() == {"scenarios": []}
+
+            for bad_owner in ("a%2Fb", ".", ".."):
+                refused = await client.get(f"/reef/scenarios?owner={bad_owner}")
+                assert refused.status == 400
+
+            assert {path.name for path in (tmp_path / "records").glob("*.sqlite3")} == record_files
+
+    asyncio.run(run())
 
 
 def test_list_scenarios_empty_when_nothing_exists(dispatcher_stack, tmp_path) -> None:
@@ -236,6 +281,8 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     # The store does not answer the discard: the scenario stays deleted, and its item waits for the next sweep.
     value.lifecycle.sweeper.sweep()
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["failed"]
+    # The next sweep opens a new backend: another service can have removed the files of this one.
+    assert "delivery" not in factory.local_scenarios()
     assert not value.scenarios.has("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.lifecycle.create_scenario("delivery")

@@ -10,6 +10,8 @@ from sqlalchemy import func, select
 from tests.support.chat_templates import CharTemplate
 from tests.support.component_trainers import advance_job
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE as _GROUPED_PG_OBJECTIVE
 from tests.support.grouped_pg import ComparisonSetSamples, GroupedPolicyJobData, grouped_policy_pipeline
 from tests.support.objectives import SLIME_ALGORITHMS
@@ -28,13 +30,11 @@ from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -61,7 +61,6 @@ from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
@@ -301,46 +300,16 @@ def test_pairing_processor_assembles_ordered_multi_reference_report() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "processor_type",
-    [
-        pytest.param(DistillJobData, id="sao"),
-        # openclawrl is absent: it consumes no reports, so multi-reference
-        # assembly never happens there by construction.
-        pytest.param(TTTDJobData, id="tttd"),
-    ],
-)
-def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_several_trajectories(
-    processor_type,
-) -> None:
-    metadata = {}
-    if processor_type is TTTDJobData:
-        metadata = {
-            "algorithm": "tttd",
-            "step": 0,
-            "group": 0,
-            "rollout": 0,
-            "groups_per_step": 1,
-            "rollouts_per_group": 3,
-            "comparison_set": "tttd-step-0-group-0",
-        }
-        context = PipelineContext("math", TTTDGroupedRolloutReport)
-        tttd_samples = TTTDSamples(context, TTTDSettings(groups_per_step=1, rollouts_per_group=3))
-        processor = TrainingPipeline(
-            context,
-            samples=tttd_samples,
-            jobs=TTTDJobData(context, tttd_samples, None, None),
-        )
-    else:
-        context = PipelineContext("math")
-        processor = TrainingPipeline(
-            context,
-            samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
-            jobs=DistillJobData(context, None, None),
-        )
+def test_a_pipeline_waits_for_references_before_it_rejects_a_report_of_several_trajectories() -> None:
+    context = PipelineContext("math")
+    processor = TrainingPipeline(
+        context,
+        samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
+        jobs=DistillJobData(context, None, None),
+    )
     processor.push(served_call("i1", 1))
     # i2 does not continue i1, so the report names two trajectories.
-    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0, **metadata)
+    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0)
     with pytest.raises(ReportValidationError, match="unavailable"):
         processor.push(multi_trajectory_report)
     processor.push(served_call("i2", 1))

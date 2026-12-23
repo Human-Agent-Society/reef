@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from tests.support.component_trainers import HARNESS, WEIGHTS, two_trainer_live, two_trainer_recipe
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples import sample_store
 
@@ -15,7 +16,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

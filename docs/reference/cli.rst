@@ -189,7 +189,8 @@ On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with
 #. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``, with ``--config`` merged into the
    ``config`` of ``recipe.yml``.
 
-``reef recipe status`` prints the runs of the scenario, or the run ``RUN_ID``. ``reef recipe stop`` stops the run
+``reef recipe status`` prints the runs of the scenario, or the run ``RUN_ID`` with its newest rounds and the training
+that each waited for (`Read a recipe run <http-api-recipe-runs.rst#read-a-recipe-run>`__). ``reef recipe stop`` stops the run
 ``RUN_ID``. Each command takes the service token. The Reef server must keep recipe sources (``reef.recipe-sources``)
 and run rounds (``reef.recipe-api-url``, and the evaluation service with Harbor).
 

@@ -7,8 +7,8 @@ Choose a recipe by the feedback you have and what you want to improve.
 - An **algorithm** decides how a job changes the model weights or the harness.
 
 Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
-`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. ``minimal`` and
-the SDFT recipe are recipe directories instead: ``reef recipe run`` starts one on a scenario
+`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. The recipes that
+say so below, and the SDFT recipe, are recipe directories instead: ``reef recipe run`` starts one on a scenario
 (`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 A weight recipe can set ``recipe.config.job-parameters.objective``.
 A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
@@ -34,18 +34,34 @@ Recipes
      - ``sft``
      - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `TTT-Discover <../../recipes/tttd/README.md>`__
-     - The scored attempts at one hard problem form a grid of groups. One complete grid is one job. In the
-       Guidance-TTT example, a guide model trains and the executor stays frozen.
+     - A recipe directory. The scored attempts at one hard problem form a grid of groups. One complete grid is one
+       job. In the Guidance-TTT example, a guide model trains and the executor stays frozen.
      - ``tttd``
-     - ``training.backend``: Slime or Tinker
+     - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
-     - A judge model scores each turn of a conversation from the next user turn. Each judged turn is one sample.
+     - A recipe directory. A judge model scores each turn of a conversation from the next user turn. Each judged turn
+       is one sample.
      - ``openclawrl``
-     - ``training.backend``: Slime
+     - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
      - A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes
        one new harness tree, code included. The tree serves when its mean score on a benchmark is higher.
      - None: its script runs the search
+     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+   * - `GEPA <../../recipes/gepa/README.md>`__
+     - A recipe directory for a harness. In each iteration, a model rewrites one text of an earlier harness from its
+       runs on a few tasks. The new harness serves when its mean score on a benchmark is higher.
+     - None: its script runs the search
+     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+   * - `ACE <../../recipes/ace/README.md>`__
+     - A recipe directory for a harness. Each round learns from reported sessions, with or without a score, and writes
+       short lessons into a playbook in the harness rules.
+     - None: its script learns
+     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+   * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
+     - A recipe directory for a harness. Each round labels the agent's finished runs by a score or a judge model, and
+       writes memory items from them, served as skills.
+     - None: its script learns
      - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
      - A recipe directory. The graded sibling attempts of one parent commit of CORAL agents form one group, and each
@@ -128,21 +144,6 @@ Algorithms
      - Weights
      - Slime's own rollouts on a prompt dataset, or on generated tasks
      - `Task jobs on Slime <../reference/configuration-training.rst#task-jobs-on-slime>`__
-   * - ``gepa``
-     - Harness
-     - Harness text: rules, skills and agent commands
-     - Fixed tasks with a scorer
-     - `GEPA <../../recipes/gepa/README.md>`__
-   * - ``ace``
-     - Harness
-     - A playbook in the harness rules
-     - Usage traces
-     - `ACE <../../recipes/ace/README.md>`__
-   * - ``reasoning_bank``
-     - Harness
-     - Memory items, served as harness skills
-     - Agent runs, scored or judged by a model
-     - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
    * - ``reefine`` (beta)
      - Harness
      - Harness tree
@@ -155,7 +156,7 @@ the deployment file sets ``training.backend``. A harness method needs a ``harnes
 Use a recipe
 ------------
 
-Start a recipe directory, such as minimal, Meta-Harness and CORAL TTT, with ``reef recipe run``, as its README says.
+Start a recipe directory, such as minimal, GEPA and ACE, with ``reef recipe run``, as its README says.
 For another recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
 
 .. code:: bash
@@ -170,13 +171,12 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, Reefine) names it, such as
-  ``recipes.tttd.recipe:TTTDRecipe``.
+- A recipe with a class of its own, such as Reefine, names it: ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
-  skill stream, and the OPD, SDPO and SAO examples do.
-- A harness method names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
-  ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
+  skill stream, and the SAO examples do.
+- A harness method of your own names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
+  ``recipe.config.evolution.method``: by its ``package.module:ClassName``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
   ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names

@@ -71,13 +71,13 @@ Queues a training request. A training commit uses it and stores ``training_reque
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
 
-       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``,
-       ``reasoning_bank`` or ``reefine``) or a ``package.module:Name`` reference; ``algorithm_options`` is the
+       Harness jobs: ``objective`` names the job's method, a built-in name
+       (``reefine``) or a ``package.module:Name`` reference; ``algorithm_options`` is the
        method's config. It replaces the method of a harness recipe. The parameters choose the method only: the
        job's evaluation and its tasks come from a harness recipe, and ``evaluation`` is refused. A scenario that runs
        no recipe of its own needs ``objective``. Its job runs no evaluation of its own, and the scenario's activation
-       rule decides whether the tree serves. A method that evaluates its candidates, ``gepa``, needs a harness
-       recipe: without one, the job is refused.
+       rule decides whether the tree serves. A method can need the evaluation of a
+       harness recipe: without one, its job is refused.
 
    ``requires`` : list
        Up to eight things that the change needs where the harness runs: ``{name, kind, check, prompt}``, ``kind``

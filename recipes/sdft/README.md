@@ -67,15 +67,17 @@ Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
-2. It takes the next `job_samples` reports since the last job, oldest first. It writes a teacher request for each:
-   the student's request with the demonstration block. It registers the reports with these requests as a trajectory
-   set, in which each report is one sample, the model's own answer. Then it trains the built-in `sdft` algorithm on
-   the set.
+2. It takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
+   stale when a version older than the serving one answered its call (`max_artifact_lag`). It writes a teacher
+   request for each: the student's request with the demonstration block. It registers the reports with these
+   requests as a trajectory set, in which each report is one sample, the model's own answer. Then it trains the
+   built-in `sdft` algorithm on the set.
 
 A report trains nothing when its `teacher_context` is no text, when it does not reference exactly one call, or when
 that call has no reply.
 
-The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
+The next round opens when the job ends. It proposes the artifact and starts no job; the round after it finds the new
+version as the serving one, and reads on. Without a job, it opens when a report came after the last report read for
 each report that is missing. A round that fails runs again, and repeats the same calls with the same
 keys.
 
@@ -99,6 +101,9 @@ Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` c
 - `job_samples`: the reports of one job (4). Set Slime's `global-batch-size` to the same number, so that one job is
   one optimizer step. The quickstart's client sends the next reports after the new artifact serves, so each job
   trains the responses of the weights that it starts from.
+- `max_artifact_lag`: how many versions older than the serving one the version that answered a report's call may be
+  (0). A staler report does not train, and does not count for `job_samples`. The versions that a round of this run
+  found serving count, not one that served only between two rounds.
 - `max_teacher_tokens`: the longest teacher sequence (the request, the demonstration and the response) that trains
   (2048); 0 is no limit. Set it to the trainer's `seq-length` or less.
 - `job_parameters`: the parameters of each training job, which the training backend checks. A key of `--config`

@@ -30,10 +30,10 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.control.data_access import DataAccess
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.trajectory.atif import has_image_content
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.images import check_training_image, has_image_content, image_parts
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import (
@@ -240,7 +240,7 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
         raise ValueError(f"a create call holds 1 to {MAX_ITEMS_PER_CREATE} items")
     uses: dict[str, list[Use]] = {}
     created = [created_metadata(owner, item.metadata) for item in items]
-    if data.refuses_images:
+    if data.trained_modalities is not None:
         for item, checked in zip(items, created, strict=True):
             # A record item holds the record's payload; the store checks the shape of its content.
             content = (
@@ -253,7 +253,17 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
                 and isinstance(content, Mapping)
                 and has_image_content(content)
             ):
-                raise ValueError(f"item {item.item_id!r} holds an image, and the deployment does not train on images")
+                trains_images = "image" in data.trained_modalities
+                if checked["kind"] == "record" or not trains_images:
+                    raise ValueError(
+                        f"item {item.item_id!r} holds an image, and the deployment does not train on images"
+                        + (" of records" if trains_images else "")
+                    )
+                for part in image_parts(content):
+                    try:
+                        check_training_image(part)
+                    except ValueError as exc:
+                        raise ValueError(f"item {item.item_id!r} holds an image that cannot train: {exc}") from exc
     for checked in created:
         for scenario, split in checked["scenarios"].items():
             uses.setdefault(scenario, []).append(new_use(checked["kind"], split))

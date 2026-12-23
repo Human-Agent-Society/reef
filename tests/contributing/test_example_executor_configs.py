@@ -1,11 +1,12 @@
 """Shipped examples use service defaults and explicit worker placement overrides."""
 
+import re
 from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 import yaml
-from tests.support.config_helpers import deployment_layout, resolved_recipe
+from tests.support.config_helpers import deployment_layout
 
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
@@ -94,13 +95,6 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
         assert select_executor(role_executor_settings(config, "training"), role="training").settings.backend == "ray"
 
 
-def test_gepa_allows_backend_selection_without_default_resource_boilerplate():
-    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/serve.yaml").read_text())
-    execution = config["execution"]["evolution"]
-    assert set(execution) == {"backend", "workers"}
-    assert execution["backend"] == "${REEF_GEPA_EXECUTOR}"
-
-
 def test_openclawrl_isolates_external_models_from_reef_training():
     root = ROOT / "recipes/openclawrl/examples/openclawrl"
     config = deployment_layout(yaml.safe_load((root / "serve.yaml").read_text()))
@@ -109,23 +103,28 @@ def test_openclawrl_isolates_external_models_from_reef_training():
     assert [component["name"], http["name"]] == [INFERENCE_COMPONENT_PROCESS, "reef"]
     assert not component.get("resources") and not component.get("depends_on")
     assert http["depends_on"] == [INFERENCE_COMPONENT_PROCESS]
-    assert compose["reef"]["environment"]["RAY_ADDRESS"] == "${RAY_ADDRESS:-}"
     pools = {
         name: set(service["deploy"]["resources"]["reservations"]["devices"][0]["device_ids"])
         for name, service in compose.items()
     }
-    assert pools == {"prm": {"1"}, "user-model": {"2"}, "reef": {"3", "4", "5", "6", "7"}}
+    assert pools == {"prm": {"1"}, "user-model": {"2"}}
+    # Reef runs on the host with its own pool.
+    launcher = (root / "run.sh").read_text()
+    pools["reef"] = set(
+        re.findall(r'CUDA_VISIBLE_DEVICES="\$\{CUDA_VISIBLE_DEVICES:-([\d,]+)\}"', launcher)[0].split(",")
+    )
+    assert pools["reef"] == {"3", "4", "5", "6", "7"}
     for name in ("prm", "user-model"):
         command = compose[name]["command"]
         assert command[:3] == ["python", "-m", "sglang.launch_server"]
         assert int(command[command.index("--tp") + 1]) == len(pools[name])
         assert "RAY_ADDRESS" not in compose[name].get("environment", {})
     prm = compose["prm"]["command"]
-    # The judging stage of the recipe file that each stream's scenario mounts.
-    judging = resolved_recipe(root / "recipe.yaml")["pipeline"]["samples"]["config"]
-    assert judging["prm-url"] == f"http://127.0.0.1:{prm[prm.index('--port') + 1]}"
-    assert judging["prm-tokenizer-path"] == prm[prm.index("--model-path") + 1]
-    assert compose["reef"]["depends_on"] == {"prm": {"condition": "service_healthy"}}
+    # The rounds judge with this PRM, and render its prompts with the tokenizer that their image saves.
+    assert f'\\"prm_url\\": \\"http://$HOST_IP:{prm[prm.index("--port") + 1]}\\"' in launcher
+    dockerfile = (ROOT / "recipes/openclawrl/recipe/environment/Dockerfile").read_text()
+    model = Path(prm[prm.index("--model-path") + 1]).name
+    assert f"ARG PRM_TOKENIZER=Qwen/{model}\n" in dockerfile
     flags = slime_flags(config)
     training_gpus = int(flags.get("actor-num-nodes", "1")) * int(flags["actor-num-gpus-per-node"])
     # Slime's trajectory jobs start no engine; the inference section sizes the serving engines.

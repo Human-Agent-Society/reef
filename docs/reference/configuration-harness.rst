@@ -19,7 +19,7 @@ This deployment file (``serve.yaml``) declares a harness on the Pi adapter:
 
 The training service builds the harness training component from this section. Without it, the deployment has no
 harness component, and a scenario cannot mount a harness recipe. For a complete file, see the
-`deployment file of GEPA's example <../../recipes/gepa/examples/aime/serve.yaml>`__.
+`deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
 
 What the section sets
 ---------------------

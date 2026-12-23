@@ -290,7 +290,7 @@ Then check the deployment file. This prints each setting with its source, and st
 
    reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
 
-``Qwen3-4B`` in `OpenClaw-RL's recipe file <../../recipes/openclawrl/examples/openclawrl/recipe.yaml>`__ and
+``Qwen3-4B`` in `OpenClaw-RL's example <../../recipes/openclawrl/examples/openclawrl/README.md>`__ and
 ``Qwen3-30B`` in `SAO's <../../recipes/sao/examples/imo_answerbench/recipe-30b.yaml>`__ are larger examples. The
 deployment file beside each one sets its GPUs. The `settings reference <../reference/configuration-settings.rst>`__
 lists every key.

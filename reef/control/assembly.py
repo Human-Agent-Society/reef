@@ -22,7 +22,7 @@ from reef.control.recipe.round_loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, deployment_checks, refuses_images
+from reef.control.scenario.live_objects import LiveObjects, deployment_checks, refuses_images, trained_modalities
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.serving import ScenarioServing
 from reef.control.trainers.memory_store import memory_data_store
@@ -439,7 +439,7 @@ def assemble_dispatcher(
         experiment_tracker=experiment_tracker,
         lifecycle=lifecycle,
         scenarios=registry.directory,
-        data=DataAccess(data_store, queue, settings, refuses_images(live)),
+        data=DataAccess(data_store, queue, settings, trained_modalities(live)),
         evaluation_reads=EvaluationReads(settings, queue, data_store),
         serving=serving,
         records=records,

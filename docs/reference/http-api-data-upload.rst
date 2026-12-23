@@ -38,7 +38,8 @@ trajectory that it cannot train on, with a warning (`SFT
 
    400
        An invalid document (the error names the line), metadata or assignment, or an image when the deployment trains
-       weights.
+       weights. A deployment whose training backend trains on images takes a JPEG, PNG, GIF or WebP image as a base64
+       ``data:`` URI in ``source.path``. It refuses an address or a file path.
    409
        An existing ID with other content.
    413
@@ -171,7 +172,8 @@ Creates record and artifact items.
 .. container:: errors
 
    400
-       Another kind, invalid content or ID, or an image when the deployment trains weights.
+       Another kind, invalid content or ID, or an image when the deployment trains weights. A trajectory can hold
+       an image when the training backend trains on images, as in a trajectory upload.
    409
        An existing ID with other content.
 

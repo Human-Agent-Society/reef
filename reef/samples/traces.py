@@ -58,7 +58,7 @@ class FinishedRunSamples(InferenceSamples):
 
     Values: as ``InferenceSamples``: no config, and each call is its own run.
     Purpose: a harness recipe file names it in ``pipeline.samples`` for a method that learns from finished runs
-    without reports, such as the built-in ``reasoning_bank``. ``trajectory_sample`` returns the call's trace sample
+    without reports. ``trajectory_sample`` returns the call's trace sample
     when the call has a user prompt (``prompt_of``) and ends with a final reply (``reply_of``): the trace of that
     sample has a task and a reply, which the method reads as a run. Every other call ends without a sample.
     """

@@ -12,14 +12,14 @@ from typing import Any
 
 import jsonschema
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
+from tests.support.step_recipe import StepJobData, StepReport, StepSamples
 
-from recipes.sdpo.report import GridRolloutReport
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.http.records import normalize_request_payload
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
@@ -28,7 +28,6 @@ from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 from reef.samples.context import PipelineContext
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -85,12 +84,12 @@ def test_teacher_context_round_trip() -> None:
     assert TeacherContextReport().to_dict(references=["receipt-1"]) == {"references": ["receipt-1"]}
 
 
-def test_grouped_rollout_round_trip() -> None:
-    schema = TTTDGroupedRolloutReport(score=0.5, step=4, group=1, rollout=17, groups_per_step=8, rollouts_per_group=64)
+def test_a_recipes_own_fields_round_trip_in_the_metadata() -> None:
+    schema = StepReport(score=0.5, step=4, group=1, rollout=17)
     body = schema.to_dict()
     assert isinstance(schema, ScoredRolloutReport)
-    assert body["metadata"]["comparison_set"] == "tttd-step-4-group-1"
-    assert TTTDGroupedRolloutReport.from_dict(body) == schema
+    assert body["metadata"] == {"step": 4, "group": 1, "rollout": 17}
+    assert StepReport.from_dict(body) == schema
 
 
 def test_task_outcome_round_trip() -> None:
@@ -122,22 +121,7 @@ def test_minimal_score_only_report_is_a_valid_task_outcome() -> None:
         (ScoredRolloutReport, {}, "score is required"),
         (ScoredRolloutReport, {"score": True}, "score must be a number"),
         (ScoredRolloutReport, {"score": float("nan")}, "score must be finite"),
-        (TTTDGroupedRolloutReport, {"score": 1.0}, "metadata.step is required"),
-        (
-            TTTDGroupedRolloutReport,
-            {
-                "score": 1.0,
-                "metadata": {
-                    "algorithm": "grpo",
-                    "step": 0,
-                    "group": 0,
-                    "rollout": 0,
-                    "groups_per_step": 2,
-                    "rollouts_per_group": 3,
-                },
-            },
-            "metadata.algorithm",
-        ),
+        (StepReport, {"score": 1.0}, "metadata.step is required"),
         (TaskOutcome, {"score": 1.0, "metadata": {"resolved": "yes"}}, "resolved must be a boolean"),
         (TeacherContextReport, {"metadata": {"teacher_context": 3}}, "metadata.teacher_context must be a string"),
     ],
@@ -146,25 +130,6 @@ def test_violations_name_the_broken_field(report_type: type[Report], payload: di
     with pytest.raises(ReportValidationError) as excinfo:
         report_type.from_dict(payload)
     assert fragment in str(excinfo.value)
-
-
-def test_tttd_coordinates_must_sit_inside_their_announced_grid() -> None:
-    body = TTTDGroupedRolloutReport(
-        score=1.0, step=0, group=0, rollout=0, groups_per_step=2, rollouts_per_group=3
-    ).to_dict()
-    body["metadata"]["group"] = 2  # == groups_per_step
-    body["metadata"]["comparison_set"] = "tttd-step-0-group-2"
-    with pytest.raises(ReportValidationError, match="group"):
-        TTTDGroupedRolloutReport.from_dict(body)
-
-
-def test_tttd_comparison_set_must_echo_coordinates() -> None:
-    body = TTTDGroupedRolloutReport(
-        score=1.0, step=0, group=0, rollout=0, groups_per_step=2, rollouts_per_group=3
-    ).to_dict()
-    body["metadata"]["comparison_set"] = "tttd-step-9-group-9"
-    with pytest.raises(ReportValidationError, match="comparison_set"):
-        TTTDGroupedRolloutReport.from_dict(body)
 
 
 # --------------------------------------------------------- floor, not a ceiling
@@ -285,12 +250,6 @@ def test_json_schema_of_any_component_report_is_any_of_the_component_schemas() -
 SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "ScoredRolloutReport": {"score": 0.5},
     "TeacherContextReport": {"score": 0.5, "metadata": {"teacher_context": "demo"}},
-    "TTTDGroupedRolloutReport": TTTDGroupedRolloutReport(
-        score=1.0, step=0, group=1, rollout=2, groups_per_step=2, rollouts_per_group=3
-    ).to_dict(),
-    "GridRolloutReport": GridRolloutReport(
-        teacher_context="feedback", score=0.5, step=0, group=1, rollout=2
-    ).to_dict(),
 }
 
 
@@ -416,13 +375,13 @@ def test_undeclared_recipe_keeps_open_ingress_via_anyreport(dispatcher_stack) ->
 # there is no report parse for it to name a violation against.
 
 
-def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
-    context = PipelineContext("discovery", report_type=TTTDGroupedRolloutReport)
-    samples = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
+def test_a_pipeline_refuses_a_report_that_breaks_the_recipes_schema() -> None:
+    context = PipelineContext("discovery", report_type=StepReport)
+    samples = StepSamples(context)
     processor = TrainingPipeline(
         context,
         samples=samples,
-        jobs=TTTDJobData(context, samples, None, None),
+        jobs=StepJobData(context, None, None),
     )
     processor.push(
         AgentRecord.create(
@@ -432,23 +391,6 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
             payload={},
         )
     )
-    mismatched = TTTDGroupedRolloutReport(
-        score=1.0,
-        step=0,
-        group=0,
-        rollout=0,
-        groups_per_step=8,
-        rollouts_per_group=64,
-    ).to_dict(references=["inference-a"])
-    with pytest.raises(ValueError, match="8x64"):
-        processor.push(
-            AgentRecord.create(
-                scenario="discovery",
-                request_type=RequestType.REPORT,
-                agent_record_id="mismatch",
-                payload=mismatched,
-            )
-        )
     with pytest.raises(ReportValidationError, match="metadata"):
         processor.push(
             AgentRecord.create(

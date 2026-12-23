@@ -16,6 +16,8 @@ from tests.api.inference.served_artifacts import (
     two_artifacts,
 )
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import COMPONENT, MODEL, harness_recipe
 from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
@@ -27,7 +29,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer import Trainer
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
@@ -35,7 +36,6 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import WITHDRAWAL, ScheduledStop
 from reef.inference.contracts import FixedEngineClients
 from reef.protocol.base import ReefError
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
