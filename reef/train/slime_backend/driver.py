@@ -13,7 +13,8 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
-placement or detaches from the serving session. A failed job exits with a non-zero status and logs the error.
+placement or detaches from the serving session. The exit status is then 0 after EOF and the signal's number, 15,
+after SIGTERM. A failed job and a failed release exit with status 1 and log the error.
 
 ``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records under ``LEASE``: the component runs it when it closes.
@@ -76,13 +77,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not serving:
         settings = replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES))
 
-    def stop(signum: int, frame: FrameType | None) -> None:
-        raise SystemExit(f"the Slime driver of job {job.job_id} stopped on signal {signum}")
+    closing = False
 
-    # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
+    def stop(signum: int, frame: FrameType | None) -> None:
+        # A second signal during cleanup must not turn a failed or unfinished release into a normal exit.
+        if not closing:
+            raise SystemExit(signum)
+
+    # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs. An error of ``close``
+    # replaces the ``SystemExit``, so the exit status tells the component whether the release worked.
     signal.signal(signal.SIGTERM, stop)
     runner = start_slime_runner(settings, job, directory, serving=serving)
     try:
+        # Ray can install a handler of its own while the runner starts.
+        signal.signal(signal.SIGTERM, stop)
         while True:
             metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
@@ -96,6 +104,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             job = read_job(directory)
             runner.prepare_next_job()
     finally:
+        closing = True
         runner.close()
 
 

@@ -114,6 +114,9 @@ logger = logging.getLogger(__name__)
 
 #: Seconds a driver has to stop after SIGTERM before it is killed.
 DRIVER_STOP_TIMEOUT_S = 60
+#: A driver that released its workers exits with 0 on EOF or 15 after handling SIGTERM.
+#: A negative return code means a signal killed the driver before it could confirm the release.
+RELEASED_EXIT_STATUSES = (0, signal.SIGTERM)
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
@@ -174,6 +177,9 @@ class SlimeTrainingComponent(SlimeJobs):
     after a failure or lost lease, the scenario is archived or the component closes.
     If the driver dies, a new driver can take the job only before its first rollout starts (``ROLLOUT_FILE``).
     Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
+    When a stopped driver ends without confirming the release of its workers, the job, archive, release or ``close``
+    that needed the stop fails, and later calls go on without that driver. A job that was cancelled, or that ``close``
+    interrupted, keeps its state, and only the log has the error.
     A finished job reports the metric ``driver_uptime_s``, the seconds from its driver's start to the job's end. A job
     that finished in a new driver also reports ``driver_started`` as 1. A new driver can load the checkpoint's
     optimizer state, so only ``optimizer_restarted`` (``SlimeJobRunner``) says that Adam started again.
@@ -359,7 +365,8 @@ class SlimeTrainingComponent(SlimeJobs):
     def archive_scenario(self, scenario: str) -> None:
         """Move the save root of ``scenario`` under ``ARCHIVED_SCENARIO_ROOTS``, so that a new scenario of that
         name trains from the startup weights again. The component's own ``root`` stays where it is. An idle driver
-        that trained ``scenario`` stops first. A running job can finish, then its driver stops."""
+        that trained ``scenario`` stops first. If that fails, nothing moves and the caller can retry.
+        A running job can finish, then its driver stops."""
         with self.idle_driver_lock:
             if self.idle_driver is not None and self.idle_driver.job.scenario == scenario:
                 self.stop_idle_driver()
@@ -533,7 +540,10 @@ class SlimeTrainingComponent(SlimeJobs):
         )
 
     def continued_driver(self, job: TrainingJob) -> subprocess.Popen[bytes] | None:
-        """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot."""
+        """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot.
+
+        If the idle driver did not release its workers, ``stop_idle_driver`` raises and ``job`` fails.
+        """
         with self.idle_driver_lock:
             idle = self.idle_driver
             # A stop that failed closed the input (``stop_driver``), so the driver cannot get another job.
@@ -542,6 +552,10 @@ class SlimeTrainingComponent(SlimeJobs):
                     idle.requests.write(f"{json.dumps(job.job_id)}\n".encode())
                 except BrokenPipeError:
                     logger.warning("the idle Slime driver ended; a new driver trains job %s", job.job_id)
+                    # Its input closes just before its exit status is ready. Without the status, the stop below would
+                    # take the lost driver for a running one that did not release its workers.
+                    with suppress(subprocess.TimeoutExpired):
+                        idle.process.wait(timeout=DRIVER_STOP_TIMEOUT_S)
                 else:
                     self.idle_driver = None
                     return idle.process
@@ -549,11 +563,29 @@ class SlimeTrainingComponent(SlimeJobs):
             return None
 
     def stop_idle_driver(self) -> None:
-        """Stop the idle driver, if there is one. It releases its workers and GPUs."""
+        """Stop the idle driver, if there is one. It releases its workers and GPUs.
+
+        ``RuntimeError``: the stopped driver ended, but did not confirm the release (``RELEASED_EXIT_STATUSES``). The
+        next call has nothing to stop. ``OSError``: the driver still runs (``stop_driver``), and the next call tries
+        again. An idle driver that ended without a stop is lost. That is no error, as a new driver can replace it.
+        """
         with self.idle_driver_lock:
-            if self.idle_driver is not None:
-                stop_driver(self.idle_driver.process)
-                self.idle_driver = None
+            idle = self.idle_driver
+            if idle is None:
+                return
+            # A failed stop closes the input. Check its outcome even if the driver has since exited.
+            previous_stop = idle.requests.closed
+            try:
+                stopped = stop_driver(idle.process)
+            finally:
+                if idle.process.poll() is not None:
+                    self.idle_driver = None
+            if (stopped or previous_stop) and idle.process.returncode not in RELEASED_EXIT_STATUSES:
+                # The caller can act for another scenario, so the error does not quote the log.
+                raise RuntimeError(
+                    f"the Slime driver of job {idle.job.job_id} exited with {idle.process.returncode} and did not "
+                    f"confirm the release of its workers; the job's {DRIVER_LOG} has the details"
+                )
 
     def submit(self, job: TrainingJob) -> None:
         """Submit ``job``. If it already left an idle driver, the new attempt takes the driver over.
@@ -589,7 +621,8 @@ class SlimeTrainingComponent(SlimeJobs):
                 self.stop_idle_driver()
 
     def close(self) -> None:
-        """Close the component. A call that cannot release a resource raises, and the next call tries it again."""
+        """Close the component. A call that cannot release a resource raises, and the next call tries again. A driver
+        that ended needs no other stop."""
         with self.close_lock:
             if self.closed:
                 self.close_resources()
@@ -620,13 +653,20 @@ class SlimeTrainingComponent(SlimeJobs):
                 self.is_session_released = True
 
     def run_job(self, job_id: str) -> None:
-        """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time."""
+        """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time.
+
+        A closing component writes no result. ``close_resources`` then stops the driver and raises its error.
+        """
         super().run_job(job_id)
         with self.idle_driver_lock:
             self.reusable_job = None
             idle = self.idle_driver
-            if idle is not None and idle.job.job_id == job_id and self.status(job_id).state != "finished":
-                self.stop_idle_driver()
+            if idle is not None and idle.job.job_id == job_id and self.status(job_id).state == "failed":
+                try:
+                    self.stop_idle_driver()
+                except (OSError, RuntimeError):
+                    # The job stays cancelled, and the job thread that calls this must go on to the next job.
+                    logger.exception("could not release the Slime driver of the cancelled job %s", job_id)
 
     def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
         """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
@@ -685,10 +725,12 @@ class SlimeTrainingComponent(SlimeJobs):
             except RuntimeError:
                 # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
                 # Without it and without a result, the job changed nothing, so a new driver can train it. With either
-                # one, the job must not run again.
-                if self.stopping(directory):
-                    return {}
-                if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
+                # one, the job must not run again. Neither must a cancelled job, whose result ``run_job`` keeps.
+                if (
+                    self.stopping(directory)
+                    or (directory / ROLLOUT_FILE).exists()
+                    or (directory / DRIVER_RESULT_FILE).exists()
+                ):
                     raise
                 logger.warning(
                     "the idle Slime driver ended before job %s trained; a new driver trains it",
@@ -715,14 +757,17 @@ class SlimeTrainingComponent(SlimeJobs):
 
         A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint and is still
         ``reusable_job``. The call stops every other driver. The metrics are empty when the job was cancelled or the
-        component closes. ``RuntimeError``: the driver failed, or ended without the metrics.
+        component closes. ``RuntimeError``: the driver failed, ended without the metrics, or did not confirm the
+        release of its workers (``RELEASED_EXIT_STATUSES``).
         """
         is_idle = False
+        metrics: Mapping[str, Any] | None = None
         try:
             while driver.poll() is None:
                 if self.stopping(directory):
                     # A cancelled job already has its result; a closed one resumes after a restart.
-                    return {}
+                    metrics = {}
+                    break
                 if driver.stdin is not None:
                     result = read_json(directory / DRIVER_RESULT_FILE)
                     if result is not None:
@@ -730,11 +775,14 @@ class SlimeTrainingComponent(SlimeJobs):
                             if self.reusable_job is job and self.saved(directory) and not self.stopping(directory):
                                 self.idle_driver = IdleDriver(driver, driver.stdin, job)
                                 is_idle = True
-                        return result["metrics"]
+                        metrics = result["metrics"]
+                        break
                 time.sleep(1)
         finally:
             if not is_idle:
                 stop_driver(driver)
+        if metrics is not None and (is_idle or driver.returncode in RELEASED_EXIT_STATUSES):
+            return metrics
         if driver.returncode != 0:
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]
             raise RuntimeError(f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}")
@@ -744,20 +792,23 @@ class SlimeTrainingComponent(SlimeJobs):
         return result["metrics"]
 
 
-def stop_driver(driver: subprocess.Popen[bytes]) -> None:
+def stop_driver(driver: subprocess.Popen[bytes]) -> bool:
     """Stop a driver that still runs: SIGTERM to its process group, then SIGKILL after ``DRIVER_STOP_TIMEOUT_S``.
 
     Its standard input closes afterwards, also when the call fails: SIGTERM would interrupt a driver that releases its
     workers at the end of the input. When SIGTERM cannot be sent, the input closes first instead, which ends an idle
     driver. ``OSError``: the driver still runs, and SIGKILL cannot be sent. A further call tries again.
+
+    Return whether the driver still ran. ``RELEASED_EXIT_STATUSES`` tells whether it then released its workers.
     """
+    was_running = driver.poll() is None
     try:
-        if driver.poll() is None:
+        if was_running:
             try:
                 os.killpg(driver.pid, signal.SIGTERM)
             except ProcessLookupError:
                 # The driver ended just before the signal, so ``wait`` returns at once.
-                pass
+                was_running = False
             except OSError:
                 logger.warning("cannot send SIGTERM to the Slime driver %d", driver.pid, exc_info=True)
                 if driver.stdin is not None:
@@ -771,6 +822,7 @@ def stop_driver(driver: subprocess.Popen[bytes]) -> None:
     finally:
         if driver.stdin is not None:
             driver.stdin.close()
+    return was_running
 
 
 def scenario_save_root(root: Path, scenario: str) -> Path:
