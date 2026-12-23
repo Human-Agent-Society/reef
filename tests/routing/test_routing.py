@@ -521,11 +521,12 @@ def test_readiness_checks_enabled_model_ids_and_reuses_endpoint_probe(
     from aiohttp import web
 
     async def run() -> None:
+        available = list(ENABLED_MODELS)
         calls: list[str | None] = []
 
         async def models(request: web.Request) -> web.Response:
             calls.append(request.headers.get("Authorization"))
-            return web.json_response({"data": [{"id": name} for name in ENABLED_MODELS]})
+            return web.json_response({"data": [{"id": name} for name in available]})
 
         app = web.Application()
         app.router.add_get("/v1/models", models)
@@ -546,6 +547,12 @@ def test_readiness_checks_enabled_model_ids_and_reuses_endpoint_probe(
             )
             await adapter.check_ready()
             assert calls == ["Bearer readiness-secret"]
+
+            # One missing model of the shared endpoint is enough to refuse.
+            available[:] = ["code-student"]
+            with pytest.raises(RoutingRequestError, match="does not expose") as captured:
+                await adapter.check_ready()
+            assert captured.value.status == 503 and len(calls) == 2
         finally:
             await runner.cleanup()
 

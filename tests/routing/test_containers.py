@@ -406,7 +406,8 @@ class LocalImageAnswers(DockerComposeRuntime):
     """The real runtime over ``fake_docker``'s state that runs only the image build as a process.
 
     ``run`` logs its arguments in ``commands`` and answers in memory: ``image ls`` with ``listed`` or, for
-    ``--all``, ``inventory``; ``image inspect`` with the named image; any other command with no output.
+    ``--all``, ``inventory``; ``image inspect`` with the named image; ``buildx version`` with no output. Any other
+    command raises ``AssertionError``.
     """
 
     def __init__(self, directory: Path, **state: object) -> None:
@@ -421,6 +422,8 @@ class LocalImageAnswers(DockerComposeRuntime):
         if arguments[:2] == ["image", "inspect"]:
             identity = self.state["images"][arguments[-1]]
             return identity if isinstance(identity, str) else json.dumps(identity)
+        if arguments != ["buildx", "version"]:
+            raise AssertionError(f"the runtime runs {arguments}")
         return ""
 
 
