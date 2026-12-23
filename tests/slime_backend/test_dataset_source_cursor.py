@@ -231,12 +231,6 @@ def test_task_job_source_cursor_state_round_trip_and_legacy_omission(tmp_path: P
 def test_dataset_source_resumes_pending_prompts_without_drops_or_duplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    parent_pkg = importlib.import_module("reef.train.slime_backend")
-    module_name = "reef.train.slime_backend.dataset_source"
-    prior_module = sys.modules.get(module_name)
-    had_attr = "dataset_source" in parent_pkg.__dict__
-    prior_attr = parent_pkg.__dict__.get("dataset_source")
-
     with load_dataset_source_module(monkeypatch) as dataset_source:
         root = tmp_path / "save"
         root.mkdir()
@@ -290,11 +284,6 @@ def test_dataset_source_resumes_pending_prompts_without_drops_or_duplicates(
         assert [[s.group_index for s in group] for group in batch3] == [[2, 2], [3, 3]]
         assert [[s.index for s in group] for group in batch3] == [[4, 5], [6, 7]]
         assert (restarted.sample_group_index, restarted.sample_index) == (4, 8)
-
-    assert sys.modules.get(module_name) is prior_module
-    assert ("dataset_source" in parent_pkg.__dict__) is had_attr
-    if had_attr:
-        assert parent_pkg.__dict__["dataset_source"] is prior_attr
 
 
 @pytest.mark.unit

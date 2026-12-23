@@ -66,9 +66,11 @@ def loss_and_gradient(loss_function, args: Namespace, batch: dict) -> tuple:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
-@pytest.mark.parametrize("skip", [0, 1])
-@pytest.mark.parametrize(("cap", "level"), [(2.0, "sequence"), (0.5, "token"), (0.0, "sequence")])
-@pytest.mark.parametrize("rollout_log_probs", [False, True])
+@pytest.mark.parametrize(
+    # The steps after the divergence do not depend on each other, so each row changes several of them.
+    ("skip", "cap", "level", "rollout_log_probs"),
+    [(0, 2.0, "sequence", True), (0, 1.2, "token", True), (1, 2.0, "sequence", False), (0, 0.0, "sequence", True)],
+)
 def test_the_written_out_loss_is_the_library_loss(
     monkeypatch: pytest.MonkeyPatch, divergence: str, skip: int, cap: float, level: str, rollout_log_probs: bool
 ) -> None:

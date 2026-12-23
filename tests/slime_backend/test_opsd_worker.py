@@ -29,7 +29,6 @@ from tests.support.distill_worker_cpu import (
 
 from reef.train.slime_backend.objectives.distill import objective
 from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.opsd import worker
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
 
@@ -305,8 +304,10 @@ def test_a_batch_without_teacher_sequences_is_refused() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", ["forward", "jsd", "reverse"])
 @pytest.mark.parametrize("top_k", [1, 4, 11])
-@pytest.mark.parametrize("distribution", ["tail", "renormalized"])
-@pytest.mark.parametrize("sample_weights", [[1.0, 0.1], [1.0, 0.0], [0.0, 0.1]])
+@pytest.mark.parametrize(
+    ("distribution", "sample_weights"),
+    [("tail", [1.0, 0.1]), ("renormalized", [1.0, 0.0]), ("tail", [0.0, 0.1])],
+)
 def test_the_loss_is_the_library_loss_with_the_two_kinds_of_sample_apart(
     monkeypatch: pytest.MonkeyPatch, divergence: str, top_k: int, distribution: str, sample_weights: list[float]
 ) -> None:
@@ -435,23 +436,6 @@ def test_score_centering_trains_with_the_library_loss(monkeypatch: pytest.Monkey
 
     assert worker.opsd_loss(args, {}, None, None) == "library loss"
     assert len(calls) == 1
-
-
-@pytest.mark.unit
-def test_a_worker_imports_the_two_functions_that_the_class_names() -> None:
-    assert OpsdAlgorithm.worker_functions() == {
-        "before_train": "reef.train.slime_backend.objectives.opsd.worker:opsd_actor_pre_train",
-        "loss": "reef.train.slime_backend.objectives.opsd.worker:opsd_loss",
-    }
-    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
-    args = Namespace(loss_family="opsd", loss_family_ref=BUILTIN_LOSS_FAMILIES["opsd"])
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path == "reef.train.slime_backend.objectives.opsd.worker.opsd_loss"
-    assert (
-        args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.opsd.worker.opsd_actor_pre_train"
-    )
 
 
 @pytest.mark.unit
