@@ -199,7 +199,13 @@ class StatusTrainingProgress(TrainingProgress):
         )
 
     def scenario_status(self) -> dict[str, Any] | None:
-        return scenario_status(self.get_json("/reef/status"), self.scenario)
+        """The scenario's status; ``None`` while Reef does not list the scenario, or does not answer in time: the
+        status of a LoRA scenario waits while its engine starts. The callers ask again until their own timeout."""
+        try:
+            body = self.get_json("/reef/status")
+        except TimeoutError:
+            return None
+        return scenario_status(body, self.scenario)
 
     def commits_after(self, commit_number: int) -> list[dict[str, Any]]:
         """Every commit of the scenario after ``commit_number``, in commit number order."""

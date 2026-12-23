@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from collections import deque
 from types import SimpleNamespace
 
@@ -304,6 +305,14 @@ def test_the_status_client_reads_no_unknown_scenario_and_needs_the_token(trainin
     assert client.scenario_status("unknown") is None
     with pytest.raises(RuntimeError, match="401"):
         ReefTrainingStatusClient(training.url, token="other").scenario_status(SCENARIO)
+
+
+@pytest.mark.unit
+def test_a_status_that_does_not_come_in_time_is_not_an_error() -> None:
+    """Reef may hold the status back while an engine starts: the controller asks again until its own timeout."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        client = ReefTrainingStatusClient(f"http://127.0.0.1:{silent.getsockname()[1]}", timeout_s=0.1)
+        assert client.scenario_status(SCENARIO) is None
 
 
 @pytest.mark.unit

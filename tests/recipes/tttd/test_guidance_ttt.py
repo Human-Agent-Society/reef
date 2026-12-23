@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import logging
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -477,6 +478,16 @@ def test_the_position_waits_for_an_artifact_that_serves(training: ServedTraining
 
     with pytest.raises(GuidanceTrainingTimeoutError, match="'unknown' serves no artifact"):
         unknown.position()
+
+
+@pytest.mark.unit
+def test_the_position_asks_again_when_the_status_does_not_come_in_time() -> None:
+    """Reef may hold the status back while an engine starts: only the progress's own timeout ends the wait."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        progress = StatusTrainingProgress(url, SCENARIO, timeout_s=0.3, poll_interval_s=0.01, request_timeout_s=0.1)
+        with pytest.raises(GuidanceTrainingTimeoutError, match="serves no artifact"):
+            progress.position()
 
 
 @pytest.mark.integration

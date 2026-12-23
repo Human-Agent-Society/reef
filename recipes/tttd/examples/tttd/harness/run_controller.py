@@ -98,12 +98,16 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         self._opener = opener
 
     def scenario_status(self, scenario: str) -> ScenarioTrainingStatus | None:
+        """The scenario's status; ``None`` while Reef does not list the scenario, or does not answer in time: the
+        status of a LoRA scenario waits while its engine starts. The callers ask again until their own timeout."""
         request = urllib.request.Request(self._url)
         if self._token:
             request.add_header("Authorization", f"Bearer {self._token}")
         try:
             with self._opener(request, timeout=self._timeout_s) as response:
                 payload = json.loads(response.read())
+        except TimeoutError:
+            return None
         except Exception as exc:
             raise RuntimeError(f"cannot read Reef training status from {self._url}: {exc}") from exc
         if not isinstance(payload, Mapping):
