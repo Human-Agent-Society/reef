@@ -4,29 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import json
+import runpy
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.job_data import job_data_ref
+from tests.support.local_rounds import run_rounds
+from tests.support.round_scripts import TOKEN
+from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
+from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
+from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import RecipeLoader
+from reef.control.recipe.sources import DirectorySources
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
@@ -1123,18 +1127,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         inference.shutdown()
 
 
-def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatch):
-    import runpy
-
-    from aiohttp.test_utils import TestClient, TestServer
-
-    from recipes.tttd.recipe import TTTDRecipe
-    from reef.artifact.memory import InMemoryRepositoryBackend
-    from reef.control.api.app import create_app
-    from reef.control.assembly import assemble_dispatcher
-    from reef.control.recipe.stages import PipelineSettings
-    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-
+def test_documented_smoke_runs_the_tttd_recipe_directory_over_http(tmp_path, monkeypatch, capsys):
     initial = tmp_path / "initial"
     initial.mkdir()
     UNTRAINED.write(initial)
@@ -1145,48 +1138,25 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     )
     component.start_jobs()
     inference = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
-    step_grid = PipelineSettings.from_setting(
-        {
-            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "jobs": {"config": {"job_samples": 4}},
-        },
-        spec=TTTDRecipe.pipeline_spec(),
-        environ={},
+    sources = DirectorySources(tmp_path / "recipe-sources")
+    dispatcher = dispatcher_for(
+        tmp_path, Recipe(), live=LiveObjects(runtime=inference, training=component, recipe_sources=sources)
     )
-
-    class StepGridTTTD(RecipeLoader):
-        """Loads the tutorial's TTTD recipe, which the smoke mounts, with the test's small step grid."""
-
-        def load(self, recipe: Mapping[str, Any]) -> Recipe:
-            assert recipe["implementation"] == "recipes.tttd.recipe:TTTDRecipe"
-            return TTTDRecipe(pipeline_stages=step_grid)
-
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=inference, training=component),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=StepGridTTTD(),
-    ).start()
+    served = Served(create_app(dispatcher, tokens=TOKEN))
+    url = f"http://127.0.0.1:{served.port}"
+    run_rounds(dispatcher, url, tmp_path / "rounds", monkeypatch)
     script = Path(__file__).resolve().parents[2] / "tutorials" / "tinker" / "smoke.py"
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens="test-token"))) as client:
-            monkeypatch.setattr(sys, "argv", [str(script), "--url", str(client.make_url("")), "--timeout", "10"])
-            await asyncio.to_thread(runpy.run_path, str(script), run_name="__main__")
-        deadline = time.monotonic() + 10
-        while not remote.calls and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert len(remote.calls) == 1
-        assert len(remote.calls[0][1][0]) == 4
-        assert max(abs(row.advantage) for row in remote.calls[0][1][0]) < 100
-        assert isinstance(remote.calls[0][2], TttdTinkerAlgorithm)
-
+    monkeypatch.setenv("REEF_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", [str(script), "--url", url, "--timeout", "60"])
     try:
-        asyncio.run(run())
+        runpy.run_path(str(script), run_name="__main__")
+        assert "Committed one Tinker update" in capsys.readouterr().out
+        ((_, batches, algorithm),) = remote.calls
+        assert len(batches[0]) == 4
+        assert max(abs(row.advantage) for row in batches[0]) < 100
+        assert isinstance(algorithm, TttdTinkerAlgorithm)
     finally:
+        served.close()
         dispatcher.close()
         component.close()
         inference.shutdown()
