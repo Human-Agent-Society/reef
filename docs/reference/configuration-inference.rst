@@ -326,5 +326,8 @@ calls it by that name. Reef adds the address, the model ID and the key, so the s
    The rounds of every scenario can call each of these models, and the provider bills the key of the entry. Reef does
    not limit the number of calls.
 
+   All scenarios share the provider's account of an entry. Reef refuses a reference to a stored conversation, but not
+   the ID of a file or a container. Use a key of an account that holds only what each scenario may read.
+
 A script calls ``$REEF_MODELS_URL/judge/v1/chat/completions`` with its round token (`Call a named model
 <http-api-inference.rst#call-a-named-model>`__).

@@ -28,8 +28,9 @@ Upload the Harbor tasks as a benchmark
 
 The proposer is a model outside Reef. Its `api` is `openai` (the default), `responses` or `anthropic`: the recipe always
 sends Chat Completions to Reef, which converts the call. Give the model a name under `inference.models` in the deployment
-file. A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
-`reef.routing-manifest` serves none of these models. For example:
+file. A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
 
 ```yaml
 inference:

@@ -21,7 +21,14 @@ from reef.core.errors import MissingResourceError, UpstreamStatusError
 from reef.inference.chat_conversion import PROVIDER_CALLS
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceArtifact, InferenceStream, converted_apis
-from reef.inference.dialects import CHAT_COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH, ModelCall, model_call
+from reef.inference.dialects import (
+    CHAT_COMPLETIONS_PATH,
+    MESSAGES_PATH,
+    RESPONSES_PATH,
+    RESPONSES_REFUSED,
+    ModelCall,
+    model_call,
+)
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders, retry_after_seconds, upstream_limit
 from reef.inference.key_redaction import KeyRedaction
 from reef.inference.model_entry import ModelEntry
@@ -194,8 +201,12 @@ class NamedModel:
         A Chat Completions call reaches every provider: it is converted to the provider's API
         (``reef.inference.chat_conversion``). A call of another API is converted when the provider speaks Chat
         Completions (``reef.inference.dialects.model_call``). ``UpstreamStatusError`` with status 400 for an API that
-        Reef cannot convert to the provider's, and for a body that the provider's API cannot express.
+        Reef cannot convert to the provider's, for a body that the provider's API cannot express, and for one that
+        ``check_no_stored_state`` refuses.
         """
+        if self.api == "responses":
+            # For each path: a converted call sends the fields that it does not know to the provider as they are.
+            check_no_stored_state(payload)
         if path == CHAT_COMPLETIONS_PATH and self.api in PROVIDER_CALLS:
             return PROVIDER_CALLS[self.api](self.handler, payload, model_name=self.model, serving_config={})
         other_api = "anthropic" if path in ANTHROPIC_PATHS else "openai"
@@ -208,6 +219,32 @@ class NamedModel:
                 status=400,
             )
         return model_call(self.handler, path, payload, model_name=self.model, serving_config={})
+
+
+def check_no_stored_state(payload: Mapping[str, Any]) -> None:
+    """Refuse a body for the Responses API that continues from something that the provider stored.
+
+    Every scenario calls an entry with the same key, so the provider cannot tell whose answer an ID names. Raise
+    ``UpstreamStatusError`` with status 400 for a field of ``RESPONSES_REFUSED``, and for an item of ``input`` that names
+    a stored item: an ``item_reference``, an item with neither a type nor a role, or a ``reasoning`` item without its
+    encrypted content. Another shape of ``input`` is for the provider to judge.
+    """
+    named = next((f"the field {name!r}" for name in sorted(RESPONSES_REFUSED) if payload.get(name)), None)
+    items = payload.get("input")
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        kind = item.get("type")
+        if kind == "item_reference" or (kind is None and item.get("role") is None):
+            named = named or "an input item that names a stored item"
+        elif kind == "reasoning" and not item.get("encrypted_content"):
+            named = named or "a reasoning item without encrypted_content"
+    if named is not None:
+        raise UpstreamStatusError(
+            f"a call of inference.models cannot use what the provider stored, so it cannot take {named}; "
+            "send the whole input",
+            status=400,
+        )
 
 
 class NamedModels:

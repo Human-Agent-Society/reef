@@ -556,6 +556,47 @@ def test_a_failed_event_of_a_stream_is_built_from_its_decoded_values(tmp_path: P
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("route", ["responses", "chat/completions"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"previous_response_id": "resp_1"},
+        {"conversation": "conv_1"},
+        {"prompt": {"id": "pmpt_1"}},
+        {"background": True},
+        {"input": [{"type": "item_reference", "id": "m_1"}]},
+        {"input": [{"role": "user", "content": "Hi"}, {"id": "m_1"}]},
+        {"input": [{"type": "reasoning", "id": "rs_1", "summary": []}]},
+    ],
+)
+def test_a_call_cannot_use_what_a_responses_provider_stored(tmp_path: Path, route: str, state: dict) -> None:
+    async def calls(client: TestClient, provider: Provider) -> None:
+        body = {"input": "Hi", "messages": QUESTION, **state}
+        answer = await client.post(f"{BASE}/judge/v1/{route}", headers=AUTH, json=body)
+        assert answer.status == 400 and "cannot use what the provider stored" in await answer.text()
+        assert provider.requests == []
+
+    run_calls(tmp_path, provider_of(answer_in_its_api), calls, api="responses")
+
+
+@pytest.mark.integration
+def test_a_responses_provider_gets_the_whole_input_with_its_reasoning(tmp_path: Path) -> None:
+    items = [
+        {"role": "user", "content": "Hi"},
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "x"},
+        {"type": "message", "id": "m_1", "role": "assistant", "content": [{"type": "output_text", "text": "Yes."}]},
+        {"type": "message", "role": "user", "content": "Sure?"},
+    ]
+
+    async def calls(client: TestClient, provider: Provider) -> None:
+        answer = await client.post(f"{BASE}/judge/v1/responses", headers=AUTH, json={"input": items})
+        assert (answer.status, await answer.json()) == (200, RESPONSE)
+        assert provider.requests[0][2]["input"] == items
+
+    run_calls(tmp_path, provider_of(answer_in_its_api), calls, api="responses")
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(("api", "sent"), [("responses", {"store": False}), ("anthropic", {})])
 def test_store_reaches_a_responses_provider(tmp_path: Path, api: str, sent: dict) -> None:
     async def calls(client: TestClient, provider: Provider) -> None:

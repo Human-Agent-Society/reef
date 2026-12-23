@@ -550,6 +550,15 @@ So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``
 - Reef also leaves out ``metadata``, ``prompt_cache_key``, ``safety_identifier``, ``service_tier`` and ``user``.
 - Another field that the API does not have, such as ``logprobs``, goes to the provider, which can refuse it.
 
+A call cannot use what a Responses provider stored, because every scenario calls it with the same key. These return 400:
+
+- the fields ``previous_response_id``, ``conversation``, ``prompt`` and ``background``
+- an item of ``input`` that names a stored item: an ``item_reference``, or a ``reasoning`` item without its
+  ``encrypted_content``
+
+Send the whole conversation in ``input``. To send reasoning back, ask for it with
+``"include": ["reasoning.encrypted_content"]``.
+
 **Response:** 200 with an answer in the format of ``route``, whatever ``api`` the entry has. ``chat/completions``
 always returns a chat completion. Where the table says *Unchanged*, this is the provider's own body. The provider's
 other headers do not reach the caller.
@@ -576,8 +585,8 @@ other headers do not reach the caller.
 .. container:: errors
 
    400
-       A body that is no JSON object, or a call that Reef cannot convert to the API of the entry. The provider's own
-       400 starts with ``model '<name>' returned 400``.
+       A body that is no JSON object, a call that Reef cannot convert to the API of the entry, or one that uses what a
+       Responses provider stored. The provider's own 400 starts with ``model '<name>' returned 400``.
    401
        A missing or wrong token, the round token of the tests or of another scenario, or an evaluation token.
    403

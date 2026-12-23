@@ -124,8 +124,9 @@ Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../.
 To use a model outside Reef, give it a name under `inference.models` in the
 [deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
 (the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
-A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
-`reef.routing-manifest` serves none of these models. For example:
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
 
 ```yaml
 inference:
