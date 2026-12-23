@@ -105,7 +105,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
                     write_job_data(data, directory)
                     uri = self.directories.write_directory(name, directory)
         return JobDataRef(
-            uri, key, data.data_id, data.sample_count, data.sample_kind, self, holds_images=data.holds_images
+            uri, key, data.data_id, data.sample_count, data.sample_kind, self, modalities=data.modalities
         )
 
     def write_batches(self, data_id: str, batches: SampleBatches, workers: int | None = None) -> JobDataRef:
@@ -126,7 +126,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
                 if uri is None:
                     uri = self.directories.write_directory(name, directory)
         return JobDataRef(
-            uri, written.key, data_id, written.sample_count, written.kind, self, holds_images=written.holds_images
+            uri, written.key, data_id, written.sample_count, written.kind, self, modalities=written.modalities
         )
 
     def job_directory(self, uri: str) -> Path:

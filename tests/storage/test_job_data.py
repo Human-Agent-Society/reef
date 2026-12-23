@@ -518,7 +518,7 @@ def test_a_job_with_an_image_has_its_own_format(tmp_path, batched):
         written = write_job_data(JobData("d", samples), directory)
     header = json.loads((directory / JOB_FILE).read_text())
     assert header == {"format": 4, "key": written.key, "sample_count": 2, "kind": "trajectory", "line_count": 2}
-    assert job_header(directory) == written == verify_job_data(directory) and written.holds_images
+    assert job_header(directory) == written == verify_job_data(directory) and written.modalities == {"text", "image"}
     assert read_job_data(directory, ()).samples == samples
 
 
@@ -530,14 +530,19 @@ def test_a_job_with_an_image_can_repeat_a_trajectory(tmp_path):
     assert len(read_job_data(tmp_path / "job", ()).samples) == 3
 
 
-def test_the_reference_of_a_job_says_whether_it_holds_images(tmp_path):
+def test_the_reference_of_a_job_names_the_modalities_of_its_data(tmp_path):
     reader = LocalJobData(tmp_path)
-    assert JobData("d", (image_trajectory([IMAGE]),)).holds_images
-    assert not JobData("d", (image_trajectory("text"),)).holds_images
+    assert JobData("d", (image_trajectory("text"), image_trajectory([IMAGE]))).modalities == {"text", "image"}
+    assert JobData("d", (image_trajectory("text"),)).modalities == JobData("d").modalities == {"text"}
     text = JobDataRef("file:///job", "key", "d", 1, "trajectory", reader)
-    # The value of a job without images is the one that an earlier release wrote and reads.
-    assert "holds_images" not in text.to_dict() and JobDataRef.from_dict(text.to_dict(), reader) == text
-    images = replace(text, holds_images=True)
+    # The value of a job of text is the one that an earlier release wrote and reads.
+    assert "modalities" not in text.to_dict() and JobDataRef.from_dict(text.to_dict(), reader) == text
+    images = replace(text, modalities=frozenset({"text", "image"}))
+    assert images.to_dict()["modalities"] == ["image", "text"]
     assert JobDataRef.from_dict(images.to_dict(), reader) == images != text
+    # The value that a release of 2026-12-23 wrote for a job with images.
+    assert JobDataRef.from_dict({**text.to_dict(), "holds_images": True}, reader) == images
     with pytest.raises(ValueError, match="only trajectories hold images"):
         replace(images, kind="task")
+    with pytest.raises(ValueError, match="that holds text"):
+        replace(text, modalities=frozenset({"image"}))

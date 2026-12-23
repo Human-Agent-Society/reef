@@ -1,8 +1,6 @@
-"""The images of a training job: which image parts a trajectory can hold, and which of them can train.
+"""The images of a trajectory: which parts are images, and which of them can train.
 
-A job holds images when one of its trajectories does (``JobData.holds_images``). The job runs only where its images
-train: on a backend that states ``TrainingBackendFacts.trains_images``, and, for a backend whose jobs name a training
-image, on one that says so. Nothing trains on the text of a message without its image.
+A trajectory with an image gives its job the modality ``image`` (``reef.protocol.training.modalities``).
 """
 
 from __future__ import annotations
