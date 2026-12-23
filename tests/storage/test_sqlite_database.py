@@ -203,6 +203,29 @@ def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_databas
 
 
 @pytest.mark.unit
+def test_read_settings_creates_no_database_when_file_is_archived_after_exists_check(
+    storages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = storages
+    real_exists = Path.exists
+    archived = False
+    target = second.state_paths("math")[0]
+
+    def exists_then_archive(self: Path) -> bool:
+        nonlocal archived
+        present = real_exists(self)
+        if not archived and self == target and present:
+            archived = True
+            first.archive("math")
+        return present
+
+    monkeypatch.setattr(Path, "exists", exists_then_archive)
+    assert second.read_settings("math") == ScenarioSettings()
+    assert archived
+    assert not any(path.exists() for path in second.state_paths("math"))
+
+
+@pytest.mark.unit
 def test_a_read_of_the_settings_makes_the_tables_of_a_new_file(storages) -> None:
     storage, _ = storages
     for file in storage.state_paths("math"):
