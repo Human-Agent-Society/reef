@@ -29,7 +29,8 @@ from reef.storage.scenario.store import ScenarioStorage
 
 def add_inference_routes(app: web.Application, replica: InferenceReplica) -> None:
     """Add the model routes of ``replica`` (see the module rules) to ``app``, and open the replica's provider
-    connections, and those of its named models, while ``app`` runs: they close after the app's requests end. For engines whose calls Reef converts,
+    connections, and those of its named models, while ``app`` runs: they close after the app's requests end.
+    For engines whose calls Reef converts,
     load the converter in a thread when ``app`` starts, so that no client waits the seconds that it takes."""
     app.cleanup_ctx.append(replica.connections.while_app_runs)
     app.cleanup_ctx.append(replica.named_models.connections.while_app_runs)
