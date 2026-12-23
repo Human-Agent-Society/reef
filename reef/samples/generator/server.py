@@ -706,7 +706,14 @@ class GeneratorServer:
         name = request.match_info["name"]
         if not TASK_NAME_PATTERN.fullmatch(name) or ".." in name:
             return error_response(400, f"{name!r} is not a task name")
-        if not await asyncio.to_thread(self.remove_task, name):
+        try:
+            removed = await asyncio.to_thread(self.remove_task, name)
+        except OSError:
+            # A recipe deletes the copy it validated after the checks end. A failed delete leaves files behind but
+            # must not turn that validation outcome into an error, so the route answers 204 as before.
+            logger.warning("could not delete task %s under %s", name, self.tasks_root, exc_info=True)
+            removed = True
+        if not removed:
             return error_response(404, f"no task {name} under {self.tasks_root}")
         return web.Response(status=204)
 

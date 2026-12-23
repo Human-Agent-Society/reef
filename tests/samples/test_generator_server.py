@@ -1255,6 +1255,9 @@ def test_remove_task_evicts_absent_dir_and_keeps_hash_on_failed_delete(
         with pytest.raises(OSError, match="permission denied"):
             built.remove_task(task.name)
         assert built.store_task(replace(task, name="duplicate-after-failed-delete"))[0] == 409
+        # The route still answers 204, so a recipe that deletes its validated copy keeps the validation outcome.
+        assert run_with(built, lambda generator: generator.request("DELETE", f"/tasks/{task.name}"))[0] == 204
+        assert built.store_task(replace(task, name="duplicate-after-failed-route-delete"))[0] == 409
 
     real_rmtree(tmp_path / "tasks" / task.name)
     assert built.remove_task(task.name) is False
