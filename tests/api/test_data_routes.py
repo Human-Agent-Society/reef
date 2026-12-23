@@ -222,8 +222,6 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             ("coding", 2, 2),
             ("empty", 0, 0),
         ]
-        to_eval = {"scenario": "math", "split": "eval"}
-        assert (await client.post(f"{stored}/empty/scenarios", headers=AUTH, json=to_eval)).status == 400
         assert (await client.delete(f"{stored}/empty", headers=AUTH)).status == 200
 
         added = await client.post(
@@ -417,6 +415,16 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
         assert (released["released"], released["synced"]) == (True, True)
         assert await benchmarks() == []
         assert (await client.delete(f"{stored}/outer", headers=AUTH)).status == 200
+
+        # The collection route holds a collection without a benchmark, and a benchmark that joins it later.
+        assert (await client.put(f"{stored}/later", headers=AUTH, json={})).status == 200
+        empty = await client.post(
+            f"{stored}/later/scenarios", headers=AUTH, json={"scenario": "math", "split": "eval"}
+        )
+        assert empty.status == 200, await empty.text()
+        assert ((await empty.json())["holds"], (await empty.json())["task_count"]) == ([], 0)
+        await client.put(f"{stored}/later", headers=AUTH, json={"benchmarks": ["extra"]})
+        assert await benchmarks() == [("sum", "extra")]
 
     served(dispatcher, check)
 

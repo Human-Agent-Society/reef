@@ -207,20 +207,20 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     return ``{owner, name, scenario, split, holds, task_count, synced}``.
 
     The scenario then holds each benchmark that the collection has, now and after a change to the collection
-    (``ScenarioHolds``). ``holds`` is the benchmark holds that the collection gives now, each ``{scenario, kind,
-    name, split, item_count}``, and ``task_count`` counts each task of them once. A second call changes nothing.
-    Raise ``CollectionNotFoundError`` for an unknown name, and ``ValueError`` for a collection without a benchmark
-    and as ``checked_hold`` does.
+    (``ScenarioHolds``), so a collection without a benchmark can be held too. ``holds`` is the benchmark holds that
+    the collection gives after the call, each ``{scenario, kind, name, split, item_count}``. ``task_count`` counts
+    each task of the collection once, as the hold counted it. A second call changes nothing. Raise
+    ``CollectionNotFoundError`` for an unknown name, and ``ValueError`` as ``checked_hold`` does.
     """
     scenario = body.get("scenario")
     if body.keys() != {"scenario", "split"} or not isinstance(scenario, str) or not scenario:
         raise ValueError("the body holds only 'scenario' and 'split', two strings")
     split = checked_hold(data, owner, scenario, "collection", body["split"])
     store = data.require_store()
+    held = store.holds.hold(owner, scenario, "collection", name, split)
+    # The benchmark holds are read after the hold. ``task_count`` comes from the hold, which counted the tasks
+    # under the lock that kept the collection from changing.
     _, tasks = collection_tasks(store, owner, name)
-    if not tasks:
-        raise ValueError(f"the collection {name!r} has no benchmark")
-    store.holds.hold(owner, scenario, "collection", name, split)
     holds = [
         ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids)) for benchmark, item_ids in tasks.items()
     ]
@@ -230,7 +230,7 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         "scenario": scenario,
         "split": split,
         "holds": [hold.to_json() for hold in holds],
-        "task_count": len({item_id for item_ids in tasks.values() for item_id in item_ids}),
+        "task_count": held.item_count,
         "synced": sync_touched(data, owner, [scenario]),
     }
 
