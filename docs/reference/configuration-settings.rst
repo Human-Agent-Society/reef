@@ -46,13 +46,13 @@ The Reef server: its address, authentication and scenario limits.
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
    ``reef.recipe-host`` : plugin : unset
-       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config path), which a recipe's pipeline.source names.
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: in_process refuses it.
 
    ``reef.recipe-sources`` : plugin : unset
-       Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset uses the sources of reef.recipe-host, if it sets them, else the deployment keeps none.
+       Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if it sets them, else the deployment keeps none and refuses a recipe run.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset refuses the start of a recipe run.
 
    ``reef.recipe-harbor`` : string : harbor
        The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
@@ -204,7 +204,10 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
 
    ``data.url`` : string : unset
-       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback.
+       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback or in data.plain-http-hosts.
+
+   ``data.plain-http-hosts`` : list : []
+       Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or wildcard. The reads then send their token and get their answers over the network in plain text, so name only a host inside a private network that you trust. Empty allows loopback only.
 
    ``data.credentials`` : plugin : unset
        Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.

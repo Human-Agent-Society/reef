@@ -183,7 +183,7 @@ Tell Reef the addresses that others use, and keep the engine addresses private:
      - For a composite recipe, the bind address. For a round of a recipe directory, ``reef.recipe-api-url``
      - An inference address that the other services and the sandboxes of the rounds reach
    * - ``reef.recipe-api-url``
-     - Unset: every round fails
+     - Unset: Reef refuses the start of a run
      - A control address that the sandboxes of the rounds reach
 
 Restart a service
@@ -317,6 +317,32 @@ A file that named the SQLite store by its class (``module: ...SQLiteDataStore``)
 ``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, create the directory
 ``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
 start Reef with ``data-store: sqlite``.
+
+A recipe host now reads the uploaded recipe code from ``reef.recipe-sources``. It reads its own
+``reef.recipe-host.config.sources`` only when ``reef.recipe-sources`` is not set. The older version
+reads only ``reef.recipe-host.config.sources``. If a deployment file names a different store in each, do this before
+you start this version:
+
+#. Copy the sources of the host's store to the store of ``reef.recipe-sources``. For two directories, copy the
+   ``<sha256>.tar.gz`` files.
+#. Set ``reef.recipe-host.config.sources`` to the same store. Keep it as long as you can go back to the older version,
+   which then also finds the sources that were uploaded after the upgrade.
+
+A mounted recipe whose source is missing stops its whole scenario: control does not load the scenario. The scenario
+does not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the
+start, ``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair
+the scenario without a restart:
+
+#. Upload the original archive, whose SHA-256 is the digest of the error (`Keep a recipe source
+   <../reference/http-api-scenarios.rst#keep-a-recipe-source>`__). An archive that you build again can have another
+   digest. If the original is lost, upload the new archive. Then send the recipe with the new digest in
+   `POST /reef/scenarios/{scenario}/update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__,
+   which also loads the scenario. ``reef scenario mount`` loads the old recipe first, so it fails here.
+#. Send ``GET /reef/scenarios/{scenario}/recipe-runs``, which makes control load the scenario. The upload alone does
+   not.
+
+A run of a recipe directory whose source is missing fails, and its scenario still loads. Upload the source again, and
+start a new run.
 
 Train
 -----
@@ -623,11 +649,11 @@ from the store, and runs its scripts with Harbor in a sandbox. The scripts call 
      - Meaning
    * - ``reef.recipe-sources``
      - Unset: the ``sources`` of a recipe host (``reef.recipe-host.config.sources``). Without them too, Reef refuses an
-       upload
-     - Where control keeps the uploaded directories. The evaluation service reads them there, so on several hosts the
-       path is on the shared disk
+       upload and the start of a run
+     - Where control keeps the uploaded directories, and the uploaded code of recipe files. The evaluation
+       service and the recipe host read them there, so on several hosts the path is on the shared disk
    * - ``reef.recipe-api-url``
-     - Unset: every round fails
+     - Unset: Reef refuses the start of a run
      - The ``http`` or ``https`` URL at which a sandbox reaches control. For E2B and Modal, it must be reachable from
        their cloud: use HTTPS. For Docker, see the addresses below
    * - ``reef.recipe-harbor``

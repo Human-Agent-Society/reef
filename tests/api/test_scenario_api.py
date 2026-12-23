@@ -520,6 +520,9 @@ def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_pat
             assert both.status == 400 and "artifact_id or from model" in await both.text()
             # A scenario that names no model answers with the deployment's.
             assert (await client.post("/reef/scenarios", json={"name": "plain"})).status == 201
+            named = await client.post("/reef/scenarios", json={"name": "plain", "model": "provider/small"})
+            assert named.status == 409
+            assert "scenario 'plain' was created without a model" in (await named.json())["error"]["message"]
             assert (await (await client.get("/reef/scenarios/plain/settings")).json())["model"] is None
 
     asyncio.run(run())
@@ -664,7 +667,7 @@ def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path
             assert status["loaded_scenarios"] == 1
             refused = await client.post("/reef/scenarios", json={"name": "c"})
             assert refused.status == 409
-            assert "reef.max_scenarios" in await refused.text()
+            assert "reef.max-scenarios" in await refused.text()
         finally:
             await client.close()
 

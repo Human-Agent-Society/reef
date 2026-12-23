@@ -24,6 +24,7 @@ from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
 from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
+from reef.core.http.origins import plain_http_hosts
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
@@ -604,7 +605,16 @@ class ServiceSettings:
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
             "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
-            "unless its host is loopback."
+            "unless its host is loopback or in data.plain-http-hosts."
+        ),
+    )
+    data_plain_http_hosts: tuple[str, ...] = config_option(
+        (),
+        public_path=("data", "plain_http_hosts"),
+        help=(
+            "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
+            "wildcard. The reads then send their token and get their answers over the network in plain text, so name "
+            "only a host inside a private network that you trust. Empty allows loopback only."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
@@ -624,8 +634,8 @@ class ServiceSettings:
             "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
             "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
             "service also makes each recipe's samples in a worker process of that host, not in its own process. "
-            "The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config "
-            "path), which a recipe's pipeline.source names."
+            "Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: "
+            "in_process refuses it."
         ),
     )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
@@ -634,8 +644,9 @@ class ServiceSettings:
         public_path=("reef", "recipe_sources"),
         help=(
             "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
-            "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
-            "uses the sources of reef.recipe-host, if it sets them, else the deployment keeps none."
+            "recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin "
+            "reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if "
+            "it sets them, else the deployment keeps none and refuses a recipe run."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
@@ -645,7 +656,7 @@ class ServiceSettings:
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
             "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
-            "Unset fails every round of a recipe run with an error that names this setting."
+            "Unset refuses the start of a recipe run."
         ),
     )
     #: The Harbor program that the evaluation service runs a recipe round with.
@@ -937,6 +948,8 @@ class ServiceSettings:
             raise ValueError(f"{setting_name('recipe_harbor')} must name the Harbor program")
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError(f"{setting_name('data_url')} must be a non-empty URL")
+        http_hosts = plain_http_hosts(self.data_plain_http_hosts, setting_name("data_plain_http_hosts"))
+        object.__setattr__(self, "data_plain_http_hosts", http_hosts)
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError(f"{setting_name('max_task_archive_bytes')} must be a positive integer")

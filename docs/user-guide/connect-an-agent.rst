@@ -255,9 +255,9 @@ This is the client of ``minimal``'s example
        client.report(SCENARIO, {"score": score}, references=[receipt])
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
-answer with status 400 or more raises ``ReefClientError``, with its ``status`` and ``body``. ``ReefClient`` reads the
-whole response, so use the provider's client for a stream. `Use Reef <use-reef.rst>`__ runs this client through the
-whole loop.
+answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its
+``message``. ``ReefClient`` reads the whole response, so use the provider's client for a stream. `Use Reef
+<use-reef.rst>`__ runs this client through the whole loop.
 
 A coding agent
 --------------

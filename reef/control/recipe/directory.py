@@ -42,7 +42,7 @@ class RecipeDirectory:
 def read_recipe_directory(
     source: object,
     config: object,
-    sources: RecipeSources | None,
+    sources: RecipeSources,
     components: Mapping[str, frozenset[str] | None],
 ) -> RecipeDirectory:
     """The checked recipe directory in the recipe source ``source``, with ``config`` merged into its manifest's config.
@@ -50,7 +50,9 @@ def read_recipe_directory(
     ``source`` is a recipe source's digest, and ``config`` an object merged into the manifest's ``config``, key by
     key. The checks: the deployment keeps the source in ``sources``; the source unpacks and holds a valid
     ``recipe.yml`` at its top (``read_recipe_manifest``) and a report schema that Reef can check
-    (``read_report_schema``); ``components``, the components that the deployment declares, holds the manifest's ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
+    (``read_report_schema``); the manifest's ``config`` has each top-level key of ``config``
+    (``check_config_keys``); ``components``, the components that the deployment declares, holds the manifest's
+    ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
     backend that trains the target: ``components`` maps each component to its backend's names
     (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
     Raise ``RecipeConfigError`` for a failed check.
@@ -61,8 +63,6 @@ def read_recipe_directory(
         digest = check_source_digest(source)
     except RecipeSourceError as exc:
         raise RecipeConfigError(str(exc)) from exc
-    if sources is None:
-        raise RecipeConfigError("this deployment keeps no recipe sources: set reef.recipe_sources")
     try:
         data = sources.get(digest)
     except RecipeSourceNotFoundError as exc:
@@ -76,6 +76,7 @@ def read_recipe_directory(
             report_schema = read_report_schema(Path(directory), manifest)
         except (RecipeSourceError, RecipeManifestError) as exc:
             raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
+    check_config_keys(manifest, config)
     if manifest.target not in components:
         raise RecipeConfigError(
             f"the recipe trains the {manifest.target} component, which the deployment does not declare: it declares "
@@ -94,3 +95,17 @@ def read_recipe_directory(
     except ValueError as exc:
         raise RecipeConfigError("the config of a recipe run is a JSON object") from exc
     return RecipeDirectory(replace(manifest, config=merged), report_schema)
+
+
+def check_config_keys(manifest: RecipeManifest, config: Mapping[str, object]) -> None:
+    """Raise ``RecipeConfigError`` when a top-level key of ``config``, the config of one run, is no key of the
+    manifest's ``config``. The recipe's scripts would not read it. The keys of a nested object are not checked, because
+    another component may own them, such as the training backend those of ``job_parameters``."""
+    unknown = sorted(set(config) - set(manifest.config))
+    if not unknown:
+        return
+    keys = "key" if len(unknown) == 1 else "keys"
+    raise RecipeConfigError(
+        f"the recipe takes no config {keys} {', '.join(map(repr, unknown))}; it takes "
+        f"{', '.join(sorted(manifest.config)) or 'none'}"
+    )

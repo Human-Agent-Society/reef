@@ -195,9 +195,14 @@ def register_scenario_changes(
                 )
                 if isinstance(start, ModelStart) and scenario.model != start.model:
                     # An existing scenario keeps the model of its root.
+                    has = (
+                        "was created without a model"
+                        if scenario.model is None
+                        else f"serves the model {scenario.model!r}"
+                    )
                     raise web.HTTPConflict(
-                        text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
-                        "created"
+                        text=f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
+                        "use another scenario"
                     )
                 if run_start is not None and not created:
                     # Refuse the run before the scenario changes.
@@ -306,7 +311,7 @@ def register_recipe_source_routes(app: web.Application, *, request_handling: Req
             raise web.HTTPBadRequest(text=str(exc)) from exc
         sources = request_handling.dispatcher.live.recipe_sources
         if sources is None:
-            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe_sources")
+            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe-sources")
         return digest, sources
 
     async def put_recipe_source(request: web.Request) -> web.Response:

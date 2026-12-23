@@ -162,7 +162,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
      - Object
      - ``{}``
      - A JSON object that both scripts read. ``reef recipe run --config`` merges into it for one run,
-       key by key, in nested objects too
+       key by key, in nested objects too. Declare each key that a script reads: Reef refuses a run with another
+       top-level key
    * - ``permissions.actions``
      - List
      - ``[]``

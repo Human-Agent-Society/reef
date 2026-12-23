@@ -393,8 +393,8 @@ With a recipe directory, read ``reef recipe status demo`` and ``reef recipe stat
        of ``min_score`` or more
    * - ``error`` in the ``training`` of a round
      - The training job failed, and the run goes on. Correct the job parameters, and start the run again
-   * - ``this deployment keeps no recipe sources`` or ``set reef.recipe_api_url``
-     - Set ``reef.recipe-sources`` or ``reef.recipe-api-url``
+   * - ``(501)`` with ``set reef.recipe-sources`` or ``set reef.recipe-api-url``
+     - Set it in the deployment file, and restart Reef
        (`Run recipe directories <production.rst#run-recipe-directories>`__)
    * - ``round tokens need the deployment's service tokens``
      - Set ``reef.tokens``

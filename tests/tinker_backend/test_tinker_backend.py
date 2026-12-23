@@ -1139,9 +1139,11 @@ def test_documented_smoke_runs_the_tttd_recipe_directory_over_http(tmp_path, mon
     component.start_jobs()
     inference = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
     sources = DirectorySources(tmp_path / "recipe-sources")
-    dispatcher = dispatcher_for(
-        tmp_path, Recipe(), live=LiveObjects(runtime=inference, training=component, recipe_sources=sources)
+    # A run starts only with an address of Reef for its rounds. ``run_rounds`` gives them the real one.
+    live = LiveObjects(
+        runtime=inference, training=component, recipe_sources=sources, recipe_api_url="http://reef.test"
     )
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
     served = Served(create_app(dispatcher, tokens=TOKEN))
     url = f"http://127.0.0.1:{served.port}"
     run_rounds(dispatcher, url, tmp_path / "rounds", monkeypatch)

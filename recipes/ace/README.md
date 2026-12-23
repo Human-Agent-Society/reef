@@ -97,25 +97,18 @@ key):
 | `max_bullets` | integer | 100 | The most bullets that the playbook keeps |
 | `prune_margin` | integer | 2 | Remove a bullet when its harmful count exceeds its helpful count by this many or more |
 | `base_rules` | string | one line of rules | The rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them again with the next version of the run that serves |
-| `model` | string | `served` | The model of the Reflector and the Curator: `served`, as in the paper, or a name of `models` |
-| `served_api` | string | `openai` | The API of the served model: `openai`, `responses` or `anthropic` |
-| `models` | object | `{}` | Models outside Reef, by name |
+| `model` | string | `active` | The model of the Reflector and the Curator: `active` is the model that the scenario serves, as in the paper. With a `model_url`, the name of the model there |
+| `model_url` | string | empty | The address of a model outside Reef, without `/v1` |
+| `model_api` | string | `openai` | The API of the model: `openai`, `responses` or `anthropic` |
+| `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round |
 
-Each entry of `models` names one model outside Reef:
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `url` | string | required | The address without `/v1`. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you trust |
-| `model` | string | required | The name of the model |
-| `api_key_env` | string | no key | The variable of the key. It cannot start with `REEF_` |
-| `api` | string | `openai` | `openai`, `responses` or `anthropic` |
-| `timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round |
-
-To use one, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the key's name to
-`secrets`. Set the variable in the environment of `reef serve`. For example, with `--config`:
+For a model outside Reef, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the
+key's name to `secrets`. Set the variable in the environment of `reef serve`. An `http://` address sends the key and the
+prompts unencrypted: use one only in a network that you trust. For example, with `--config`:
 
 ```json
-{"model": "strong", "models": {"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}}
+{"model": "big", "model_url": "https://api.example.com", "model_api_key_env": "STRONG_API_KEY"}
 ```
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
@@ -145,7 +138,7 @@ has its setup and limits.
 - When a person activates another harness while a round learns from a job, that harness goes on serving, and the lessons
   of the job are lost. The next round learns from the next reports.
 - A model that does not answer loses no run: the next round tries again after five minutes. After 12 rounds in a row
-  without an answer, the job goes on without the run. Each round takes as long as its calls, up to `timeout_s` (600
+  without an answer, the job goes on without the run. Each round takes as long as its calls, up to `model_timeout_s` (600
   seconds) for each. A run is skipped at once when the model refuses it, such as one that is too long for it, or when a
   reply is empty or not the asked JSON.
 - A model call follows no redirect, so its key goes to no other host. A redirect fails the round, with the reason.
@@ -180,7 +173,7 @@ fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.sections`, `max_bullets`, `prune_margin`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and its `harness.models` entry | `model` and an entry of `models` |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model_url`, `model`, `model_api`, `model_api_key_env` and `model_timeout_s` |
    | `recipe.jobs.job-samples` | `job_samples` |
    | `evolution.seed` with a `rules.md` | `base_rules`, for a harness that has no rules |
    | `evolution.evaluation` with the policy `compare` or `floor` | no setting: each new playbook serves |

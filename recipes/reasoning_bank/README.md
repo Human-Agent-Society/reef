@@ -102,8 +102,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `runs` | string | `finished` | `finished`: each recorded call that ends a run, without a score. `reported`: each run that a client [reported](#the-report) with a score |
 | `job_samples` | integer | 1 | The runs of one round, 1 to 1000 |
 | `max_traces_per_step` | integer | 0 | The most runs that one round learns from; 0 sets no limit |
-| `judge_model` | string | `served` | The model that labels a run without a score: `served`, or a name of `models` |
-| `extract_model` | string | `served` | The model that writes the memory items: `served`, or a name of `models` |
+| `judge_model` | string | `active` | The model that labels a run without a score: `active`, the model that the scenario serves, or a name of `models` |
+| `extract_model` | string | `active` | The model that writes the memory items: `active`, or a name of `models` |
 | `served_api` | string | `openai` | The API of the served model: `openai`, `responses` or `anthropic` |
 | `models` | object | `{}` | Models outside Reef, by name |
 | `success_score` | number | 1.0 | A run with at least this score is a success, and one with a lower score a failure |
