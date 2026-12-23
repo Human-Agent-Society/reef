@@ -30,11 +30,8 @@ from reef.deploy.inference import assemble_provider_processes
 
 
 @pytest.fixture
-def provider_environment(tmp_path, monkeypatch):
+def provider_environment(tmp_path, monkeypatch, clean_environment):
     monkeypatch.chdir(tmp_path)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
 @pytest.fixture

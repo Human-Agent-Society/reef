@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 from sqlalchemy import event, func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
@@ -22,7 +22,6 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data import compaction
 from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data import writes
@@ -33,10 +32,6 @@ ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}}
 
 def trajectory(item_id: str, text: str) -> NewItem:
     return NewItem(item_id, {**ATIF, "steps": [{"step_id": 1, "message": text}]}, {"kind": "trajectory"})
-
-
-def calls(*turns: int) -> list[NewItem]:
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
 
 
 @pytest.fixture(params=["sqlite", "postgres"])

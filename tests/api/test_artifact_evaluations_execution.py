@@ -98,7 +98,7 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
             assert response.status == 202, await response.text()
             assert (await response.json())["request"]["sandbox"] == "docker"
-            # A client's request that names the old key is refused; stored values keep reading it.
+            # A client's request that names the old key is refused.
             old = {**body, "environment": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=old)
             assert response.status == 400 and "names its sandbox provider in sandbox" in await response.text()

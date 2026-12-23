@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -15,12 +14,11 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference_app import build_inference_app
 from tests.support.openai_stub import StubOpenAI
-from tests.support.round_scripts import TOKEN, ServedReef, run_round
+from tests.support.round_scripts import TOKEN, ServedReef, bearer, run_round
 from tests.support.serving import wait_for_serving
 
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.scenario import Scenario
-from reef.core.http.auth import RoundCredential, round_token_for
 from reef.inference.contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 
@@ -71,12 +69,6 @@ def reef(tmp_path: Path, engine: StubOpenAI) -> Iterator[ServedReef]:
         served.close()
 
 
-def src_headers(run_id: str) -> dict[str, str]:
-    """The header of the round token of ``src`` for the first attempt of round 0 of the run ``run_id`` of ``s``."""
-    credential = RoundCredential("s", run_id, 0, 1, "src", int(time.time()) + 600)
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
-
-
 def inference_service(reef: ServedReef, engine: StubOpenAI) -> web.Application:
     """The app of a separate inference service on the stores of ``reef``, which loads no scenario."""
     handler = HttpInferenceHandler(f"http://127.0.0.1:{engine.server_port}")
@@ -118,7 +110,7 @@ def test_src_calls_its_scenarios_model_without_a_record(reef: ServedReef, engine
     with dispatcher.lifecycle.access.locked("s") as current:
         run = scenario_recipe_runs(current).start("0" * 64, "weights", {})
         scenario_recipe_rounds(current, run.run_id).open(0, 1, None, None)
-    src = src_headers(run.run_id)
+    src = bearer(run.run_id, "src")
 
     async def check() -> None:
         async with TestClient(TestServer(inference_service(reef, engine))) as client:
@@ -166,7 +158,7 @@ def test_a_src_token_of_a_closed_round_calls_no_model(
     with dispatcher.lifecycle.access.locked("s") as current:
         run = scenario_recipe_runs(current).start("0" * 64, "weights", {})
         scenario_recipe_rounds(current, run.run_id).open(0, 1, None, None)
-    src = src_headers(run.run_id)
+    src = bearer(run.run_id, "src")
 
     async def check() -> None:
         async with TestClient(TestServer(inference_service(reef, engine))) as client:
