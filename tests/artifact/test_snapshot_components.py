@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
 from tests.support.serving import wait_for_serving
 
@@ -25,7 +27,7 @@ from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.binding import activate_snapshot
-from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
@@ -33,7 +35,6 @@ from reef.core.snapshot import SnapshotRef
 from reef.evaluation.activation import activation_reference
 from reef.observability.base import NullExperimentTracker
 from reef.protocol.base import ReefError
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
 

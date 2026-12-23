@@ -127,9 +127,8 @@ class EvolutionSettings(Settings):
     method: str | Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (gepa "
-            "or reefine) or a package.module:ClassName. Required: a harness recipe without one "
-            "refuses to load."
+            "The HarnessAlgorithm that evolves the tree, with its config: the name of a built-in method "
+            "(reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load."
         ),
     )
     seed: str | None = config_option(
@@ -328,7 +327,7 @@ class HarnessJobSettings:
         the evaluation comes only from ``harness``, since control resolves its task source (such as the imported eval
         split) for the recipe that gives it. A job without ``harness`` runs with no evaluation of its own (the
         ``none`` policy) and no limits: the scenario's activation rule decides whether its tree serves. A method that
-        evaluates its candidates, such as GEPA, refuses that job when the component checks it
+        needs an evaluation refuses that job when the component checks it
         (``HarnessAlgorithm.check_recipe``). Raise ``ValueError`` for a job that names no method, for an
         ``objective`` that is not a non-empty text, for ``algorithm_options`` without an ``objective``, for an
         ``evaluation`` key, and for a ``harness`` that ``from_json`` refuses.
@@ -346,7 +345,7 @@ class HarnessJobSettings:
                 raise ValueError("parameters.algorithm_options of a harness job is the config of its objective")
             if recipe is None:
                 raise ValueError(
-                    "a harness job names its method: parameters.objective, such as gepa, or a harness recipe's "
+                    "a harness job names its method: parameters.objective, such as reefine, or a harness recipe's "
                     "parameters.harness"
                 )
             return recipe

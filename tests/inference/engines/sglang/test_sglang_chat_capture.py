@@ -11,6 +11,7 @@ from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support import tokenizers
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 
 from recipes.openclawrl.turns import main_turn_message, turn_request_messages
@@ -29,7 +30,6 @@ from reef.inference.chat_streaming import (
 )
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, full_weight_name
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

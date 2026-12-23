@@ -122,7 +122,7 @@ def deployment_layout(config):
 def load_harness_deployment(path):
     """The resolved config of the harness example deployment file at ``path``, with the recipe sections of its
     recipe file (``recipe_file_of``) at the top level, as ``recipe_config_from_file_layout`` reads them."""
-    from reef.control.recipe.config import recipe_config_from_file_layout
+    from tests.support.recipe_files import recipe_config_from_file_layout
 
     return {**load_deployment(path), **recipe_config_from_file_layout(load_config(recipe_file_of(path)))}
 

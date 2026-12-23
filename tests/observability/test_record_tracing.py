@@ -8,6 +8,8 @@ import time
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
@@ -16,7 +18,6 @@ from tests.support.sse_streams import FakeStream
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.inference.api.streaming import stream_record
@@ -26,7 +27,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------

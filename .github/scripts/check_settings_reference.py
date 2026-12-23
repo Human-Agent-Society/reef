@@ -47,7 +47,6 @@ from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
-from reef.train.harness_backend.methods.gepa.algorithm import GEPASettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.traces import TraceJobDataSettings
@@ -281,7 +280,6 @@ RECIPE_FILE_SECTIONS = (
                 AgentMethodSettings,
                 "With ``method.module: reef.plugins.training_backend:AgentMethod``.",
             ),
-            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
         ),
     ),
 )

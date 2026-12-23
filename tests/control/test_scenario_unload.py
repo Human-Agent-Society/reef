@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
@@ -24,7 +26,6 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
@@ -32,7 +33,6 @@ from reef.evaluation.harness.settings import EvaluationSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.settings import EvolutionSettings
 

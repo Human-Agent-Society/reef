@@ -14,6 +14,8 @@ from dataclasses import replace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
@@ -34,7 +36,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, RuntimeLifecycle, close_runtimes
 from reef.control.scenario.registration import ModelStart
 from reef.control.workers import serving
@@ -71,7 +72,7 @@ from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 STATUS = "/reef/scenarios/math/inference/status"

@@ -94,13 +94,6 @@ def test_examples_select_service_executors_from_resources_and_slime_workers_on_r
         assert select_executor(role_executor_settings(config, "training"), role="training").settings.backend == "ray"
 
 
-def test_gepa_allows_backend_selection_without_default_resource_boilerplate():
-    config = yaml.safe_load((ROOT / "recipes/gepa/examples/aime/serve.yaml").read_text())
-    execution = config["execution"]["evolution"]
-    assert set(execution) == {"backend", "workers"}
-    assert execution["backend"] == "${REEF_GEPA_EXECUTOR}"
-
-
 def test_openclawrl_isolates_external_models_from_reef_training():
     root = ROOT / "recipes/openclawrl/examples/openclawrl"
     config = deployment_layout(yaml.safe_load((root / "serve.yaml").read_text()))

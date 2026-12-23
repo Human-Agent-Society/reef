@@ -650,7 +650,7 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":
-    "A harness recipe from its ideas to its code, with GEPA.",
+    "A harness recipe directory from its ideas to its code, with GEPA.",
   "user-guide/evolve-your-model":
     "A weight recipe from its ideas to its code, with SDFT.",
   "user-guide/connect-an-agent":

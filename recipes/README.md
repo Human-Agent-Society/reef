@@ -30,7 +30,7 @@ pip install -e .     # the example's harness and its dependencies, such as reef-
 ```
 
 Most `run.sh` scripts keep their state and logs in `./work`. Each example's README says what it needs (GPUs, a model
-key, Docker) and what it prints. A few drivers, such as GEPA's, run the Reef server inside `run.py`.
+key, Docker) and what it prints.
 
 To run the two files by hand:
 
@@ -58,6 +58,7 @@ results. Their integration and smoke tests check the wiring, not the learning pe
 | [TTT-Discover](tttd/README.md) | Open-ended discovery | The scored attempts of one step form a grid of groups. One complete grid is one job. | `tttd` | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md); [Guidance-TTT](tttd/examples/guidance_ttt/README.md) on TriMul, where a guidance model trains and the executor stays frozen |
 | [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | A judge model scores each turn of a session from what follows it. Each judged turn is one sample. The agent sends no report. | `openclawrl` | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
 | [Meta-Harness](meta_harness/README.md) | Offline tasks with a known answer | A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes one new harness tree, code included. The tree serves when its mean score on a benchmark is higher. | None: its script runs the search | No example: [how to run it](meta_harness/README.md#run-the-example) |
+| [GEPA](gepa/README.md) | Offline tasks with a known answer | A recipe directory for a harness. In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on a benchmark is higher. | None: its script runs the search | [AIME](gepa/examples/aime/rounds/README.md) |
 | [ACE](ace/README.md) | Online learning from usage | A recipe directory for a harness. Each round learns from reported sessions, with or without a score, and writes short lessons into a playbook in the harness rules. | None: its script learns | [pi](ace/examples/) |
 | [ReasoningBank](reasoning_bank/README.md) | Online learning from usage | A recipe directory for a harness. Each round labels the agent's finished runs by a score or a judge model, and writes memory items from them, served as skills. | None: its script learns | [pi](reasoning_bank/examples/) |
 | [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | No example: [how to connect a CORAL run](beta/coral/README.md#run-the-example) |
@@ -84,7 +85,6 @@ Each algorithm is a built-in of its backend. A recipe file names it by the name 
 | `group_mean_baseline` | Tinker | Every task type with scored attempts in groups | Weights (LoRA): the reward minus the mean reward of the group is the advantage, with no division by the standard deviation | The [AutoEnvScaling](beta/autoenvscaling/README.md) recipe trains it under its own name on Tinker |
 | `openclawrl` | Slime | Online learning from usage | Weights: the judge's reward, and distillation toward a frozen teacher that reads a hint | The [OpenClaw-RL](openclawrl/README.md) recipe names it |
 | `slime_dataset` | Slime | Generated tasks | Weights: Slime's own rollouts and loss on a prompt dataset | The [Continual environments](beta/continual_envs/README.md) and [AutoEnvScaling](beta/autoenvscaling/README.md) recipes name it |
-| `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands, one file at each reflection | [GEPA](gepa/README.md): AIME 2025 |
 | `reefine` (beta) | Harness | Requests in plain language | Changes to the harness tree: skills, rules, agent commands or pi extensions | The [Reefine](beta/reefine/README.md) recipe names it |
 
 The examples of a weight algorithm name `reef.plugins.samples:WeightTrainingRecipe` and the stages that the algorithm

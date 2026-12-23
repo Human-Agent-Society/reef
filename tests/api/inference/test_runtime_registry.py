@@ -5,6 +5,8 @@ from contextlib import closing
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference import wait_for_inference
 
 from reef.artifact.artifact import Artifact
@@ -13,7 +15,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
@@ -24,7 +25,6 @@ from reef.inference.contracts import InferenceArtifact, InferenceHandler, Infere
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

@@ -1,0 +1,44 @@
+{
+  "source": "The built-in method gepa at commit 4f14e4653619b491477bdb95900e107a9ed45f0a: 12 iterations of the search of test_gepa_rounds.py.",
+  "iterations": 12,
+  "prompt_sha256": [
+    "85c0139b54eb41f4295e8c3efeeb934b76901dd4bce92e359df206f269cb09b5",
+    "1544bedb835e33016bea3a60575935565e64d8bf92ae55d04ec217a5729a1ee0",
+    "0ffdce7013e0d1234d1d5288aae3e44b2925e35640e871b0ca7bbdd4c32e15e7",
+    "de877b7b4860da48ab5278aaf7477a93778850838d8920639835e836e409313c",
+    "01235a62bcb53cb8e0e75fbda65ce3cdbecef66d64a7d5c77dc9aafe892acd5f",
+    "fef01a2ac020fef9ea4638928baf3e73523158d8dde0ad56626d0286c7b1cdf5",
+    "ca5600c00ddbf583a0bf8e1e0ec58c35bf0d198542d885a831c2af8f1b66e7d9",
+    "e3b72ebbe6c1ae6d98a5386bef6ad91e9100f6aca76e134c049c8d54ea9c44b4",
+    "08f505064da8ab821e40c03f829d994bcfe062311bba1be50b7a1390c4cf5b0e",
+    "feadbd3c80de8cebcfd7f6893784f04cd15f088ed51733b7615ef0a1b4a1f9ea",
+    "e470a26f8bdb8c581435309338c16428b74c7bcaf79a6723f1d7e73432d542b6"
+  ],
+  "candidates": [
+    {"parent": null, "val_scores": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], "minibatch_scores": null, "cursor": 0, "discovered_at": 0, "text": "Answer the question."},
+    {"parent": 0, "val_scores": [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], "minibatch_scores": [1.0, 0.0, 1.0], "cursor": 0, "discovered_at": 18, "text": "rules v85c0139b54"},
+    {"parent": 0, "val_scores": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0], "minibatch_scores": [1.0, 1.0, 0.0], "cursor": 0, "discovered_at": 75, "text": "rules ve3b72ebbe6"},
+    {"parent": 0, "val_scores": [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "minibatch_scores": [1.0, 0.0, 0.0], "cursor": 0, "discovered_at": 99, "text": "rules vfeadbd3c80"}
+  ],
+  "proposals": [
+    {"step": 1, "parent": 0, "served": 0, "component": "rules.md", "parent_scores": [1.0, 0.0, 0.0], "child_scores": [1.0, 0.0, 1.0], "accepted": true, "candidate": 1},
+    {"step": 2, "parent": 0, "served": 1, "component": "rules.md", "parent_scores": [0.0, 0.0, 1.0], "child_scores": [0.0, 1.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 3, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [1.0, 0.0, 1.0], "child_scores": [1.0, 1.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 4, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [0.0, 0.0, 1.0], "child_scores": [0.0, 0.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 5, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [1.0, 1.0, 0.0], "child_scores": [1.0, 0.0, 1.0], "accepted": false, "candidate": null},
+    {"step": 6, "parent": 0, "served": 1, "component": "rules.md", "parent_scores": [0.0, 1.0, 0.0], "child_scores": [0.0, 0.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 7, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [1.0, 0.0, 0.0], "child_scores": [0.0, 0.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 8, "parent": 0, "served": 1, "component": "rules.md", "parent_scores": [0.0, 0.0, 0.0], "child_scores": [1.0, 1.0, 0.0], "accepted": true, "candidate": 2},
+    {"step": 9, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [0.0, 0.0, 0.0], "child_scores": [0.0, 0.0, 0.0], "accepted": false, "candidate": null},
+    {"step": 10, "parent": 0, "served": 1, "component": "rules.md", "parent_scores": [0.0, 0.0, 0.0], "child_scores": [1.0, 0.0, 0.0], "accepted": true, "candidate": 3},
+    {"step": 11, "parent": 1, "served": 1, "component": "rules.md", "parent_scores": [1.0, 0.0, 1.0], "child_scores": [1.0, 0.0, 0.0], "accepted": false, "candidate": null}
+  ],
+  "served": 1,
+  "metric_calls": 117,
+  "steps": 11,
+  "rejections": 8,
+  "iteration": 12,
+  "order": [1, 27, 35, 0, 23, 37, 14, 12, 7, 44, 42, 34, 21, 5, 6, 11, 20, 15, 10, 43, 29, 9, 4, 28, 36, 17, 40, 39, 38, 3, 24, 33, 18, 8, 41, 13, 22, 30, 19, 25, 31, 32, 16, 2, 26],
+  "epoch": 0,
+  "rng_state_sha256": "d12f2575d4247c7686a729e9e46acc8214509654349777793044ac611b0e8792"
+}

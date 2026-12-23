@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
@@ -48,7 +49,6 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination import work_queue as sql_work_queue
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent

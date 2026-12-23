@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import became_true
 from tests.support.record_stages import Judge
@@ -24,7 +25,6 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.trainer_jobs import TrainerJobs

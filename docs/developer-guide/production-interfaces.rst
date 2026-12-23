@@ -1147,7 +1147,7 @@ its keys can name optional classes.
      - Nothing; a raise refuses the executor for this adapter
 
 **Setting.** ``harness.adapter`` in the deployment file, ``serve.yaml``, names the adapter; the default is ``pi``
-(`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
+(`serve.yaml <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__):
 
 .. code:: yaml
 

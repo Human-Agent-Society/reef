@@ -15,6 +15,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import ComponentRule
 from tests.support.artifact_versions import inference, report
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import IdleMethod, evolution_config
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
@@ -35,7 +37,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError
@@ -45,7 +46,6 @@ from reef.deploy.server.startup_recipes import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent

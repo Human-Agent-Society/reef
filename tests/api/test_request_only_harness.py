@@ -27,6 +27,8 @@ from reef.train.harness_backend.settings import HarnessJobSettings, JobLimits
 from reef.train.jobs.traces import TraceJobData
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+#: A method that is no built-in one, by its reference.
+METHOD = "tests.support.harness_jobs:IdleMethod"
 
 
 class ParameterJobs(RecordingComponent):
@@ -48,8 +50,8 @@ def test_the_harness_facts_list_the_built_in_methods() -> None:
 
 @pytest.mark.unit
 def test_a_harness_job_takes_its_method_from_its_objective() -> None:
-    plain = HarnessJobSettings.of_parameters({"objective": "gepa"})
-    assert plain == HarnessJobSettings(method="gepa", evaluation=EvaluationSettings(policy="none"))
+    plain = HarnessJobSettings.of_parameters({"objective": METHOD})
+    assert plain == HarnessJobSettings(method=METHOD, evaluation=EvaluationSettings(policy="none"))
     configured = HarnessJobSettings.of_parameters({"objective": "reefine", "algorithm_options": {"max_answers": 3}})
     assert configured.method == {"module": "reefine", "config": {"max_answers": 3}}
 
@@ -57,7 +59,7 @@ def test_a_harness_job_takes_its_method_from_its_objective() -> None:
     recipe = HarnessJobSettings(method="reefine", evaluation=evaluation, limits=JobLimits(max_steps=4))
     # A recipe's settings keep their evaluation and limits; an objective gives the method over the recipe's.
     assert HarnessJobSettings.of_parameters({"harness": recipe.to_json()}) == recipe
-    assert HarnessJobSettings.of_parameters({"harness": recipe.to_json(), "objective": "gepa"}).method == "gepa"
+    assert HarnessJobSettings.of_parameters({"harness": recipe.to_json(), "objective": METHOD}).method == METHOD
 
 
 NO_EVALUATION = HarnessJobSettings(method="reefine", evaluation=EvaluationSettings(policy="none"))
@@ -71,7 +73,7 @@ NO_EVALUATION = HarnessJobSettings(method="reefine", evaluation=EvaluationSettin
         ({"objective": ""}, "must name its method"),
         ({"algorithm_options": {"x": 1}}, "config of its objective"),
         # The parameters choose the method; the evaluation and its tasks come from a recipe.
-        ({"objective": "gepa", "evaluation": {"tasks": ["task"]}}, "not its evaluation"),
+        ({"objective": METHOD, "evaluation": {"tasks": ["task"]}}, "not its evaluation"),
         ({"objective": "reefine", "evaluation": {}, "harness": NO_EVALUATION.to_json()}, "not its evaluation"),
     ],
 )
@@ -90,8 +92,8 @@ def test_a_request_that_changes_the_objective_does_not_get_the_recipes_options()
         return dict(stage.job_parameters(JobData("d", (), request=request), ()))
 
     # With no samples, as with samples: another objective takes only the options that the request gives.
-    assert "algorithm_options" not in parameters({"objective": "gepa"})
-    assert parameters({"objective": "gepa", "algorithm_options": {"b": 2}})["algorithm_options"] == {"b": 2}
+    assert "algorithm_options" not in parameters({"objective": METHOD})
+    assert parameters({"objective": METHOD, "algorithm_options": {"b": 2}})["algorithm_options"] == {"b": 2}
     assert parameters({})["algorithm_options"] == {"a": 1}
 
 
@@ -133,7 +135,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
             headers = {**AUTH, "x-reef-scenario": "s"}
             body = {"text": "evolve", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
             response = await client.post(
-                "/reef/train", headers=headers, json={**body, "parameters": {"objective": "gepa"}}
+                "/reef/train", headers=headers, json={**body, "parameters": {"objective": METHOD}}
             )
             assert response.status == 200, await response.text()
             # A request with no samples gives its method too: the job reads the request beside no traces.
@@ -149,7 +151,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
                 while len(component.jobs) < 2:
                     await asyncio.sleep(0.02)
             first, second = component.jobs
-            assert (first.component, first.parameters["objective"]) == ("harness", "gepa")
+            assert (first.component, first.parameters["objective"]) == ("harness", METHOD)
             assert [sample.trajectory["session_id"] for sample in first.data.read().samples] == ["t1"]
             assert second.parameters["objective"] == "reefine" and second.parameters["request"] is not None
             settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()

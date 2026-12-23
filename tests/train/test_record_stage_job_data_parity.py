@@ -23,6 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
@@ -54,7 +55,6 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 

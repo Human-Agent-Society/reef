@@ -15,8 +15,11 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD, evolution_config
 from tests.support.polling import wait_until
+from tests.support.recipe_files import recipe_config_from_file_layout
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
@@ -34,12 +37,11 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe, weight_training_selection
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
-from reef.control.scenario.factory import FixedRecipe, read_trainer_specs, scenario_report_type, with_samples_configs
+from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import (
     LiveObjects,
     ServedEndpoint,
@@ -71,7 +73,6 @@ from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings

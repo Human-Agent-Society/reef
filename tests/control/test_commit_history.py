@@ -19,6 +19,8 @@ from threading import Event, Thread
 
 import pytest
 from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import harness_recipe
 from tests.support.harness_service import harness_repository
 from tests.support.policy_recipe import TestPolicyRecipe
@@ -33,7 +35,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers import training as training_workers
@@ -47,7 +48,6 @@ from reef.storage.scenario import commits
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, active_snapshot, encode_commit
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
 from reef.train.types.results import TrainingCommit

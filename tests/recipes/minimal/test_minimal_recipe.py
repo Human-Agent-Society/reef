@@ -44,8 +44,8 @@ DEPLOYMENT_FILES = (
     RECIPE / "recipe.yml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
     REPO_ROOT / "recipes" / "sdft" / "recipe" / "recipe.yml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "recipe.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "rounds" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "recipe" / "recipe.yml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 

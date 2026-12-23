@@ -193,21 +193,20 @@ recipe、调用模型、为每次运行发送 report，并看到新版本上线�
 ### 改为进化 harness
 
 如果想只用模型 API、不用 GPU 改进编码 agent 的技能和规则，请使用 harness recipe。它把 harness 保存为一个文本文件 tree。
-每一步根据该步的运行记录修改 tree 的副本，并让真实的 agent 运行任务来评估候选版本。胜出的候选成为任何客户端都能拉取的版本。
+recipe 目录根据 agent 的运行写出一个新的 tree，并且可以让真实的 agent 运行任务来为它评分。胜出的 tree 成为任何客户端都能拉取的版本。
 
-[进化 harness](docs/user-guide/evolve-your-harness.rst) 讲解 GEPA，一种内置的 harness 方法。它的示例在 AIME 题目上进化一个 pi agent
-的系统提示词，需要 pi harness 和 OpenAI API key：
+[进化 harness](docs/user-guide/evolve-your-harness.rst) 讲解 GEPA，它就是这样一个 recipe 目录。它的示例在 AIME 题目上进化一个 pi agent
+的规则，需要 Docker 和一个模型端点：
 
 ```bash
-cd recipes/gepa/examples/aime
-uv pip install -e .
-REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
-export OPENAI_API_KEY=...
-REEF_PI_BINARY=/path/to/pi ./run.sh
+uv pip install datasets
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEPA_MODEL=...
+reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 
-dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[示例的 README](recipes/gepa/examples/aime/README.md)
-说明了运行过程和输出。
+第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/rounds/README.md) 给出其余的命令：上传任务，并启动这个
+recipe 目录。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
 读取的位置，并把 harness 的模型调用指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
@@ -235,6 +234,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | 开放式发现 | 对一个问题的已评分尝试组成一个分组网格。一个完整的网格就是一个 job。 | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | 从使用中在线学习 | 一个评判模型根据每一轮之后发生的内容为该轮打分。每个已评判的轮次就是一个样本。 | `openclawrl` |
 | [Meta-Harness](recipes/meta_harness/README.md) | 有已知答案的离线任务 | 一个用于 harness 的 recipe 目录。一个模型阅读整个搜索过程，写出一个新的 harness tree，包括代码。如果它在你的任务上的平均分更高，这个 tree 就上线。 | 无：由其脚本执行搜索 |
+| [GEPA](recipes/gepa/README.md) | 有已知答案的离线任务 | 一个用于 harness 的 recipe 目录。每次迭代中，一个模型根据较早的一个 harness 在少量任务上的运行，改写它的一段文本。如果新的 harness 在你的任务上的平均分更高，它就上线。 | 无：由其脚本执行搜索 |
 | [ACE](recipes/ace/README.md) | 从使用中在线学习 | 一个用于 harness 的 recipe 目录。每一轮把已报告会话中的经验写入 harness 规则中的经验手册（playbook）。 | 无：由其脚本执行学习 |
 | [ReasoningBank](recipes/reasoning_bank/README.md) | 从使用中在线学习 | 一个用于 harness 的 recipe 目录。每一轮从已结束的运行中写出记忆条目，以 harness 技能的形式提供。 | 无：由其脚本执行学习 |
 
@@ -249,7 +249,6 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 | `sdpo` | Slime | 有已知答案的离线任务 | 权重 | [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/)：[SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results) |
 | `opd` | Slime | 有已知答案的离线任务 | 权重 | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/)：[AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | 从使用中在线学习 | 权重 | [OpenClaw-RL](recipes/openclawrl/README.md)：[GSM8K 与模拟学生用户](recipes/openclawrl/examples/openclawrl/README.md#results) |
-| `gepa` | Harness | 有已知答案的离线任务 | Harness 文本：规则、技能和 agent 命令 | [GEPA](recipes/gepa/README.md)：[AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
 
 任务类型：
 
@@ -275,7 +274,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
 2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe 目录：它的 manifest、镜像和每轮运行的脚本；以及 recipe 类的各个类。
 3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT recipe 为例，讲权重 recipe 目录：它的每一轮、Reef 从示范生成的样本，以及 `sdft` 损失。
-4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 方法为例，讲 harness recipe 文件选择的各个类。
+4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA recipe 为例，讲一个 harness recipe 目录：它的各轮、搜索和评估。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。
 6. [在生产环境运行 Reef](docs/user-guide/production.rst)：PostgreSQL、自己的 GPU 或 Tinker、E2B 或 Modal 上的沙箱，以及可以替换的接口。
 

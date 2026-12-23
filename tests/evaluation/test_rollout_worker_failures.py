@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
+from tests.support.coordination import memory_coordination
 from tests.support.provider_streams import STREAMS, folded
 from tests.support.rollout_worker import (
     ACCESS_ERROR,
@@ -70,7 +71,6 @@ from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
