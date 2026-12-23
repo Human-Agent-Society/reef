@@ -213,7 +213,7 @@ class DeletedScenarioCleanup:
             if self.publisher is not None:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
-            self.backends(scenario).contents.discard_all()
+            self.backends.open_deleted(scenario).contents.discard_all()
             self.backends.forget_scenario(scenario)
             archives = [archive_item_id(scenario, component.facts.name) for component in self.job_components]
             for component in self.job_components:
