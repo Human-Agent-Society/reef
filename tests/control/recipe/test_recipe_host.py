@@ -224,7 +224,7 @@ def test_the_deployment_names_its_recipe_host() -> None:
     assert isinstance(recipe_host("in_process"), InProcessHost)
     assert recipe_host({"module": "subprocess", "config": {"timeout_seconds": 5}}).timeout_seconds == 5.0
     for setting, message in (
-        ("elsewhere", r"unknown reef\.recipe_host 'elsewhere'"),
+        ("elsewhere", r"unknown reef\.recipe-host 'elsewhere'"),
         ({"module": "subprocess", "config": {"timeout_seconds": 0}}, "timeout_seconds, a positive number"),
         ({"module": "in_process", "config": {"x": 1}}, "x"),
     ):

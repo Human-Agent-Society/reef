@@ -47,7 +47,8 @@ What the file does not hold
 
 - A recipe directory, which ``reef recipe run`` starts (`The recipe directory
   <../user-guide/recipes/recipe-directory.rst>`__). The deployment file must set ``reef.tokens``,
-  ``reef.recipe-api-url`` and ``reef.recipe-sources``, or ``sources`` of the recipe host in place of the last.
+  ``reef.recipe-api-url`` and ``reef.recipe-sources``. Without the last, Reef uses
+  ``reef.recipe-host.config.sources``, if it is set.
 - A recipe file, which ``reef scenario mount`` mounts (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 Reef refuses a deployment file with a ``recipe``, ``pipeline`` or ``activation`` section. Move these sections to a

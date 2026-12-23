@@ -4,7 +4,8 @@
 packs the directory as a ``tar.gz`` (``pack_recipe_directory``), puts it at ``PUT /reef/recipe-sources/{sha256}``,
 and sends ``POST /reef/scenarios`` with ``recipe_run``: one request that creates the scenario when it does not exist,
 with ``--model`` as its model, and starts a run. A run that Reef refuses creates no scenario. ``reef recipe status``
-reads the runs, and ``reef recipe stop`` stops one. Each request takes the service token. The Reef server must
+reads the runs, and ``reef recipe stop`` stops one. The address of Reef is ``--url`` or ``REEF_URL``, and each request
+takes the service token, ``--token`` or ``REEF_TOKEN`` (``server_options``). The Reef server must
 keep recipe sources (``reef.recipe-sources``) and run the rounds (``reef.recipe-api-url`` and an evaluation service
 with Harbor).
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -25,8 +27,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
 from reef.core.recipe_rounds.manifest import RecipeManifestError, read_recipe_manifest
+
+#: The Reef server that a command calls without ``--url`` and ``REEF_URL``.
+DEFAULT_URL = "http://127.0.0.1:8900"
 
 #: Names that a packed recipe directory leaves out, at any depth: caches and version control.
 SKIPPED_NAMES = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"})
@@ -68,27 +74,75 @@ def read_recipe_directory_manifest(directory: Path) -> None:
     """Check that ``directory`` is a recipe directory whose ``recipe.yml`` Reef accepts; ``DeployConfigError`` with
     the reason otherwise. Reef checks it again against the deployment when the run starts."""
     if not (directory / "recipe.yml").is_file():
-        raise DeployConfigError(f"{directory} holds no recipe.yml: it is no recipe directory")
+        raise DeployConfigError(no_recipe_directory(directory))
     try:
         read_recipe_manifest(directory)
     except RecipeManifestError as exc:
         raise DeployConfigError(f"{directory / 'recipe.yml'}: {exc}") from exc
 
 
+def no_recipe_directory(path: Path) -> str:
+    """Why ``path``, which holds no ``recipe.yml``, is no recipe directory, with the command that takes it."""
+    if not path.exists():
+        return f"{path} does not exist: give the recipe directory, which holds recipe.yml"
+    if path.is_file():
+        if path.suffix not in (".yml", ".yaml"):
+            return f"{path} is a file: give the recipe directory, which holds recipe.yml"
+        if is_recipe_manifest(path):
+            return f"{path} is the manifest of a recipe directory: give the directory, {path.parent}"
+        return f"{path} is a file, and a recipe directory is needed. {mount_hint(path)}"
+    other = path / "recipe.yaml"
+    if not other.is_file():
+        return f"{path} holds no recipe.yml: it is no recipe directory"
+    if is_recipe_manifest(other):
+        return f"{path} holds no recipe.yml: rename {other} to recipe.yml"
+    return f"{path} holds no recipe.yml: it is no recipe directory. {mount_hint(other)}"
+
+
+def mount_hint(path: Path) -> str:
+    """The command that takes the recipe file ``path``."""
+    return f"To mount a recipe file, run: reef scenario mount SCENARIO {path}"
+
+
+def is_recipe_manifest(path: Path) -> bool:
+    """Whether the YAML file ``path`` has the key ``schema``, as the manifest of a recipe directory has and a recipe
+    file has not. ``DeployConfigError`` for a file that is no YAML object."""
+    return "schema" in load_config(path, interpolate_env=False)
+
+
 class ReefServer:
     """The HTTP API of a running Reef, called with the service token.
 
-    Values: ``url`` is the server's base URL; ``token`` the service token, or None for a server without one;
-    ``timeout_s`` the seconds of one request. Purpose: the ``reef recipe`` commands call it.
+    Values: ``url`` is the server's base URL, which starts with ``http://`` or ``https://``; ``token`` the service
+    token, or None for a server without one; ``timeout_s`` the seconds of one request. ``DeployConfigError`` for
+    another ``url``, and for a ``token`` that no HTTP header can hold. Purpose: the ``reef recipe`` and ``reef scenario``
+    commands call it.
     """
 
     def __init__(self, url: str, token: str | None, timeout_s: float = 120.0) -> None:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            # Reading the port checks it.
+            usable = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+        except ValueError:
+            usable = False
+        if not usable:
+            raise DeployConfigError(
+                f"the address of Reef is {url!r}: set --url or REEF_URL to an http or https URL, such as {DEFAULT_URL}"
+            )
+        if token and not (token.isascii() and token.isprintable()):
+            # The error of the HTTP library would print the token.
+            raise DeployConfigError(
+                "the service token holds a line break or another character that an HTTP header cannot hold: correct "
+                "--token or REEF_TOKEN"
+            )
         self.url = url.rstrip("/")
         self.token = token
         self.timeout_s = timeout_s
 
     def call(self, method: str, path: str, body: bytes | None = None, content_type: str = "application/json") -> Any:
-        """The JSON answer of ``method path``; ``DeployConfigError`` with Reef's refusal or when Reef is not reached."""
+        """The JSON answer of ``method path``; ``DeployConfigError`` with Reef's refusal, or when Reef is not reached
+        or gives no whole answer in time."""
         headers = {} if body is None else {"Content-Type": content_type}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -97,16 +151,33 @@ class ReefServer:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
-            raise DeployConfigError(
-                f"Reef refused {method} {path} ({exc.code}): {exc.read().decode(errors='replace')}"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise DeployConfigError(f"cannot reach Reef at {self.url}: {exc.reason}") from exc
+            hint = "" if self.token or exc.code != 401 else ". Set REEF_TOKEN or --token to the service token"
+            raise DeployConfigError(f"Reef refused {method} {path} ({exc.code}): {refusal_text(exc)}{hint}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # ``URLError`` is an ``OSError`` that keeps the error of the connection in ``reason``.
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(cause, TimeoutError):
+                raise DeployConfigError(
+                    f"Reef at {self.url} did not answer {method} {path} in {self.timeout_s:g} seconds. It may still do "
+                    "what the request asks: read the state before you send it again"
+                ) from exc
+            raise DeployConfigError(f"cannot reach Reef at {self.url}: {cause}") from exc
         return json.loads(answer) if answer else {}
 
     def send(self, method: str, path: str, value: object) -> Any:
         """``call`` with the JSON of ``value`` as the body."""
         return self.call(method, path, json.dumps(value).encode())
+
+
+def refusal_text(refusal: urllib.error.HTTPError) -> str:
+    """``<code>: <message>`` of the JSON body of ``refusal`` (``reef.core.http.errors.error_response``), or the whole
+    body of an answer in another form, such as that of a proxy before Reef."""
+    body = refusal.read().decode(errors="replace")
+    try:
+        error = json.loads(body)["error"]
+        return f"{error['code']}: {error['message']}"
+    except (ValueError, LookupError, TypeError):
+        return body
 
 
 def run_recipe(
@@ -148,14 +219,25 @@ def quote(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
 
+def server_options() -> argparse.ArgumentParser:
+    """The options ``--url`` and ``--token`` of each command that calls a running Reef, as a parent parser. An option
+    that is not given takes its value from ``REEF_URL`` or ``REEF_TOKEN``."""
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument(
+        "--url",
+        default=os.environ.get("REEF_URL") or DEFAULT_URL,
+        help=f"The Reef server (default: $REEF_URL, else {DEFAULT_URL}).",
+    )
+    options.add_argument(
+        "--token", default=os.environ.get("REEF_TOKEN"), help="The service token (default: $REEF_TOKEN)."
+    )
+    return options
+
+
 def main(argv: Sequence[str]) -> None:
     """Run ``reef recipe run|status|stop``. Raise ``DeployConfigError`` for an unusable directory or a refusal."""
     parser = argparse.ArgumentParser(prog="reef recipe", description="Run recipe directories on a running Reef.")
-    shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--url", default="http://127.0.0.1:8900", help="The Reef server (default: %(default)s).")
-    shared.add_argument(
-        "--token", default=os.environ.get("REEF_TOKEN"), help="The service token (default: $REEF_TOKEN)."
-    )
+    shared = server_options()
     commands = parser.add_subparsers(dest="command", required=True)
     running = commands.add_parser("run", parents=[shared], help="Start a run of a recipe directory on a scenario.")
     running.add_argument("scenario", help="The scenario's name; a new one is created.")
@@ -166,12 +248,27 @@ def main(argv: Sequence[str]) -> None:
         default=None,
         help="A JSON object merged into the config of recipe.yml, or @PATH of a JSON file that holds one.",
     )
-    status = commands.add_parser("status", parents=[shared], help="Read the runs of a scenario, or one run.")
-    status.add_argument("scenario")
-    status.add_argument("run_id", nargs="?", default=None)
-    stopping = commands.add_parser("stop", parents=[shared], help="Stop the running run of a scenario.")
-    stopping.add_argument("scenario")
-    stopping.add_argument("run_id")
+    status = commands.add_parser(
+        "status",
+        parents=[shared],
+        help="Print the runs of a scenario, or one run with its rounds.",
+        description="Print the runs of a scenario, or one run with its newest rounds, as JSON.",
+    )
+    status.add_argument("scenario", help="The scenario's name.")
+    status.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="The run to print with its rounds (default: all runs, without rounds).",
+    )
+    stopping = commands.add_parser(
+        "stop",
+        parents=[shared],
+        help="Stop a run of a scenario.",
+        description="Stop a run and cancel its current round. A training job or an evaluation that it started goes on.",
+    )
+    stopping.add_argument("scenario", help="The scenario's name.")
+    stopping.add_argument("run_id", help="The run to stop: a run_id that reef recipe status prints.")
     arguments = parser.parse_args(list(argv))
     server = ReefServer(arguments.url, arguments.token)
     runs = f"/reef/scenarios/{quote(arguments.scenario)}/recipe-runs"

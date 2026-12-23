@@ -18,7 +18,7 @@ from reef.control.recipe.rounds.access import current_round, require_stage
 from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
-from reef.control.recipe.sources import check_source_digest
+from reef.control.recipe.sources import RecipeSources, check_source_digest
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
@@ -81,22 +81,34 @@ def require_phase(credential: RoundCredential, phase: Literal["src", "tests"], a
         raise RoundPermissionError(f"only {phase} may {action}")
 
 
+def run_sources(live: LiveObjects) -> RecipeSources:
+    """The recipe sources of a deployment that can run a recipe directory. ``NotImplementedError``, which HTTP
+    answers with 501, names the setting that is missing: no round of a run could start without it."""
+    if live.recipe_sources is None:
+        raise NotImplementedError("this deployment keeps no recipe sources: set reef.recipe-sources")
+    if live.recipe_api_url is None:
+        raise NotImplementedError("this deployment gives a round no address of Reef: set reef.recipe-api-url")
+    return live.recipe_sources
+
+
 def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRunStart:
     """Read and check the recipe run that ``body`` asks for on ``scenario``, which need not exist, and start nothing.
 
     ``body`` is an object with ``source``, the digest of a recipe source, and optionally ``config``, an object merged
-    into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one.
+    into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one, and
+    ``NotImplementedError`` for a deployment without a setting that each run needs (``run_sources``).
     """
     if not isinstance(body, Mapping):
         raise ValueError("a recipe run is an object with source and config")
     unknown = sorted(set(body) - {"source", "config"})
     if unknown:
         raise ValueError(f"a recipe run takes source and config, not {unknown}")
+    sources = run_sources(live)
     try:
         manifest = read_recipe_directory(
             body.get("source"),
             body.get("config", {}),
-            live.recipe_sources,
+            sources,
             component_objectives(live),
         )
     except RecipeConfigError as exc:

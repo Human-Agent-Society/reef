@@ -1134,11 +1134,10 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     rounds, model: SearchModel, trickling: str
 ) -> None:
-    run = rounds()
+    run = rounds(model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    run.set_constant("model.py", "TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0")
     waits = run.passed(trickling)
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
@@ -1185,11 +1184,10 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: P
         "no_proxy": "*",
         "NO_PROXY": "*",
     }
-    run = rounds(model_url="http://two.test")
+    run = rounds(model_url="http://two.test", model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    run.set_constant("model.py", "TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0")
     waits = run.round(environ=environ)
     # A call that went on to the second address would say that there is no route.
     assert run.output.returncode == 0 and "no whole reply in 2 seconds" in run.output.stdout, run.output.stderr
@@ -1294,6 +1292,8 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
         ({"seed": "x"}, "the config value seed cannot be 'x'"),
         ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
         ({"base_rules": ""}, "holds no file of rules"),
+        ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
+        ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
         ({"model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )

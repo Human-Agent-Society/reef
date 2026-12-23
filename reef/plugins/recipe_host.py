@@ -4,7 +4,7 @@ Control gives each event of a scenario (``RecipeEvent``) to its recipe (``Recipe
 decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a
 ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``.
 ``RecipeSources`` keeps the source of each mounted recipe and each recipe directory that a recipe run names; the
-built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe_sources``).
+built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe-sources``).
 
 The base classes of this kind: ``RecipeAlgorithm``, ``RecipeHost``, ``ProcessHost``, ``RecipeConnection``,
 ``RecipeSources``.

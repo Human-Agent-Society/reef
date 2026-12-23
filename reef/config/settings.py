@@ -627,8 +627,8 @@ class ServiceSettings:
             "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
             "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
             "service also makes each recipe's samples in a worker process of that host, not in its own process. "
-            "The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config "
-            "path), which a recipe's pipeline.source names."
+            "Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: "
+            "in_process refuses it."
         ),
     )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
@@ -637,8 +637,9 @@ class ServiceSettings:
         public_path=("reef", "recipe_sources"),
         help=(
             "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
-            "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
-            "uses the sources of reef.recipe-host, if it sets them, else the deployment keeps none."
+            "recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin "
+            "reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if "
+            "it sets them, else the deployment keeps none and refuses a recipe run."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
@@ -648,7 +649,7 @@ class ServiceSettings:
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
             "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
-            "Unset fails every round of a recipe run with an error that names this setting."
+            "Unset refuses the start of a recipe run."
         ),
     )
     #: The Harbor program that the evaluation service runs a recipe round with.

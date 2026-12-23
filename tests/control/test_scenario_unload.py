@@ -325,7 +325,7 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.lifecycle.registry.get_or_create("a") is not None
-        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max_scenarios"):
+        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max-scenarios"):
             dispatcher.lifecycle.registry.get_or_create("b")
         with pytest.raises(ScenarioLimitReachedError):
             dispatcher.lifecycle.create_scenario("b")
@@ -338,9 +338,9 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
 @pytest.mark.unit
 def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="max_loaded_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
         ScenarioLimits(max_loaded_scenarios=0)
-    with pytest.raises(ValueError, match="max_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
         ScenarioLimits(max_scenarios=0)
 
 

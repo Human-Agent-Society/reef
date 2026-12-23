@@ -724,8 +724,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     rounds: Callable[..., AceRounds], model: ScriptedModel, trickling: str
 ) -> None:
-    outside = {"url": f"http://127.0.0.1:{model.server_port}", "model": "big-model", "timeout_s": 2}
-    ace = rounds(job_samples=2, model="big", models={"big": outside})
+    ace = rounds(job_samples=2, model_timeout_s=2)
     ace.accept(*session("a", "First."), *session("b", "Second."))
     began = time.monotonic()
     waits = ace.passed(reflection(), curation("From a."), trickling)
@@ -767,7 +766,7 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 
 @pytest.mark.integration
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
-    ace = rounds(model="big", models={"big": {"url": "http://two.test", "model": "big-model", "timeout_s": 2}})
+    ace = rounds(model="big-model", model_url="http://two.test", model_timeout_s=2)
     ace.accept(*session("a", "First."))
     # A proxy of the developer would take the call.
     waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*"))
@@ -913,8 +912,7 @@ def test_the_config_can_name_a_model_outside_reef(
     rounds: Callable[..., AceRounds], model: ScriptedModel, api: str, route: str
 ) -> None:
     url = f"http://127.0.0.1:{model.server_port}/"
-    outside = {"url": url, "model": "big-model", "api": api, "api_key_env": "ACE_API_KEY"}
-    ace = rounds(model="big", models={"big": outside})
+    ace = rounds(model="big-model", model_url=url, model_api=api, model_api_key_env="ACE_API_KEY")
     ace.accept(*session("a", "First."))
     record = ace.round(reflection(), curation("From a."), environ={"ACE_API_KEY": "k", "REEF_MODEL_GATEWAY_URL": ""})
     assert record is not None and record.candidates == (ace.serving(),), ace.output.stderr
@@ -1019,25 +1017,23 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
         ({"sections": ["Others", "others "]}, {}, "sections must be one or more names"),
         ({"max_bullets": 0}, {}, "must be at least 1"),
         ({"job_samples": 1001}, {}, "job_samples is from 1 to 1000"),
-        ({"served_api": "other"}, {}, "the api of a model is one of"),
+        ({"model_api": "other"}, {}, "model_api is one of"),
         ({}, {"REEF_MODEL_GATEWAY_URL": ""}, "the scenario serves no model"),
-        ({"model": "big"}, {}, "models has no entry 'big'"),
+        ({"model": "served"}, {}, "model is active without a model_url"),
+        ({"model_url": "http://x"}, {}, "set model to the name of the model at http://x"),
         (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "ACE_API_KEY"}}},
+            {"model": "m", "model_url": "http://x", "model_api_key_env": "ACE_API_KEY"},
             # Empty, not absent: the developer may have exported the variable.
             {"ACE_API_KEY": ""},
             "list it in src.secrets",
         ),
         (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "REEF_RECIPE_TOKEN"}}},
+            {"model": "m", "model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"},
             {},
             "a name that starts with REEF_ is Reef's",
         ),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "timeout_s": 751}}},
-            {},
-            "timeout_s of the model is at most 750",
-        ),
+        # The limit also holds for the model that the scenario serves.
+        ({"model_timeout_s": 751}, {}, "model_timeout_s is at most 750"),
     ],
 )
 def test_settings_that_cannot_run_fail_the_round_with_the_reason(
