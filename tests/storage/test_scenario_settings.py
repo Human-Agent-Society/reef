@@ -9,11 +9,14 @@ import pytest
 import sqlalchemy
 
 from reef.core.errors import ScenarioDeletedError
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import SnapshotRef
+from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.storage.sql.setup import postgres_url
 
@@ -102,68 +105,128 @@ def test_replacing_settings_retires_the_old_scenario_training_mode(tmp_path):
         assert connection.execute("SELECT name FROM scenario_setting").fetchall() == [("owner",)]
 
 
-def test_opening_a_sqlite_database_moves_the_older_samples_config_name(tmp_path):
-    # A Reef before RFC #1918 stored the setting as record2sample_config; a Reef of its expand step wrote both names.
+class DurableStorage:
+    """Durable scenario storages over one location, and the SQL that leaves their tables as an older Reef did.
+
+    ``prefix`` is the prefix of a table name in that SQL: the schema in PostgreSQL, and nothing in SQLite. ``scope``
+    is the scope columns of a settings row, with a trailing comma, or nothing in SQLite."""
+
+    def __init__(self, tmp_path, postgres: tuple[str, str] | None) -> None:
+        self.tmp_path = tmp_path
+        self.postgres = postgres
+        self.prefix = "" if postgres is None else f"{postgres[1]}."
+        self.scope = "" if postgres is None else "storage_id, "
+
+    def open(self):
+        if self.postgres is None:
+            return SQLiteScenarioStorage(self.tmp_path)
+        url, schema = self.postgres
+        return PostgresScenarioStorage(url, self.tmp_path, schema=schema)
+
+    def execute(self, statement: str) -> list[list[tuple]]:
+        """Run ``statement`` in each database, and return the rows of each."""
+        statement = statement.replace("{prefix}", self.prefix).replace("{scope}", self.scope)
+        if self.postgres is None:
+            results = []
+            for database in sorted(self.tmp_path.glob("*.sqlite3")):
+                with closing(sqlite3.connect(database)) as connection, connection:
+                    results.append(connection.execute(statement).fetchall())
+            return results
+        engine = sqlalchemy.create_engine(postgres_url(self.postgres[0]))
+        try:
+            with engine.begin() as connection:
+                result = connection.execute(sqlalchemy.text(statement))
+                return [[tuple(row) for row in result] if result.returns_rows else []]
+        finally:
+            engine.dispose()
+
+    def set_version(self, version: int) -> None:
+        """Leave the tables at ``version``. A SQLite database of a Reef before the steps has no version table."""
+        if self.postgres is None and version == SCENARIO_FIRST_VERSION:
+            self.execute("DROP TABLE schema_version")
+        else:
+            self.execute(f"UPDATE {{prefix}}schema_version SET version = {version}")
+
+    def versions(self) -> set[int]:
+        return {version for rows in self.execute("SELECT version FROM {prefix}schema_version") for (version,) in rows}
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def durable(request, tmp_path):
+    postgres = request.getfixturevalue("postgres_config") if request.param == "postgres" else None
+    return DurableStorage(tmp_path, postgres)
+
+
+def test_opening_a_database_of_version_23_moves_the_older_samples_config_name(durable):
     config = {"records": {"window": 2}}
-    SQLiteScenarioStorage(tmp_path).write_settings("math", ScenarioSettings(samples_config=config))
-    (database,) = tmp_path.glob("*.sqlite3")
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute("UPDATE scenario_setting SET name = 'record2sample_config' WHERE name = 'samples_config'")
-
-    assert SQLiteScenarioStorage(tmp_path).read_settings("math").samples_config == config
-    with closing(sqlite3.connect(database)) as connection:
-        assert [name for (name,) in connection.execute("SELECT name FROM scenario_setting")] == ["samples_config"]
-
-
-def test_opening_a_postgres_schema_of_version_23_moves_the_older_samples_config_name(postgres_config, tmp_path):
-    url, schema = postgres_config
-    config = {"records": {"window": 2}}
-    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+    with closing(durable.open()) as storage:
         storage.write_settings("math", ScenarioSettings(samples_config=config))
         storage.write_settings("code", ScenarioSettings(samples_config={"records": {"window": 3}}))
-    engine = sqlalchemy.create_engine(postgres_url(url))
-    with engine.begin() as connection:
-        # math: stored by a Reef before RFC #1918. code: stored under both names by a Reef of the expand step.
-        connection.execute(
-            sqlalchemy.text(
-                f"UPDATE {schema}.scenario_setting s SET name = 'record2sample_config' FROM {schema}.record_store r "
-                "WHERE s.storage_id = r.storage_id AND r.name = 'math' AND s.name = 'samples_config'"
-            )
-        )
-        connection.execute(
-            sqlalchemy.text(
-                f"INSERT INTO {schema}.scenario_setting (storage_id, name, value_json) "
-                f"SELECT storage_id, 'record2sample_config', value_json FROM {schema}.scenario_setting "
-                "WHERE name = 'samples_config'"
-            )
-        )
-        connection.execute(sqlalchemy.text(f"UPDATE {schema}.schema_version SET version = 23"))
+    # A Reef before RFC #1918 stored the setting as record2sample_config; a Reef of its expand step wrote both names.
+    durable.execute(
+        "INSERT INTO {prefix}scenario_setting ({scope}name, value_json) "
+        "SELECT {scope}'record2sample_config', '{}' FROM {prefix}scenario_setting WHERE value_json LIKE '%3%'"
+    )
+    durable.execute("UPDATE {prefix}scenario_setting SET name = 'record2sample_config' WHERE value_json LIKE '%2%'")
+    durable.set_version(SCENARIO_FIRST_VERSION)
 
-    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage:
+    with closing(durable.open()) as storage:
         assert storage.read_settings("math").samples_config == config
         assert storage.read_settings("code").samples_config == {"records": {"window": 3}}
-    with engine.begin() as connection:
-        names = connection.execute(sqlalchemy.text(f"SELECT DISTINCT name FROM {schema}.scenario_setting")).scalars()
-        assert set(names) == {"samples_config"}
-        assert connection.execute(sqlalchemy.text(f"SELECT version FROM {schema}.schema_version")).scalar() == 24
-    engine.dispose()
+    names = {name for rows in durable.execute("SELECT name FROM {prefix}scenario_setting") for (name,) in rows}
+    assert names == {"samples_config"}
+    assert durable.versions() == {SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)}
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
+def test_opening_a_database_of_version_25_renames_the_sandbox_of_evaluations(durable):
+    request = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, sandbox="e2b")
+    settings = {"harness": {"name": "terminus-2"}, "sandbox": "modal"}
+    with closing(durable.open()) as storage:
+        storage.write_settings("math", ScenarioSettings(artifact_evaluation=settings))
+        with closing(storage.open("math")) as session:
+            session.evaluations.create(evaluation_id="e1", owner="service-a", request=request, created_at=10.0)
+    # A Reef before the rename stored the sandbox provider of an evaluation as environment.
+    durable.execute(
+        "UPDATE {prefix}artifact_evaluation SET request_json = REPLACE(request_json, 'sandbox', 'environment')"
+    )
+    durable.execute("UPDATE {prefix}scenario_setting SET value_json = REPLACE(value_json, 'sandbox', 'environment')")
+    assert all(
+        rows == [(1,)]
+        for rows in durable.execute(
+            "SELECT COUNT(*) FROM {prefix}artifact_evaluation WHERE request_json LIKE '%\"environment\"%'"
+        )
+    )
+    durable.set_version(25)
+
+    with closing(durable.open()) as storage:
+        assert storage.read_settings("math").artifact_evaluation == settings
+        with closing(storage.open("math")) as session:
+            stored = session.evaluations.read("e1")
+            assert stored is not None and stored.request == request
+    stored_json = [
+        value
+        for statement in (
+            "SELECT request_json FROM {prefix}artifact_evaluation",
+            "SELECT value_json FROM {prefix}scenario_setting",
+        )
+        for rows in durable.execute(statement)
+        for (value,) in rows
+    ]
+    assert len(stored_json) == 2 and not any("environment" in value for value in stored_json)
+    assert durable.versions() == {SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)}
+
+
+def test_a_database_of_a_later_version_is_refused(durable):
+    with closing(durable.open()) as storage:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+    durable.set_version(999)
+    with pytest.raises(ReefError, match="a later Reef wrote them"), closing(durable.open()) as storage:
+        storage.read_settings("math")
+
+
+def test_opening_a_database_of_version_24_moves_the_older_recipes(durable):
     # A Reef before the recipe package moved into reef.control stored its class references under reef.recipe, and a
     # Reef before the removal of the built-in recipes stored their classes.
-    if backend == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-
-        def open_storage():
-            return PostgresScenarioStorage(url, tmp_path, schema=schema)
-
-    else:
-
-        def open_storage():
-            return SQLiteScenarioStorage(tmp_path)
-
     older_composite = {
         "implementation": "reef.recipe.composite:CompositeRecipe",
         "config": {
@@ -235,16 +298,17 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         "implementation": "reef.plugins.recipe_host:HarnessEvolutionRecipe",
         "config": {"evolution": {"method": "reef.train.harness_backend.methods.gepa:GEPA"}},
     }
-    with closing(open_storage()) as storage:
+    with closing(durable.open()) as storage:
         storage.write_settings("harness", ScenarioSettings(recipe=harness))
         storage.write_settings("custom", ScenarioSettings(recipe=custom))
         storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
         storage.write_settings("code", ScenarioSettings(recipe=dataset))
+    durable.set_version(24)
 
     for _ in range(2):
-        # A store that opens again finds nothing more to move.
-        with closing(open_storage()) as storage:
+        # A store that opens again runs no step.
+        with closing(durable.open()) as storage:
             assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset

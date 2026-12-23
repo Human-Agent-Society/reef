@@ -47,7 +47,7 @@ class OlderBuiltinRecipe:
     class references of the pipeline's stages. ``objective`` is the objective of each job, or None when the mount
     names it. ``job_parameter_kinds`` is the kinds that get the job parameters, or None for every kind.
 
-    Purpose: ``reef.storage.sql.scenario.database.move_older_recipes`` writes them into a stored mount that names
+    Purpose: ``reef.storage.sql.scenario.schema.RecipeReferences`` writes them into a stored mount that names
     the class, and ``reef.control.recipe.registry.recipe_class_for`` names them in its error for the class.
     """
 
