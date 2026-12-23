@@ -8,8 +8,9 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``config_metadata`` declare a setting of a plugin, ``PluginSettings`` is the base of a plugin's settings, and
   ``RESERVED_CONFIG_KEYS`` are the keys that Reef keeps for itself.
 - The stores: ``build_data_store``, ``build_task_files``, ``build_artifact_backend`` and ``open_coordination`` open
-  the stores that the settings name. ``ScenarioReads`` reads the owner and the stored evaluations
-  (``StoredEvaluation``) of the scenarios, for a process that runs no control service. ``postgres_url`` gives the
+  the stores that the settings name. ``ScenarioReads`` lists registered scenarios and reads their owners and
+  stored evaluations (``StoredEvaluation``), either by opening the settings' stores or by borrowing a live
+  dispatcher's stores (``from_dispatcher``). ``postgres_url`` gives the
   URL of a PostgreSQL database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
   ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``).
