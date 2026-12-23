@@ -56,6 +56,7 @@ class Scenario:
         binding: ScenarioBinding,
         repository: Repository,
         root_source: RootSource,
+        root_artifacts: ArtifactSelection,
         store: ScenarioStore,
         trainers: tuple[ComponentTrainer, ...],
         commit_number: int = 0,
@@ -104,7 +105,9 @@ class Scenario:
         self.trainers = validate_component_trainers(trainers, binding.components)
         self._repository = repository
         #: Serializes changes to artifacts, serving and training history.
-        self.commits = CommitSequence(name, repository, store, root_source, commit_number, recovered_head_record)
+        self.commits = CommitSequence(
+            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record
+        )
         self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers)
         self.training_commits = TrainingCommits(
             self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
@@ -196,7 +199,13 @@ class Scenario:
     def serves(self) -> bool:
         """Whether control asks inference to serve this scenario (``ScenarioSettings.serves``). When it is false,
         the scenario serves nothing: it keeps its active selection, and no artifact answers its requests."""
-        return self._serves
+        return self._serves and not self.missing_weights()
+
+    def missing_weights(self) -> bool:
+        """Whether the selected weights are still the empty weights of creation."""
+        if not self.snapshot_queries.root_source.empty_weights:
+            return False
+        return self.snapshot_queries.binds_empty_weights(self.artifact_selection().components)
 
     def set_serves(self, serves: bool) -> None:
         """Make ``serves`` the scenario's ``serves`` from the next serving request on."""
@@ -323,7 +332,7 @@ class Scenario:
         serves nothing (``serves``), since no artifact answers its requests then."""
         runtime = self.runtime
         return not (
-            self._serves
+            self.serves
             and self._binding.components.loaded_component is not None
             and runtime is not None
             and runtime.serves_requests
@@ -403,6 +412,8 @@ class Scenario:
         if self._binding.components.loaded_component is None or self.runtime is None or served_component is None:
             return ServedArtifacts()
         if not self.store.durable:
+            if self.missing_weights():
+                return ServedArtifacts()
             selected = self.serving_artifact_id()
             if not self.selected_artifacts or self.selected_artifacts[-1] != selected:
                 self.selected_artifacts.append(selected)
@@ -410,7 +421,7 @@ class Scenario:
             return ServedArtifacts(tuple(self.selected_artifacts), frozenset(), self.selected_commit_number)
         records = self.snapshot_queries.records()
         if not records:
-            return ServedArtifacts((self.serving_artifact_id(),))
+            return ServedArtifacts() if self.missing_weights() else ServedArtifacts((self.serving_artifact_id(),))
         newest = records[-1].commit_number
         components = self.commit_artifacts.component_names()
         with self.snapshot_queries.publication_lock:
@@ -482,6 +493,8 @@ class Scenario:
         active = self.artifact_status()[component]["active"] if self.store.durable else None
         if active is not None:
             return active
+        if component == "weights" and self.missing_weights():
+            raise ReefError(f"scenario {self.name!r} has no weights to serve")
         return self.repository.selection(self.repository.require_current_artifact(), (component,)).components[
             component
         ]
@@ -497,6 +510,12 @@ class Scenario:
             return None
         served = routes.read(ScenarioModel(self.name))
         return None if served is None else served.artifact_id
+
+    def active_artifact_ids(self) -> dict[str, str]:
+        """The public selection excludes a storage root that holds no weights."""
+        if self.snapshot_queries.root_source.empty_weights:
+            return {name: active for name, status in self.artifact_status().items() if (active := status["active"])}
+        return self.artifact_selection().artifact_ids
 
     def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""

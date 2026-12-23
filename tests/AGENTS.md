@@ -59,6 +59,10 @@ its component, even when the real component needs a GPU.
 - Merge tests that repeat an expensive setup (a subprocess, a Git
   repository, a service start) only to check another property of the same
   result. Parametrize tests that differ only in their input.
+- Run the script of a recipe's round with `tests.support.script_process`, which
+  does not start an interpreter for each script. To test an attempt after a
+  stop, let one run stop after several calls in turn
+  (`tests.support.script_stops`): each further run costs all its rounds.
 - Keep test data beside its consuming suite. Harness golden trees are exact
   fixtures; their instruction files are data, not repository instructions.
 

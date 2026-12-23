@@ -9,12 +9,12 @@ runs again, an evaluation that fails or goes away, a child that Reef refuses, an
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import os
 import random
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -22,7 +22,6 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,20 +36,26 @@ from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.operations import recipe_evaluations
+from reef.control.operations.evaluation_admission import ModelNotReadyError
+from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RecipeRun, RoundRecord, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
@@ -170,7 +175,7 @@ def model() -> Iterator[SearchModel]:
         yield server
 
 
-@contextmanager
+@contextlib.contextmanager
 def search_model() -> Iterator[SearchModel]:
     """A ``SearchModel`` that serves in a thread of its own."""
     server = SearchModel()
@@ -236,7 +241,7 @@ class GepaRounds:
         validation: int = 4,
         held_out: tuple[str, ...] = (),
         review: bool = False,
-        slots: int = 1,
+        slots: int = 4,
         feedback: str | None = None,
         **config: Any,
     ) -> None:
@@ -396,8 +401,8 @@ class GepaRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
-        self.output = subprocess.run(
-            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+        self.output = run_script(
+            [str(self.recipe / self.manifest.src.entry)],
             env={
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -407,8 +412,6 @@ class GepaRounds:
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
                 **(environ or {}),
             },
-            capture_output=True,
-            text=True,
             timeout=300,
         )
         self.rounds += 1
@@ -517,6 +520,7 @@ def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, round
             "artifact": candidate["texts"]["rules.md"],
             "parent": candidate["parent"],
             "runs": [[score] for score in candidate["val_scores"]],
+            "model": {"artifact_id": None, "name": "qwen"} if candidate["val_scores"] else None,
             "minibatch_scores": candidate["minibatch_scores"],
             "discovered_at": candidate["discovered_at"],
             "cursor": candidate["cursor"],
@@ -579,60 +583,52 @@ Reef.request = request
 """
 
 
-@pytest.fixture(scope="module")
-def whole_search(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    """``result_of`` a small search without a lost attempt."""
-    with search_model() as model:
-        run = GepaRounds(tmp_path_factory.mktemp("whole") / "rounds", model, max_metric_calls=30)
-        try:
-            small_search(run)
-            served = []
-            for _ in range(11):
-                served.append(run.rules())
-                run.passed()
-            # Round 0 gives the harness its base rules. The first iteration takes rounds 1 to 4: the parent, the child,
-            # the validation and the proposal. Its child serves, so round 5 plans the next one. That one takes rounds 5
-            # to 7: the child loses, so round 7 also plans the third one, whose child joins the archive and does not
-            # serve in round 10.
-            assert served == ["", *[SEED_TEXT] * 4, *["better"] * 6]
-            assert [(row["parent"], row["accepted"], row["candidate"]) for row in run.proposals()] == [
-                (0, True, 1),
-                (1, False, None),
-                (1, True, 2),
-            ]
-            # The budget ends the search after its third iteration.
-            assert "the budget of 30 metric calls is spent" in run.finished()
-            assert len(model.prompts) == 3
-            return result_of(run)
-        finally:
-            run.close()
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("evaluations_end", [False, True])
-@pytest.mark.parametrize("after", [1, 3, 5, 7])
 def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
-    rounds, whole_search: dict[str, Any], tmp_path: Path, after: int, evaluations_end: bool
+    model: SearchModel, tmp_path: Path, evaluations_end: bool
 ) -> None:
+    with contextlib.closing(GepaRounds(tmp_path / "whole", model, max_metric_calls=30)) as run:
+        small_search(run)
+        served = []
+        for _ in range(11):
+            served.append(run.rules())
+            run.passed()
+        # Round 0 gives the harness its base rules. The first iteration takes rounds 1 to 4: the parent, the child, the
+        # validation and the proposal. Its child serves, so round 5 plans the next one. That one takes rounds 5 to 7:
+        # the child loses, so round 7 also plans the third one, whose child joins the archive and does not serve in
+        # round 10.
+        assert served == ["", *[SEED_TEXT] * 4, *["better"] * 6]
+        assert [(row["parent"], row["accepted"], row["candidate"]) for row in run.proposals()] == [
+            (0, True, 1),
+            (1, False, None),
+            (1, True, 2),
+        ]
+        # The budget ends the search after its third iteration.
+        assert "the budget of 30 metric calls is spent" in run.finished()
+        assert len(model.prompts) == 3
+        whole_search = result_of(run)
+
     (tmp_path / "sitecustomize.py").write_text(CRASH)
-    environ = {
-        "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
-    }
-    run = rounds(max_metric_calls=30)
-    small_search(run)
-    crashes = attempt = 0
-    # In each round, the first attempt ends after one write, the second after the next one, and the third runs through.
-    # When an evaluation of a lost attempt ended before the next attempt, that round goes on with its scores. So the
-    # search can take fewer rounds, and only its end is compared.
-    while run.round(environ={**environ, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None:
-        assert run.output.returncode in (0, 9), run.output.stderr
-        attempt = attempt + 1 if run.output.returncode else 0
-        crashes += run.output.returncode == 9
-        if evaluations_end:
-            run.idle()
-    # No evaluation ran twice, and the search is the same.
-    assert result_of(run) == whole_search
-    assert crashes
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    for after in (1, 3, 5, 7):
+        with contextlib.closing(GepaRounds(tmp_path / f"after-{after}", model, max_metric_calls=30)) as run:
+            small_search(run)
+            crashes = attempt = 0
+            # In each round, the first attempt ends after ``after`` writes, the second after one more, and the third runs
+            # through. When an evaluation of a lost attempt ended before the next attempt, that round goes on with its
+            # scores. So the search can take fewer rounds, and only its end is compared.
+            while (
+                run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None
+            ):
+                assert run.output.returncode in (0, 9), run.output.stderr
+                attempt = attempt + 1 if run.output.returncode else 0
+                crashes += run.output.returncode == 9
+                if evaluations_end:
+                    run.idle()
+            # No evaluation ran twice, and the search is the same.
+            assert result_of(run) == whole_search, after
+            assert crashes
 
 
 @pytest.mark.integration
@@ -822,6 +818,134 @@ def test_a_cancelled_evaluation_starts_again_and_the_third_one_counts(rounds) ->
 
 
 @pytest.mark.integration
+def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    # The first round gives the harness its base rules.
+    run.passed()
+    wait_for_serving(run.dispatcher, "s")
+    # As when inference starts again: the scenario serves its model, and has no route to it yet.
+    routes, publisher = run.dispatcher.coordination.served_models, run.dispatcher.lifecycle.publisher
+    for name in list(routes.read_scenario("s")):
+        routes.delete(ScenarioModel("s", name), control_lease_number=publisher.lease_number)
+    waits = run.passed()
+    before = run.state()["archive"]["metric_calls"]
+    for _ in range(4):
+        assert "model_not_ready: scenario 's' does not serve its active artifact" in run.output.stdout
+        entry = run.state()["step"]["evaluations"]["parent"]
+        assert (entry["tries"], entry["started"], entry["first_wait"]) == (1, False, 1)
+        open_next_round(run, waits)
+        waits = run.passed()
+    assert run.state()["archive"]["metric_calls"] == before and run.lab.runs == []
+    run.dispatcher.serving.redeploy("s")
+    wait_for_serving(run.dispatcher, "s")
+    open_next_round(run, waits)
+    # One round starts the parent's evaluation, and the next one reflects on it.
+    run.passed()
+    run.passed()
+    assert run.state()["step"]["phase"] == "compare" and run.lab.runs != []
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    evaluate, refused = recipe_evaluations.evaluate, []
+
+    def refusing(dispatcher, evaluations, credential, body):
+        # The model of the scenario loads between this call and the one of the seed's validation.
+        if body["key"].endswith("-validation-1") and not refused:
+            refused.append(body["key"])
+            raise ModelNotReadyError("the model loads")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    while not refused:
+        waits = run.passed()
+    entries = run.state()["step"]["evaluations"]
+    assert not refused[0].endswith("seed-validation-1")
+    assert (entries["validation"]["started"], entries["seed-validation"]["started"]) == (False, True)
+    # The next round opens at a time, while the validation of the seed still runs.
+    assert waits.resume is not None and waits.resume.at is not None
+    open_next_round(run, waits)
+    run.passed()
+    step = run.state()["step"]
+    assert step is None or step["evaluations"]["validation"]["started"]
+
+
+@pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    # The base rules, the parent on the minibatch, and the reflection on it.
+    for _ in range(3):
+        run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert run.state()["step"]["evaluations"]["parent"]["model"] == {"artifact_id": None, "name": "qwen"}
+    evaluation = recipe_evaluations.evaluation
+    monkeypatch.setattr(
+        recipe_evaluations, "evaluation", lambda *given, **page: {**evaluation(*given, **page), "model": "another"}
+    )
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    # The child has no score, and the seed still serves.
+    assert run.state()["step"]["phase"] == "compare" and len(run.candidates()) == 1
+
+
+@pytest.mark.integration
+def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_finds(
+    rounds, monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    environ = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}", "CRASH_AFTER": "1"}
+    evaluation, seed = recipe_evaluations.evaluation, {"model": "another", "state": "running"}
+
+    def seed_later(dispatcher, reads, credential, script, key, **page):
+        # Only the validations name their model. The child's ran on the first one and the seed's on the next one, and
+        # the child's ends first.
+        value = evaluation(dispatcher, reads, credential, script, key, **page)
+        if "validation" not in key:
+            return {**value, "model": None}
+        return {**value, **seed} if "seed-validation" in key else value
+
+    monkeypatch.setattr(recipe_evaluations, "evaluation", seed_later)
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    while (run.state()["step"] or {}).get("phase") != "validate":
+        run.passed()
+    # The attempt ends after it wrote the scores of the child, and before it wrote the index.
+    run.round(environ=environ)
+    assert run.output.returncode == 9 and [each["runs"] is None for each in run.candidates()] == [True, False]
+    assert run.state()["step"]["evaluations"]["validation"]["model"] is None
+    del seed["state"]
+    run.round()
+    assert run.candidates()[0]["runs"] is None
+    assert "the scenario's model changed from qwen to another" in run.finished()
+
+
+@pytest.mark.integration
+def test_a_model_that_does_not_load_ends_the_run_with_its_reason(rounds, monkeypatch) -> None:
+    refusal: RequestStatusError = ModelNotReadyError("the model loads")
+
+    def refusing(dispatcher, evaluations, credential, body):
+        raise refusal
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    run = rounds()
+    run.set_constant("evaluations.py", "MAX_WAITS = 12", "MAX_WAITS = 2")
+    run.passed()
+    open_next_round(run, run.passed())
+    assert "did not load in 2 rounds: model_not_ready: the model loads" in run.finished()
+
+    # Another conflict fails the attempt: a script never uses a key for two requests.
+    refusal = ActionConflictError("src used the key for another evaluate request")
+    run = rounds()
+    run.passed()
+    run.round()
+    assert run.output.returncode != 0 and "action_conflict" in run.output.stderr
+
+
+@pytest.mark.integration
 def test_an_evaluation_that_reef_no_longer_keeps_starts_again(rounds, monkeypatch) -> None:
     run = rounds()
     run.script((0.25, 0.25), better=(0.5, 0.5))
@@ -949,7 +1073,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
 #: then fails.
 TWO_ADDRESSES = """\
-import socket, time
+import select, socket
 
 look_up = socket.getaddrinfo
 
@@ -963,7 +1087,7 @@ def getaddrinfo(host, port, *arguments, **named):
 class Socket(socket.socket):
     def connect(self, address):
         if address[0].startswith("192.0.2."):
-            time.sleep(5)
+            select.select([], [], [], 5)
             raise OSError("no route to the host")
         return super().connect(address)
 
@@ -1089,6 +1213,7 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
         ({"seed": "x"}, "the config value seed cannot be 'x'"),
         ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
         ({"base_rules": ""}, "holds no file of rules"),
+        ({"model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
 def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:

@@ -29,6 +29,10 @@ class DeploymentEngineClients(EngineClients):
         self.timeout_seconds = timeout_seconds
         self.proxies: dict[str, InferenceHandler] = {}
 
+    @property
+    def converts_calls(self) -> bool:
+        return self.runtime is not None and self.runtime.client_apis != self.runtime.apis
+
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         if self.runtime is not None:
             own = self.runtime.handler_for(served.url)

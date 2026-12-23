@@ -129,7 +129,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}`. Copy the directory
   and add the host to `src.egress` and the key's name to `src.secrets` of its `recipe.yml`. `timeout_s` is the seconds of
   one call. Those of the judge and the extractor are at most 1500 together, so that both calls of a run end before Reef
-  stops the round.
+  stops the round. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you
+  trust.
 - `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`: as for the built-in method. The bank also
   holds at most 500 KB of items as JSON: the oldest items past that leave, and the notes name them.
 

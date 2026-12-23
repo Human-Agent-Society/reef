@@ -405,7 +405,10 @@ def test_the_committed_state_round_trips_and_checks_its_values():
             JobLoopState.from_dict(unreadable)
     with pytest.raises(ValueError, match="jobs each have the keys"):
         JobLoopState.from_dict({**state.to_dict(), "jobs": [{"job_id": "j"}]})
-    for start in ("", None):
+    assert JobLoopState.from_dict(JobLoopState(None).to_dict()) == JobLoopState(None)
+    with pytest.raises(ValueError, match="continuing job"):
+        JobLoopState(None, (RunningJob("j", "/s"),))
+    for start in ("", 0):
         with pytest.raises(ValueError, match="start"):
             JobLoopState(start=start)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RunningJob"):

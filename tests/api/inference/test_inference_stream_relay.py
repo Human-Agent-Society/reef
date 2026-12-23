@@ -295,7 +295,15 @@ def test_stream_setup_failure_closes_the_provider_and_records_once(
         monkeypatch.setattr(stream, "close", close)
         monkeypatch.setattr(web, "StreamResponse", fail_response)
         with pytest.raises(type(failure)) as raised:
-            await replica.relay_stream(request, request.path, parsed, {}, served, record=True, serving_config={})
+            await replica.relay_stream(
+                request,
+                request.path,
+                parsed,
+                replica.model_call(served, request.path, {}, {}),
+                served,
+                record=True,
+                serving_config={},
+            )
         assert raised.value is failure
         assert close_count == 1
         [recorded] = recorded_responses(storage)
@@ -338,7 +346,7 @@ def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
                     request,
                     request.path,
                     parsed,
-                    {},
+                    replica.model_call(served, request.path, {}, {}),
                     served,
                     record=True,
                     serving_config={},
@@ -349,7 +357,7 @@ def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
                 request,
                 request.path,
                 parsed,
-                {},
+                replica.model_call(served, request.path, {}, {}),
                 served,
                 record=True,
                 serving_config={},
@@ -462,7 +470,14 @@ def test_a_client_cut_after_an_engine_error_keeps_the_record(
         parsed = parse_request_headers(request.headers, RequestType.INFERENCE)
         monkeypatch.setattr(web, "StreamResponse", CutAfterFirstWrite)
         await replica.relay_stream(
-            request, request.path, parsed, {}, served, record=True, serving_config={}, client_records_cut=True
+            request,
+            request.path,
+            parsed,
+            replica.model_call(served, request.path, {}, {}),
+            served,
+            record=True,
+            serving_config={},
+            client_records_cut=True,
         )
         [recorded] = recorded_responses(storage)
         assert recorded["complete"] is False
@@ -509,7 +524,14 @@ def test_a_client_cut_after_a_captured_abort_keeps_the_record(
         parsed = parse_request_headers(request.headers, RequestType.INFERENCE)
         monkeypatch.setattr(web, "StreamResponse", CutResponse)
         await replica.relay_stream(
-            request, request.path, parsed, {}, served, record=True, serving_config={}, client_records_cut=True
+            request,
+            request.path,
+            parsed,
+            replica.model_call(served, request.path, {}, {}),
+            served,
+            record=True,
+            serving_config={},
+            client_records_cut=True,
         )
         [recorded] = recorded_responses(storage)
         assert recorded["choices"][0]["finish_reason"] == "abort"

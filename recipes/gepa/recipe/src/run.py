@@ -26,7 +26,17 @@ import time
 from collections.abc import Mapping
 
 from archive import Archive
-from evaluations import NoScoresError, ended_evaluation, entry_of, places, read_examples, rollouts_of, score_of
+from evaluations import (
+    NoScoresError,
+    check_model,
+    ended_evaluation,
+    entry_of,
+    evaluated_model,
+    places,
+    read_examples,
+    rollouts_of,
+    score_of,
+)
 from model import Model, ModelRefusedError, ModelUnavailableError, SettingsError
 from reef_client import ReefClientError
 from reef_client.recipe import Evaluation, Reef
@@ -86,11 +96,13 @@ class Search:
     that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact, head}``
     that a round proposed, where ``head`` is the harness that the artifact was compared with. ``waited`` holds the
     numbers of the rounds in which the iteration got no answer of the model. ``adds_base_rules`` says whether the harness
-    may still get ``base_rules``.
+    may still get ``base_rules``. ``wait`` is the condition that this round set for the next one in ``ended``, or None;
+    the state does not hold it.
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.wait: dict | None = None
         index = reef.state.get(INDEX)
         if index is None:
             self.archive = Archive(seed=settings.seed)
@@ -128,8 +140,9 @@ class Search:
         reef.state.set(INDEX, index)
 
     def ended(self, name: str) -> Evaluation | None:
-        """The evaluation ``name`` of the step when it finished; None when it still runs. Then the next round waits for
-        it, and the state is saved. ``NoScoresError`` as ``ended_evaluation``."""
+        """The evaluation ``name`` of the step when it finished; None when it still runs, or waits for the scenario's
+        model. Then the next round waits for it, and the state is saved. ``NoScoresError`` as ``ended_evaluation``, and
+        ``SettingsError`` when its scores come from another model than the earlier ones."""
         entry = self.step["evaluations"][name]
         if name in ("parent", "child"):
             benchmark = self.settings.train_benchmark
@@ -139,9 +152,15 @@ class Search:
             tasks = [task for task, _ in self.validation]
         found = ended_evaluation(reef, f"i{self.step['iteration']}-{name}", entry, benchmark, tasks, rollouts)
         if isinstance(found, Evaluation):
+            entry["model"] = evaluated_model(found)
+            step_models = [each["model"] for each in self.step["evaluations"].values()]
+            check_model(entry["model"], [*(each.model for each in self.archive.candidates), *step_models])
             return found
         self.save()
-        reef.resume_when(done=found)
+        if self.wait is None or "at" not in self.wait:
+            # A time stays when another evaluation runs: the one that waits for the model must not wait for that one.
+            self.wait = found
+            reef.resume_when(**found)
         return None
 
     def minibatch_places(self) -> tuple[list[str], int, list[tuple[str, int]]]:
@@ -366,6 +385,7 @@ def validate(search: Search, serving: str) -> bool:
         if name not in step["evaluations"] or archive.is_validated(number):
             continue
         runs: list[list[float | None]] = [[None] * settings.validation_rollouts for _ in order]
+        model = None
         try:
             evaluation = search.ended(name)
         except NoScoresError:
@@ -377,7 +397,8 @@ def validate(search: Search, serving: str) -> bool:
                 continue
             tasks = {task["task"]: task["rollouts"] for task in evaluation.tasks}
             runs = [[rollout["score"] for rollout in tasks[task]] for task in order]
-        archive.record_validation(number, runs)
+            model = step["evaluations"][name]["model"]
+        archive.record_validation(number, runs, model)
     if waits:
         # Both evaluations run at once. ``ended`` saved the state before the scores that came after it: save again.
         search.save()

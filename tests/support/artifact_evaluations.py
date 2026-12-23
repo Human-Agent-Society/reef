@@ -7,6 +7,7 @@ import io
 import json
 import math
 import tarfile
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -20,6 +21,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
@@ -112,6 +114,48 @@ class ArtifactRuntime(InferenceRuntime):
     def served_artifact(self, artifact_id: str, scenario: str) -> ServedArtifact:
         """The test binding: the test engine answers every scenario's active artifact under ``base``."""
         return ServedArtifact(artifact_id, self.base_url, self.served_model_name(scenario))
+
+
+class LoadingRuntime(ArtifactRuntime):
+    """An ``ArtifactRuntime`` that answers for the artifacts that it loaded, whose loads a test holds and fails.
+
+    A load waits while ``loads`` is not set, and then raises ``load_error``, unless that is None."""
+
+    def __init__(self) -> None:
+        super().__init__(any_artifact=False)
+        self.loads = threading.Event()
+        self.loads.set()
+        self.load_error: Exception | None = None
+
+    @property
+    def served_artifact_capacity(self) -> int | None:
+        return None
+
+    def activate_checkpoint(self, artifact, *, scenario=None):
+        assert self.loads.wait(30)
+        if self.load_error is not None:
+            raise self.load_error
+        return super().activate_checkpoint(artifact, scenario=scenario)
+
+    def serve_artifact(self, artifact: Artifact, *, scenario: str, serving_config) -> ServedArtifact:
+        assert self.loads.wait(30)
+        return super().serve_artifact(artifact, scenario=scenario, serving_config=serving_config)
+
+
+def imported_weights(dispatcher: Dispatcher, root: Path, text: str) -> str:
+    """Import weights that hold ``text`` into ``s``, serving nothing new, and return their artifact ID."""
+    files, staged = root / "files", root / "staged"
+    files.mkdir(parents=True)
+    staged.mkdir()
+    (files / "config.json").write_text("{}")
+    (files / "model.safetensors").write_text(text)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        return current.artifact_changes.import_artifact(
+            DirectorySource(files, source_version="", link=False),
+            "weights",
+            source={"uri": files.as_uri(), "version": ""},
+            directory=staged,
+        ).artifact_id
 
 
 class ModelCallingLab(TaskLab):

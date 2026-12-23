@@ -36,7 +36,11 @@ class ArtifactOperations:
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
         with self.registry.lock_for(scenario):
-            return self.registry.require(scenario).artifact_changes.train_from(artifact_id, component)
+            current = self.registry.require(scenario)
+            selected = current.artifact_changes.train_from(artifact_id, component)
+            # Samples can already be ready when the trainer gets its first start.
+            self.work.local_workers.wake(current)
+            return selected
 
     def import_target(self, scenario: str, component: str | None) -> str:
         """The component of ``scenario`` an import into ``component`` lands in; raise as ``import_artifact`` does.
