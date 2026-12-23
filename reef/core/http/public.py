@@ -55,6 +55,7 @@ ROUTES = MappingProxyType(
         "data.put_replace_task": PublicRoute("PUT", DATA + "/tasks/{item_id}", access="manage"),
         "data.post_update": PublicRoute("POST", DATA + "/metadata", access="manage"),
         "data.post_update_lists": PublicRoute("POST", DATA + "/metadata/lists", access="manage"),
+        "data.post_delete": PublicRoute("POST", DATA + "/delete", access="manage"),
         "data.post_start": PublicRoute("POST", TRANSFER, access="manage"),
         "data.get_transfer": PublicRoute("GET", TRANSFER + "/{transfer_id}", access="read"),
         "data.get_groups": PublicRoute("GET", DATA + "/groups/{key}", access="read"),

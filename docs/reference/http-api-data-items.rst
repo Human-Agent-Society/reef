@@ -306,6 +306,30 @@ Deletes an item: it leaves queries, sets and scenarios, and stays restorable for
    400
        An artifact item whose origin scenario exists.
 
+Delete several items
+~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/delete``
+
+   **Served by:** `data <services.rst#data>`__
+
+Deletes items as the delete of one item does, all or none. Each scenario that used one of them syncs once.
+
+**Request:** ``{ids}``, 1 to 1000 item IDs.
+
+**Response:** 200 with ``{owner, deleted, synced}``; ``deleted`` is the number of deleted items.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Another body, or an artifact item whose origin scenario exists.
+   404
+       An unknown ID.
+
 Download an item
 ~~~~~~~~~~~~~~~~
 
