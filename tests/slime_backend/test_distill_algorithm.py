@@ -298,8 +298,10 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
-    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "distill"
-    for path in sorted(package.rglob("*.py")):
+    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "objectives" / "distill"
+    paths = sorted(package.rglob("*.py"))
+    assert paths
+    for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
