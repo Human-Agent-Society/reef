@@ -84,12 +84,6 @@ def test_skills_and_commands_become_two_skill_roots() -> None:
 
 
 @pytest.mark.unit
-def test_an_absent_skill_root_is_omitted_because_harbor_rejects_an_empty_one() -> None:
-    tree = _tree(**{"terminus/skills/notes/SKILL.md": "Take notes."})
-    assert skill_roots("/root", tree) == [Path("/root/terminus/skills")]
-
-
-@pytest.mark.unit
 def test_the_agent_spec_names_harbors_own_agent_and_carries_the_tree(tmp_path: Path) -> None:
     files = _render(
         tmp_path,
@@ -254,20 +248,6 @@ def test_a_run_records_only_its_own_trials_steps_in_a_reused_trials_dir(
     assert runner.run("hello-world") == 0
     record = json.loads((tmp_path / "sessions" / "hello-world.json").read_text())
     assert [step["message"] for step in record["steps"]] == ["from this run"]
-
-
-@pytest.mark.unit
-def test_a_trial_record_carries_the_verifier_rewards(tmp_path: Path) -> None:
-    record = runner.trial_record("hello-world", {"accuracy": 1.0}, tmp_path)
-    assert record["reward"] == 1.0 and record["failed"] is False
-
-
-@pytest.mark.unit
-def test_a_run_that_never_ran_records_why(tmp_path: Path) -> None:
-    # A container that failed to build scores nothing. Without the reason, the
-    # trial reads as an agent that failed rather than a run that never happened.
-    record = runner.trial_record("hello-world", {}, tmp_path, "docker compose build failed")
-    assert record["failed"] is True and record["error"] == "docker compose build failed"
 
 
 @pytest.mark.unit

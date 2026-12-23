@@ -160,8 +160,6 @@ def dispatcher_for(
     if live is None and isinstance(recipe, UploadRecipe):
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         live = live_objects(UploadComponent(recipe.batches, recipe.start), runtime)
-    initial = tmp_path / "initial"
-    initial.mkdir(parents=True, exist_ok=True)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     coordination = memory_coordination()
@@ -184,11 +182,12 @@ def dispatcher_for(
     return dispatcher
 
 
-def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]]) -> None:
-    """Run ``check`` with a client of the service of ``dispatcher``, and then close ``dispatcher``."""
+def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]], *, token: str = TOKEN) -> None:
+    """Run ``check`` with a client of the service of ``dispatcher``, which takes ``token``, and then close
+    ``dispatcher``."""
 
     async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=token))) as client:
             await check(client)
 
     try:

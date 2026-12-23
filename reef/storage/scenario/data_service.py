@@ -8,7 +8,8 @@ service, not control, and no recipe opens a store.
 
 Each read sends the credential that the deployment's ``DataServiceCredentials`` gives for the read's scenario: the
 deployment's service token by default (``StaticDataServiceCredentials``), or a plugin's (``data.credentials``), such
-as a short credential for that scenario alone.
+as a short credential for that scenario alone. The service URL uses HTTPS unless its host is loopback or one that the
+deployment names (``data.plain-http-hosts``), and the reads ignore proxy settings of the environment.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from urllib.parse import quote
 
 import httpx
 
+from reef.core.http.origins import service_url
 from reef.core.plugins import Plugin
 from reef.protocol.samples import SampleKind
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
@@ -75,8 +77,18 @@ def read_json(
     ``TaskStoreError`` for a request that fails or an answer other than 200."""
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     params = httpx.QueryParams(dict(query) if isinstance(query, Mapping) else list(query))
+    # The request ignores proxy variables, so the token goes only to ``url``. It still trusts the certificate
+    # authorities of ``SSL_CERT_FILE`` or ``SSL_CERT_DIR``, as a request with ``trust_env`` does.
+    certificates = httpx.create_ssl_context(trust_env=True)
     try:
-        response = httpx.get(f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS)
+        response = httpx.get(
+            f"{url}{path}",
+            params=params,
+            headers=headers,
+            timeout=READ_TIMEOUT_SECONDS,
+            trust_env=False,
+            verify=certificates,
+        )
     except httpx.HTTPError as exc:
         raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
     if response.status_code != 200:
@@ -88,17 +100,26 @@ def read_json(
 class ServiceTaskStoreReads(TaskStoreReads):
     """The reads of the task store ``name`` of ``scenario``, which the data service at ``url`` answers.
 
-    Values: ``url`` is the data service's base URL without a trailing slash, ``credentials`` the source of each
-    read's bearer token, and ``scenario`` and ``name`` non-empty strings. Each read sends one request with the
+    Values: ``url`` is the data service's base URL without a trailing slash, with HTTPS unless its host is loopback or
+    one of ``http_hosts`` (``service_url``), ``credentials`` the source of each read's bearer token, and ``scenario`` and ``name`` non-empty
+    strings. Each read sends one request with the
     credential of ``scenario``; an answer other than 200, a request that fails, or a source that gives no credential
     raises ``TaskStoreError``.
     Purpose: ``ServiceTaskReads.open`` makes one.
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str, name: str) -> None:
-        if not url or not scenario or not name:
-            raise ValueError("a task store read names the data service, the scenario and the store")
-        self.url = url.rstrip("/")
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        name: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
+        if not scenario or not name:
+            raise ValueError("a task store read names the scenario and the store")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
         self.name = name
@@ -130,8 +151,10 @@ class ServiceTaskStoreReads(TaskStoreReads):
 class DataServiceReads:
     """Where recipe code in control reads a scenario's stores: the data service.
 
-    Values: ``url`` is the service's base URL, a non-empty string kept without surrounding spaces and without a
-    trailing slash. ``credentials`` gives the bearer token of each read (``DataServiceCredentials``).
+    Values: ``url`` is the service's base URL, kept without surrounding spaces and without a trailing slash: an
+    HTTP(S) origin and literal base path (``service_url``), with HTTPS unless its host is loopback or one of
+    ``http_hosts``, the hosts that the deployment trusts with plain HTTP (``data.plain-http-hosts``). ``credentials``
+    gives the bearer token of each read (``DataServiceCredentials``).
 
     Operations: ``task_reads(scenario)`` opens the data service's reads of the task stores of ``scenario``.
     Purpose: the service assembly makes one for a deployment that sets ``data.url`` and puts it in the process's
@@ -140,36 +163,48 @@ class DataServiceReads:
 
     url: str
     credentials: DataServiceCredentials
+    http_hosts: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.url, str) or not self.url.strip():
-            raise ValueError("the data service requires a url")
-        object.__setattr__(self, "url", self.url.strip().rstrip("/"))
+        if not isinstance(self.url, str):
+            raise ValueError("data.url must be a non-empty URL")
+        object.__setattr__(self, "url", service_url(self.url.strip(), "data.url", http_hosts=self.http_hosts))
 
     def task_reads(self, scenario: str) -> ServiceTaskReads:
         """The data service's reads of the task stores of ``scenario``."""
-        return ServiceTaskReads(self.url, self.credentials, scenario)
+        return ServiceTaskReads(self.url, self.credentials, scenario, http_hosts=self.http_hosts)
 
     def sample_listing(self, scenario: str) -> ServiceSampleListing:
         """The data service's listing of the samples of ``scenario``."""
-        return ServiceSampleListing(self.url, self.credentials, scenario)
+        return ServiceSampleListing(self.url, self.credentials, scenario, http_hosts=self.http_hosts)
 
 
 class ServiceTaskReads(TaskReads):
     """Opens the reads of the task stores of ``scenario`` that the data service at ``url`` answers, with the
     credentials of ``credentials``.
 
+    Values: as ``ServiceTaskStoreReads``, without ``name``.
     Purpose: ``DataServiceReads.task_reads`` makes one for the trainers of a scenario when the deployment names the
     data service (``data.url``).
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
-        self.url = url
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
+        if not scenario:
+            raise ValueError("a task read names the scenario")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
+        self.http_hosts = http_hosts
 
     def open(self, name: str) -> ServiceTaskStoreReads:
-        return ServiceTaskStoreReads(self.url, self.credentials, self.scenario, name)
+        return ServiceTaskStoreReads(self.url, self.credentials, self.scenario, name, http_hosts=self.http_hosts)
 
 
 class ServiceSampleListing(SampleListing):
@@ -180,10 +215,17 @@ class ServiceSampleListing(SampleListing):
     ``TaskStoreError``. Purpose: ``DataServiceReads.sample_listing`` makes one for the trainers of a scenario.
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
-        if not url or not scenario:
-            raise ValueError("a sample listing names the data service and the scenario")
-        self.url = url.rstrip("/")
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
+        if not scenario:
+            raise ValueError("a sample listing names the scenario")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
 

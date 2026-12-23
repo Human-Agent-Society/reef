@@ -17,6 +17,7 @@ from reef.config.layout import (
     name_recipe_classes,
     normalize_component_config,
     normalize_component_layout,
+    reject_former_settings,
     reject_null_settings,
     translate_layout,
 )
@@ -25,8 +26,14 @@ from reef.config.recipe_settings import RecipeSettings, recipe_config_arguments
 from reef.config.settings import ServiceSettings, recipe_owned_config, service_config_arguments
 from reef.core.config import ConfigArgument, interpolate_config, parse_config_values
 from reef.core.http.origins import console_origins
+from reef.core.model_metadata import ModelMetadata
+from reef.harness.runs.model_binding import ModelBinding
+from reef.observability.tracing import TracingSettings
+from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import routing_deployment_settings
 from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
+from reef.train.harness_backend.agent.settings import agent_program
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
 def _reef_section(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -59,9 +66,7 @@ def parse_settings(
     Service and recipe settings share the same lookup and interpolation rules. Keep explicit
     arguments in declaration order so normalization writes only those paths to the child config.
     """
-    section = config.get("reef")
-    if isinstance(section, Mapping) and "token" in section:
-        raise ValueError("reef.token was removed. Set reef.tokens to a list of bearer tokens.")
+    reject_former_settings(config)
     supplied = {}
     for argument in arguments:
         value = _argument_value(config, argument)
@@ -74,12 +79,20 @@ def parse_settings(
 
 
 def parse_service_arguments(config: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[ConfigArgument, ...]]:
-    """Derive the retry timeout from the inference timeout only when the caller omitted it."""
+    """The values of the service settings, and the arguments that the caller supplied.
+
+    An omitted retry timeout is the inference timeout. With a non-empty ``inference.upstream-apis``, an omitted
+    ``inference.upstream-api`` is ``openai`` when the list has it, else the first entry of the list.
+    """
     values, supplied = parse_settings(config, service_config_arguments())
     # Keep rotation order and discard empty environment substitutions.
     values["tokens"] = tuple(dict.fromkeys(token.strip() for token in values["tokens"] if token.strip()))
-    if not any(argument.name == "inference_retry_timeout_s" for argument in supplied):
+    supplied_names = {argument.name for argument in supplied}
+    if "inference_retry_timeout_s" not in supplied_names:
         values["inference_retry_timeout_s"] = values["inference_timeout_s"]
+    apis = values["upstream_apis"]
+    if "upstream_api" not in supplied_names and apis and "openai" not in apis:
+        values["upstream_api"] = apis[0]
     return values, supplied
 
 
@@ -115,6 +128,27 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
         inference_runtime=reef_section.get("runtime") or None,
         execution_config=execution,
     )
+
+
+def check_component_sections(settings: ServiceSettings) -> None:
+    """Read the ``observability`` sections, and the models and the agent of the ``harness`` section, as the services
+    read them when they build their components. Raise ``ValueError`` for a section that its reader refuses.
+
+    Only a start of the whole deployment calls it, so that a wrong key stops ``reef serve`` before any process starts.
+    One service, or a tool that reads the file for another section, does not: the reader of a section checks it. The
+    check reads no credential from the environment, and starts no sandbox.
+    """
+    WandbSettings.from_mapping(settings.wandb_config)
+    TracingSettings.from_mapping(settings.tracing_config)
+    if settings.harness_settings is None:
+        return
+    harness = HarnessDeploymentSettings.from_config(settings.harness_settings, setting="harness")
+    for name, entry in harness.models.items():
+        ModelBinding.from_config(entry, {}, where=f"harness.models.{name}")
+    for entry in harness.model_metadata.values():
+        ModelMetadata.from_config(entry)
+    if harness.agent is not None:
+        agent_program(harness.agent)
 
 
 def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:

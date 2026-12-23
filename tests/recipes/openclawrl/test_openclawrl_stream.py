@@ -519,12 +519,11 @@ def test_reply_returns_before_the_reaction_exists(student_server):
     """
     session = student_server.StudentSession(dict(PROBLEM))
     slow = threading.Event()
-    session._react = lambda text: (slow.wait(2.0), student_server.NEGATIVE_REACTION)[1]
+    session._react = lambda text: (slow.wait(30), student_server.NEGATIVE_REACTION)[1]
 
-    started = time.monotonic()
     state = session.reply(AI_REPLY)
-    assert time.monotonic() - started < 0.5, "reply blocked on the reaction"
     assert state["turn"] == 1 and state["ready"] is False
+    assert session.state()["ready"] is False, "reply waited for the reaction"
 
     slow.set()
     assert _settled(session)["message"] == student_server.NEGATIVE_REACTION

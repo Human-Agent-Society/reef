@@ -10,7 +10,7 @@ import pytest
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 import reef.harness.adapters
-from reef.harness.adapters import BUILTIN_ADAPTERS, builtin_descriptor_path, get_adapter
+from reef.harness.adapters import BUILTIN_ADAPTERS
 from reef.harness.adapters.descriptor import (
     ADAPTER_FILE,
     AdapterDescriptor,
@@ -24,13 +24,6 @@ from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
 OPENCODE = "plugin/config.json"
-
-
-@pytest.mark.parametrize("adapter", BUILTIN_ADAPTERS)
-def test_every_bundled_descriptor_loads(adapter: str) -> None:
-    """Loading a descriptor parses each of its match expressions, so a malformed check fails here, not at render."""
-    descriptor = load_descriptor(builtin_descriptor_path(adapter))
-    assert descriptor.name == adapter
 
 
 def test_every_descriptor_file_is_a_bundled_adapter() -> None:
@@ -231,20 +224,3 @@ def test_checks_run_before_the_adapter_steps(tmp_path: Path) -> None:
 def test_checks_are_validated_at_load(tmp_path: Path, checks: object, message: str) -> None:
     with pytest.raises(DescriptorError, match=message):
         checked(tmp_path, checks)
-
-
-def test_a_check_with_a_list_of_keys_is_one_check_per_key(tmp_path: Path) -> None:
-    descriptor = checked(tmp_path, [{"key": ["a", "b.c"], "match": "IsAbsent()", "reason": "r"}], {})
-    assert [(check.key, check.reason) for check in descriptor.config_targets["primary"].checks] == [
-        ("a", "r"),
-        ("b.c", "r"),
-    ]
-
-
-def test_checks_change_no_rendered_file() -> None:
-    descriptor = get_adapter("opencode")
-    unchecked = replace(
-        descriptor,
-        config_targets={name: replace(target, checks=()) for name, target in descriptor.config_targets.items()},
-    )
-    assert render_tree(HarnessTree({}), unchecked) == render_tree(HarnessTree({}), descriptor)

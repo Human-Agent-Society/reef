@@ -96,40 +96,19 @@ def test_real_hermes_reads_the_scanner_off_and_finds_the_commands_beside_a_run_h
         assert json.loads(result.stdout.splitlines()[-1]) == [False, found], tree
 
 
-def test_real_hermes_run_makes_no_background_review_call_after_ten_tool_calls() -> None:
-    """hermes reviews the skill library in a background agent after ten tool calls in a turn; the defaults turn that
-    off, so a run makes only its own model calls and writes no skill into the tree. The tree has no rules, like
-    a scenario's seed tree, so hermes writes its default SOUL.md, which is not residue."""
+def test_real_hermes_tools_leave_no_background_review_or_residue() -> None:
+    """A skill view writes usage state. Ten terminal calls cross the review threshold.
+
+    The run makes only foreground model calls. Skill usage and the default SOUL.md are agent state.
+    """
     server = StubOpenAI(
         lists_models=False,
         chat_completions_only=True,
-        tool_calls=[("terminal", {"command": f"echo step-{step}"}) for step in range(10)],
+        tool_calls=[
+            ("skill_view", {"name": "notes"}),
+            *(("terminal", {"command": f"echo step-{step}"}) for step in range(10)),
+        ],
     )
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    descriptor = get_adapter("hermes")
-    try:
-        binding = ModelBinding(
-            base_url=f"http://127.0.0.1:{server.server_address[1]}", model=MODEL, api_key="smoke-key-1234"
-        )
-        files = render_tree(HarnessTree({}), descriptor, binding.config_overlays(descriptor))
-        result = run_task(
-            descriptor, files, "Run ten echo commands, then reply READY", binary=REAL_HERMES, timeout=300.0
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert result.exit_code == 0, (result.stdout, result.stderr)
-    completions = [body for path, _, body in server.requests if path.endswith("/chat/completions")]
-    assert not [body for body in completions if "update the skill library" in body]
-    assert len(completions) == 11, len(completions)  # ten tool calls and the answer
-    assert result.residue == ()
-
-
-def test_real_hermes_run_that_loads_a_skill_leaves_no_residue() -> None:
-    """A skill_view of a tree skill makes hermes count the load in skills/.usage.json under a lock file, with no
-    config key to turn that off. Both are hermes's own state, so the run reports no residue."""
-    server = StubOpenAI(lists_models=False, chat_completions_only=True, tool_calls=[("skill_view", {"name": "notes"})])
     threading.Thread(target=server.serve_forever, daemon=True).start()
     descriptor = get_adapter("hermes")
     try:
@@ -139,7 +118,11 @@ def test_real_hermes_run_that_loads_a_skill_leaves_no_residue() -> None:
         skill = {"skills/notes/SKILL.md": "# Notes\n\nKeep notes short: NOTES-MARKER-7."}
         files = render_tree(HarnessTree(skill), descriptor, binding.config_overlays(descriptor))
         result = run_task(
-            descriptor, files, "Load the notes skill, then reply READY", binary=REAL_HERMES, timeout=300.0
+            descriptor,
+            files,
+            "Load the notes skill, run ten echo commands, then reply READY",
+            binary=REAL_HERMES,
+            timeout=300.0,
         )
     finally:
         server.shutdown()
@@ -147,9 +130,10 @@ def test_real_hermes_run_that_loads_a_skill_leaves_no_residue() -> None:
 
     assert result.exit_code == 0, (result.stdout, result.stderr)
     completions = [body for path, _, body in server.requests if path.endswith("/chat/completions")]
+    assert not [body for body in completions if "update the skill library" in body]
+    assert len(completions) == 12, len(completions)  # eleven tool calls and the answer
     tool_results = [message for message in json.loads(completions[-1])["messages"] if message.get("role") == "tool"]
-    # The skill loaded, which is when hermes counts it.
-    assert len(tool_results) == 1 and "NOTES-MARKER-7" in tool_results[0]["content"], tool_results
+    assert len(tool_results) == 11 and "NOTES-MARKER-7" in tool_results[0]["content"], tool_results
     assert result.residue == ()
 
 

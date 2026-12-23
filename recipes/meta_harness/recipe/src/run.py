@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from evaluations import NoScoresError, check_model, ended_evaluation, evaluated_model, new_entry, reef_refusal
+from evaluations import NoScoresError, check_model, ended_evaluation, evaluated_model, new_entry
 from models import Model, ModelUnavailableError, NoReplyError, SettingsError
 from population import SYSTEM_PROMPT, Member, clipped, member_json, paired_means, proposal_prompt, run_excerpts
 from proposal import check_files, checksum, parse_proposal
@@ -198,9 +198,7 @@ def benchmark_tasks(settings: Settings) -> list[list[str]]:
     except ReefClientError as exc:
         if exc.status not in (400, 404):
             raise
-        raise SettingsError(
-            f"the scenario does not use the benchmark {settings.benchmark!r}: {reef_refusal(exc)[1]}"
-        ) from exc
+        raise SettingsError(f"the scenario does not use the benchmark {settings.benchmark!r}: {exc.message}") from exc
     held_out = [task["name"] for task in tasks if list(task["splits"]) != ["train"]]
     if held_out:
         raise SettingsError(
@@ -340,7 +338,7 @@ def propose_tree(search: Search, settings: Settings) -> bool:
         except ReefClientError as exc:
             if exc.status not in (400, 413):
                 raise
-            raise ValueError(reef_refusal(exc)[1]) from exc
+            raise ValueError(exc.message) from exc
     except ValueError as exc:
         search.refuse(str(exc))
         return True
@@ -428,7 +426,7 @@ def propose(search: Search) -> bool:
     except ReefClientError as exc:
         if exc.status != 400:
             raise
-        print(f"the new tree does not serve: {reef_refusal(exc)[1]}")
+        print(f"the new tree does not serve: {exc.message}")
         search.proposed = None
         return True
     return False

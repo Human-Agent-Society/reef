@@ -77,7 +77,7 @@ The client sends one report for each run, to `POST /reef/report` or with `ReefCl
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `references` | list of strings | yes | The receipt of the last model call of the run. Reef finds the earlier calls of the run from it. |
-| `score` | number | yes | The result of your check. The run trains when it is `min_score` or more. A report without a score counts as 0, so it trains only when `min_score` is 0 or less. |
+| `score` | number | yes | The result of your check. The run trains when it is `min_score` or more. While the recipe runs, Reef answers 400 to a report without a score. |
 
 [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 
@@ -146,6 +146,7 @@ No measured results. The recipe is an example of the recipe directory format.
 minimal/
   recipe/                the recipe directory that reef recipe run uploads, and nothing else
     recipe.yml           the manifest: the script, the config, and the actions and objectives that it may use
+    report.schema.json   what Reef requires of a report: a score
     environment/
       Dockerfile         the image of each round: Python and reef-client
     src/

@@ -159,7 +159,10 @@ benchmarks: one for the minibatches, and one for the validation pass. The config
 
 .. code:: yaml
 
+   # Required. The benchmark of the minibatches. The scenario must use it for training only: the script reads its tasks,
+   # and Reef keeps held-out tasks from it.
    train_benchmark: ""
+   # Required. The benchmark of the validation pass, of at most 1000 tasks, also for training only.
    validation_benchmark: ""
    # The tasks on which a parent and its child are compared.
    minibatch_size: 3

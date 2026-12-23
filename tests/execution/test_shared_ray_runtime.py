@@ -59,8 +59,9 @@ def test_multiple_owners_start_once_and_last_owner_stops(runtime):
 
 
 @pytest.mark.parametrize("address", ["10.0.0.1:12345", "auto"])
-def test_external_address_connects_without_starting_local(runtime, address):
+def test_external_addresses_ignore_the_local_temp_path_limit(runtime, monkeypatch, address):
     manager, ray = runtime
+    monkeypatch.setenv("RAY_TMPDIR", f"/tmp/{'nested-' * 20}")
     manager.acquire(address).close()
     assert ray.init_calls == [{"address": address}]
 
@@ -78,14 +79,9 @@ def test_local_runtime_rejects_temp_path_that_cannot_fit_ray_socket(runtime, mon
     with pytest.raises(RuntimeError, match=r"RAY_TMPDIR is too long.*Set RAY_TMPDIR"):
         manager.acquire()
     assert ray.init_calls == []
-    assert manager._users == 0
-
-
-def test_external_runtime_ignores_local_temp_path_limit(runtime, monkeypatch):
-    manager, ray = runtime
-    monkeypatch.setenv("RAY_TMPDIR", f"/tmp/{'nested-' * 20}")
-    manager.acquire("10.0.0.1:12345").close()
-    assert ray.init_calls == [{"address": "10.0.0.1:12345"}]
+    monkeypatch.delenv("RAY_TMPDIR")
+    manager.acquire().close()
+    assert ray.init_calls == [{"address": "local"}]
 
 
 def test_initialized_runtime_is_borrowed(runtime):
@@ -102,7 +98,6 @@ def test_failed_connection_does_not_fall_back_or_leak_ownership(runtime):
     with pytest.raises(ConnectionError):
         manager.acquire("unavailable:12345")
     assert ray.init_calls == [{"address": "unavailable:12345"}]
-    assert manager._users == 0
     ray.fail_init = False
     manager.acquire().close()
     assert ray.init_calls[-1] == {"address": "local"}

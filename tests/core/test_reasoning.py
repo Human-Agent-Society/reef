@@ -57,12 +57,6 @@ def test_the_reasoning_split_follows_sglangs_qwen3_parser(text, pre_opened, spli
 
 
 @pytest.mark.unit
-def test_a_prompt_that_ends_with_an_open_think_tag_pre_opens_the_reasoning() -> None:
-    assert is_reasoning_pre_opened("<|im_start|>assistant\n<think>\n")
-    assert not is_reasoning_pre_opened("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("deltas", "force_reasoning", "parts"),
     [
@@ -102,11 +96,7 @@ def test_leading_whitespace_preserves_reasoning_and_literal_answer_text(reply, e
         expected = (reply.strip(), "") if force_reasoning else ("", reply)
     assert split_reasoning(reply, pre_opened=force_reasoning) == expected
     for offset in range(len(reply) + 1):
-        splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=force_reasoning)
-        parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
-        reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
-        answer = "".join(value for kind, value in parts if kind == "text")
-        assert (reasoning, answer) == expected, offset
+        assert streamed_split(reply, offset, pre_opened=force_reasoning) == expected, offset
 
 
 @pytest.mark.unit
@@ -115,11 +105,7 @@ def test_leading_whitespace_preserves_reasoning_and_literal_answer_text(reply, e
 def test_a_reply_without_an_opening_tag_splits_the_same_buffered_and_streamed(reply, pre_opened):
     expected = split_reasoning(reply, pre_opened=pre_opened)
     for offset in range(len(reply) + 1):
-        splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
-        parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
-        reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
-        answer = "".join(value for kind, value in parts if kind == "text")
-        assert (reasoning, answer) == expected, offset
+        assert streamed_split(reply, offset, pre_opened=pre_opened) == expected, offset
 
 
 def test_a_plain_answer_streams_before_it_finishes():
@@ -139,11 +125,7 @@ def test_a_plain_answer_streams_before_it_finishes():
 def test_reasoning_boundaries_agree_for_every_chunk_split(reply, expected):
     assert split_reasoning(reply, pre_opened=False) == expected
     for offset in range(len(reply) + 1):
-        splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=False)
-        parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
-        reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
-        answer = "".join(value for kind, value in parts if kind == "text")
-        assert (reasoning, answer) == expected, offset
+        assert streamed_split(reply, offset, pre_opened=False) == expected, offset
 
 
 @pytest.mark.unit

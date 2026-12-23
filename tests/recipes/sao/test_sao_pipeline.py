@@ -307,35 +307,6 @@ def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:
     ]
 
 
-@pytest.mark.unit
-def test_sao_submits_every_batch_with_the_sao_objective() -> None:
-    parameters = sao_recipe().parameters_by_kind("slime")["trajectory"]
-
-    assert parameters == {"objective": "sao"}, "the training component owns the step schedule"
-
-
-@pytest.mark.integration
-def test_dispatcher_runs_a_full_sao_train_step_per_rollout(tmp_path) -> None:
-    component = _SAOComponent(tmp_path / "checkpoints")
-    dispatcher = _sao_dispatcher(tmp_path, single_rollout_recipe(), live_objects(component))
-    try:
-        _rollout(dispatcher, 1, 0.9)
-
-        # A component batch size of 1 => exactly one accepted rollout is one training job,
-        # submitted asynchronously by the dispatcher's training worker.
-        _wait_for_finished_jobs(dispatcher, 1)
-
-        [job] = component.submitted
-        assert [source_record_id(item) for item in job.data.read().samples] == ["i1"]
-        [payload] = component.payloads
-        assert payload["loss"] == "sao"
-        # SAO defers advantages to the critic in the backend; reef ships none.
-        assert "advantages" not in payload
-        assert trajectory_reward(job.data.read().samples[0]) == pytest.approx(0.9)
-    finally:
-        dispatcher.close()
-
-
 @pytest.mark.integration
 def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_serving(tmp_path) -> None:
     component = _SAOComponent(tmp_path / "checkpoints")
@@ -397,6 +368,14 @@ def test_sao_train_step_swaps_the_served_artifact(tmp_path) -> None:
         # The runtime loaded the checkpoint once, and the scenario serves its artifact.
         assert inference.activated == [pre_head.revision, "w1"]
         assert pre_served != scenario.serving_artifact_id() == scenario.repository.materialize(head).artifact_id
+        # With one sample per job, exactly one accepted rollout is one training job.
+        [job] = component.submitted
+        [sample] = job.data.read().samples
+        assert source_record_id(sample) == "i1" and trajectory_reward(sample) == pytest.approx(0.9)
+        [payload] = component.payloads
+        assert payload["loss"] == "sao"
+        # SAO defers advantages to the critic in the backend; reef ships none.
+        assert "advantages" not in payload
     finally:
         dispatcher.close()
 
@@ -525,7 +504,3 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     finally:
         second_session.close()
         second_storage.close()
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

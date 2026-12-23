@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -11,6 +12,8 @@ from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSch
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings, task_rollout_settings
+
+logger = logging.getLogger(__name__)
 
 
 #: The Slime flags that a job's ``options`` set: the training hyperparameters. The deployment's ``training.options``
@@ -136,8 +139,16 @@ class SlimeJobParameters:
             raise ValueError("save_interval must be a positive int")
 
     @classmethod
-    def from_parameters(cls, parameters: Mapping[str, Any]) -> SlimeJobParameters:
-        """``parameters`` as this value. ``ValueError``: a key is unknown, or a value is missing or malformed."""
+    def from_parameters(cls, parameters: Mapping[str, Any], *, is_submitted: bool = False) -> SlimeJobParameters:
+        """``parameters`` as this value. ``ValueError``: a key is unknown, or a value is missing or malformed.
+
+        ``harbor.step_deadline_seconds`` is a key of Tinker's rollouts that Slime never applied, and an earlier Reef
+        accepted it. Null reads as absent. Another value is refused for a new job. With ``is_submitted``, for a job that
+        a Reef accepted before, it is left out with a warning, so that the job goes on as it started.
+        """
+        harbor = parameters.get("harbor")
+        if isinstance(harbor, Mapping) and (is_submitted or harbor.get("step_deadline_seconds") is None):
+            parameters = {**parameters, "harbor": without_step_deadline(harbor)}
         unknown = set(parameters) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Slime jobs accept no parameters {sorted(unknown)}")
@@ -158,6 +169,16 @@ class SlimeJobParameters:
             parameters.get("algorithm_options", {}),
             parameters.get("options", {}),
         )
+
+
+def without_step_deadline(harbor: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``harbor`` settings of an accepted job without ``step_deadline_seconds``, which Slime never applied. A value
+    other than null is logged."""
+    kept = dict(harbor)
+    deadline = kept.pop("step_deadline_seconds", None)
+    if deadline is not None:
+        logger.warning("Slime does not apply harbor.step_deadline_seconds (%s)", deadline)
+    return kept
 
 
 LEARNING_RATE_SCHEDULE_SCHEMA: dict[str, Any] = {

@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import ssl
 import tarfile
 import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import certifi
+import httpx
 import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.coordination import memory_coordination
@@ -35,6 +38,7 @@ from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
+from reef.data.http_client import DataClient
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
@@ -46,8 +50,11 @@ from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreRe
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
+    ServiceSampleListing,
     ServiceTaskReads,
+    ServiceTaskStoreReads,
     StaticDataServiceCredentials,
+    read_json,
 )
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -1275,7 +1282,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
     live = replace(
         live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
         data_service=DataServiceReads(
-            url="http://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
+            url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
         ),
     )
     dispatcher = dispatcher_for(tmp_path, recipe, live=live)
@@ -1287,7 +1294,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
         assert isinstance(reads, ServiceTaskReads)
         opened = reads.open("generated-tasks")
         assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
-            "http://data.internal:8000",
+            "https://data.internal:8000",
             "data-token",
             "math",
         )
@@ -1318,7 +1325,7 @@ class ScenarioCredentials(DataServiceCredentials):
 def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     settings = ServiceSettings(
-        data_url="http://data.internal",
+        data_url="https://data.internal",
         data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
     )
     credentials = data_credentials(settings, {})
@@ -1380,3 +1387,68 @@ def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_servi
         assert asked and set(asked) == {"math"}
 
     served(dispatcher, check)
+
+
+@pytest.mark.parametrize(
+    ("url", "error"),
+    [
+        ("http://data.internal", "requires HTTPS outside loopback"),
+        ("http://10.0.0.5:8000", "requires HTTPS outside loopback"),
+        ("https://user:secret@data.internal", "unambiguous"),
+        ("https://data.internal/?debug=1", "unambiguous"),
+        ("ftp://data.internal", "unambiguous"),
+        ("", "non-empty"),
+    ],
+)
+def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
+    credentials = StaticDataServiceCredentials(TOKEN)
+    with pytest.raises(ValueError, match=error):
+        DataServiceReads(url, credentials)
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskReads(url, credentials, "math")
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskStoreReads(url, credentials, "math", "generated-tasks")
+    with pytest.raises(ValueError, match=error):
+        ServiceSampleListing(url, credentials, "math")
+    with pytest.raises(ValueError, match=error):
+        DataClient(url, token=TOKEN)
+
+
+@pytest.mark.parametrize(
+    ("url", "kept"),
+    [
+        ("https://data.internal:8000/", "https://data.internal:8000"),
+        (" https://data.internal/reef-data/ ", "https://data.internal/reef-data"),
+        ("http://localhost:8000", "http://localhost:8000"),
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("http://[::1]:8000", "http://[::1]:8000"),
+    ],
+)
+def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
+    assert DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).url == kept
+
+
+def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certificates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token goes to the data service, not to a proxy of the environment. A private certificate authority in
+    ``SSL_CERT_FILE`` still signs the service's certificate."""
+    bundle = Path(certifi.where()).read_text()
+    first = bundle[bundle.index("-----BEGIN CERTIFICATE-----") : bundle.index("-----END CERTIFICATE-----") + 25]
+    authority = tmp_path / "authority.pem"
+    authority.write_text(first + "\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority))
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    requests = []
+
+    def get(url: str, **options: object) -> httpx.Response:
+        requests.append(options)
+        return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
+    [options] = requests
+    assert options["trust_env"] is False
+    certificates = options["verify"]
+    assert isinstance(certificates, ssl.SSLContext)
+    assert len(certificates.get_ca_certs()) == 1

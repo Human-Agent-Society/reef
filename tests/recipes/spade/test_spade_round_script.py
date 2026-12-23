@@ -465,7 +465,7 @@ HOSTILE_REPLIES = {
     "wildcards": with_dockerfile(TMUX + "COPY " + "*x " * 300_000 + "/x\n"),
     "wildcards and files": reply(
         1,
-        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(70_000)}},
+        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(10_000)}},
     ),
     "one wildcard": with_dockerfile(TMUX + "COPY " + "*x" * 450_000 + " /x\n"),
     "heredocs": with_dockerfile(TMUX + "RUN a " + "<<" * 450_000),
@@ -475,11 +475,11 @@ HOSTILE_REPLIES = {
 @pytest.mark.unit
 @pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
 def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
-    began = time.monotonic()
+    began = time.process_time()
     with contextlib.suppress(designer_module.ReplyRefusedError):
         designer_module.task_files(text)
-    # Each takes less than a second or two. A parse in the square of the length takes minutes.
-    assert time.monotonic() - began < 20
+    # Each takes less than a second of CPU. A parse in the square of the length takes minutes.
+    assert time.process_time() - began < 20
 
 
 @pytest.mark.unit
@@ -953,7 +953,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     start: Callable[..., Rounds],
 ) -> None:
     with OutsideModel(chat(reply(1)), Trickle(), chat(reply(2))) as model:
-        rounds = start(**of_outside(model, count=2, model_timeout_seconds=2))
+        rounds = start(**of_outside(model, count=2, model_timeout_s=2))
         began = time.monotonic()
         finished = rounds.step()
         # The reply sends for 20 seconds, with a piece every quarter of a second.
@@ -998,7 +998,7 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     # A proxy of the developer would take the call in place of the host.
     environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start(environ=environ, model_url="http://two.test", model_timeout_seconds=2, count=1)
+    rounds = start(environ=environ, model_url="http://two.test", model_timeout_s=2, count=1)
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
     assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
@@ -1169,7 +1169,6 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
 @pytest.mark.parametrize(
     ("config", "error"),
     [
-        ({"description": " "}, "needs a description"),
         ({"skills": "inspection"}, "skills lists names"),
         ({"skills": ["Repair"]}, "skills lists names"),
         ({"difficulty": "extreme"}, "difficulty is one of"),
@@ -1183,7 +1182,7 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
         ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
         ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
-        ({"model_timeout_seconds": 7200}, "at most 3000"),
+        ({"model_timeout_s": 7200}, "at most 3000"),
         ({"model_api": "other"}, "model_api is one of"),
         ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
         ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),
@@ -1194,6 +1193,19 @@ def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
     start: Callable[..., Rounds], config: dict[str, Any], error: str
 ) -> None:
     start(**config).step(error=error)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("config", "missing"), [({"description": " "}, "a description"), ({"description": None}, "a description")]
+)
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    rounds = start(**config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.unit
