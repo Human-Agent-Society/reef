@@ -34,7 +34,7 @@ from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.metadata import group_value
-from reef.storage.data.queries import check_groups, check_sets
+from reef.storage.data.queries import ItemFilter, check_groups, check_sets
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
@@ -68,22 +68,17 @@ class DataStore(ABC):
       It returns the stored items in the order given, without their content; ``inserted`` marks those that this
       call stored.
     * ``read(owner, item_id)`` returns the item, or None: the item of ``read_many`` with this one ID.
-    * ``query(owner, kind, scenario, origin, request_type, after, limit, content, group, benchmark, trajectory_set,
-      id_prefix, before)`` returns the
-      items of ``owner`` with ``sequence > after``, in sequence order, at most ``limit``, of ``kind`` and used by ``scenario``
-      when those are given. With ``before``, a positive int, it returns the items with ``after < sequence < before``
-      newest first: the last ``limit`` of them, so that a reader pages backward. ``origin`` and ``request_type`` keep only the record items that ``origin`` made and those
-      of ``request_type``; they need ``kind="record"``. ``group``, a pair ``(key, value)``, keeps only the items of
-      that group of ``groups``: the items with the string ``value`` under ``key`` in their metadata, or with no
-      string there when ``value`` is None. ``benchmark`` keeps only the task items whose ``benchmarks`` metadata has
-      that name, and ``trajectory_set`` only the trajectory items whose ``trajectory_sets`` metadata has it.
-      ``id_prefix``, a non-empty string, keeps only the items whose ID starts with it. Without
-      ``content``, each item's ``content`` is None, and the store does not read it. ``limit`` is from 1 to
-      ``MAX_QUERY_LIMIT``.
-    * ``count(owner, kind, scenario, origin, request_type, after)`` returns the number of items that ``query``
-      with these filters and no limit gives.
-    * ``last_sequence(owner, kind, scenario, origin, request_type)`` returns the largest sequence of those items,
-      or 0 when there is none.
+    * ``query(owner, item_filter, after, limit, content, before)`` returns the items of ``owner`` in ``item_filter``
+      (``ItemFilter``) with ``sequence > after``, in sequence order, at most ``limit``. With ``before``, a positive
+      int, it returns the items with ``after < sequence < before`` newest first: the last ``limit`` of them, so that
+      a reader pages backward. Without ``content``, each item's ``content`` is None, and the store does not read it.
+      ``limit`` is from 1 to ``MAX_QUERY_LIMIT``. A bad ``owner``, ``after``, ``limit`` or ``before`` is a
+      ``ValueError``.
+    * ``count(owner, item_filter, after)`` returns the number of items of ``owner`` in ``item_filter`` with
+      ``sequence > after``: the number of items that a reader gets when it pages through ``query(owner,
+      item_filter, after=after)`` to the end, each page from the ``after`` of the last item of the page before.
+    * ``last_sequence(owner, item_filter)`` returns the largest sequence of the items of ``owner`` in
+      ``item_filter``, or 0 when there is none.
     * ``uses`` reads the uses of items by scenarios (``ItemUses``): a scenario uses an item for the item's own
       ``scenarios`` metadata and for each set of the item that it holds.
     * ``holds`` keeps the holds of sets by scenarios (``ScenarioHolds``).
@@ -200,43 +195,19 @@ class DataStore(ABC):
     def query(
         self,
         owner: str,
+        item_filter: ItemFilter,
         *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        group: tuple[str, str | None] | None = None,
-        benchmark: str | None = None,
-        trajectory_set: str | None = None,
-        id_prefix: str | None = None,
         before: int | None = None,
     ) -> tuple[StoredItem, ...]: ...
 
     @abstractmethod
-    def count(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-        after: int = 0,
-    ) -> int: ...
+    def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int: ...
 
     @abstractmethod
-    def last_sequence(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-    ) -> int: ...
+    def last_sequence(self, owner: str, item_filter: ItemFilter) -> int: ...
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
@@ -332,7 +303,7 @@ class DataStore(ABC):
         if not found:
             return found
         after = 0
-        while page := self.query(owner, kind="task", after=after, limit=MAX_QUERY_LIMIT, content=False):
+        while page := self.query(owner, ItemFilter(kind="task"), after=after, limit=MAX_QUERY_LIMIT, content=False):
             for item in page:
                 for benchmark in (held_sets(item.metadata) or ("", ()))[1]:
                     if benchmark in found:
@@ -355,7 +326,7 @@ class DataStore(ABC):
         check_groups(owner, kind, key, scenario, before, limit)
         found: dict[str | None, ItemGroup] = {}
         after = 0
-        while page := self.query(owner, kind=kind, scenario=scenario, after=after, content=False):
+        while page := self.query(owner, ItemFilter(kind=kind, scenario=scenario), after=after, content=False):
             for item in page:
                 value = group_value(item.metadata, key)
                 group = found.get(value)
@@ -383,7 +354,9 @@ class DataStore(ABC):
         check_sets(owner, kind, scenario, before, before_name, limit)
         found: dict[str, ItemGroup] = {}
         after = 0
-        while page := self.query(owner, kind=HOLD_ITEM_KINDS[kind], scenario=scenario, after=after, content=False):
+        while page := self.query(
+            owner, ItemFilter(kind=HOLD_ITEM_KINDS[kind], scenario=scenario), after=after, content=False
+        ):
             for item in page:
                 for name in (held_sets(item.metadata) or ("", ()))[1]:
                     group = found.get(name)

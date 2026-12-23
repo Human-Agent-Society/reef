@@ -35,6 +35,7 @@ from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
@@ -405,19 +406,15 @@ def query_items(
     if kind is not None and kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
     checked_kind = None if kind is None else KINDS[kind]
-    found = data.require_store().query(
-        owner,
+    item_filter = ItemFilter(
         kind=checked_kind,
         scenario=scenario,
-        after=after,
-        limit=limit,
-        content=content,
         group=group,
         benchmark=benchmark,
         trajectory_set=trajectory_set,
         id_prefix=id_prefix,
-        before=before,
     )
+    found = data.require_store().query(owner, item_filter, after=after, limit=limit, content=content, before=before)
     return {
         "owner": owner,
         "items": [item_json(item, content=content) for item in found],

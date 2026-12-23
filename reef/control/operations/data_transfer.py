@@ -62,6 +62,7 @@ from reef.core.work.data import (
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
+from reef.storage.data.queries import ItemFilter
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
@@ -221,9 +222,8 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
             items.append(item)
     else:
         after = 0
-        while page := store.query(
-            owner, kind=request.kind, scenario=request.scenario, after=after, limit=MAX_QUERY_LIMIT
-        ):
+        exported = ItemFilter(kind=request.kind, scenario=request.scenario)
+        while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
             items.extend(page)
             after = page[-1].sequence
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:

@@ -28,6 +28,7 @@ from typing import Any, cast
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
 from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import SplitName
 
@@ -66,7 +67,7 @@ def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
     found = data.stored_sets.read(owner, "trajectory_set", source_key=key)
     if found:
         return found[0].name
-    earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
+    earlier = data.query(owner, ItemFilter(kind="trajectory", trajectory_set=key), limit=1, content=False)
     attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
     return data.stored_sets.create(
         owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes

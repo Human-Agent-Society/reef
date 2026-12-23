@@ -3,7 +3,6 @@ lab that gives each check its score, and a trainer whose jobs a test ends."""
 
 from __future__ import annotations
 
-
 import asyncio
 import io
 import json
@@ -49,6 +48,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.records import AgentRecord
 from reef.storage.data.local_tasks import task_directory_digest
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -384,7 +384,7 @@ class Rounds:
     def forget_records(self) -> None:
         """Remove every record of the scenario, as retention does."""
         store = self.dispatcher.data.require_store()
-        for item in store.query(SCENARIO, kind="record", content=False):
+        for item in store.query(SCENARIO, ItemFilter(kind="record"), content=False):
             assert store.delete(SCENARIO, item.item_id)
 
     def accepted(self) -> list[str]:

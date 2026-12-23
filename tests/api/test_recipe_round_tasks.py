@@ -33,6 +33,7 @@ from reef.protocol.training import request_sets
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.items import NewItem
+from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.sets import ItemSets
 from reef.train.jobs.base import Jobs
 
@@ -124,7 +125,10 @@ def selected(dispatcher: Dispatcher, benchmark: str) -> tuple[str, ...]:
 
 
 def tasks_of(dispatcher: Dispatcher) -> dict[str, Mapping[str, object]]:
-    return {item.item_id: item.metadata for item in dispatcher.data.store.query("s", kind="task", content=False)}
+    return {
+        item.item_id: item.metadata
+        for item in dispatcher.data.store.query("s", ItemFilter(kind="task"), content=False)
+    }
 
 
 def test_candidates_are_stored_unused_and_the_accepted_ones_get_a_split(tmp_path: Path) -> None:

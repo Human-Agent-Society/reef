@@ -40,6 +40,7 @@ from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
+from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content
@@ -671,9 +672,9 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         assert sweep_started.wait(30)
         sweeping[0].join(30)
         assert not sweeping[0].is_alive()
-        assert dispatcher.data.store.query("math", kind="trajectory") == ()
-        assert dispatcher.data.store.query("math", kind="task") == ()
-        assert dispatcher.data.store.query("math", scenario="math") == ()
+        assert dispatcher.data.store.query("math", ItemFilter(kind="trajectory")) == ()
+        assert dispatcher.data.store.query("math", ItemFilter(kind="task")) == ()
+        assert dispatcher.data.store.query("math", ItemFilter(scenario="math")) == ()
         selections = dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="math")
         assert SCENARIO_DELETED_ERROR in [item.error for item in selections]
         # The storage was archived after the selection ended; the cleanup waits for the training service only.

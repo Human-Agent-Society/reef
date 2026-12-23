@@ -25,6 +25,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError, validate_report_payload
 from reef.protocol.training import TrainingSource
 from reef.storage.data.items import ItemUse
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import SampleStore
 
@@ -254,9 +255,7 @@ def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator
     after = 0
     while page := samples.data.query(
         samples.owner,
-        kind="trajectory",
-        scenario=source.scenario,
-        trajectory_set=source.name,
+        ItemFilter(kind="trajectory", scenario=source.scenario, trajectory_set=source.name),
         after=after,
         limit=MAX_QUERY_LIMIT,
         content=False,

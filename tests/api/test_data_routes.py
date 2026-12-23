@@ -30,6 +30,7 @@ from reef.core.tasks.harbor import write_harbor_task
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
@@ -495,7 +496,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
         refused = await upload_trajectories(client, AUTH, lines=(json.dumps(trajectory) + "\n").encode(), base=data)
         assert refused.status == 400
         assert "item 't' holds an image" in await refused.text()
-        assert dispatcher.data.store.query("acme") == ()
+        assert dispatcher.data.store.query("acme", ItemFilter()) == ()
         assert (await client.post(data, headers=AUTH, json=record_item_body("r3", "q", {}))).status == 201
 
     served(dispatcher, check)
