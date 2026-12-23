@@ -489,7 +489,9 @@ not need to read ``error``. The cause also decides whether the failed attempt ru
      - the inference service failed the last call, or failed calls took 5% of the time of the calls.
    * - ``sandbox_start_failed``
      - retry
-     - the sandbox service refused the sandbox request, or the sandbox did not start.
+     - the sandbox service refused the sandbox request, or the sandbox did not start. An invalid sandbox request
+       (``SandboxRequestError``) fails immediately without automatic retry; inspect the rollout state to see
+       whether Reef will retry.
    * - ``verifier_failed``
      - count
      - the verifier ran out of time, wrote no reward, or wrote a reward that is not a finite number. Such a
