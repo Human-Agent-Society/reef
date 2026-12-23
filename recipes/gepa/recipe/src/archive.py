@@ -24,14 +24,17 @@ class Candidate:
 
     Values: ``artifact`` is its artifact. ``parent`` is the number of the candidate that it was made from, None for a
     seed. ``runs`` holds the scores of its validation pass, a list for each validation task with one score for each
-    rollout, None for a failed one; it is None before that pass ended. ``minibatch_scores`` are the scores with which it
-    beat its parent. ``cursor`` is its place in the round of the components, and ``discovered_at`` the metric calls
-    that the search had spent when it found the candidate.
+    rollout, None for a failed one; it is None before that pass ended. ``model`` is the model that the pass ran on
+    (``evaluations.evaluated_model``), None when no evaluation of it finished: the state keeps both in one value, so
+    that no attempt finds the scores without it. ``minibatch_scores`` are the scores with which it beat its parent.
+    ``cursor`` is its place in the round of the components, and ``discovered_at`` the metric calls that the search had
+    spent when it found the candidate.
     """
 
     artifact: str
     parent: int | None = None
     runs: list[list[float | None]] | None = None
+    model: dict | None = None
     minibatch_scores: list[float] | None = None
     discovered_at: int = 0
     cursor: int = 0
@@ -103,9 +106,12 @@ class Archive:
         self.steps += 1
         self.rejections += 1
 
-    def record_validation(self, number: int, runs: Sequence[Sequence[float | None]]) -> None:
-        """Keep ``runs`` (``Candidate.runs``) as the validation pass of the candidate ``number``."""
+    def record_validation(
+        self, number: int, runs: Sequence[Sequence[float | None]], model: dict | None = None
+    ) -> None:
+        """Keep ``runs`` and ``model`` (``Candidate``) as the validation pass of the candidate ``number``."""
         self.candidates[number].runs = [list(task) for task in runs]
+        self.candidates[number].model = model
         self.changed.add(number)
 
     def is_validated(self, number: int) -> bool:

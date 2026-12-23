@@ -24,6 +24,9 @@ class GitClient:
     the environment of one call (``run``'s ``environment``) replaces both; a caller can restore prompting
     only by naming ``GIT_TERMINAL_PROMPT`` in one of those two places.
 
+    A command in ``clone_dir`` uses the repository there or none: Git does not go on to a repository above it
+    (``GIT_CEILING_DIRECTORIES``), such as the checkout that holds Reef's state.
+
     ``run`` returns the stripped standard output of a command that ends well. A command that ends with
     another status, or that the system cannot start, raises ``ArtifactSourceError`` when the caller reads
     a source (``source_error``) and ``ArtifactPublicationError`` otherwise. The message names the command
@@ -50,7 +53,14 @@ class GitClient:
         input_text: str | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> str:
-        git_environment = {"GIT_TERMINAL_PROMPT": "0", **os.environ, **self.config_environment, **(environment or {})}
+        ceilings = [str(self.clone_dir.parent), *filter(None, [os.environ.get("GIT_CEILING_DIRECTORIES")])]
+        git_environment = {
+            "GIT_TERMINAL_PROMPT": "0",
+            **os.environ,
+            "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
+            **self.config_environment,
+            **(environment or {}),
+        }
         error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
             return subprocess.run(

@@ -10,23 +10,8 @@ from typing import Any, Self
 from reef.protocol.samples import SampleKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import RolloutSettings, harbor_values
+from reef.train.task_rollouts import RolloutSettings, task_rollout_settings
 from reef.train.tinker_backend.settings import TinkerServiceSettings
-
-
-def rollout_settings(parameters: Mapping[str, Any]) -> RolloutSettings:
-    """The ``rollout`` parameter of a task job. ``ValueError``: it is missing, malformed or has an unknown key."""
-    value = parameters.get("rollout")
-    if not isinstance(value, Mapping):
-        raise ValueError("a task job needs the rollout parameter as an object")
-    value = harbor_values(value)
-    unknown = set(value) - set(RolloutSettings.__dataclass_fields__)
-    if unknown:
-        raise ValueError(f"the rollout parameter takes no {sorted(unknown)}")
-    try:
-        return RolloutSettings(**value)
-    except TypeError as exc:
-        raise ValueError(f"the rollout parameter is incomplete: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -129,7 +114,11 @@ class TinkerJobParameters:
             parameters.get("learning_rate", config.learning_rate),
             parameters.get("kl_coef", config.kl_coef),
             parameters.get("save_interval"),
-            None if parameters.get("rollout") is None else rollout_settings(parameters),
+            (
+                None
+                if parameters.get("rollout") is None
+                else task_rollout_settings(parameters, "rollout", RolloutSettings)
+            ),
         )
 
 

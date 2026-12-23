@@ -34,6 +34,7 @@ from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
+    converted_apis,
     normalize_provider_apis,
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
@@ -221,6 +222,7 @@ class HttpInferenceHandler(InferenceHandler):
     cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
     a session of its own.
+    ``native_apis`` are the dialects that the provider is known to serve (``InferenceHandler.native_apis``), or None.
     """
 
     def __init__(
@@ -230,6 +232,7 @@ class HttpInferenceHandler(InferenceHandler):
         request_headers: UpstreamRequestHeaders | None = None,
         timeout_s: float = 300.0,
         error_label: str = "inference upstream",
+        native_apis: tuple[str, ...] | None = None,
     ) -> None:
         upstream = upstream_url.rstrip("/")
         if not upstream:
@@ -240,7 +243,12 @@ class HttpInferenceHandler(InferenceHandler):
         self._request_headers = request_headers if request_headers is not None else ArtifactRequestHeaders()
         self._timeout_s = timeout_s
         self._error_label = error_label
+        self._native_apis = native_apis
         self.connections: ProviderConnections | None = None
+
+    @property
+    def native_apis(self) -> tuple[str, ...] | None:
+        return self._native_apis
 
     def use_connections(self, connections: ProviderConnections) -> None:
         self.connections = connections
@@ -439,6 +447,7 @@ class InferenceProxyRuntime(InferenceRuntime):
             request_headers=ProviderRequestHeaders(api_key) if api_key else None,
             timeout_s=self.inference_timeout_s,
             error_label="inference provider",
+            native_apis=None if apis is None else self._apis,
         )
 
     @property
@@ -460,6 +469,11 @@ class InferenceProxyRuntime(InferenceRuntime):
     def apis(self) -> tuple[str, ...]:
         """The API dialects the upstream proxy endpoint serves, in preference order, starting with ``api``."""
         return self._apis
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self._inference_handler.native_apis
+        return self._apis if native is None else converted_apis(native)
 
     @property
     def inference_handler(self) -> InferenceHandler:

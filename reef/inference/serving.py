@@ -39,6 +39,7 @@ from reef.inference.contracts import (
     InferenceRuntime,
     RuntimeContractError,
     RuntimeLoadId,
+    converted_apis,
     full_weight_name,
     new_runtime_load_id_incarnation,
     normalize_provider_apis,
@@ -248,6 +249,11 @@ class SavedWeightServingRuntime(InferenceRuntime):
     def apis(self) -> tuple[str, ...]:
         """The API dialects served by these engines, in preference order."""
         return self._apis
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self._handler.native_apis
+        return self._apis if native is None else converted_apis(native)
 
     def set_owner_sequence(self, sequence: int) -> None:
         self.engines.set_owner_sequence(sequence)

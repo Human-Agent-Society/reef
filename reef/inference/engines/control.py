@@ -1,20 +1,22 @@
 """Shared control of the engine groups that Reef launches on Ray.
 
-SGLang and vLLM use the same control vocabulary. Each role here has one base
-class: the inference backend, the inference service, the control actor and
-its default serving executor. The engine subpackages subclass these bases and
-set the differences as class attributes. This module imports no engine library.
+SGLang and vLLM use the same control vocabulary. One class here fills each
+role: the inference backend, the inference service, the control actor and the
+default serving executor. Each engine describes its differences as data: its
+settings class sets an ``EngineDescription`` and gives the engine environment.
+These classes read that data. This module imports no engine library.
 """
 
 from __future__ import annotations
 
 import logging
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import Any, Generic, TypeVar
+from dataclasses import dataclass
+from typing import Any, ClassVar, Generic, Self, TypeVar
 
 from reef.core.weight_layout import WeightFiles
-from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec, resolve_class
 from reef.execution.executor.config import ExecutorSettings, select_executor
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.ray import RayExecutor
@@ -27,12 +29,48 @@ from reef.inference.engines.process import RayHealthProbe
 CONTROL_TIMEOUT_S = 14_400
 
 
-class EngineSettings:
-    """Settings that the shared control reads from every engine configuration."""
+@dataclass(frozen=True)
+class EngineDescription:
+    """The data that sets one engine integration apart from the others.
 
+    Values: ``name`` is the nonempty engine name in error messages. ``serving_worker`` is the nonempty
+    ``package.module:ClassName`` reference of the serving worker; ``EngineExecutor`` builds it with the keyword
+    arguments ``config`` and ``pg``. ``unload_result_optional`` is true exactly when an engine may answer an
+    adapter unload with no result.
+    Purpose: the settings class of each engine sets one as its ``engine`` class attribute. The inference service,
+    the inference backend and the default serving executor read it.
+    """
+
+    name: str
+    serving_worker: str
+    unload_result_optional: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("an engine name must be a nonempty string")
+        if not isinstance(self.serving_worker, str) or ":" not in self.serving_worker:
+            raise ValueError("a serving worker must be a 'package.module:ClassName' reference")
+        if not isinstance(self.unload_result_optional, bool):
+            raise TypeError("unload_result_optional must be a boolean")
+
+
+class EngineSettings(ABC):
+    """Settings that the shared control reads from every engine configuration.
+
+    Values: ``engine`` describes the engine of the settings class. ``env_vars`` holds environment variables for
+    the engines. ``executor`` is the serving executor class or its reference, and ``executor_options`` holds its
+    launch options.
+    Purpose: each engine's settings dataclass inherits it. The shared service, control actor and executor read it.
+    """
+
+    engine: ClassVar[EngineDescription]
     env_vars: dict[str, str]
     executor: str | type[Executor]
     executor_options: dict[str, Any]
+
+    @abstractmethod
+    def engine_environment(self) -> dict[str, str]:
+        """Return the environment variables of the control actor and its engines."""
 
 
 SettingsT = TypeVar("SettingsT", bound=EngineSettings)
@@ -44,15 +82,13 @@ class EngineInferenceBackend(InferenceBackend):
     The inference component decides operation order and whether a loaded
     revision may serve requests. This adapter translates individual operations
     to the engine control vocabulary and validates receiver results.
+    ``engine`` describes the engine behind the connection.
     """
 
-    #: The engine name in error messages.
-    engine_name: str
-    #: Whether an engine may answer an adapter unload with no result.
-    unload_result_optional = False
-
-    def __init__(self, executor: Executor) -> None:
+    def __init__(self, executor: Executor, engine: EngineDescription) -> None:
         self._executor = executor
+        self.engine = engine
+        self.engine_name = engine.name
 
     def inference_url(self) -> str:
         value = self._call("inference_url")
@@ -104,7 +140,7 @@ class EngineInferenceBackend(InferenceBackend):
             "unload_lora_adapter", kwargs={"lora_name": name}, timeout=CONTROL_TIMEOUT_S
         )
         for result in results:
-            if result is None and self.unload_result_optional:
+            if result is None and self.engine.unload_result_optional:
                 continue
             if not isinstance(result, Mapping) or result.get("success") is not True:
                 raise RuntimeError(f"engine kept adapter {name!r}: {result!r}")
@@ -117,24 +153,28 @@ class EngineInferenceBackend(InferenceBackend):
 
 
 class EngineInferenceService(InferenceService, Generic[SettingsT]):
-    """Own engines and the control actor; borrow the deployment allocation."""
+    """Own engines and the control actor; borrow the deployment allocation.
 
-    #: The engine name in error messages.
-    engine_name: str
-    #: Import reference of the control actor class, resolved inside its Ray worker.
-    control_worker_cls: str
-    backend_type: type[EngineInferenceBackend]
+    An engine's subclass sets ``settings_type``, the settings class that ``from_config`` builds. The engine
+    description of those settings gives every other engine difference.
+    """
+
+    settings_type: type[SettingsT]
 
     def __init__(self, config: SettingsT) -> None:
         self.config = config
+        self.engine_name = config.engine.name
         self._inference: RayExecutor | None = None
         self._started = False
         self._closed = False
         self._probe = RayHealthProbe()
 
-    @abstractmethod
-    def engine_environment(self) -> dict[str, str]:
-        """Return the environment variables of the control actor and its engines."""
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """Validate native settings before allocation and return an unstarted service."""
+        values = dict(config)
+        values["executor"] = engine_executor_class(values.get("executor", "auto"), cls.settings_type.engine.name)
+        return cls(cls.settings_type(**values))
 
     def start(self, resources: InferenceResources) -> InferenceConnection:
         if self._started or self._closed:
@@ -146,12 +186,15 @@ class EngineInferenceService(InferenceService, Generic[SettingsT]):
             ExecutorLaunch(
                 backend=RayExecutor,
                 workers=(
-                    WorkerSpec(worker_cls=self.control_worker_cls, args=(self.config, resources.inference_placement)),
+                    WorkerSpec(
+                        worker_cls="reef.inference.engines.control:EngineControl",
+                        args=(self.config, resources.inference_placement),
+                    ),
                 ),
                 options={
                     "num_cpus": 1,
                     "num_gpus": 0,
-                    "runtime_env": {"env_vars": self.engine_environment()},
+                    "runtime_env": {"env_vars": self.config.engine_environment()},
                 },
                 launch_timeout_s=CONTROL_TIMEOUT_S,
             )
@@ -165,7 +208,7 @@ class EngineInferenceService(InferenceService, Generic[SettingsT]):
 
     def backend(self, connection: InferenceConnection) -> EngineInferenceBackend:
         """Adapt a compatible borrowed connection for the serving runtime that loads weights into the engines."""
-        return self.backend_type(self._control(connection))
+        return EngineInferenceBackend(self._control(connection), self.config.engine)
 
     def _running(self) -> RayExecutor:
         if self._inference is None or self._closed:
@@ -251,13 +294,20 @@ class EngineExecutor(DelegatingExecutor):
     """One control rank manages the engine groups of one inference service.
 
     The serving worker lives in the inference control actor; engine processes
-    are Ray actors allocated from supplied reservations. Alternative executors
-    implement the same control RPC vocabulary without inheriting these classes.
+    are Ray actors allocated from supplied reservations. Its launch options are
+    ``config``, the engine settings, and ``pg``, the reserved inference bundles.
+    Alternative executors implement the same control RPC vocabulary without
+    inheriting these classes.
     """
 
-    @abstractmethod
     def create_worker(self) -> object:
-        """Build the serving worker from ``self.config.options``; import the engine library here."""
+        """Build the serving worker that the engine description of ``config`` names, from the launch options.
+
+        Resolving the reference imports the engine library inside the control actor only.
+        """
+        options = dict(self.config.options)
+        settings: EngineSettings = options["config"]
+        return resolve_class(settings.engine.serving_worker)(**options)
 
     def _init_executor(self) -> None:
         self._rpc = UniProcExecutor.from_workers([self.create_worker()], owned=True)
@@ -266,11 +316,11 @@ class EngineExecutor(DelegatingExecutor):
         self._rpc.rpc(0, "check_health", timeout=timeout)
 
 
-def engine_executor_class(value: str | type[Executor], default: type[Executor], engine_name: str) -> type[Executor]:
-    """Resolve the configured serving executor; ``ray`` selects the engine's ``default`` executor."""
+def engine_executor_class(value: str | type[Executor], engine_name: str) -> type[Executor]:
+    """Resolve the configured serving executor; ``ray`` selects ``EngineExecutor``."""
     if isinstance(value, type):
         return Executor.get_class(value)
     selected = select_executor(ExecutorSettings(value or "auto"), role="rollout").settings.backend
     if selected in ("mp", "uni"):
         raise ValueError(f"{engine_name} inference requires ray or a native inference executor; got {selected!r}")
-    return default if selected == "ray" else Executor.get_class(selected)
+    return EngineExecutor if selected == "ray" else Executor.get_class(selected)

@@ -94,6 +94,12 @@ class Model:
         if not str(config["model_url"]).startswith(("http://", "https://")):
             raise SystemExit("model_url is an http or https URL without /v1")
         variable = str(config["model_api_key_env"] or "")
+        if variable.startswith("REEF_"):
+            # The token of the round, which opens this run, is in such a variable.
+            raise SystemExit(
+                f"model_api_key_env names {variable}: a name that starts with REEF_ is Reef's, and its value never goes "
+                "to a model outside. Give the key another name in src.secrets"
+            )
         key = os.environ.get(variable) if variable else None
         if variable and not key:
             raise SystemExit(f"model_api_key_env names {variable}, which is not set: add it to src.secrets")

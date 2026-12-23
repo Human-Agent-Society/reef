@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass, replace
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.operations.evaluation_admission import EvaluationAdmission
+from reef.control.operations.evaluation_admission import EvaluationAdmission, ModelNotReadyError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
@@ -17,6 +17,9 @@ from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.scenario.observer import CommitObserver
 
 logger = logging.getLogger(__name__)
+
+#: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
+MODEL_RETRY_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -90,12 +93,40 @@ class AutomaticEvaluations:
         self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def read_new_artifacts(self, new_artifacts: NewArtifacts) -> None:
-        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None."""
-        while (new := new_artifacts.queue.get()) is not None:
+        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None. An artifact
+        whose scenario has not loaded its model yet (``ModelNotReadyError``) waits, and is tried again every
+        ``MODEL_RETRY_SECONDS`` and with each new artifact. The later artifacts of the same component wait behind it, so
+        that their evaluations start in commit order: ``supersede_older_automatic`` cancels the ones that started first.
+        Those that still wait at the end are not evaluated, and the log names each."""
+        waiting: list[NewArtifact] = []
+        while True:
             try:
-                self.evaluate_new(new)
-            except Exception:
-                logger.exception("could not queue the evaluation of artifact %s of %s", new.artifact_id, new.scenario)
+                new = new_artifacts.queue.get(timeout=MODEL_RETRY_SECONDS if waiting else None)
+            except queue.Empty:
+                due = waiting
+            else:
+                if new is None:
+                    for artifact in waiting:
+                        logger.warning(
+                            "artifact %s of %s gets no automatic evaluation: control stopped before its model loaded",
+                            artifact.artifact_id,
+                            artifact.scenario,
+                        )
+                    return
+                due = [*waiting, new]
+            waiting = []
+            for artifact in due:
+                if any((each.scenario, each.component) == (artifact.scenario, artifact.component) for each in waiting):
+                    waiting.append(artifact)
+                    continue
+                try:
+                    self.evaluate_new(artifact)
+                except ModelNotReadyError:
+                    waiting.append(artifact)
+                except Exception:
+                    logger.exception(
+                        "could not queue the evaluation of artifact %s of %s", artifact.artifact_id, artifact.scenario
+                    )
 
     def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
         """Queue the evaluation of ``new`` with its scenario's settings.

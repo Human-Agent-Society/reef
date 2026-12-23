@@ -154,6 +154,19 @@ class ScenarioWork(StoreChanges):
             if component_trainer.trainer.trains:
                 request_selection(self.queue, current.name, component_trainer.component, trigger=trigger)
 
+    def consume_new_records(self, current: Scenario, trigger: str) -> None:
+        """Start the consumption of new durable records of ``current`` by each of its trainers, because of ``trigger``.
+
+        Every component's trainer sees the records. A trainer that trains gets a record selection
+        (``request_samples``), and its local worker wakes to build jobs from the samples. A trainer that trains
+        nothing only advances its record cursor, here.
+        """
+        self.request_samples(current, trigger)
+        self.local_workers.wake(current)
+        for component_trainer in current.trainers:
+            if not component_trainer.trainer.trains:
+                component_trainer.trainer.data.read_new_records()
+
 
 class StoreChangesWatcher(IntervalWorker):
     """Reads the record store and the samples queue for changes that other processes make.

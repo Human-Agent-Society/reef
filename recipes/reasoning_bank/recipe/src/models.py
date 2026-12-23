@@ -150,7 +150,13 @@ def model_of(reef: Reef, name: str, config: Mapping[str, Any]) -> Model:
     entry = (config.get("models") or {}).get(name)
     if not isinstance(entry, dict) or not entry.get("url") or not entry.get("model"):
         raise SystemExit(f"models has no entry {name!r} with a url and a model")
-    key_name = entry.get("api_key_env")
+    key_name = str(entry.get("api_key_env") or "")
+    # The token of the round, which opens this run, is in such a variable.
+    if key_name.startswith("REEF_"):
+        raise SystemExit(
+            f"api_key_env of the model {name!r} names {key_name}: a name that starts with REEF_ is Reef's, and its value "
+            "never goes to a model outside. Give the key another name in src.secrets"
+        )
     if key_name and not os.environ.get(key_name):
         raise SystemExit(
             f"{key_name}, the key of the model {name!r}, is not set: list it in src.secrets of recipe.yml"

@@ -514,6 +514,7 @@ class ScenarioFactory:
                 binding=self.scenario_binding(recipe, components, request_component=requested),
                 repository=repository,
                 root_source=root_source,
+                root_artifacts=root_artifacts,
                 trainers=trainers,
                 commit_number=commit_number,
                 store=store,

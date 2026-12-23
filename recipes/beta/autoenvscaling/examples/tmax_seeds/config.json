@@ -6,6 +6,13 @@
   "min_job_tasks": 8,
   "refill_tasks": 16,
   "designer_concurrency": 6,
+  "calibration": "refuse",
+  "calibration_agent": {
+    "enable_thinking": false,
+    "max_reply_tokens": 16384,
+    "enable_summarize": false,
+    "score_full_context": true
+  },
   "objective": "slime_dataset",
   "job_parameters": {
     "harbor": {

@@ -53,7 +53,8 @@ Queues a training request. A training commit uses it and stores ``training_reque
        member IDs or supply their own source summaries.
 
    ``train_from`` : string
-       The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
+       The job's start. If the scenario has no training start, give a trainable artifact here or set the training
+       start before submitting a job. Without this field, jobs run one at a time and each checkpoint moves the
        training start. With it, the start stays, and jobs run at once when the backend and ``training.max-jobs``
        allow (Tinker does). A waiting request blocks later ones. To use an isolated candidate for a live job,
        first select it as the active artifact or the training start. Isolated jobs can build on one another

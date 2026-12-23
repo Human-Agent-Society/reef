@@ -6,8 +6,8 @@ their verifier rewards. The method's preprint is forthcoming. The recipe is beta
 ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
 
 The recipe has two forms. The recipe directory, `recipe/`, trains on [seed tasks](#train-with-the-recipe-directory), and
-can [write variants of them with Claude Code](#turn-on-the-variants). The recipe classes also run pi, rebuild recorded
-sessions, and calibrate each variant.
+can [write variants of them with Claude Code](#turn-on-the-variants). The recipe classes also run pi and rebuild
+recorded sessions.
 
 - **You will:** generate tasks from recorded sessions or TMax seeds, and train Qwen on them on Tinker or Slime.
 - **You need:** an E2B or Modal sandbox for the Designer, `git` and the `harbor` command line, and Tinker or one
@@ -177,7 +177,8 @@ The recipe directory makes no variants by default, because they need two keys. T
 
 2. Start Reef with both variables set. `claude setup-token` makes the token. Use one that you made for this alone, since
    [the agent can perhaps read it](#the-token-of-claude-code). A round fails when one of the two has no value.
-3. Set `"variant_share": 0.5` in the config, and run the copy.
+3. Set `"variant_share": 0.5` in the config, and run the copy. The configs of the example also
+   [calibrate](#calibrate-the-variants) each variant.
 
 A batch then gives up to this share of its `count` slots to the newest parents. Claude Code writes one variant of each
 parent, harder or simpler than it, in an E2B sandbox of its own that outlives the round. The first run builds the
@@ -215,6 +216,26 @@ or sent over the network.
 The key of E2B and the round's token never enter the sandbox, and the log and the state have neither key.
 
 A stopped run leaves its sandboxes: each ends at most an hour after the last round. The transcripts are not kept.
+
+### Calibrate the variants
+
+With `calibration: refuse`, as in the configs of the example, the policy that serves runs each variant that passed its
+checks 4 times before it trains. When the mean reward is near an edge of the band, it runs the variant up to 8 times. The
+variant trains only when the mean is inside the band and the rewards vary. `measure` only prints what it found.
+
+- **Keep the agent the same.** The pass rate means something only for the agent of the training jobs. `calibration_agent`
+  holds the options of [`terminus-2` in `evaluate`](../../../docs/reference/http-api-evaluation.rst#options-of-terminus-2).
+  When you change the thinking or the reply length in `job_parameters`, change them there too.
+- **A new version waits.** All rollouts of a calibration need the same version. So the artifact of a job that ends
+  meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. It starts from the
+  artifact that waits, and when it ends too, its own artifact waits in that place. When a person activates another
+  version, the calibration starts again, and the artifact that waited is not proposed.
+- **You can activate another version during a calibration.** Reef names the version that the rollouts ran on. When it is
+  another one than the calibration began with, their rewards do not count, and the calibration starts again on the
+  version that serves. It keeps its time limit of 6 hours, so with many activations a variant can end as not measured.
+- **A rollout without a score is no pass rate.** It runs once more. A variant with fewer than two scores is refused as not
+  measured. So is one whose calibration takes more than 6 hours. With `calibration: measure`, each of them trains, and the
+  log says what was found.
 
 ### Train from saved tasks
 
@@ -258,6 +279,9 @@ The keys of `config` in [`recipe.yml`](recipe/recipe.yml), which `--config` of `
 - `count` (8), `check_concurrency` (8): the tasks of one batch, and the most sandboxes of one check.
 - `variant_share` (0): the most of a batch's slots that go to variants; 0 makes none, and needs no key.
   `claude_model` (`opus`), and `designer_concurrency` (1, at most 8), the variants that are written at once.
+- `calibration` (`off`, `measure` or `refuse`), `calibration_agent`: whether the policy runs each variant before it
+  trains, and the agent's options. `calibration_rollouts` (4), `calibration_max_rollouts` (8), `calibration_margin`
+  (0.15) and `calibration_min_reward_std` (0.1) set [the rule](#calibrate-the-variants).
 - `max_checks` (6), `max_turns` (250), `agent_timeout_seconds` (2700): the limits of one variant's agent.
 - `jobs_per_batch` (0): the jobs that end after a batch starts before the next one does. With 1, as in the Tinker
   config, the next batch varies the parents of the last job. With 0, batches run ahead of the jobs.
@@ -357,10 +381,10 @@ difference clears zero, nor does any difference between the run with variants an
 
 - In the recipe directory, hold a seed out for evaluation before the run, not during it. The script leaves out a seed
   that is held out before it registers the seed's job. After that, the job trains on the seed, and its artifact serves.
-- The recipe directory writes variants with Claude Code only, reads no sessions, and has no test review and no
-  calibration: a variant trains once its solution passes, whatever its pass rate. pi and the one-reply `prompt`
-  Designer exist only in the recipe classes.
-- The variants of the recipe directory have run only against stand-ins of E2B and Claude Code.
+- The recipe directory writes variants with Claude Code only, reads no sessions, and has no test review. pi and the
+  one-reply `prompt` Designer exist only in the recipe classes.
+- The variants and the calibration of the recipe directory have run only against stand-ins of E2B, Claude Code and the
+  policy.
 - Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
 - By default each train task trains once, before its pass rate is known. The training pool review or
   `calibration: refuse` keeps tasks outside the band from training.
@@ -397,6 +421,7 @@ autoenvscaling/
     src/contamination.py   the contamination check
     src/limits.py          the bound of the script's state
     src/variants.py        one variant, from its parent to the task that passed
+    src/calibration.py     how many rollouts of the policy measure a variant, and when it is kept
     src/claude.py          Claude Code in an E2B sandbox: the start, the looks, the answers, the end
     src/admission.py       the rules that the agent's files must meet to be a task
     src/prompts/           the agent's rules, and the text that names its parent
