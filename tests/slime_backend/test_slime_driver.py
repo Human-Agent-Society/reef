@@ -63,8 +63,16 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLE_CONFIG_FILE, ROLLOUT_FILE
+from reef.train.slime_backend.jobs import (
+    DRIVER_FILE,
+    DRIVER_LOG,
+    DRIVER_RESULT_FILE,
+    ROLE_CONFIG_FILE,
+    ROLLOUT_FILE,
+    objective_loss_family,
+)
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -1371,17 +1379,42 @@ def test_a_driver_whose_algorithm_turns_on_slimes_old_actor_trains_one_job(parse
     assert component.can_keep_workers(job) is not old_actor
 
 
-class RoleConfigAlgorithm(PgAlgorithm):
-    """The test family ``pg`` with its own file of ``--megatron-config-path``, which does not exist here."""
+class SiblingRoleConfigAlgorithm(PgAlgorithm):
+    """The test family ``pg`` with its own file of ``--megatron-config-path`` beside the deployment's. No test writes
+    the file: only the driver needs it."""
 
     def configure_backend_args(self, args: Namespace) -> None:
-        args.megatron_config_path = "/algorithm/megatron.yaml"
+        deployment = Path(args.megatron_config_path or "/models/megatron.yaml")
+        args.megatron_config_path = str(deployment.with_name("algorithm.yaml"))
+
+
+class NoRoleConfigAlgorithm(PgAlgorithm):
+    """The test family ``pg`` without the deployment's file of ``--megatron-config-path``."""
+
+    def configure_backend_args(self, args: Namespace) -> None:
+        args.megatron_config_path = None
+
+
+class SameRoleConfigAlgorithm(PgAlgorithm):
+    """The test family ``pg`` with a function that could choose another file, and here keeps the deployment's."""
+
+    def configure_backend_args(self, args: Namespace) -> None:
+        pass
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("has_deployment_file", [False, True])
-def test_a_driver_whose_algorithm_names_its_own_overrides_trains_one_job(
-    role_config, monkeypatch, has_deployment_file
+@pytest.mark.parametrize(
+    ("algorithm", "deployment_file", "selected"),
+    [
+        ("SiblingRoleConfigAlgorithm", "none", "/models/algorithm.yaml"),
+        ("SiblingRoleConfigAlgorithm", "present", "algorithm.yaml"),
+        ("SiblingRoleConfigAlgorithm", "deleted", "algorithm.yaml"),
+        ("NoRoleConfigAlgorithm", "deleted", None),
+        ("SameRoleConfigAlgorithm", "present", "megatron.yaml"),
+    ],
+)
+def test_an_algorithm_that_can_choose_the_overrides_gets_the_deployments_path(
+    role_config, tmp_path, monkeypatch, algorithm, deployment_file, selected
 ):
     def configure(args, family, arguments):
         family.configure_backend_args(args)
@@ -1389,18 +1422,48 @@ def test_a_driver_whose_algorithm_names_its_own_overrides_trains_one_job(
 
     monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
     settings = SETTINGS
-    if has_deployment_file:
+    if deployment_file != "none":
         settings = replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}"))
     component = Component(settings)
+    if deployment_file == "deleted":
+        role_config.unlink()
+    job = replace(sft_job(component), parameters=parameters(f"{__name__}:{algorithm}"))
+    directory = component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    # An earlier attempt of the job left a copy, which the driver must not find.
+    (directory / ROLE_CONFIG_FILE).write_text("stale")
     try:
-        # Only the driver needs access to the algorithm's file.
-        job = replace(sft_job(component), parameters=parameters(f"{__name__}:RoleConfigAlgorithm"))
         status = ran(component, job)
         assert status.state == "finished", status.error
         assert not component.can_keep_workers(job)
         assert component.idle_driver is None
     finally:
         component.close()
+
+    calls: dict[str, Any] = {}
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    driver.main([str(directory)])
+    # The arguments of the workers, as start_slime_runner makes them from the settings that the driver gives it.
+    args, _, _ = argument_module.job_slime_arguments(
+        calls["settings"],
+        objective_loss_family(job.parameters["objective"]),
+        SlimeJobParameters.from_parameters(job.parameters),
+    )
+    assert args.megatron_config_path == (None if selected is None else str(tmp_path / selected))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("objective", ["sao", SLIME_ALGORITHMS["pg"]])
+def test_built_in_algorithms_and_those_without_backend_settings_train_with_the_jobs_copy(role_config, objective):
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    job = replace(sft_job(component), parameters=parameters(objective))
+    directory = component.job_directory(job.job_id)
+    component.write_driver_files(job, directory)
+    assert (directory / ROLE_CONFIG_FILE).read_text() == role_config.read_text()
+    assert component.can_keep_workers(job)
 
 
 @pytest.mark.unit

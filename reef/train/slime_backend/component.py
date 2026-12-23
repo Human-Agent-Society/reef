@@ -460,7 +460,11 @@ class SlimeTrainingComponent(SlimeJobs):
         if args.megatron_config_path != self.args.megatron_config_path:
             return False
         if args.megatron_config_path is not None:
-            args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
+            role_config = self.job_directory(job.job_id) / ROLE_CONFIG_FILE
+            # Without a copy (write_driver_files), only the driver knows which overrides its workers get.
+            if not role_config.exists():
+                return False
+            args.megatron_config_path = str(role_config)
         # New workers load the optimizer state as the checkpoint's record says. Both roles share the record, which
         # follows this value (prepare_checkpoint_storage), so it is wrong for a role with another one.
         weights_only = args.no_save_optim
@@ -646,8 +650,17 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
-        if self.args.megatron_config_path is None or "custom-config-path" in written_flags(self.settings.arguments):
-            # An earlier attempt of the job could have run with a file that the deployment no longer names.
+        family = objective_loss_family(job.parameters["objective"])
+        if (
+            self.args.megatron_config_path is None
+            or "custom-config-path" in written_flags(self.settings.arguments)
+            or (
+                loss_family_reference(family) not in BUILTIN_LOSS_FAMILIES
+                and type(family).configure_backend_args is not SlimeAlgorithm.configure_backend_args
+            )
+        ):
+            # A custom config or a provided algorithm can choose another file, also by the path of the deployment's.
+            # Its driver gets the deployment's arguments unchanged, without the copy of an earlier attempt.
             (directory / ROLE_CONFIG_FILE).unlink(missing_ok=True)
         else:
             role_config = Path(self.args.megatron_config_path).read_text(encoding="utf-8")

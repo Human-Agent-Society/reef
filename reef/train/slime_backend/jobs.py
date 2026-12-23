@@ -37,7 +37,8 @@ ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
 #: The component's copy of the deployment's ``--megatron-config-path`` file, in the job's directory. The job's driver
-#: reads the copy, so a later change of the deployment's file does not change the job.
+#: reads the copy, so a later change of the deployment's file does not change the job. A job has no copy when a custom
+#: config or a provided algorithm can choose another file (``SlimeTrainingComponent.write_driver_files``).
 ROLE_CONFIG_FILE = "role-config.yaml"
 #: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
