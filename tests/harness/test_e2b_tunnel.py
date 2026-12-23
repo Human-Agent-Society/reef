@@ -568,20 +568,22 @@ def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
             return False
 
     tunnel_headers = {TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN}
-    with connected(relay, RedirectOnce, tunnel_headers=tunnel_headers) as (_, local_url):
-        request = post(f"{local_url}/echo", {"x": 1})
-        if redirected_path == "reply":
-            # The relay did not take the answer's first piece, so the process gets an error and not the answer.
-            with pytest.raises(urllib.error.HTTPError) as failed:
-                urllib.request.urlopen(request, timeout=10)
-            assert failed.value.code == 502
-            failed.value.close()
-        else:
-            # A refused /ready or /next is tried again, and the tunnel still answers.
-            with urllib.request.urlopen(request, timeout=10) as response:
-                assert json.loads(response.read())["body"] == {"x": 1}
-    target.shutdown()
-    target.server_close()
+    try:
+        with connected(relay, RedirectOnce, tunnel_headers=tunnel_headers) as (_, local_url):
+            request = post(f"{local_url}/echo", {"x": 1})
+            if redirected_path == "reply":
+                # The relay did not take the answer's first piece, so the process gets an error and not the answer.
+                with pytest.raises(urllib.error.HTTPError) as failed:
+                    urllib.request.urlopen(request, timeout=10)
+                assert failed.value.code == 502
+                failed.value.close()
+            else:
+                # A refused /ready or /next is tried again, and the tunnel still answers.
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    assert json.loads(response.read())["body"] == {"x": 1}
+    finally:
+        target.shutdown()
+        target.server_close()
     assert len(redirected) == 1 and redirected[0].startswith(f"/{redirected_path}")
     assert stolen == []
 
