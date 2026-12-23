@@ -831,6 +831,7 @@ def test_reef_serve_names_one_service_with_service() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("clean_environment")
 def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
     from aiohttp import web
 
@@ -839,8 +840,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
     built: dict[str, object] = {}
     monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
     monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
-    for key in [key for key in os.environ if key.startswith("REEF_")]:
-        monkeypatch.delenv(key)
     overrides = {
         "inference.upstream-url": "http://127.0.0.1:9",
         "reef.host": "127.0.0.1",
@@ -1015,27 +1014,6 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
 
 
 @pytest.mark.unit
-def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
-    control, data = _control_and_data(tmp_path)
-    try:
-        control.lifecycle.create_scenario("math")
-        assert data.artifacts.serving_artifacts("math") is not None
-        _import_weights(control, tmp_path)
-        factory = data.lifecycle.registry.factory
-        load = factory.load_or_create
-
-        def delete_before_load(scenario: str, start=None):
-            control.lifecycle.delete_scenario(scenario)
-            return load(scenario, start)
-
-        monkeypatch.setattr(factory, "load_or_create", delete_before_load)
-        assert data.artifacts.serving_artifacts("math") is None
-    finally:
-        data.close()
-        control.close()
-
-
-@pytest.mark.unit
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1055,7 +1033,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
         monkeypatch.setattr(factory, "load_or_create", failing_load)
         with pytest.raises(OSError, match="not reachable"):
-            data.artifacts.serving_artifacts("math")
+            data.artifacts.list_artifacts("math")
         assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()

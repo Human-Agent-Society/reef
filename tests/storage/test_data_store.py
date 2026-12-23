@@ -8,14 +8,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import asdict, replace
 
 import pytest
 import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls, conversation
 from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
@@ -47,6 +47,8 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
+from reef.storage.data.metadata import ListChange
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import ScenarioHold
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
@@ -122,9 +124,9 @@ def test_created_items_keep_their_content_and_arrival_order(store):
     assert first.digest == json_digest(store.read("acme", "t1").content)
     assert second.metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}, "note": "kept"}
     assert replace(store.read("acme", "t2"), content=None) == second
-    assert [item.item_id for item in store.query("acme")] == ["t1", "t2"]
-    assert [item.item_id for item in store.query("acme", after=first.sequence)] == ["t2"]
-    assert [item.item_id for item in store.query("acme", limit=1)] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1", "t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), after=first.sequence)] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), limit=1)] == ["t1"]
 
 
 def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store):
@@ -145,64 +147,18 @@ def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
     assert not store.read("acme", "t1").inserted
 
 
-@pytest.mark.parametrize("accept", [False, True])
-def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store, tmp_path, accept):
-    folder = tmp_path / "example"
-    folder.mkdir()
-    (folder / "instruction.md").write_text("Count the blue squares.")
-    task = NewItem("example", folder, {"kind": "task"})
-    existing = trajectory("earlier")
-    with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
-        (original,) = writer.create("acme", [existing])
-        receipts = sqlalchemy.Table(
-            "example_receipt",
-            sqlalchemy.MetaData(schema=writer.items_table.schema),
-            sqlalchemy.Column("sequence", sqlalchemy.BigInteger, primary_key=True),
-        )
-        with writer.transaction() as connection:
-            receipts.create(connection)
-
-        def visible():
-            with reader.engine.connect() as connection:
-                ids = list(
-                    connection.scalars(select(reader.items_table.c.item_id).order_by(reader.items_table.c.sequence))
-                )
-                return ids, list(connection.scalars(select(receipts.c.sequence)))
-
-        decision = nullcontext() if accept else pytest.raises(ValueError, match="job cancelled")
-        with decision, writer.item_writes.create_transaction("acme", [existing, task]) as (connection, items):
-            prior, added = items
-            assert prior.sequence == original.sequence and not prior.inserted
-            connection.execute(receipts.insert().values(sequence=added.sequence))
-            assert visible() == (["earlier"], [])
-            if not accept:
-                raise ValueError("job cancelled")
-        assert visible() == ((["earlier", "example"], [added.sequence]) if accept else (["earlier"], []))
-        if accept:
-            with writer.item_writes.create_transaction("acme", [task]) as (_, replay):
-                assert replay[0].sequence == added.sequence and not replay[0].inserted
-        with (
-            pytest.raises(ItemConflictError),
-            writer.item_writes.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
-        ):
-            pytest.fail("The caller received a conflicting batch")
-        assert reader.read("acme", "discard") is None
-        with writer.item_writes.create_transaction("acme", []) as (_, empty):
-            assert empty == ()
-
-
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
     (first,) = store.create("acme", [trajectory("t1", "one")])
     assert store.create("acme", [trajectory("t1", "one")]) == (first,)
     with pytest.raises(ItemConflictError):
         store.create("acme", [trajectory("t3", "three"), trajectory("t1", "changed")])
-    assert [item.item_id for item in store.query("acme")] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
 
 
 @pytest.mark.parametrize("store", ["sqlite-memory", "sqlite", "postgres"], indirect=True)
 def test_trajectory_publication_preserves_the_previous_revision_on_interruption_or_conflict(store):
     def ids():
-        return [item.item_id for item in store.query("acme", trajectory_set="tests", content=False)]
+        return [item.item_id for item in store.query("acme", ItemFilter(trajectory_set="tests"), content=False)]
 
     old = trajectory("old", trajectory_sets=["tests"])
     a = trajectory("a", trajectory_sets=["tests"])
@@ -251,7 +207,7 @@ def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durab
             finally:
                 resume.set()
             job.result(timeout=5)
-        assert [item.item_id for item in other.query("acme")] == ["independent", "new"]
+        assert [item.item_id for item in other.query("acme", ItemFilter())] == ["independent", "new"]
 
 
 def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monkeypatch):
@@ -283,11 +239,11 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                             "old"
                         ]
                 else:
-                    assert [r.item_id for r in reader.query("acme", content=False)] == ["old"]
+                    assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["old"]
             finally:
                 resume.set()
             job.result(timeout=5)
-        assert [r.item_id for r in reader.query("acme", content=False)] == ["one", "two"]
+        assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["one", "two"]
 
 
 def test_each_owner_sees_only_its_own_items(store):
@@ -296,7 +252,7 @@ def test_each_owner_sees_only_its_own_items(store):
     assert store.read("acme", "t1").content["steps"][0]["message"] == "acme"
     assert store.read("globex", "t1").content["steps"][0]["message"] == "globex"
     assert store.read("initech", "t1") is None
-    assert [item.owner for item in store.query("globex")] == ["globex"]
+    assert [item.owner for item in store.query("globex", ItemFilter())] == ["globex"]
     assert store.delete("globex", "t1") is True
     assert store.read("acme", "t1") is not None
 
@@ -374,7 +330,7 @@ def test_harness_items_keep_their_storage_format_and_digest_across_versions(open
     with closing(open_durable_store()) as store:
         store.deleted_items.restore("acme", ["tree"])
         assert store.read("acme", "tree").content == content
-        assert store.query("acme", kind="artifact", content=True)[0].content == content
+        assert store.query("acme", ItemFilter(kind="artifact"), content=True)[0].content == content
         for retry in (legacy, content):
             (again,) = store.create("acme", [NewItem("tree", retry, metadata)])
             assert not again.inserted and again.digest == made.digest
@@ -388,7 +344,7 @@ def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(st
     created.metadata["scenarios"].clear()
     found = store.read("owner", "t")
     found.content["steps"][0]["message"] = "caller edit"
-    (query_item,) = store.query("owner", scenario="coding")
+    (query_item,) = store.query("owner", ItemFilter(scenario="coding"))
     assert query_item.content == item.content
     query_item.metadata["scenarios"].clear()
     (summary,) = store.read_many("owner", ["t"], content=False)
@@ -402,11 +358,11 @@ def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(st
 def test_an_update_patches_the_metadata_and_a_scenario_query_follows_it(store):
     store.create("acme", [trajectory("t1"), trajectory("t2"), trajectory("t3", scenarios={"other": "train"})])
     store.update("acme", ["t1", "t2"], {"scenarios": {"coding": "train"}, "label": "week 43"})
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1", "t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1", "t2"]
     (patched,) = store.update("acme", ["t2"], {"scenarios": {"coding": None}, "label": None})
     assert patched.metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}}
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1"]
-    assert [item.item_id for item in store.query("acme", scenario="other")] == ["t3"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="other"))] == ["t3"]
     assert store.read("acme", "t2").content == store.read("acme", "t1").content
 
 
@@ -471,7 +427,7 @@ def test_an_update_never_changes_the_fixed_metadata_and_refuses_as_a_whole(store
             store.update("acme", ["t1"], patch)
     with pytest.raises(ItemNotFoundError):
         store.update("acme", ["t1", "missing"], {"scenarios": {"coding": "train"}})
-    assert store.query("acme", scenario="coding") == ()
+    assert store.query("acme", ItemFilter(scenario="coding")) == ()
 
 
 def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(store, tmp_path):
@@ -569,7 +525,7 @@ def test_a_trajectory_items_content_is_replaced_in_place_and_its_uses_are_read_a
     )
     assert store.read("acme", "t1").content == smaller
     # The item keeps its place in the arrival order, and a trainer reads it again after its cursor.
-    assert [found.item_id for found in store.query("acme", kind="trajectory")] == ["t1", "t2"]
+    assert [found.item_id for found in store.query("acme", ItemFilter(kind="trajectory"))] == ["t1", "t2"]
     assert [
         use.item.item_id for use in store.uses.page("acme", "coding", kinds=("trajectory",), after=used_before)
     ] == ["t1"]
@@ -602,7 +558,7 @@ def test_a_task_item_keeps_its_directory_in_the_owners_partition(store, tmp_path
     path = store.task_path(item)
     assert (path / "instruction.md").read_text() == "Fix the bug.\n"
     assert (path / "tests" / "data.bin").read_bytes() == bytes(range(256))
-    assert [found.item_id for found in store.query("acme", kind="task", scenario="coding")] == ["fix-bug"]
+    assert [found.item_id for found in store.query("acme", ItemFilter(kind="task", scenario="coding"))] == ["fix-bug"]
     with pytest.raises(ValueError, match="not a task"):
         store.task_path(store.create("acme", [trajectory("t1")])[0])
 
@@ -679,10 +635,10 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
         [task("add", benchmarks=["lite", "full"]), task("sort", benchmarks=["full"]), task("plain"), trajectory("t1")],
     )
     store.create("globex", [task("other", benchmarks=["full"])])
-    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add", "sort"]
-    assert [item.item_id for item in store.query("acme", kind="task", benchmark="lite")] == ["add"]
-    assert store.query("acme", benchmark="unknown") == ()
-    assert store.query("acme", kind="trajectory", benchmark="full") == ()
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add", "sort"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="task", benchmark="lite"))] == ["add"]
+    assert store.query("acme", ItemFilter(benchmark="unknown")) == ()
+    assert store.query("acme", ItemFilter(kind="trajectory", benchmark="full")) == ()
     assert store.benchmark_item_ids("acme", ()) == {}
     with pytest.raises(ValueError, match="owner"):
         store.benchmark_item_ids("", ())
@@ -694,8 +650,8 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
     # A patch replaces the list, and null removes it.
     store.update("acme", ["sort"], {"benchmarks": ["lite"]})
     store.update("acme", ["add"], {"benchmarks": None})
-    assert [item.item_id for item in store.query("acme", benchmark="lite")] == ["sort"]
-    assert store.query("acme", benchmark="full") == ()
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="lite"))] == ["sort"]
+    assert store.query("acme", ItemFilter(benchmark="full")) == ()
     assert store.benchmark_item_ids("acme", ["full", "lite"]) == {"full": set(), "lite": {"sort"}}
     assert store.delete("acme", "sort")
     assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": set()}
@@ -707,7 +663,7 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
     with pytest.raises(ValueError, match="benchmarks"):
         store.create("acme", [trajectory("t2", benchmarks=["lite"])])
     with pytest.raises(ValueError, match="benchmark"):
-        store.query("acme", benchmark="")
+        store.query("acme", ItemFilter(benchmark=""))
 
 
 def test_an_owner_stores_replaces_and_removes_its_collections(store):
@@ -773,10 +729,10 @@ def test_groups_count_the_items_of_each_metadata_value_newest_first(store):
         store.groups("acme", kind="trajectory", key="set.id")
     # A query reads the items of one group, also of the group without a string value.
     for value, item_ids in [("a", ["a1", "a2"]), (None, ["n1", "x"])]:
-        found = store.query("acme", kind="trajectory", group=("set_id", value), content=False)
+        found = store.query("acme", ItemFilter(kind="trajectory", group=("set_id", value)), content=False)
         assert [item.item_id for item in found] == item_ids
     with pytest.raises(ValueError, match="key"):
-        store.query("acme", group=("set.id", "a"))
+        store.query("acme", ItemFilter(group=("set.id", "a")))
 
 
 def test_groups_of_a_scenario_count_only_the_items_it_uses(store):
@@ -786,45 +742,145 @@ def test_groups_of_a_scenario_count_only_the_items_it_uses(store):
     (group,) = store.groups("acme", kind="trajectory", key="set_id", scenario="coding")
     assert (group.value, group.item_count) == ("a", 2)
     assert [group.first_sequence, group.last_sequence] == [
-        item.sequence for item in store.query("acme", scenario="coding")
+        item.sequence for item in store.query("acme", ItemFilter(scenario="coding"))
     ]
     assert store.groups("acme", kind="trajectory", key="set_id", scenario="unused") == ()
 
 
 def test_query_arguments_are_checked(store):
-    for arguments, reason in [
-        ({"kind": "dataset"}, "kind"),
-        ({"after": -1}, "after"),
-        ({"limit": 0}, "limit"),
-        ({"id_prefix": ""}, "id_prefix"),
-    ]:
+    for arguments, reason in [({"after": -1}, "after"), ({"limit": 0}, "limit"), ({"before": 0}, "before")]:
         with pytest.raises(ValueError, match=reason):
-            store.query("acme", **arguments)
+            store.query("acme", ItemFilter(), **arguments)
+    with pytest.raises(ValueError, match="after"):
+        store.count("acme", ItemFilter(), after=-1)
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"kind": "dataset"}, "kind"),
+        ({"scenario": "a/b"}, "owner"),
+        ({"split": "test", "scenario": "coding"}, "split"),
+        ({"split": "train"}, "give scenario"),
+        ({"origin": "coding"}, "kind='record'"),
+        ({"kind": "record", "request_type": "training"}, "request_type"),
+        ({"group": ("set.id", "a")}, "key"),
+        ({"group": ("set_id", 1)}, "group value"),
+        ({"benchmark": ""}, "benchmark"),
+        ({"trajectory_set": ""}, "trajectory_set"),
+        ({"id_prefix": ""}, "id_prefix"),
+    ],
+)
+def test_an_item_filter_checks_its_fields_at_construction(fields, reason):
+    with pytest.raises(ValueError, match=reason):
+        ItemFilter(**fields)
+
+
+def test_count_is_the_length_of_a_full_pagination_of_query_for_each_filter(store, tmp_path):
+    def task(name: str, **metadata) -> NewItem:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "instruction.md").write_text(f"Do {name}.\n")
+        return NewItem(name, tmp_path / name, {"kind": "task", **metadata})
+
+    report = AgentRecord.create(
+        scenario="coding", request_type=RequestType.REPORT, payload={"score": 1.0}, agent_record_id="rep"
+    )
+    store.create(
+        "acme",
+        [
+            task("add", benchmarks=["lite", "full"], scenarios={"coding": "train"}),
+            task("sort", benchmarks=["full"]),
+            task("plain", scenarios={"coding": "eval"}),
+            trajectory("t1", set_id="a", trajectory_sets=["week-1"], scenarios={"coding": "train"}),
+            trajectory("t2", set_id="a", trajectory_sets=["week-1", "week-2"]),
+            trajectory("t3", scenarios={"review": "train"}),
+            *calls(1, 2),
+            record_item(report),
+            record_item(conversation("other", 1, scenario="review")),
+        ],
+    )
+    store.create("globex", [trajectory("t1", set_id="a", scenarios={"coding": "train"})])
+    # The scenario uses "sort" through a hold in both splits, and "add" through its own metadata and a hold.
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "full", "eval")
+    store.holds.hold("acme", "coding", "trajectory_set", "week-2", "train")
+    filters = [
+        ItemFilter(),
+        ItemFilter(kind="task"),
+        ItemFilter(kind="trajectory"),
+        ItemFilter(scenario="coding"),
+        ItemFilter(scenario="coding", split="train"),
+        ItemFilter(scenario="coding", split="eval"),
+        ItemFilter(kind="task", scenario="coding", split="eval"),
+        ItemFilter(scenario="review"),
+        ItemFilter(kind="record", origin="coding"),
+        ItemFilter(kind="record", request_type="report"),
+        ItemFilter(kind="record", scenario="coding", origin="coding", request_type="inference"),
+        ItemFilter(group=("set_id", "a")),
+        ItemFilter(kind="trajectory", group=("set_id", None)),
+        ItemFilter(benchmark="full"),
+        ItemFilter(benchmark="full", scenario="coding", split="eval"),
+        ItemFilter(trajectory_set="week-1"),
+        ItemFilter(trajectory_set="week-2", scenario="coding"),
+        ItemFilter(id_prefix="coding/"),
+        ItemFilter(id_prefix="t", group=("set_id", "a")),
+        ItemFilter(scenario="unused"),
+    ]
+    for item_filter in filters:
+        for after in (0, store.read("acme", "sort").sequence):
+            paged: list[str] = []
+            cursor = after
+            while page := store.query("acme", item_filter, after=cursor, limit=2, content=False):
+                paged.extend(item.item_id for item in page)
+                cursor = page[-1].sequence
+            assert len(paged) == len(set(paged)), item_filter
+            assert store.count("acme", item_filter, after=after) == len(paged), (item_filter, after, paged)
+            if after == 0:
+                assert store.last_sequence("acme", item_filter) == cursor, item_filter
+    evaluated = store.query("acme", ItemFilter(scenario="coding", split="eval"))
+    assert [item.item_id for item in evaluated] == ["add", "sort", "plain"]
+    trained = store.query("acme", ItemFilter(scenario="coding", split="train"), content=False)
+    assert {"add", "sort", "t1", "t2"} <= {item.item_id for item in trained}
+    assert store.count("globex", ItemFilter(scenario="coding")) == 1
 
 
 def test_a_query_before_a_sequence_pages_backward_newest_first(store):
     store.create("acme", [trajectory(f"t{n}", trajectory_sets=["a"] if n != 3 else []) for n in range(1, 6)])
-    sequence = {item.item_id: item.sequence for item in store.query("acme")}
+    sequence = {item.item_id: item.sequence for item in store.query("acme", ItemFilter())}
     # The trajectory before t4 in the set a is t2: t3 is in no set.
-    assert [item.item_id for item in store.query("acme", trajectory_set="a", before=sequence["t4"], limit=1)] == ["t2"]
-    assert [item.item_id for item in store.query("acme", before=sequence["t5"])] == ["t4", "t3", "t2", "t1"]
-    assert [item.item_id for item in store.query("acme", after=sequence["t1"], before=sequence["t4"])] == ["t3", "t2"]
-    assert store.query("acme", before=sequence["t1"]) == ()
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(trajectory_set="a"), before=sequence["t4"], limit=1)
+    ] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), before=sequence["t5"])] == [
+        "t4",
+        "t3",
+        "t2",
+        "t1",
+    ]
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(), after=sequence["t1"], before=sequence["t4"])
+    ] == ["t3", "t2"]
+    assert store.query("acme", ItemFilter(), before=sequence["t1"]) == ()
     # A scenario's items page backward too: t2 and t4 are the ones that coding uses.
     store.update("acme", ["t2", "t4"], {"scenarios": {"coding": "train"}})
-    assert [item.item_id for item in store.query("acme", scenario="coding", before=sequence["t5"])] == ["t4", "t2"]
-    assert [item.item_id for item in store.query("acme", scenario="coding", before=sequence["t4"], limit=1)] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), before=sequence["t5"])] == [
+        "t4",
+        "t2",
+    ]
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), before=sequence["t4"], limit=1)
+    ] == ["t2"]
     for before in (0, -1, True, "2"):
         with pytest.raises(ValueError, match="before"):
-            store.query("acme", before=before)
+            store.query("acme", ItemFilter(), before=before)
 
 
 def test_a_query_keeps_the_items_whose_id_starts_with_a_prefix(store):
     store.create("acme", [trajectory(item_id) for item_id in ("e1:1:1:0", "e1:1:10:0", "e1_1:1:0", "e1%1:1:0")])
-    assert [item.item_id for item in store.query("acme", id_prefix="e1:1:1:")] == ["e1:1:1:0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:1:1:"))] == ["e1:1:1:0"]
     # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
-    assert [item.item_id for item in store.query("acme", id_prefix="e1_")] == ["e1_1:1:0"]
-    assert [item.item_id for item in store.query("acme", id_prefix="e1%")] == ["e1%1:1:0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1_"))] == ["e1_1:1:0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1%"))] == ["e1%1:1:0"]
 
 
 def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
@@ -832,7 +888,11 @@ def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
     # with a character after "e1:" that is larger than any ASCII character is still in the range.
     item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10")
     store.create("acme", [trajectory(item_id) for item_id in item_ids])
-    assert [item.item_id for item in store.query("acme", id_prefix="e1:")] == ["e1:", "e1:\U0010ffff", "e1:\u00e9"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:"))] == [
+        "e1:",
+        "e1:\U0010ffff",
+        "e1:\u00e9",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -843,21 +903,18 @@ def test_the_upper_bound_of_a_prefix_is_the_next_string_after_its_strings(prefix
     assert prefix_upper_bound(prefix) == bound
 
 
-def calls(*turns: int) -> list[NewItem]:
-    """The record items of calls of one conversation of the scenario ``coding``, with ``turns`` turns each."""
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
-
-
 def test_record_items_that_share_messages_read_back_exactly(store):
     items = calls(1, 2, 3)
     store.create("acme", items)
-    assert [canonical_json(item.content) for item in store.query("acme")] == [
+    assert [canonical_json(item.content) for item in store.query("acme", ItemFilter())] == [
         canonical_json(item.content) for item in items
     ]
-    assert [item.content for item in store.query("acme", kind="record")] == [item.content for item in items]
+    assert [item.content for item in store.query("acme", ItemFilter(kind="record"))] == [
+        item.content for item in items
+    ]
     assert store.read("acme", "coding/call-2").content == items[1].content
     assert store.delete("acme", "coding/call-2")
-    assert [item.content for item in store.query("acme")] == [items[0].content, items[2].content]
+    assert [item.content for item in store.query("acme", ItemFilter())] == [items[0].content, items[2].content]
     store.create("acme", [items[1]])
     assert store.read("acme", "coding/call-2").content == items[1].content
 
@@ -1053,7 +1110,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
         futures = held("e", "f", "a", "g")
         assert [future.exception(timeout=10) is None for future in futures] == [True, True, False, True]
         assert isinstance(futures[2].exception(), ItemConflictError)
-        assert {item.item_id for item in store.query("acme")} == set("abcdefg")
+        assert {item.item_id for item in store.query("acme", ItemFilter())} == set("abcdefg")
         # Two creates of one ID in one transaction: only the first stores it.
         futures = held("h", "i", "i")
         assert sorted(future.result(timeout=10)[0].inserted for future in futures[1:]) == [False, True]
@@ -1068,9 +1125,9 @@ def test_removing_a_scenario_drops_all_its_uses_and_keeps_the_items(store):
         store.update("acme", [made.item_id], {"scenarios": {"coding": None}})
 
     assert store.delete_scenario("acme", "coding") == 2
-    assert store.query("acme", scenario="coding") == ()
+    assert store.query("acme", ItemFilter(scenario="coding")) == ()
     assert store.uses.page("acme", "coding", kinds=("record", "trajectory")) == ()
-    assert [(item.item_id, dict(item.scenarios)) for item in store.query("acme")] == [
+    assert [(item.item_id, dict(item.scenarios)) for item in store.query("acme", ItemFilter())] == [
         (made.item_id, {"review": "train"}),
         ("t1", {"review": "train"}),
     ]
@@ -1090,7 +1147,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
 
     assert store.delete("acme", "t1") is True
     assert store.read("acme", "t1") is None
-    assert [item.item_id for item in store.query("acme")] == ["t0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t0"]
     assert store.sets("acme", "trajectory_set") == ()
     assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
     assert store.delete("acme", "t1") is False
@@ -1103,7 +1160,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     (restored,) = store.deleted_items.restore("acme", ["t1"])
     assert restored == replace(kept, inserted=False)
     assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
-    assert [item.item_id for item in store.query("acme")] == ["t0", "t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t0", "t1"]
     assert [group.value for group in store.sets("acme", "trajectory_set")] == ["week-1"]
     # Each use comes back with a new sequence, so a trainer reads the item again.
     assert uses_of(store, "coding", after=last_use, kind="trajectory") == [("t1", "train", None)]
@@ -1237,8 +1294,8 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
 
     store.create("acme", calls(1, 2, 3))
     assert store.record_retention.prune(0) == 5
-    assert store.query("acme", kind="record") == () and store.query("globex") == ()
-    assert [item.item_id for item in store.query("acme")] == ["t1"]
+    assert store.query("acme", ItemFilter(kind="record")) == () and store.query("globex", ItemFilter()) == ()
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
     assert store.record_retention.loss("acme", "coding").record_count == 5
     assert node_counts(store)[0] == 0
 
@@ -1253,9 +1310,9 @@ def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(sto
     watermarks = store.uses.record_watermarks("acme")
     assert watermarks == {"coding": second.sequence, "reader": first.sequence}
     assert watermarks == {
-        scenario: store.last_sequence("acme", kind="record", scenario=scenario) for scenario in watermarks
+        scenario: store.last_sequence("acme", ItemFilter(kind="record", scenario=scenario)) for scenario in watermarks
     }
-    assert store.query("acme", kind="record", scenario="reader", after=watermarks["reader"]) == ()
+    assert store.query("acme", ItemFilter(kind="record", scenario="reader"), after=watermarks["reader"]) == ()
     assert store.uses.record_watermarks("globex") == {}
 
 
@@ -1311,7 +1368,9 @@ def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(op
         assert [item.sequence for item in created] == sorted(item.sequence for item in created)
         links = store.record_links("acme", [item.item_id for item in created])
         assert [links[item.item_id].parent for item in created] == [f"coding/call-{turn}" for turn in range(2, 12)]
-        assert [item.content for item in store.query("acme")] == [item.content for item in calls(*range(1, 13))]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [
+            item.content for item in calls(*range(1, 13))
+        ]
 
 
 def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
@@ -1335,7 +1394,7 @@ def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
     "read",
     [
         lambda store: store.read("acme", "coding/call-2").item_id,
-        lambda store: [item.item_id for item in store.query("acme", kind="record")],
+        lambda store: [item.item_id for item in store.query("acme", ItemFilter(kind="record"))],
         lambda store: list(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
     ],
     ids=["read", "query", "record_links"],
@@ -1455,9 +1514,10 @@ def test_query_and_count_keep_the_records_of_one_origin_and_request_type(store):
     store.create("acme", [*calls(1, 2), record_item(report), other, trajectory("t1", scenarios={"coding": "train"})])
     store.update("acme", [other.item_id], {"scenarios": {"coding": "train"}})
 
-    def ids(**filters):
-        found = [item.item_id for item in store.query("acme", kind="record", scenario="coding", **filters)]
-        assert store.count("acme", kind="record", scenario="coding", **filters) == len(found)
+    def ids(after=0, **filters):
+        records = ItemFilter(kind="record", scenario="coding", **filters)
+        found = [item.item_id for item in store.query("acme", records, after=after)]
+        assert store.count("acme", records, after=after) == len(found)
         return found
 
     assert ids() == ["coding/call-1", "coding/call-2", "coding/rep", "review/other"]
@@ -1466,22 +1526,25 @@ def test_query_and_count_keep_the_records_of_one_origin_and_request_type(store):
     assert ids(request_type="inference") == ["coding/call-1", "coding/call-2", "review/other"]
     first = store.read("acme", "coding/call-1").sequence
     assert ids(origin="coding", after=first) == ["coding/call-2", "coding/rep"]
-    assert store.count("acme") == 5
+    assert store.count("acme", ItemFilter()) == 5
     newest = store.read("acme", "coding/rep").sequence
-    assert store.last_sequence("acme", kind="record", scenario="coding", origin="coding") == newest
-    assert store.last_sequence("acme", kind="record", origin="review") == store.read("acme", "review/other").sequence
-    assert store.last_sequence("globex") == 0
+    assert store.last_sequence("acme", ItemFilter(kind="record", scenario="coding", origin="coding")) == newest
+    assert (
+        store.last_sequence("acme", ItemFilter(kind="record", origin="review"))
+        == store.read("acme", "review/other").sequence
+    )
+    assert store.last_sequence("globex", ItemFilter()) == 0
     with pytest.raises(ValueError, match="kind='record'"):
-        store.query("acme", origin="coding")
+        store.query("acme", ItemFilter(origin="coding"))
     with pytest.raises(ValueError, match="request_type"):
-        store.count("acme", kind="record", request_type="training")
+        store.count("acme", ItemFilter(kind="record", request_type="training"))
 
 
 def test_items_survive_a_restart(open_durable_store):
     with closing(open_durable_store()) as first:
         first.create("acme", [trajectory("t1", scenarios={"coding": "train"})])
     with closing(open_durable_store()) as second:
-        assert [item.item_id for item in second.query("acme", scenario="coding")] == ["t1"]
+        assert [item.item_id for item in second.query("acme", ItemFilter(scenario="coding"))] == ["t1"]
         assert second.delete("acme", "t1") is True
         assert second.delete("acme", "t1") is False
 
@@ -1510,7 +1573,7 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
         store = dispatcher.data.store
         assert type(store) is store_class
         store.create("acme", [trajectory("t1")])
-        assert [item.item_id for item in store.query("acme")] == ["t1"]
+        assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
     finally:
         dispatcher.close()
     if store_class is SQLiteDataStore:
@@ -1592,7 +1655,7 @@ def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_
         with ThreadPoolExecutor(max_workers=8) as pool:
             outcomes = list(pool.map(create, range(8)))
         reader = stores[0]
-        assert len(reader.query("acme")) == 10
+        assert len(reader.query("acme", ItemFilter())) == 10
         stored_text = reader.read("acme", "t0").content["steps"][0]["message"]
         # Whichever content came first is stored; every other call with that content changed nothing.
         assert outcomes.count("conflict") == (7 if stored_text == "changed" else 1)
@@ -1978,10 +2041,15 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
         ).scalar_one()
     assert len(json.loads(kept)) == entries[2] - entries[1]
 
-    found = store.query("acme", kind="record", origin="coding", group=("evaluation_id", "e1"), content=False)
+    found = store.query(
+        "acme", ItemFilter(kind="record", origin="coding", group=("evaluation_id", "e1")), content=False
+    )
     assert [item.item_id for item in found] == ids
     assert all(item.scenarios == {} for item in found)
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == [
+        "coding/call-1",
+        "coding/call-2",
+    ]
     assert [use.item.item_id for use in store.uses.page("acme", "coding", kinds=("record",))] == [
         "coding/call-1",
         "coding/call-2",
@@ -2004,7 +2072,7 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     # Pruning deletes and counts the scenario's own calls only; evaluation calls stay.
     assert store.record_retention.prune(0) == 2
     assert store.record_retention.loss("acme", "coding").record_count == 2
-    assert [item.item_id for item in store.query("acme", kind="record")] == ids
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == ids
 
 
 def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before_reads_as_an_agent_call(store):
@@ -2137,15 +2205,18 @@ def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(
         "coding/call-2": RecordLink("coding/call-1", entries[2]),
     }
     assert store.read("acme", ids[1]).content == second.content
-    found = store.query("acme", kind="record", id_prefix="coding/generation:r1:", content=False)
+    found = store.query("acme", ItemFilter(kind="record", id_prefix="coding/generation:r1:"), content=False)
     assert [item.item_id for item in found] == ids[:3]
     assert all(item.scenarios == {} for item in found)
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == [
+        "coding/call-1",
+        "coding/call-2",
+    ]
     with pytest.raises(ValueError, match="no scenario"):
         store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
     # Pruning deletes and counts the scenario's own calls only.
     assert store.record_retention.prune(0) == 2
-    assert [item.item_id for item in store.query("acme", kind="record")] == [*ids, evaluation.item_id]
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [*ids, evaluation.item_id]
 
 
 @pytest.mark.parametrize(
@@ -2242,14 +2313,14 @@ def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tu
 def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_them(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sub", "math", "old")])
     store.create("acme", [benchmark_task(tmp_path, "sort", "lists")])
-    before = {item.item_id: item.metadata for item in store.query("acme", kind="task")}
+    before = {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))}
 
     held = ScenarioHold("coding", "benchmark", "math", "train", 2)
     assert store.holds.hold("acme", "coding", "benchmark", "math", "train") == held
 
     assert uses_of(store, "coding") == [("add", "train", "math"), ("sub", "train", "math")]
-    assert {item.item_id: item.metadata for item in store.query("acme", kind="task")} == before
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add", "sub"]
+    assert {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))} == before
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["add", "sub"]
     assert store.uses.splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
     assert store.holds.of_scenario("acme", "coding") == (held,)
     assert store.holds.of_scenario("acme", "other") == () and uses_of(store, "other") == []
@@ -2278,7 +2349,7 @@ def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_
     # A task in two held benchmarks is there twice, and it can train and be evaluated at the same time.
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "train", "math"), ("add", "train", "easy")]
     assert store.uses.splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["add"]
 
     # A scenario can hold one benchmark in both splits: the holds are apart, and each gives its own use.
     last = store.uses.last_sequence("acme", "coding")
@@ -2400,8 +2471,8 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         ["a", "b"],
         [("a", 2)],
     )
-    assert [item.item_id for item in store.query("acme", trajectory_set="a")] == ["t0", "t1"]
-    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(trajectory_set="a"))] == ["t0", "t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add"]
 
     # A scenario that holds both sets uses t1 once through each.
     store.holds.hold("acme", "coding", "trajectory_set", "a", "train")
@@ -2461,12 +2532,15 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
         """What the store gives for the uses of coding: the records and items in item order, their counts, and the
         newest record of coding."""
         return (
-            [item.item_id for item in store.query("acme", kind="record", scenario="coding")],
-            [item.item_id for item in store.query("acme", kind="record", scenario="coding", origin="coding")],
-            [item.item_id for item in store.query("acme", scenario="coding", content=False)],
-            store.count("acme", scenario="coding"),
-            store.count("acme", kind="record", scenario="coding", origin="coding", after=1),
-            store.last_sequence("acme", kind="record", scenario="coding", origin="coding"),
+            [item.item_id for item in store.query("acme", ItemFilter(kind="record", scenario="coding"))],
+            [
+                item.item_id
+                for item in store.query("acme", ItemFilter(kind="record", scenario="coding", origin="coding"))
+            ],
+            [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), content=False)],
+            store.count("acme", ItemFilter(scenario="coding")),
+            store.count("acme", ItemFilter(kind="record", scenario="coding", origin="coding"), after=1),
+            store.last_sequence("acme", ItemFilter(kind="record", scenario="coding", origin="coding")),
         )
 
     with closing(open_durable_store()) as store:
@@ -2616,7 +2690,7 @@ def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
     joined = store.join_set("acme", "benchmark", "full", ["add", "sub"])
     assert [item.metadata["benchmarks"] for item in joined] == [["lite", "full"], ["full"]]
     assert store.join_set("acme", "benchmark", "full", ["add", "sub"]) == joined
-    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add", "sub"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add", "sub"]
     assert sorted(uses_of(store, "coding", kind="task")) == [("add", "train", "full"), ("sub", "train", "full")]
     # All or none: an unknown item, or one that no benchmark has.
     with pytest.raises(ItemNotFoundError):
@@ -2626,7 +2700,7 @@ def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
     for kind, name in (("collection", "third"), ("benchmark", "")):
         with pytest.raises(ValueError, match="a set's"):
             store.join_set("acme", kind, name, ["add"])
-    assert store.query("acme", benchmark="third") == ()
+    assert store.query("acme", ItemFilter(benchmark="third")) == ()
 
 
 def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
@@ -2635,6 +2709,83 @@ def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
         names = [f"set-{index}" for index in range(16)]
         list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
         assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
+
+
+def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "old", "eval")
+    changes = {"benchmarks": ListChange(added=("full", "lite"), removed=("old",)), "tags": ListChange(added=("a",))}
+    (changed,) = store.update_lists("acme", ["add"], changes)
+    assert changed.metadata["benchmarks"] == ["lite", "full"]
+    assert (changed.metadata["tags"], changed.metadata["note"]) == (["a"], "keep")
+    # The same change again changes nothing.
+    assert store.update_lists("acme", ["add"], changes) == (changed,)
+    assert store.read("acme", "add").metadata == changed.metadata
+    # The sets and the uses that the holds give follow the change.
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add"]
+    assert store.query("acme", ItemFilter(benchmark="old")) == ()
+    assert uses_of(store, "coding") == [("add", "train", "full")]
+    # A removal of a value that the list does not have, from a key that the item does not have, adds no key.
+    (unchanged,) = store.update_lists("acme", ["t0"], {"labels": ListChange(removed=("x",))})
+    assert "labels" not in unchanged.metadata
+
+
+def test_a_list_change_refuses_a_value_that_is_no_list_and_changes_nothing(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", note="text"), trajectory("t0")])
+    before = store.read("acme", "add").metadata
+    add = ListChange(added=("x",))
+    for item_ids, changes, error, message in (
+        (["add"], {"note": add}, ValueError, "metadata.note is not a list"),
+        (["add"], {"scenarios": add}, ValueError, "metadata.scenarios is not a list"),
+        (["add"], {"kind": add}, ValueError, "metadata.kind is not a list"),
+        (["add"], {"origin": add}, ValueError, "metadata.origin is set at creation"),
+        (["add", "t0"], {"benchmarks": add}, ValueError, "only a task item"),
+        (["add"], {}, ValueError, "at least one key"),
+        (["add", "missing"], {"benchmarks": add}, ItemNotFoundError, "missing"),
+    ):
+        with pytest.raises(error, match=message):
+            store.update_lists("acme", item_ids, changes)
+    assert store.read("acme", "add").metadata == before
+    for added, removed, message in (
+        (("x", "x"), (), "distinct"),
+        (("",), (), "non-empty"),
+        (("x",), ("x",), "adds and removes 'x'"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ListChange(added, removed)
+    # A change keeps its own tuple: a later change of the caller's list does not change it.
+    values = ["x"]
+    change = ListChange(added=values)  # type: ignore[arg-type]
+    values.append("x")
+    assert (change.added, change.applied([])) == (("x",), ["x"])
+    # Non-string and unhashable entries stay in place in their original order.
+    mixed = [{"k": 1}, "old", 3, "keep", "old"]
+    assert ListChange(added=("new", "keep"), removed=("old",)).applied(mixed) == [{"k": 1}, 3, "keep", "new"]
+    # Empty item IDs return () for update, update_lists and join_set, while keeping owner and change validation.
+    assert store.update("acme", [], {"note": "x"}) == ()
+    assert store.update_lists("acme", [], {"tags": add}) == ()
+    assert store.join_set("acme", "benchmark", "full", []) == ()
+    with pytest.raises(ValueError, match="owner"):
+        store.update_lists("a/b", [], {"tags": add})
+    with pytest.raises(ValueError, match="at least one key"):
+        store.update_lists("acme", [], {})
+
+
+def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add", "old-0", "old-1", tags=["old-0", "old-1"])])
+        names = [f"set-{index}" for index in range(16)]
+
+        def change(index: int) -> None:
+            # Each writer adds its own value; two writers also remove the values that the item started with.
+            removed = (f"old-{index}",) if index < 2 else ()
+            change = ListChange(added=(names[index],), removed=removed)
+            store.update_lists("acme", ["add"], {"benchmarks": change, "tags": change})
+
+        list(pool.map(change, range(len(names))))
+        metadata = store.read("acme", "add").metadata
+        assert sorted(metadata["benchmarks"]) == sorted(metadata["tags"]) == sorted(names)
 
 
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
@@ -2696,8 +2847,13 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
         with closing(open_durable_store()) as store:
             assert uses_of(store, "coding", kind="trajectory") == [("t3", "train", None), ("t1", "train", None)]
             # A copied use has the sequence of its item, so a query of the scenario's items reads them in item order.
-            assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1", "t3"]
-            assert [item.item_id for item in store.query("acme", id_prefix="t")] == ["t1", "t2", "t3", "t4"]
+            assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1", "t3"]
+            assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="t"))] == [
+                "t1",
+                "t2",
+                "t3",
+                "t4",
+            ]
             assert store.read("acme", "t1").metadata == {
                 "kind": "trajectory",
                 "owner": "acme",

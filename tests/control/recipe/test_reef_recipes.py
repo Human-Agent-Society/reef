@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import tests
 from tests.support.grouped_pg import PgAlgorithm
-from tests.support.recipe_files import OPD_MOUNT, SDPO_MOUNT, mounted_recipe
+from tests.support.recipe_files import OPD_MOUNT, SDPO_MOUNT, load_recipe_config, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -24,7 +24,7 @@ from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.config.parsing import service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
-from reef.control.recipe.config import load_recipe_config, recipe_config_from_mapping
+from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for

@@ -7,13 +7,14 @@ from contextlib import closing
 
 import pytest
 from sqlalchemy import event, func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
 from reef.storage.data import segments as segments_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
@@ -22,7 +23,6 @@ from reef.storage.data.segments import (
     SegmentStore,
     segment_lines,
 )
-from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data import compaction
 from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data import writes
@@ -33,10 +33,6 @@ ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}}
 
 def trajectory(item_id: str, text: str) -> NewItem:
     return NewItem(item_id, {**ATIF, "steps": [{"step_id": 1, "message": text}]}, {"kind": "trajectory"})
-
-
-def calls(*turns: int) -> list[NewItem]:
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -104,8 +100,8 @@ def test_new_trajectory_items_go_to_one_segment_and_read_back(open_store, tmp_pa
         assert waiting_rows(store) == (0, 0)
         assert [len(path.read_text().splitlines()) for path in segment_files(tmp_path)] == [2]
         assert store.read("acme", "t2").content == created[1].content
-        assert [item.content for item in store.query("acme")] == [item.content for item in created]
-        assert [item.content for item in store.query("acme", content=False)] == [None, None]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in created]
+        assert [item.content for item in store.query("acme", ItemFilter(), content=False)] == [None, None]
         # The same content again writes no new segment.
         store.create("acme", [trajectory("t1", "one")])
         assert len(segment_files(tmp_path)) == 1
@@ -127,7 +123,7 @@ def test_small_new_trajectory_items_wait_in_the_database_for_one_segment(open_st
         store.maintain()
         assert waiting_rows(store) == (0, 0)
         assert [len(path.read_text().splitlines()) for path in segment_files(tmp_path)] == [3]
-        assert [item.content for item in store.query("acme")] == [item.content for item in created]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in created]
         # A call with enough content writes its own segment.
         store.create("acme", [trajectory("t3", "3"), trajectory("t4", "4")])
         assert waiting_rows(store) == (0, 0) and len(segment_files(tmp_path)) == 2
@@ -142,7 +138,7 @@ def test_a_failed_revision_releases_only_its_unpublished_segments(open_store, mo
         def interrupted():
             yield new
             assert len(segment_files(tmp_path)) == 2
-            assert [item.item_id for item in store.query("acme")] == ["old"]
+            assert [item.item_id for item in store.query("acme", ItemFilter())] == ["old"]
             raise RuntimeError("source interrupted")
 
         with pytest.raises(RuntimeError, match="source interrupted"):
@@ -178,7 +174,7 @@ def test_maintain_moves_waiting_content_into_segments_and_reads_stay_exact(open_
     with closing(open_store()) as store:
         store.maintain()
         assert waiting_rows(store) == (0, 0)
-        assert [item.content for item in store.query("acme")] == [item.content for item in created]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in created]
         assert store.read("acme", "coding/call-3").content == items[2].content
         # A record that continues a moved node still links to it, and reads back whole.
         later = calls(4)
@@ -214,7 +210,7 @@ def test_maintain_reads_the_waiting_content_of_postgres_a_few_rows_at_a_time(pos
         # A client-side cursor holds every waiting row of the owner at once, which can be many segments.
         assert content_cursors and set(content_cursors) == {"ServerCursor"}
         assert waiting_rows(store) == (0, 0)
-        assert [item.content for item in store.query("acme")] == [item.content for item in items]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in items]
     task_files.close()
 
 
@@ -232,7 +228,7 @@ def test_maintain_merges_the_segments_of_small_writes_and_reads_stay_exact(open_
         store.maintain()
         # The two oldest fill one segment; the third waits for more. The old segments stay for a reader.
         assert sorted(len(path.read_text().splitlines()) for path in segment_files(tmp_path)) == [1, 1, 1, 2]
-        assert [item.content for item in store.query("acme")] == [item.content for item in created]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [item.content for item in created]
         monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         store.maintain()
         assert sorted(len(path.read_text().splitlines()) for path in segment_files(tmp_path)) == [1, 2]
@@ -259,7 +255,7 @@ def test_maintain_deletes_only_segments_that_no_row_uses(open_store, monkeypatch
         assert store.deleted_items.purge("acme", "t1")
         store.maintain()
         assert len(segment_files(tmp_path)) == 1
-        assert [item.item_id for item in store.query("acme")] == ["t3"]
+        assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t3"]
         with store.transaction() as connection:
             assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 1
 
@@ -280,7 +276,7 @@ def test_a_store_without_segments_refuses_to_guess_moved_content(open_store):
     with closing(open_store()) as store:
         store.create("acme", [trajectory("t1", "one")])
     with closing(open_store(segments=False)) as store:
-        assert store.query("acme", content=False)[0].item_id == "t1"
+        assert store.query("acme", ItemFilter(), content=False)[0].item_id == "t1"
         with pytest.raises(sql_data.ReefError, match="segment"):
             store.read("acme", "t1")
 

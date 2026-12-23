@@ -17,6 +17,7 @@ from reef.plugins.work_queue import (
     EvaluationCallSummary,
     EvaluationRollout,
 )
+from reef.storage.data.queries import ItemFilter
 from reef.testing.samples import scenario_samples
 from reef.testing.scenarios import scenario_session
 
@@ -61,7 +62,7 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
             assert reader.status_json("math", [stored])[0]["progress"]["total"] == 1
             assert reader.summaries_json("math")[0]["progress"]["total"] == 1
         # The data store keeps the items of the owner; the scenario has none yet.
-        assert list(reads.data.query("acme", kind="record", scenario="math")) == []
+        assert list(reads.data.query("acme", ItemFilter(kind="record", scenario="math"))) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
     finally:
         reads.close()

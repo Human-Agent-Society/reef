@@ -19,6 +19,7 @@ from tests.support.component_trainers import _dispatcher as two_trainer_dispatch
 from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher, report_records, wait_for_rows
 from tests.support.recipe_sources import tar_gz
+from tests.support.round_scripts import TOKEN, bearer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
@@ -37,7 +38,7 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
-from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.auth import RoundCredential
 from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.requirements import artifact_chain
@@ -49,7 +50,6 @@ from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
-TOKEN = "service-token"
 SKILL = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
 ROUND = "/reef/scenarios/s/rounds/v1"
 MANIFEST = b"""\
@@ -67,11 +67,6 @@ SRC_ONLY = MANIFEST.replace(b"tests: {entry: tests/test.sh, timeout_sec: 300}\n"
 def src_credential(run: RecipeRun) -> RoundCredential:
     """The credential of ``src`` in round 0 of ``run``."""
     return RoundCredential("s", run.run_id, 0, 1, "src", int(time.time()) + 600)
-
-
-def bearer(run: RecipeRun, phase: str) -> dict[str, str]:
-    credential = RoundCredential("s", run.run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 def pi_dispatcher(tmp_path: Path, *, activation: PluginReference | None = None, method: object = None) -> Dispatcher:
@@ -148,7 +143,7 @@ def test_src_imports_an_edited_tree_that_serves_once_the_round_chooses_it(tmp_pa
 
     async def run_src() -> str:
         async with served(dispatcher) as client:
-            src = bearer(run, "src")
+            src = bearer(run.run_id, "src")
             context = await (await client.get(f"{ROUND}/round", headers=src)).json()
             start = context["serving_artifact"]
             assert start == creation["artifact_id"]
@@ -214,7 +209,7 @@ def test_a_refused_import_says_why_and_leaves_no_artifact(tmp_path: Path, monkey
 
     async def run_src() -> None:
         async with served(dispatcher) as client:
-            src = bearer(run, "src")
+            src = bearer(run.run_id, "src")
             for files, reason in (
                 ({"notes.txt": "x", "rules.md": " "}, "not a path of the pi harness tree"),
                 ({"notes.txt": "x", "rules.md": " "}, "rules.md: the file is empty"),
@@ -251,7 +246,7 @@ def test_a_refused_import_says_why_and_leaves_no_artifact(tmp_path: Path, monkey
             assert made.status == 200, await made.text()
 
             # The tests read an artifact and import none.
-            tests = bearer(run, "tests")
+            tests = bearer(run.run_id, "tests")
             read = await client.get(f"{ROUND}/artifacts/{creation['artifact_id']}/tree", headers=tests)
             assert read.status == 200 and (await read.json())["files"] == dict(PI_SEED.files)
             refused = await client.post(f"{ROUND}/artifacts", headers=tests, json={**body, "key": "t"})
@@ -284,7 +279,7 @@ def test_an_import_whose_run_ends_meanwhile_publishes_nothing(tmp_path: Path, mo
     async def run_src() -> None:
         async with served(dispatcher) as client:
             body = {"key": "k", "files": dict(PI_SEED.files), "parent_artifact_id": before[0]["artifact_id"]}
-            refused = await client.post(f"{ROUND}/artifacts", headers=bearer(run, "src"), json=body)
+            refused = await client.post(f"{ROUND}/artifacts", headers=bearer(run.run_id, "src"), json=body)
             assert refused.status == 403 and "round_closed" in await refused.text()
 
     try:
@@ -323,7 +318,7 @@ def test_an_import_keeps_the_other_components_and_needs_the_recipes_target_and_p
                     "files": {"rules.md": "Be brief.\n"},
                     "parent_artifact_id": before[HARNESS]["active"],
                 }
-                answer = await client.post(f"{ROUND}/artifacts", headers=bearer(run, "src"), json=body)
+                answer = await client.post(f"{ROUND}/artifacts", headers=bearer(run.run_id, "src"), json=body)
                 assert answer.status == status and reason in await answer.text(), await answer.text()
                 return await answer.json() if status == 200 else {}
 
@@ -344,14 +339,16 @@ def test_an_import_keeps_the_other_components_and_needs_the_recipes_target_and_p
 async def import_files(client: TestClient, run: RecipeRun, key: str, parent: str, files: dict) -> str:
     """The artifact that an import of ``files`` makes."""
     body = {"key": key, "files": files, "parent_artifact_id": parent}
-    answer = await client.post(f"{ROUND}/artifacts", headers=bearer(run, "src"), json=body)
+    answer = await client.post(f"{ROUND}/artifacts", headers=bearer(run.run_id, "src"), json=body)
     assert answer.status == 200, await answer.text()
     return (await answer.json())["artifact_id"]
 
 
 async def propose(client: TestClient, run: RecipeRun, artifact_id: str) -> tuple[int, str]:
     """The status and the text of the answer to a proposal of ``artifact_id``."""
-    answer = await client.post(f"{ROUND}/propose", headers=bearer(run, "src"), json={"artifact_id": artifact_id})
+    answer = await client.post(
+        f"{ROUND}/propose", headers=bearer(run.run_id, "src"), json={"artifact_id": artifact_id}
+    )
     return answer.status, await answer.text()
 
 
@@ -658,7 +655,7 @@ def test_a_scenario_without_a_file_component_gives_no_tree(tmp_path: Path) -> No
 
         async def run_src() -> None:
             async with served(dispatcher) as client:
-                src = bearer(run, "src")
+                src = bearer(run.run_id, "src")
                 body = {"key": "k", "files": {"rules.md": "x"}, "parent_artifact_id": artifact_id}
                 for answer in (
                     await client.get(f"{ROUND}/artifacts/{artifact_id}/tree", headers=src),

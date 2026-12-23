@@ -397,10 +397,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         """Serialize the current algorithm state for artifact metadata."""
         return dict(self._state)
 
-    @property
-    def data_offset(self) -> int:
-        return self._data_offset
-
     def job_loop_required(self) -> JobLoop:
         """The job loop of a trainer that trains; raise ``RuntimeError`` for one that does not."""
         if self._job_loop is None:

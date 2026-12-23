@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.held_jobs import HeldComponent
+from tests.support.runtime_stubs import live_objects
 from tests.support.script_process import run_script
 from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
@@ -36,7 +37,6 @@ from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
-from reef.core.training_jobs import JobStatus
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
@@ -44,7 +44,6 @@ from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.data.items import NewItem
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "autoenvscaling" / "recipe"
@@ -152,34 +151,6 @@ class Designers:
                 time.sleep(0.02)
 
 
-class HeldComponent(StubTrainingComponent):
-    """A training component whose task jobs run until a test ends them. ``tasks`` holds the seeds of each job."""
-
-    def __init__(self, checkpoint_root: Path) -> None:
-        super().__init__(checkpoint_root, shares_scenarios=True)
-        self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
-
-    def submit(self, job: TrainingJob) -> None:
-        if job.job_id in self.statuses:
-            return
-        self.tasks.append([sample.metadata["task"]["name"] for sample in job.data.read().samples])
-        self.submitted.append(job)
-        self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-    def end(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
-        """End the last job: ``rewards`` maps its seeds to the rewards of their rollouts."""
-        job = self.submitted[-1]
-        found = {task: list(rewards[task]) for task in self.tasks[-1] if task in rewards}
-        saved = () if error is not None else self.train(job)
-        state = "finished" if error is None else "failed"
-        self.statuses[job.job_id] = JobStatus(
-            job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
-        )
-
-
 class Rounds:
     """A run of the recipe directory ``recipe`` on a scenario that holds ``seed_tasks`` in ``train``, whose rounds a test
     steps.
@@ -203,7 +174,7 @@ class Rounds:
         self.work = tmp_path
         self.recipe = recipe
         self.script_stops = ScriptStops(self.work)
-        self.component = HeldComponent(tmp_path / "checkpoints")
+        self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=False)
         self.runtime = ArtifactRuntime()
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
         self.dispatcher.lifecycle.round_loop.stop()

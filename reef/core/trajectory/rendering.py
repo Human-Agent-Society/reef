@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
@@ -346,19 +347,29 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     candidates all drop is left out. A teacher reads one student reply, so a sample with a teacher request or teacher
     candidates that renders as several segments is left out. A trajectory with tokens, such as a task rollout of the
     component, and a task sample stay as they are. For text samples, the last request's ``chat_template_kwargs``
-    override the template's own arguments (``recorded_template_arguments``).
+    override the template's own arguments (``recorded_template_arguments``). Samples that share one document, as the
+    times that a job trains one trajectory do (``read_job_data``), render once and share the result.
     """
     samples: list[Sample] = []
     left_out: list[int] = []
+    # The samples of ``data`` keep each document alive, so an ID names one document during the call.
+    uses = Counter(id(sample.trajectory) for sample in data.samples if isinstance(sample, TrajectorySample))
+    shared: dict[int, list[TrajectorySample] | None] = {}
     for index, sample in enumerate(data.samples):
         if not isinstance(sample, TrajectorySample) or sample.training.get("tokens"):
             samples.append(sample)
             continue
-        rendered = rendered_samples(sample, template)
+        document = id(sample.trajectory)
+        rendered = shared[document] if document in shared else rendered_samples(sample, template)
+        if uses[document] > 1:
+            shared[document] = rendered
         if rendered is None:
             left_out.append(index)
         else:
-            samples.extend(rendered)
+            records = sample.source_agent_record_ids
+            samples.extend(
+                replace(segment, group_id=sample.group_id, source_agent_record_ids=records) for segment in rendered
+            )
     return JobData(data.data_id, tuple(samples), request=data.request), tuple(left_out)
 
 
