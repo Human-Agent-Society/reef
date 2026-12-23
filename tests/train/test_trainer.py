@@ -25,6 +25,7 @@ from tests.support.runtime_stubs import (
 from tests.support.samples import open_sample_store, sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
+from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
@@ -43,6 +44,7 @@ from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
@@ -997,3 +999,57 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
         assert sample_keys == []
     finally:
         job_store.close()
+
+
+@pytest.mark.unit
+def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
+    session, samples = open_sample_store(tmp_path / "records", "math")
+    trainer_samples = samples.for_trainer("agent")
+    job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")
+    job_store = SQLiteDataStore(tmp_path / "jobs", job_tasks)
+    try:
+        samples.data.create(
+            samples.owner,
+            [
+                NewItem(
+                    "task-a",
+                    write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path),
+                    {"kind": "task", "scenarios": {"math": "train"}},
+                )
+            ],
+        )
+
+        class BatchedTaskJobData(ThresholdJobData):
+            accepts_imported_tasks = True
+            builds_job_data_in_batches = True
+
+        def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
+            return threshold_pipeline(context, stores=stores, jobs=BatchedTaskJobData(context, None, None))
+
+        trainer = Trainer.build(
+            "math",
+            memory_records("math"),
+            pipeline_factory=pipeline,
+            job_loop=JobLoop(RecordingComponent(), scenario="math", data_store=job_store),
+            root=STUB_ROOT,
+            training_mode="manual",
+            task_storage=session.tasks,
+            samples=trainer_samples,
+        )
+        request = TrainingRequest.from_json(
+            {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["task-a"]},
+            request_id="req-task",
+        )
+        trainer.pipeline.queue_requests([request])
+        trainer.pipeline.build_job_data(None)
+
+        pending = trainer.pipeline.job_data.pending
+        assert pending is not None and pending.directory is not None
+        assert pending.directory.reader is job_store.job_directories
+        assert pending.directory.read().sample_count == 1
+        with job_store.transaction() as connection:
+            job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
+        assert job_keys == [pending.directory.key]
+    finally:
+        job_store.close()
+        job_tasks.close()

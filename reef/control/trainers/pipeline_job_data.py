@@ -18,7 +18,7 @@ from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples
+from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples, job_task_files
 from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples, consumed_sample_id
@@ -379,6 +379,12 @@ class PipelineJobData:
 
         directories = store.data.job_directories if self.job_directories is None else self.job_directories
         directory = directories.write_batches(data_id, plan_batches)
+        if directories.task_files is not store.data.task_files:
+            for task in dict.fromkeys(job_task_files(directory.path)):
+                source = store.data.task_files.stored_path(task.partition, task.digest)
+                with store.data.task_files.hold(source):
+                    if not directories.task_files.contains(task.partition, task.digest, source.name):
+                        directories.task_files.write(task.partition, source)
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         data = StoredJobData(data_id, (), request=request, written_samples=written_samples)
         reservation = JobReservation(data, plan.taken_sample_ids, start.parameters, directory)
