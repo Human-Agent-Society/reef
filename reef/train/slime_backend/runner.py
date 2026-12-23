@@ -214,6 +214,10 @@ class SlimeJobRunner(SlimeJobs):
 
     def close_resources(self) -> None:
         errors = []
+        try:
+            self.algorithm.close()
+        except Exception as exc:
+            errors.append(exc)
         for group in (self.critic_group, self.group):
             if group is not None:
                 try:

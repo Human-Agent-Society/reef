@@ -644,6 +644,28 @@ def test_from_config_reads_the_key_from_the_named_environment_variable() -> None
         ModelBinding.from_config({"model": "m"}, {}, where="harness.models.t")
 
 
+def test_a_model_entry_takes_both_spellings_and_refuses_a_key_that_nothing_reads() -> None:
+    entry = {"url": "http://u", "model": "m"}
+    metadata = {"context-window": 1000, "reasoning": True}
+    binding = ModelBinding.from_config(
+        {**entry, "api-key-env": "KEY", "timeout-s": 30, "metadata": metadata}, {"KEY": "sk"}
+    )
+    assert (binding.api_key, binding.timeout_s) == ("sk", 30.0)
+    assert binding.metadata == ModelMetadata(context_window=1000, reasoning=True)
+    where = "harness.models.t"
+    # Each of these was ignored: the calls had no key, or the default time limit.
+    for wrong in ("api_key_name", "timeout"):
+        with pytest.raises(ValueError, match=rf"harness\.models\.t does not take {wrong}; it takes api, api-key, "):
+            ModelBinding.from_config({**entry, wrong: "x"}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t names timeout-s twice, in both spellings"):
+        ModelBinding.from_config({**entry, "timeout-s": 1, "timeout_s": 2}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t must be an object"):
+        ModelBinding.from_config("m", {}, where=where)
+    for wrong_metadata in ({"reasoning": True}, {**metadata, "window": 1}):
+        with pytest.raises(ValueError, match="model metadata"):
+            ModelMetadata.from_config(wrong_metadata)
+
+
 def test_the_deployment_declares_named_models_under_harness_models() -> None:
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
     teacher = {"url": "http://big", "model": "large", "api_key_env": "TEACHER_KEY"}

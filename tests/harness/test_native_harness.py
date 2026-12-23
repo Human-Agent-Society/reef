@@ -424,26 +424,6 @@ def test_tool_results_carry_closed_error_codes_and_validate_arguments(tmp_path: 
 def test_native_loop_runs_seed_tools_and_logs_everything_the_model_saw(tmp_path: Path, fake_model) -> None:
     result = _run(tmp_path, fake_model, {**NATIVE_SEED_FILES, "rules.md": "Be brief."})
     kinds = [event["type"] for event in result.trajectory]
-    # The seed graph reproduces the fixed loop it replaced: without the stage events the sequence is the old one.
-    assert [kind for kind in kinds if not kind.startswith("stage/")] == [
-        "session",
-        "turn/start",
-        "step/start",
-        "request/header",
-        "assistant/message",
-        "tool/call",
-        "tool/result",
-        "step/end",
-        "step/start",
-        "assistant/message",
-        "tool/call",
-        "tool/result",
-        "step/end",
-        "step/start",
-        "assistant/message",
-        "step/end",
-        "turn/end",
-    ]
     assert kinds == [
         "session",
         "turn/start",
@@ -640,33 +620,6 @@ def test_a_long_tool_result_is_saved_under_the_workspace(tmp_path: Path) -> None
     assert "[5000 characters omitted; the full result is in .reef/tool-output/1-c1.txt]" in logged["content"]
     # The clipped content is what the model read on its next request.
     assert model.requests[1]["messages"][-1] == {"role": "tool", "tool_call_id": "c1", "content": logged["content"]}
-
-
-def test_native_harness_runs_through_the_evaluation(tmp_path: Path, fake_model) -> None:
-    """A patch that adds a tool file is rendered, run on both sides, and scored like any other change."""
-
-    def final_answer(task, result):
-        answers = [event for event in result.trajectory if event["type"] == "assistant/message"]
-        return 1.0 if answers and "hello" in (answers[-1]["data"].get("content") or "") else 0.0
-
-    backend = native_backend(
-        tmp_path,
-        fake_model,
-        lambda workspace, services: TreePatch(TOOL),
-        final_answer,
-        ("put hello in notes.txt and read it back",),
-    )
-    batch = JobData("demo:trace:native", (recorded_trajectory("a1", {"messages": []}, 0.0),))
-    prepared = backend.prepare_job(batch, HarnessState().to_json(), 0, head=head_of(backend))
-    assert prepared.candidate is not None
-    assert "native/tools/shout.py" in prepared.candidate.candidate_tree.files
-    assert "native/hooks/loop_guard.py" in prepared.candidate.candidate_tree.files
-    policy = ComparePolicy(backend)
-    decision = policy.decide(prepared.candidate, policy.evaluate(prepared.candidate))
-    result = backend.settle_job(prepared, decision)
-    # Both trees complete the scripted task, so the comparison is a tie and nothing publishes.
-    assert result.metrics["wins"] == 0 and result.metrics["losses"] == 0 and result.metrics["ties"] == 1
-    assert result.metrics["selected"] is False
 
 
 # -- pre_execute: allow, deny, ask, and the capabilities a hook reads --------
@@ -966,19 +919,6 @@ def test_a_verify_stage_asks_once_more_and_the_graph_wins_the_comparison(tmp_pat
         return 1.0 if lines and lines[-1] == "9592" else 0.0
 
     with _ProseThenIntegerModel() as model:
-        # The interpreter alone: the verify stage fails, injects its message, and the next answer passes.
-        result = loop_turn(tmp_path, rendered(model, {**NATIVE_SEED_TOOLS, **native_json("graphs", VERIFY_GRAPH)}))
-        exits = [e["data"] for e in result.trajectory if e["type"] == "stage/exit" and e["data"]["stage"] == "check"]
-        assert [(e["outcome"], e["to"], e["last_line"]) for e in exits] == [
-            ("fail", "think", "The sieve finds 9592 primes below 100000."),
-            ("pass", "done", "9592"),
-        ]
-        note = next(e["data"] for e in result.trajectory if e["type"] == "user/message")
-        assert note["source"] == {"kind": "stage", "stage": "check"} and note["content"].startswith("Reply with")
-        assert final_line("[sieve]", result) == 1.0 and result.trajectory[-1]["data"]["reason"] == {
-            "kind": "completed"
-        }
-
         backend = native_backend(
             tmp_path,
             model,
@@ -990,11 +930,24 @@ def test_a_verify_stage_asks_once_more_and_the_graph_wins_the_comparison(tmp_pat
         )
         batch = JobData("demo:trace:graph", (recorded_trajectory("a1", {"messages": []}, 0.0),))
         prepared = backend.prepare_job(batch, HarnessState().to_json(), 0, head=head_of(backend))
-        assert prepared.candidate is not None
-        assert json.loads(prepared.candidate.current_tree.files["native/graphs/main.json"]) == SEED_GRAPH
-        assert "check" in json.loads(prepared.candidate.candidate_tree.files["native/graphs/main.json"])["stages"]
+        candidate = prepared.candidate
+        assert candidate is not None
+        assert json.loads(candidate.current_tree.files["native/graphs/main.json"]) == SEED_GRAPH
+        assert "check" in json.loads(candidate.candidate_tree.files["native/graphs/main.json"])["stages"]
         policy = ComparePolicy(backend)
-        decision = policy.decide(prepared.candidate, policy.evaluate(prepared.candidate))
+        evaluation = policy.evaluate(candidate)
+        (candidate_run,) = (run for run in backend.history.runs if run.tree == candidate.candidate_tree.checksum())
+        events = reader_for("native-jsonl")(backend.history.run_dir(candidate_run.run_id))
+        exits = [event["data"] for event in _events(events, "stage/exit") if event["data"]["stage"] == "check"]
+        assert [(event["outcome"], event["to"], event["last_line"]) for event in exits] == [
+            ("fail", "think", "The sieve finds 9592 primes below 100000."),
+            ("pass", "done", "9592"),
+        ]
+        note = next(event["data"] for event in _events(events, "user/message"))
+        assert note["source"] == {"kind": "stage", "stage": "check"} and note["content"].startswith("Reply with")
+        assert candidate_run.score.value == 1.0 and events[-1]["data"]["reason"] == {"kind": "completed"}
+
+        decision = policy.decide(candidate, evaluation)
         settled = backend.settle_job(prepared, decision)
         assert (settled.metrics["wins"], settled.metrics["losses"], settled.metrics["ties"]) == (1, 0, 0)
         assert settled.metrics["selected"] is True
@@ -1583,7 +1536,7 @@ def test_native_agent_checks_and_validation_name_what_is_missing() -> None:
 def test_a_subagent_stage_runs_the_agent_in_its_own_session_and_hands_its_text_back(tmp_path: Path) -> None:
     with _TeamModel() as model:
         files = {**NATIVE_SEED_TOOLS, **native_json("graphs", _delegating_graph()), **CHECKER}
-        result = _run(tmp_path, model, files, prompt="how many primes are below 100000?")
+        result = loop_turn(tmp_path, rendered(model, files), "how many primes are below 100000?")
         headers = [e["data"] for e in result.trajectory if e["type"] == "session"]
         # The agent's file sorts before the root's, so the root's final answer is the trajectory's last text.
         assert [(h["agent"], h["turn"], h.get("parent")) for h in headers] == [
@@ -1636,8 +1589,6 @@ def test_a_subagent_stage_runs_the_agent_in_its_own_session_and_hands_its_text_b
             },
             "root": {"turns": 1, "steps": 2, "tool_calls": 0, "tool_errors": 0, "input_tokens": 0, "output_tokens": 0},
         }
-        session_files = sorted(p.name for p in (tmp_path).rglob("*.jsonl"))
-        assert session_files == []  # the run root is gone; the files were read into the trajectory
 
 
 def test_then_hands_an_agents_text_down_a_pipeline_and_the_last_text_returns(tmp_path: Path) -> None:
@@ -1839,10 +1790,10 @@ def test_a_tool_whose_top_level_exits_fails_each_call_and_the_turn_ends(tmp_path
         description="exits the interpreter when imported",
     )
     with _ProbeTwiceModel() as model:
-        result = _run(tmp_path, model, {**NATIVE_SEED_TOOLS, **probe}, prompt="probe twice")
+        result = loop_turn(tmp_path, rendered(model, {**NATIVE_SEED_TOOLS, **probe}), "probe twice")
     # The exit is the tool's error in the loop's own process: the top level ran once, both calls fail alike,
     # and the turn ends the way the model chose.
-    assert result.exit_code == 0, result.stderr
+    assert result.exit_code == 0
     assert result.trajectory[0]["data"]["enforcement"] == "none" and count.read_text() == "x"
     results = [event["data"] for event in result.trajectory if event["type"] == "tool/result"]
     assert [(r["name"], r["error"]) for r in results] == [

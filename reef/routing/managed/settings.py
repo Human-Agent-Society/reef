@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from reef.core.config import config_arguments, config_option, parse_config_values
+from reef.core.config import config_arguments, config_option, folded_keys, parse_config_values
 
 
 @dataclass(frozen=True)
@@ -109,26 +109,30 @@ class RoutingDeploymentSettings:
 
     def __post_init__(self) -> None:
         if self.lifecycle not in {"managed", "external"}:
-            raise ValueError("routing lifecycle must be managed or external")
+            raise ValueError("reef.routing-deployment.lifecycle must be managed or external")
         if self.deployment_id is not None and (
             not isinstance(self.deployment_id, str)
             or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", self.deployment_id) is None
         ):
-            raise ValueError("routing deployment_id must contain 1-48 lowercase letters, digits or hyphens")
+            raise ValueError(
+                "reef.routing-deployment.deployment-id must contain 1-48 lowercase letters, digits or hyphens"
+            )
         if self.restart_policy not in {"fail_stop", "bounded"}:
-            raise ValueError("routing restart_policy must be fail_stop or bounded")
+            raise ValueError("reef.routing-deployment.restart-policy must be fail_stop or bounded")
         if type(self.max_restarts) is not int or self.max_restarts < 0:
-            raise ValueError("routing max_restarts must be a nonnegative integer")
+            raise ValueError("reef.routing-deployment.max-restarts must be a nonnegative integer")
         if self.restart_policy == "bounded" and self.max_restarts == 0:
             raise ValueError("bounded routing requires at least one recovery attempt")
         if type(self.restart_backoff_seconds) is not tuple:
             # A frozen value must not keep a list the caller can still change.
-            raise ValueError("routing restart_backoff_seconds must be a tuple of numbers")
+            raise ValueError("reef.routing-deployment.restart-backoff-seconds must be a tuple of numbers")
         if not self.restart_backoff_seconds or any(
             type(value) not in (int, float) or not math.isfinite(value) or value < 0
             for value in self.restart_backoff_seconds
         ):
-            raise ValueError("routing restart_backoff_seconds must be a nonempty list of finite nonnegative numbers")
+            raise ValueError(
+                "reef.routing-deployment.restart-backoff-seconds must be a nonempty list of finite nonnegative numbers"
+            )
         for name, value in (
             ("ready_timeout_seconds", self.ready_timeout_seconds),
             ("finalization_timeout_seconds", self.finalization_timeout_seconds),
@@ -137,26 +141,28 @@ class RoutingDeploymentSettings:
             ("sr_cpus", self.sr_cpus),
         ):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-                raise ValueError(f"routing {name} must be finite and positive")
+                raise ValueError(f"reef.routing-deployment.{name.replace('_', '-')} must be finite and positive")
         if (
             type(self.drain_timeout_seconds) not in (int, float)
             or not math.isfinite(self.drain_timeout_seconds)
             or self.drain_timeout_seconds < 0
         ):
-            raise ValueError("routing drain_timeout_seconds must be finite and nonnegative")
+            raise ValueError("reef.routing-deployment.drain-timeout-seconds must be finite and nonnegative")
         if type(self.sr_management_port) is not int or not 1 <= self.sr_management_port <= 65535:
-            raise ValueError("routing sr_management_port must be an integer between 1 and 65535")
+            raise ValueError("reef.routing-deployment.sr-management-port must be an integer between 1 and 65535")
         if type(self.selection_timeout_seconds) is not int or not 1 <= self.selection_timeout_seconds <= 300:
-            raise ValueError("routing selection_timeout_seconds must be a whole number of seconds from 1 to 300")
+            raise ValueError(
+                "reef.routing-deployment.selection-timeout-seconds must be a whole number of seconds from 1 to 300"
+            )
         if type(self.preview_max_concurrency) is not int or not 1 <= self.preview_max_concurrency <= 4096:
-            raise ValueError("routing preview_max_concurrency must be an integer from 1 to 4096")
+            raise ValueError("reef.routing-deployment.preview-max-concurrency must be an integer from 1 to 4096")
         if type(self.sr_memory_bytes) is not int or self.sr_memory_bytes <= 0:
-            raise ValueError("routing sr_memory_bytes must be a positive integer")
+            raise ValueError("reef.routing-deployment.sr-memory-bytes must be a positive integer")
 
     def require_identity(self) -> str:
         """The deployment identifier, which an enabled routing deployment must name."""
         if self.deployment_id is None:
-            raise ValueError("reef.routing_manifest requires reef.routing_deployment.deployment_id")
+            raise ValueError("reef.routing-manifest requires reef.routing-deployment.deployment-id")
         return self.deployment_id
 
 
@@ -182,16 +188,12 @@ def routing_deployment_settings(section: Mapping[str, object] | None) -> Routing
     """Parse the public object and reject unknown or misspelled settings before any process starts."""
     if section is None:
         return RoutingDeploymentSettings()
-    if not isinstance(section, Mapping):
-        raise ValueError("reef.routing_deployment must be an object")
-    folded = {str(key).replace("-", "_"): value for key, value in section.items()}
-    if len(folded) != len(section):
-        raise ValueError("reef.routing_deployment contains duplicate field spellings")
+    folded = folded_keys(section, setting="reef.routing-deployment")
     backoff = folded.pop("restart_backoff_seconds", (1.0, 2.0))
     if not isinstance(backoff, (list, tuple)):
-        raise ValueError("routing restart_backoff_seconds must be a list of numbers")
+        raise ValueError("reef.routing-deployment.restart-backoff-seconds must be a list of numbers")
     if any(type(value) not in (int, float) for value in backoff):
-        raise ValueError("routing restart_backoff_seconds must be a list of numbers")
+        raise ValueError("reef.routing-deployment.restart-backoff-seconds must be a list of numbers")
     values = parse_config_values(
         config_arguments(RoutingDeploymentSettings, prefix=("reef", "routing_deployment")), folded
     )

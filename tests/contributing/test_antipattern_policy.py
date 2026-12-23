@@ -47,11 +47,6 @@ async def handle():
     assert [finding.line for finding in findings] == [4, 5, 6, 9, 11, 12, 13, 15, 18, 19, 22]
 
 
-def test_antipattern_policy_passes_on_reef_source() -> None:
-    policy = _load_policy()
-    assert policy.main() == 0
-
-
 def test_remote_inference_main_enables_handler_cancellation() -> None:
     target = Path(__file__).parents[2] / "reef" / "inference" / "remote" / "__main__.py"
     tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))

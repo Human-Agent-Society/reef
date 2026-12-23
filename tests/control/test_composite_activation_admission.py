@@ -164,28 +164,6 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
 
 
 @pytest.mark.unit
-def test_a_harness_only_activation_leaves_held_admission_closed(tmp_path: Path) -> None:
-    """An activation that changes no loaded weights neither resumes admission nor calls a version served."""
-    dispatcher = _dispatcher(tmp_path)
-    runtime = _runtime(dispatcher)
-    try:
-        scenario = _scenario(dispatcher)
-        first = _step(scenario, HARNESS, 1)
-        _step(scenario, HARNESS, 2)
-        # Another publication holds admission: published, not yet committed.
-        runtime.close_admission()
-        runtime.served = "before"
-        scenario.artifact_changes.activate(component_id(scenario, first, HARNESS), HARNESS)
-        assert component_files(scenario, scenario.repository.require_current_artifact())[HARNESS] == "harness step 1"
-        # The inference worker serves the new selection: the weights that serve stay loaded.
-        wait_for_serving(dispatcher, "agent")
-        assert not runtime.inference_admission_status["open"]
-        assert runtime.served == "before"
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
 def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -328,29 +306,6 @@ class PinnedSource(DirectorySource):
 
 
 @pytest.mark.unit
-def test_a_component_whose_readers_resolve_no_reference_imports_a_copy(tmp_path: Path) -> None:
-    dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
-    imported_dir = tmp_path / "imported"
-    imported_dir.mkdir()
-    (imported_dir / f"{HARNESS}.txt").write_text("harness imported", encoding="utf-8")
-    try:
-        scenario = _scenario(dispatcher)
-        _step(scenario, WEIGHTS, 1)
-        assert not HarnessText().resolves_references
-        imported = scenario.artifact_changes.import_artifact(
-            PinnedSource(imported_dir, source_version="0" * 40, link=False),
-            HARNESS,
-            source={"uri": f"hf://org/harness@{'0' * 40}", "version": "0" * 40},
-            directory=store(tmp_path),
-        )
-        # The harness's readers read its files, so the import stores them, not the source's reference.
-        scenario.artifact_changes.activate(imported.artifact_id, HARNESS)
-        assert component_files(scenario, scenario.repository.require_current_artifact())[HARNESS] == "harness imported"
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
 def test_an_import_binds_one_component_on_the_active_selection_and_activates_nothing(tmp_path: Path) -> None:
     dispatcher = _dispatcher(tmp_path, harness_spec=IMPORTING_HARNESS)
     imported_dir = tmp_path / "imported"
@@ -362,9 +317,10 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
         served = scenario.repository.require_current_artifact()
         tip = scenario.repository.checkpoint_artifact
 
-        source = {"uri": imported_dir.as_uri(), "version": ""}
+        source = {"uri": f"hf://org/harness@{'0' * 40}", "version": "0" * 40}
+        # The harness's readers read its files, so the import stores them, not the reference that the source offers.
         imported = scenario.artifact_changes.import_artifact(
-            DirectorySource(imported_dir, source_version="", link=False),
+            PinnedSource(imported_dir, source_version="0" * 40, link=False),
             HARNESS,
             source=source,
             directory=store(tmp_path),

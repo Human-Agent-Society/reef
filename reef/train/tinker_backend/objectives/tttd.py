@@ -35,6 +35,7 @@ class TttdTinkerAlgorithm(TinkerAlgorithm):
     """
 
     name = "tttd"
+    loss_fn = "importance_sampling"
     # The KL penalty reads the frozen base model's log-probability of each response token.
     needs_base_logprobs = True
     # The ratio of the loss is not clipped, so a second pass over the data, which is off-policy, is refused.

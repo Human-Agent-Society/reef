@@ -33,6 +33,7 @@ from typing import Any
 
 from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
 
+from reef.core.config import folded_keys
 from reef.core.model_metadata import ModelMetadata
 from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -66,6 +67,9 @@ def select_runtime_api(apis: Sequence[str], descriptor: AdapterDescriptor) -> st
         f"(declared: {known}); runs cannot reach a model{hint}"
     )
 
+
+#: The keys of a model entry of the configuration, such as one of ``harness.models`` (``ModelBinding.from_config``).
+MODEL_KEYS = frozenset({"url", "model", "api", "timeout_s", "api_key", "api_key_env", "metadata"})
 
 #: What a run's rendered config carries where the key goes when the
 #: endpoint needs none (a local vllm or ollama, the tutorial's case). Agent
@@ -196,8 +200,8 @@ class ModelBinding:
         name = model or runtime.model_path
         if not name:
             raise ValueError(
-                "model binding requires a model name: name the scenario's model in its recipe file, or set "
-                "inference.upstream-model"
+                "model binding requires a model name: name the scenario's model in its recipe file, or create the "
+                "scenario with one"
             )
         apis = runtime.client_apis if through_reef else runtime.apis
         if api is not None:
@@ -232,25 +236,30 @@ class ModelBinding:
         """A binding from a config section: ``url``, ``model``, optional
         ``api`` (default ``openai``), ``timeout_s``, and the credential as a
         literal ``api_key`` or the name of an environment variable in
-        ``api_key_env`` (so the key itself stays out of the file)."""
+        ``api_key_env`` (so the key itself stays out of the file), and ``metadata`` (``ModelMetadata.from_config``).
+
+        A key takes hyphens or underscores. ``where`` names the section in errors. Raise ``ValueError`` for a key
+        outside ``MODEL_KEYS`` and for a bad value.
+        """
+        section = folded_keys(config, setting=where, known=MODEL_KEYS)
 
         def text(key: str, *, required: bool = True) -> str | None:
-            value = config.get(key)
+            value = section.get(key)
             if value is None and not required:
                 return None
             if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{where}.{key} must be a non-empty string")
+                raise ValueError(f"{where}.{key.replace('_', '-')} must be a non-empty string")
             return value.strip()
 
         api_key = text("api_key", required=False)
         env_name = text("api_key_env", required=False)
         if api_key is None and env_name is not None:
             api_key = environ.get(env_name, "").strip() or None
-        timeout_raw = config.get("timeout_s", 600.0)
+        timeout_raw = section.get("timeout_s", 600.0)
         try:
             timeout_s = float(timeout_raw)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"{where}.timeout_s must be a number") from exc
+            raise ValueError(f"{where}.timeout-s must be a number") from exc
         try:
             return cls(
                 base_url=text("url") or "",
@@ -258,7 +267,7 @@ class ModelBinding:
                 api_key=api_key,
                 api=text("api", required=False) or "openai",
                 timeout_s=timeout_s,
-                metadata=ModelMetadata.from_config(config["metadata"]) if "metadata" in config else None,
+                metadata=ModelMetadata.from_config(section["metadata"]) if "metadata" in section else None,
             )
         except ValueError as exc:
             raise ValueError(f"{where}: {exc}") from exc
@@ -271,7 +280,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure harness.model_metadata", self.model
+                    "Could not read metadata for model %r; configure harness.model-metadata", self.model
                 )
         return replace(self, metadata=selected)
 

@@ -103,13 +103,20 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     if not isinstance(run, Mapping) or not set(run) <= {"task", "layer"}:
         raise DescriptorError(f"{where} requires 'run': its task command, and optionally its layer")
     task_run = run.get("task")
-    task_keys = {"argv", "resume_argv", "env", "stdin", "skills", "mcp"}
+    task_keys = {"argv", "resume_argv", "env", "container_env", "stdin", "skills", "mcp"}
     if not isinstance(task_run, Mapping) or not set(task_run) <= task_keys:
-        raise DescriptorError(f"{where} run 'task' must be an object of argv, resume_argv, env, stdin, skills and mcp")
+        raise DescriptorError(
+            f"{where} run 'task' must be an object of argv, resume_argv, env, container_env, stdin, skills and mcp"
+        )
     task_skills_path = None
     if task_run.get("skills") is not None:
         (task_skills_path,) = relative_paths([task_run["skills"]], f"{where} run task 'skills'")
     env = parse_task_env(task_run.get("env", {}), dirs, where)
+    container_env = task_run.get("container_env", {})
+    if not isinstance(container_env, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in container_env.items()
+    ):
+        raise DescriptorError(f"{where} run task 'container_env' must map strings to strings")
     host_env = parse_host_env(data.get("host_env", {}), env, where)
     self_isolating = require_bool(data, "self_isolating", where)
     takes_task_directory = require_bool(data, "takes_task_directory", where)
@@ -153,6 +160,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         task_on_stdin=task_on_stdin,
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),
+        container_env=dict(container_env),
         host_env=host_env,
         is_root_bind_mounted=is_root_bind_mounted,
         model_binding=model_binding,

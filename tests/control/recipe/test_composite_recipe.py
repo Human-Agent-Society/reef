@@ -760,31 +760,6 @@ class _EchoHandler(InferenceHandler):
 
 
 @pytest.mark.unit
-def test_an_evaluation_call_is_served_and_kept_by_nobody(tmp_path: Path) -> None:
-    with closing(_serve(_composite(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
-        headers = {"x-reef-scenario": "agent"}
-        # A rollout runs for a loaded scenario's step, so its calls find the scenario loaded.
-        assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
-        wait_for_serving(dispatcher, "agent")
-
-        async def run() -> None:
-            async with TestClient(TestServer(create_app(dispatcher, inference_handler=_EchoHandler()))) as client:
-                evaluation = await client.post(
-                    "/reef/scenarios/agent/evaluation/v1/chat/completions", json={"messages": []}
-                )
-                assert evaluation.status == 200, await evaluation.text()
-                assert "x-reef-agent-record-id" not in evaluation.headers
-                assert (await evaluation.json())["choices"][0]["message"]["content"] == "ok"
-                served = await client.post("/v1/chat/completions", headers=headers, json={"messages": []})
-                assert served.status == 200, await served.text()
-                assert "x-reef-agent-record-id" in served.headers
-
-        asyncio.run(run())
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None and scenario.records.count("agent") == 1
-
-
-@pytest.mark.unit
 def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: Path) -> None:
     """The harness head of a flat scenario is the served artifact, found on the chain when the log keeps no rows."""
     tree = tmp_path / "seed"
@@ -824,9 +799,10 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
 
 
 @pytest.mark.unit
-def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> None:
+def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_path: Path) -> None:
     with closing(_serve(_composite(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
-        assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
+        assert scenario is not None
         wait_for_serving(dispatcher, "agent")
 
         async def run() -> None:
@@ -844,10 +820,16 @@ def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> 
                     "/reef/scenarios/other/evaluation/v1/chat/completions", json={"messages": []}
                 )
                 assert unknown.status == 404
+                assert scenario.records.count("agent") == 0
+                # The same call on the inference route is recorded.
+                served = await client.post(
+                    "/v1/chat/completions", headers={"x-reef-scenario": "agent"}, json={"messages": []}
+                )
+                assert served.status == 200, await served.text()
+                assert "x-reef-agent-record-id" in served.headers
 
         asyncio.run(run())
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None and scenario.records.count("agent") == 0
+        assert scenario.records.count("agent") == 1
         assert dispatcher.lifecycle.registry.get_or_create("other", allow_implicit_creation=False) is None
 
 

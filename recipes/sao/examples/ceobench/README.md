@@ -24,7 +24,7 @@ Build the `reef` image from the repository root, download the policy model, and 
 docker build -f docker/Dockerfile.reef -t reef .
 cd recipes/sao/examples/ceobench
 hf download Qwen/Qwen3.6-27B --local-dir ~/models/Qwen3.6-27B
-export ANTHROPIC_API_KEY=...
+export ANTHROPIC_API_KEY="<your Anthropic key>"
 CEOBENCH_SEED=42 CEOBENCH_DAYS=500 ./run.sh
 ```
 
@@ -200,7 +200,7 @@ command, which late-game `next-week` calls need.
 
 Seed 42 and 500 days, which the benchmark rounds down to 71 whole weeks or 497 days, with the simulator roles as above
 and one rollout each. Neither number is comparable with the leaderboard, because both simulator roles are a local
-`Qwen3-4B-Instruct-2507` (see "Simulator roles") and each row is one rollout at temperature 1.0.
+`Qwen3-4B-Instruct-2507` (see [Simulator roles](#simulator-roles)) and each row is one rollout at temperature 1.0.
 
 Both rollouts were played by the previous form of this harness, which ran the benchmark's own runner inside the task
 container with its agent role redirected to Reef. The harness above plays the same agent from the host and is to be
@@ -302,7 +302,7 @@ harbor/                one CEO-Bench rollout as a Harbor task, the world and the
   instruction.md         the task for Harbor (the model never sees it, CEO-Bench owns its prompt)
   environment/
     Dockerfile           python:3.13 + uv + the pinned CEO-Bench checkout, patched and rebuilt
-    reef.patch           the changes the engine needs (described below)
+    reef.patch           the changes the engine needs (see The patch to CEO-Bench)
     engine.py            starts the rollout's session and engine and stops it for the verifier
   tests/
     test.sh              runs the verifier inside the task container
