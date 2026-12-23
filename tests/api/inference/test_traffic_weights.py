@@ -17,7 +17,6 @@ from tests.support.inference_app import build_inference_app
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
@@ -60,12 +59,6 @@ def chat(user: str = "hi", *later: str) -> dict[str, object]:
     for text in later:
         turns += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": text}]
     return {"model": "active", "messages": turns}
-
-
-def serving_both(value: Dispatcher, active: str, beside: str) -> None:
-    """Serve ``beside`` with weight 0 beside the ``active`` artifact, and wait until its route is published."""
-    value.serving.set_served("math", {active: 100, beside: 0})
-    wait_for_serving(value)
 
 
 @pytest.mark.unit
@@ -548,6 +541,10 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         weights = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
         value.serving.set_served("math", weights)
         wait_for_serving(value)
+        # The samples service learns from the commit history which artifact is active and which one serves beside it.
+        served = value.lifecycle.registry.get_or_create("math").served_artifacts()
+        assert served.artifact_ids[-1] == older["artifact_id"]
+        assert served.beside_artifact_ids == {newest["artifact_id"]}
         # The newest artifact is served beside the active one, so it keeps its route and its weight.
         value.serving.activate("math", newest["artifact_id"])
         wait_for_serving(value)
@@ -556,19 +553,5 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         assert value.settings.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
         value.lifecycle.delete_scenario("math")
         assert table.read_traffic_weights("math") == {}
-    finally:
-        value.close()
-
-
-@pytest.mark.unit
-def test_the_samples_service_learns_which_artifacts_serve_beside_from_the_commit_history(tmp_path) -> None:
-    value, _, _, newest, older = two_artifacts(tmp_path)
-    try:
-        serving_both(value, newest["artifact_id"], older["artifact_id"])
-        scenario = value.lifecycle.registry.get_or_create("math")
-        assert older["artifact_id"] in scenario.artifact_catalog.served_beside()
-        served = scenario.served_artifacts()
-        assert served.artifact_ids[-1] == scenario.serving_artifact_id()
-        assert older["artifact_id"] in served.beside_artifact_ids
     finally:
         value.close()
