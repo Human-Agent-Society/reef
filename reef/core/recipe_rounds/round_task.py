@@ -47,7 +47,8 @@ class RoundContext:
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1: a round that stopped with an error
     runs again as its next attempt. ``start_artifact`` is the training start when the attempt
     opens: the artifact that a training without ``train_from`` continues, also when it does not serve.
-    ``serving_artifact`` is the active artifact then. Each is None while the runtime has none.
+    ``serving_artifact`` is the active artifact then, also while its runtime is stopped. Each is None while the
+    scenario has none.
     ``config`` is the recipe's config with the mount's overrides. ``budget`` holds the limits;
     ``gpu_hours_used`` and ``credits_used`` are finite numbers from 0. ``history`` holds a summary of each earlier
     round that has one, in increasing order of ``round``, each below ``round``.

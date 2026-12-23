@@ -22,7 +22,7 @@ class ComponentRule(ActivationRule):
 
 
 class AcceptsOnlyRule(ActivationRule):
-    """Reads scores and decides in ``accepts``, which control does not ask: it can never activate a version."""
+    """Reads scores and decides in ``accepts``, which control does not ask: its evaluations activate nothing."""
 
     sides = ("candidate",)
 

@@ -119,7 +119,7 @@ def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() 
 @pytest.mark.unit
 def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
     # Control never asks the accepts of an activation rule, so such a rule evaluates each version and serves none.
-    with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule can never activate a version"):
+    with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule activates no version after its evaluation"):
         check_rule_can_activate(AcceptsOnlyRule())
     for rule in (AlwaysActivate(), NeverActivate(), EvaluatedActivation(0.5), ScoredRule()):
         check_rule_can_activate(rule)

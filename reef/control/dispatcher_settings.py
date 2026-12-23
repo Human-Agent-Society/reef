@@ -141,7 +141,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
         ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
         deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
-        no built-in rule, and for a changed ``activation`` whose rule can never activate an artifact, such as None
+        no built-in rule, and for a changed ``activation`` that ``check_rule_can_activate`` refuses, such as None
         over such a rule of the recipe. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
         ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
         The loaded instance applies the rule to the artifacts that training makes from now on.

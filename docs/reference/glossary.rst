@@ -16,7 +16,7 @@ Active artifact
 
 The artifact of a component that answers a request that names no artifact, unless a traffic split sends the request to
 another one. It has the largest weight of the `served artifacts <#served-artifact>`__. A round of a recipe run has it
-as ``serving_artifact``. See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
+as ``serving_artifact``. An artifact stays the active one while its runtime is stopped. See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
 
 Agent
 -----
@@ -216,8 +216,8 @@ of its own. ``served`` has three meanings in the API:
 - In the settings of a scenario, it maps each served artifact to its weight, the active one included.
 - In a row of the artifact list, it is true for an artifact that serves *beside* the active one, and false for the
   active one.
-- As the ``outcome`` of a `round <#round>`__, it says that a candidate of the round went live. ``served_artifact`` is
-  that candidate.
+- As the ``outcome`` of a `round <#round>`__, it says that Reef activated a candidate of the round. ``served_artifact`` is
+  that candidate. It answers requests once its runtime runs.
 
 See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
 

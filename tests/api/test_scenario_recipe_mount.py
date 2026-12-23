@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import AcceptsOnlyRule
 from tests.support.artifact_evaluations import ArtifactRuntime
@@ -220,11 +221,13 @@ CHECKED_REFUSALS = [
         id="algorithm-of-another-backend",
     ),
     pytest.param(
-        SILENT, "AcceptsOnlyRule can never activate a version: it reads scores", id="rule-that-never-activates"
+        SILENT,
+        "AcceptsOnlyRule activates no version after its evaluation: it reads scores",
+        id="rule-that-never-activates",
     ),
     pytest.param(
         {"implementation": f"{__name__}:SilentEvaluationRecipe", "jobs": {"job_samples": 1}},
-        "AcceptsOnlyRule can never activate a version",
+        "AcceptsOnlyRule activates no version after its evaluation",
         id="evaluation-that-never-activates",
     ),
 ]
@@ -480,9 +483,8 @@ def test_a_stored_rule_that_never_activates_loads_and_serves_with_one_warning(
         served = before.settings.scenario_settings("math")["served"]
     finally:
         before.close()
-    app = assembly.build_app(settings, environ={})
 
-    async def run() -> None:
+    async def run(app: web.Application) -> None:
         async with TestClient(TestServer(app)) as client:
             loaded = await settings_of(client, "math")
             assert loaded["recipe"]["activation"] == SILENT["activation"]
@@ -497,14 +499,17 @@ def test_a_stored_rule_that_never_activates_loads_and_serves_with_one_warning(
             url = "/reef/scenarios/math/update"
             assert (await client.post(url, headers=AUTH, json={"activation": {"module": "always"}})).status == 200
             refused = await client.post(url, headers=AUTH, json={"activation": None})
-            assert refused.status == 400 and "can never activate a version" in await refused.text()
+            assert refused.status == 400 and "activates no version after its evaluation" in await refused.text()
             assert (await settings_of(client, "math"))["activation"] == {"module": "always", "config": {}}
 
     caplog.clear()
+    # build_app loads the scenarios in a thread of its own, so the capture starts before it.
     with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
-        asyncio.run(run())
-    warnings = [record.getMessage() for record in caplog.records if "activates no new artifact" in record.getMessage()]
-    assert len(warnings) == 1 and "AcceptsOnlyRule can never activate a version" in warnings[0]
+        asyncio.run(run(assembly.build_app(settings, environ={})))
+    warnings = [
+        record.getMessage() for record in caplog.records if "activation rule is refused" in record.getMessage()
+    ]
+    assert len(warnings) == 1 and "AcceptsOnlyRule activates no version after its evaluation" in warnings[0]
 
 
 #: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.

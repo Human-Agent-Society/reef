@@ -340,8 +340,9 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
 
 
 def check_rule_can_activate(rule: ActivationRule) -> None:
-    """Raise ``PluginConfigError`` when ``rule`` waits for an evaluation (``reads_scores``) but keeps the default
-    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and activate none.
+    """Raise ``PluginConfigError`` when ``rule`` reads scores (``reads_scores``) but keeps the default
+    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and use no result. The
+    contract of ``ActivationRule`` excludes such a rule, whatever its ``activates`` answers.
 
     A mount and a new ``activation`` setting check it. A scenario that stored such a rule still loads and serves
     (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
@@ -349,9 +350,9 @@ def check_rule_can_activate(rule: ActivationRule) -> None:
     if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
         name = type(rule).__name__
         raise PluginConfigError(
-            f"{name} can never activate a version: it reads scores (sides is {rule.sides!r}), but it does not "
-            "override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or make "
-            f"{name} an Evaluation, which decides in accepts"
+            f"{name} activates no version after its evaluation: it reads scores (sides is {rule.sides!r}), but it does "
+            "not override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or "
+            f"make {name} an Evaluation, which decides in accepts"
         )
 
 

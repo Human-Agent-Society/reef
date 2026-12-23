@@ -628,8 +628,8 @@ class ScenarioRegistry:
         Reef stores no mode of its own (RFC #2117): the stored ``ScenarioSettings.training_mode`` is ignored.
 
         A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
-        warning: it activates no new artifact. So does a scenario whose rule can never activate one
-        (``check_rule_can_activate``), which a new mount refuses: the scenario keeps serving. A serving config
+        warning: it activates no new artifact. So does a scenario whose rule a new mount
+        refuses (``check_rule_can_activate``): the scenario keeps serving. A serving config
         that the runtime now refuses loads with a warning: the scenario serves with the
         deployment's values, and the stored config stays for a person to change.
         Any other failure closes the instance.
@@ -653,7 +653,9 @@ class ScenarioRegistry:
         try:
             check_rule_can_activate(rule)
         except PluginConfigError as exc:
-            logger.warning("Scenario %r keeps serving, but activates no new artifact: %s", instance.name, exc)
+            logger.warning(
+                "Scenario %r keeps serving, but its activation rule is refused at a new mount: %s", instance.name, exc
+            )
             return
         if settings.artifact_evaluation is None and rule.reads_scores():
             logger.warning(

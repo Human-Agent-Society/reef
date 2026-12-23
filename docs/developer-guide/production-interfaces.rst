@@ -1097,9 +1097,9 @@ The arguments:
 rule waits for an evaluation of each version.
 
 **Errors.** Raise ``PluginConfigError`` (``reef.plugins.activation``) in ``from_config`` for a config that the rule
-cannot use: Reef refuses the mount (400). Reef also refuses to mount a rule that names a side in ``sides`` and does not override
-``activates_evaluated``: it could never activate a version. A scenario that
-stored such a rule before still loads and serves, and Reef logs a warning.
+cannot use: Reef refuses the mount (400). Reef also refuses to mount a rule that names a side in ``sides`` and does
+not override ``activates_evaluated``: the default activates no version after its evaluation. A scenario that stored
+such a rule before still loads and serves, and Reef logs a warning.
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
 (`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,

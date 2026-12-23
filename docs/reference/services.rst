@@ -869,7 +869,7 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
    ``start_artifact`` : string or null
        the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
    ``serving_artifact`` : string or null
-       the active artifact when the attempt opens; null while the runtime serves none.
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
    ``history`` : list of object
        a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
    ``carry`` : string or null
