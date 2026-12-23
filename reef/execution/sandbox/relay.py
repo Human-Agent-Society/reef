@@ -45,6 +45,7 @@ MAX_STREAM_HEADER_BYTES = 65536
 MAX_STREAM_CHUNK_BYTES = 16 * 1024 * 1024
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
+RESPONSE_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 
 def parse_content_length(headers: Mapping[str, str] | Message) -> int:
@@ -335,12 +336,12 @@ class Relay:
                         header_buffer.extend(raw_chunk)
                         newline_index = header_buffer.find(b"\n")
                         if newline_index != -1:
-                            if newline_index > MAX_STREAM_HEADER_BYTES:
+                            if newline_index >= MAX_STREAM_HEADER_BYTES:
                                 raise ValueError("stream header exceeds maximum size")
                             header_line = bytes(header_buffer[:newline_index])
                             remainder = bytes(header_buffer[newline_index + 1 :])
                             break
-                        if len(header_buffer) > MAX_STREAM_HEADER_BYTES:
+                        if len(header_buffer) >= MAX_STREAM_HEADER_BYTES:
                             raise ValueError("stream header exceeds maximum size")
                     else:
                         raise ValueError("stream ended before header frame")
@@ -360,11 +361,17 @@ class Relay:
                     elif isinstance(raw_headers, dict) and all(
                         isinstance(name, str) and isinstance(value, str) for name, value in raw_headers.items()
                     ):
+                        for name, value in raw_headers.items():
+                            if not RESPONSE_HEADER_NAME.fullmatch(name):
+                                raise ValueError("stream header name must be an HTTP token")
+                            if "\r" in value or "\n" in value or "\x00" in value:
+                                raise ValueError("stream header value must not contain control characters")
+                            value.encode("latin-1")
                         response_headers = raw_headers
                     else:
                         raise ValueError("stream header headers must map strings to strings")
                     header_piece = {"status": status_value, "headers": response_headers}
-                except (ValueError, UnicodeDecodeError, OSError):
+                except (ValueError, UnicodeDecodeError, RecursionError, OSError):
                     self.close_connection = True
                     self.answer(400)
                     return

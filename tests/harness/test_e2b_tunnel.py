@@ -1173,6 +1173,7 @@ def test_tunnel_pump_bounds_taken_request_ids(monkeypatch) -> None:
             ) as response:
                 assert response.status == 201
                 assert json.loads(response.read())["body"] == {"i": index}
+        pump.stop()
         assert list(pump.taken.keys()) == seen_ids[-4:]
     finally:
         pump.stop()
@@ -1180,3 +1181,215 @@ def test_tunnel_pump_bounds_taken_request_ids(monkeypatch) -> None:
             server.shutdown()
             server.server_close()
         gateway.close()
+
+
+@pytest.mark.unit
+def test_relay_rejects_boundary_oversized_nested_and_invalid_headers() -> None:
+    relay = Relay("test-secret")
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(relay.tunnel_handler())
+    result: list[object] = []
+
+    def call_local() -> None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{local_server.server_port}/check", timeout=5) as resp:
+                result.append((resp.status, resp.read()))
+        except Exception as exc:
+            result.append(exc)
+
+    def send_reply(request_id: str, payload: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"POST /reply/{request_id} HTTP/1.1\r\n".encode("ascii")
+                + b"Host: 127.0.0.1\r\n"
+                + b"x-relay-secret: test-secret\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+                + payload
+            )
+            return sock.recv(4096)
+
+    client = threading.Thread(target=call_local)
+    client.start()
+    try:
+        poll = urllib.request.Request(
+            f"http://127.0.0.1:{tunnel_server.server_port}/next", headers={"x-relay-secret": "test-secret"}
+        )
+        with urllib.request.urlopen(poll, timeout=5) as resp:
+            request_id = json.loads(resp.read())["id"]
+
+        base = json.dumps({"status": 200, "headers": {"X-Pad": ""}}).encode("utf-8")
+        pad = relay_module.MAX_STREAM_HEADER_BYTES - len(base)
+        exact_limit = json.dumps({"status": 200, "headers": {"X-Pad": "x" * pad}}).encode("utf-8") + b"\n"
+        assert exact_limit.find(b"\n") == relay_module.MAX_STREAM_HEADER_BYTES
+
+        deeply_nested = ("[" * 5000 + "]" * 5000 + "\n").encode("utf-8")
+        non_latin1 = (json.dumps({"status": 200, "headers": {"X-Note": "caf€"}}, ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+        crlf_header = (json.dumps({"status": 200, "headers": {"X-Note": "ok\r\nX-Injected: 1"}}) + "\n").encode(
+            "utf-8"
+        )
+        bad_name = (json.dumps({"status": 200, "headers": {"Bad Name": "ok"}}) + "\n").encode("utf-8")
+
+        for bad_payload in (exact_limit, deeply_nested, non_latin1, crlf_header, bad_name):
+            assert send_reply(request_id, bad_payload).startswith(b"HTTP/1.1 400 ")
+
+        valid = (json.dumps({"status": 200, "headers": {"Content-Type": "text/plain"}}) + "\n").encode("utf-8") + b"ok"
+        assert send_reply(request_id, valid).startswith(b"HTTP/1.1 200 ")
+        client.join(5)
+        assert result == [(200, b"ok")]
+    finally:
+        client.join(5)
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+
+
+@pytest.mark.unit
+def test_tunnel_pump_keeps_active_request_id_while_completed_history_evicts(monkeypatch) -> None:
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    monkeypatch.setattr(remote_module, "MAX_TAKEN_REQUESTS", 2)
+
+    async def exercise() -> None:
+        slow_entered = asyncio.Event()
+        release_slow = asyncio.Event()
+        local_hits: list[str] = []
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        finished: dict[str, asyncio.Event] = {}
+
+        async def local_handler(request: web.Request) -> web.Response:
+            local_hits.append(request.path)
+            if request.path == "/slow":
+                slow_entered.set()
+                await release_slow.wait()
+            return web.Response(text=request.path)
+
+        async def tunnel_next(request: web.Request) -> web.Response:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.05)
+            except TimeoutError:
+                return web.Response(status=204)
+            return web.json_response(item)
+
+        async def tunnel_reply(request: web.Request) -> web.Response:
+            await request.read()
+            event = finished.get(request.match_info["id"])
+            if event is not None:
+                event.set()
+            return web.Response(status=200)
+
+        async def tunnel_ready(request: web.Request) -> web.Response:
+            return web.Response(status=200)
+
+        local_app = web.Application()
+        local_app.router.add_get("/{name}", local_handler)
+        tunnel_app = web.Application()
+        tunnel_app.router.add_get("/ready", tunnel_ready)
+        tunnel_app.router.add_get("/next", tunnel_next)
+        tunnel_app.router.add_post("/reply/{id}", tunnel_reply)
+
+        async with TestServer(local_app) as local_server, TestServer(tunnel_app) as tunnel_server:
+            pump = TunnelPump(str(tunnel_server.make_url("")), "test-secret", local_server.port, pollers=2)
+            for rid in ("slow-1", "fast-1", "fast-2", "fast-3"):
+                finished[rid] = asyncio.Event()
+            await queue.put({"id": "slow-1", "method": "GET", "path": "/slow", "headers": {}, "body": ""})
+            await asyncio.to_thread(pump.start, 10)
+            try:
+                await asyncio.wait_for(slow_entered.wait(), timeout=5)
+                for rid in ("fast-1", "fast-2", "fast-3"):
+                    await queue.put({"id": rid, "method": "GET", "path": f"/{rid}", "headers": {}, "body": ""})
+                    await asyncio.wait_for(finished[rid].wait(), timeout=5)
+                # Reoffering slow-1 while it is still active must not start a second local request.
+                await queue.put({"id": "slow-1", "method": "GET", "path": "/slow", "headers": {}, "body": ""})
+                await asyncio.sleep(0.15)
+                assert "slow-1" in pump.active
+                assert local_hits.count("/slow") == 1
+                assert len(pump.taken) <= 2
+                release_slow.set()
+                await asyncio.wait_for(finished["slow-1"].wait(), timeout=5)
+                await asyncio.sleep(0.05)
+                assert "slow-1" not in pump.active
+                assert "slow-1" in pump.taken
+            finally:
+                release_slow.set()
+                await asyncio.to_thread(pump.stop)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_tunnel_pump_resets_stream_finished_across_retry_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def exercise() -> None:
+        attempts = 0
+        server_hits = 0
+
+        async def local_empty(request: web.Request) -> web.Response:
+            return web.Response(status=204)
+
+        delivered = asyncio.Event()
+        delivered_ids: list[str] = []
+
+        async def tunnel_ready(request: web.Request) -> web.Response:
+            return web.Response(status=200)
+
+        async def tunnel_next(request: web.Request) -> web.Response:
+            if not delivered_ids:
+                delivered_ids.append("empty-1")
+                return web.json_response({"id": "empty-1", "method": "GET", "path": "/empty", "headers": {}})
+            await asyncio.sleep(0.05)
+            return web.Response(status=204)
+
+        async def tunnel_reply(request: web.Request) -> web.Response:
+            nonlocal server_hits
+            server_hits += 1
+            await request.read()
+            if server_hits == 1:
+                return web.Response(status=503)
+            delivered.set()
+            return web.Response(status=200)
+
+        local_app = web.Application()
+        local_app.router.add_get("/empty", local_empty)
+        tunnel_app = web.Application()
+        tunnel_app.router.add_get("/ready", tunnel_ready)
+        tunnel_app.router.add_get("/next", tunnel_next)
+        tunnel_app.router.add_post("/reply/{id}", tunnel_reply)
+
+        real_post = aiohttp.ClientSession.post
+
+        @asynccontextmanager
+        async def flaky_post(self, url, *args, **kwargs):
+            nonlocal attempts
+            if str(url).endswith("/reply/empty-1"):
+                attempts += 1
+                if attempts == 2:
+                    raise aiohttp.ClientConnectionError("connect failed on retry")
+            async with real_post(self, url, *args, **kwargs) as response:
+                yield response
+
+        monkeypatch.setattr(aiohttp.ClientSession, "post", flaky_post)
+
+        async with TestServer(local_app) as local_server, TestServer(tunnel_app) as tunnel_server:
+            pump = TunnelPump(str(tunnel_server.make_url("")), "test-secret", local_server.port, pollers=1)
+            await asyncio.to_thread(pump.start, 10)
+            try:
+                await asyncio.wait_for(delivered.wait(), timeout=10)
+            finally:
+                await asyncio.to_thread(pump.stop)
+
+        assert attempts == 3
+        assert server_hits == 2
+
+    asyncio.run(exercise())

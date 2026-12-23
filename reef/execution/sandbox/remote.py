@@ -537,6 +537,7 @@ class TunnelPump:
         self.url = url
         self.port = port
         self.pollers = pollers
+        self.active: set[str] = set()
         self.taken: OrderedDict[str, None] = OrderedDict()
         self.headers = {**(tunnel_headers or {}), RELAY_SECRET_HEADER: secret}
         self.ready = threading.Event()
@@ -606,13 +607,20 @@ class TunnelPump:
                 await asyncio.sleep(1)
                 continue
             request_id = request["id"]
+            if request_id in self.active:
+                continue
             if request_id in self.taken:
                 self.taken.move_to_end(request_id)
                 continue
-            self.taken[request_id] = None
-            while len(self.taken) > MAX_TAKEN_REQUESTS:
-                self.taken.popitem(last=False)
-            await self.serve(tunnel, local, request)
+            self.active.add(request_id)
+            try:
+                await self.serve(tunnel, local, request)
+            finally:
+                self.active.discard(request_id)
+                self.taken[request_id] = None
+                self.taken.move_to_end(request_id)
+                while len(self.taken) > MAX_TAKEN_REQUESTS:
+                    self.taken.popitem(last=False)
 
     async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> None:
         reply = f"{self.url}/reply/{request['id']}"
@@ -693,6 +701,7 @@ class TunnelPump:
                     stream_finished = True
 
                 for attempt in range(3):
+                    stream_finished = False
                     try:
                         async with tunnel.post(
                             reply,
