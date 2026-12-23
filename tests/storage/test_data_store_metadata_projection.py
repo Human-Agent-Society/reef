@@ -23,9 +23,10 @@ def _new_trajectory(item_id: str, note: str) -> NewItem:
     )
 
 
-def test_read_many_query_and_restore_skip_content_columns_when_metadata_only() -> None:
+def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
     with closing(SQLiteDataStore(None, LocalTaskFileStore(None))) as store:
         store.create("owner", [_new_trajectory("t1", "first"), _new_trajectory("t2", "second")])
+        store.update("owner", ["t1"], {"scenarios": {"math": "train"}})
 
         statements: list[str] = []
 
@@ -49,6 +50,12 @@ def test_read_many_query_and_restore_skip_content_columns_when_metadata_only() -
             assert statements
             assert all(column not in stmt for stmt in statements for column in _SKIPPED_COLUMNS)
 
+            statements.clear()
+            (use,) = store.uses.page("owner", "math", kinds=("trajectory",), content=False)
+            assert use.item == meta_many[0] and use.split == "train"
+            assert statements
+            assert all(column not in stmt for stmt in statements for column in _SKIPPED_COLUMNS)
+
             # With content=True, the content column is loaded and returned.
             statements.clear()
             full_many = store.read_many("owner", ["t1"], content=True)
@@ -63,6 +70,12 @@ def test_read_many_query_and_restore_skip_content_columns_when_metadata_only() -
             assert full_query[1].content is not None and full_query[1].content["steps"] == [
                 {"step_id": 1, "message": "t2"}
             ]
+            assert any("content_json" in stmt for stmt in statements)
+
+            statements.clear()
+            (full_use,) = store.uses.page("owner", "math", kinds=("trajectory",), content=True)
+            assert full_use.item == full_many[0]
+            assert full_use.item.content == full_many[0].content
             assert any("content_json" in stmt for stmt in statements)
 
             # restore() existence check uses rows(..., content=False) without selecting content_json.

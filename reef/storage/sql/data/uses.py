@@ -87,7 +87,7 @@ class SQLItemUses(ItemUses):
         # discard the uses of the other kinds after the join.
         statement = (
             select(
-                items,
+                *self.database.stored_item_columns(content=content),
                 uses.c.sequence.label("use_sequence"),
                 uses.c.split.label("use_split"),
                 uses.c.held_set.label("use_held_set"),

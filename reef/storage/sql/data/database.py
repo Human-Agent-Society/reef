@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import Table, Text, any_, bindparam, insert, select
+from sqlalchemy import Column, Table, Text, any_, bindparam, insert, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
@@ -161,6 +161,13 @@ class SQLDataDatabase(ABC):
         """The trajectory nodes of the record items of ``owner``."""
         return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
 
+    def stored_item_columns(self, *, content: bool) -> tuple[Table] | tuple[Column[int] | Column[str], ...]:
+        """The columns that ``stored_items`` reads. A metadata-only read leaves the content and segment columns out."""
+        items = self.items_table
+        if content:
+            return (items,)
+        return items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest
+
     def rows(
         self,
         connection: Connection,
@@ -179,11 +186,7 @@ class SQLDataDatabase(ABC):
         the statement takes one variable for the whole list, and only one statement locks every row in the
         database's own order of the IDs."""
         items = self.items_table
-        columns = (
-            (items,)
-            if content
-            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
-        )
+        columns = self.stored_item_columns(content=content)
         if lock and connection.dialect.name != "sqlite":
             statement = (
                 select(*columns)
