@@ -21,14 +21,15 @@ Start Reef with the quickstart's deployment file:
 
 ```bash
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 reef serve -c recipes/sdft/examples/quickstart/serve.yaml \
   --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
 The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
-Desktop, leave them out. With them, other machines may reach Reef, so the first line makes a random token, in a file
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
 that only you can read.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario,

@@ -19,6 +19,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.web import service_application
 from reef.data.http_client import DataClient
 from reef.data.record_client import RemoteRecords
@@ -315,6 +316,11 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
                     assert wakeups == ["s", "s"]
+                    assert await asyncio.to_thread(control.records.read_record, "s", "no-record") is None
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_record, "gone", "first")
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_records, "gone")
                 finally:
                     control.records.record_access = None
 

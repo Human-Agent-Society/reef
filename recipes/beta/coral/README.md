@@ -29,7 +29,8 @@ the GPUs, the engines and the LoRA flags. It listens on every address of the hos
 Make a random token once, in a file that only you can read, and start Reef with it:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 ```
 
