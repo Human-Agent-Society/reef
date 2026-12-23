@@ -152,18 +152,22 @@ class OpenTelemetryRecordObserver(RecordObserver):
             if self.thread is None:
                 self.thread = Thread(target=self.run_worker, name="reef-otel-traces", daemon=True)
                 self.thread.start()
-        try:
-            self.pending.put_nowait(event)
-        except queue.Full:
-            now = time.monotonic()
-            with self.queue_lock:
-                self.dropped_events += 1
-                dropped = self.dropped_events
-                should_log = now - self.last_drop_log_at >= DROP_WARNING_INTERVAL_SECONDS
-                if should_log:
-                    self.last_drop_log_at = now
+            # Under the lock, so close cannot stop the worker between the check and the put: an event queued after
+            # the worker stopped would never be marked done, and flush would wait for it.
+            try:
+                self.pending.put_nowait(event)
+                return
+            except queue.Full:
+                pass
+        now = time.monotonic()
+        with self.queue_lock:
+            self.dropped_events += 1
+            dropped = self.dropped_events
+            should_log = now - self.last_drop_log_at >= DROP_WARNING_INTERVAL_SECONDS
             if should_log:
-                logger.warning("dropped OpenTelemetry trace event because queue is full (total dropped: %d)", dropped)
+                self.last_drop_log_at = now
+        if should_log:
+            logger.warning("dropped OpenTelemetry trace event because queue is full (total dropped: %d)", dropped)
 
     def run_worker(self) -> None:
         while True:

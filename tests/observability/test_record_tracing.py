@@ -528,3 +528,38 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
     usage = open_telemetry.stream_token_usage("".join(chunks))
     assert usage == {"input_tokens": 42, "output_tokens": 17}
     assert load_calls <= 2
+
+
+@pytest.mark.unit
+def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
+    import threading
+
+    observer, _ = observer_and_exporter()
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=1,
+        high_water_offset=0,
+        consumed_ids=frozenset(),
+        recorded_at=1_700_000_000.0,
+    )
+    observer.record_committed(commit)
+    observer.flush()
+    closer = threading.Thread(target=observer.close)
+    put_nowait = observer.pending.put_nowait
+
+    def close_before_the_put(event) -> None:
+        # A close that starts after the closed check and before the put.
+        closer.start()
+        closer.join(timeout=0.3)
+        put_nowait(event)
+
+    observer.pending.put_nowait = close_before_the_put
+    observer.record_committed(commit)
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    # The worker took the event before it stopped, so a flush has nothing to wait for.
+    assert observer.pending.unfinished_tasks == 0
