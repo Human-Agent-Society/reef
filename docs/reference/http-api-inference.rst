@@ -227,8 +227,9 @@ Answers an OpenAI Responses request and stores its record. Reef `converts
                    "content": [{"type": "output_text", "text": "Hello.", "annotations": []}]}],
        "usage": {"input_tokens": 9, "output_tokens": 2, "total_tokens": 11}}
 
-**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. Reef answers 400 and names the field for
-a request that Chat Completions cannot express, such as ``previous_response_id``.
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. When
+Reef converts the request to another API, it answers 400 and names a field that the other API cannot express, such as
+``previous_response_id``. A handler that speaks the Responses API itself may accept it.
 
 Create a message
 ----------------
@@ -306,8 +307,9 @@ Answers an Anthropic Messages request and stores its record. Reef `converts
        "content": [{"type": "text", "text": "Hello."}], "stop_reason": "end_turn", "stop_sequence": null,
        "usage": {"input_tokens": 9, "output_tokens": 2}}
 
-**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. Reef answers 400 and names the field for
-a request that Chat Completions cannot express, such as a document block.
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. When
+Reef converts the request to another API, it answers 400 and names a part that the other API cannot express, such as a
+document block. A handler that speaks the Messages API itself may accept it.
 
 Count message tokens
 --------------------

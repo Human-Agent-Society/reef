@@ -20,6 +20,8 @@ Slime's built-in `sdpo` algorithm on the first complete step of reports. The ref
 ```bash
 hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
 cd recipes/sdpo/examples/sciknoweval
+# Linux: the address of Docker's bridge. Docker Desktop: leave this line out.
+export SDPO_RECIPE_API_URL=http://172.17.0.1:28902
 ./run.sh
 ```
 

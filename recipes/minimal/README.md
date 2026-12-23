@@ -21,7 +21,8 @@ Make a random token once, and start Reef. For Tinker, use `examples/tinker/serve
 with Docker Desktop, leave them out.
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml \
@@ -34,7 +35,7 @@ Linux, a container also does not reach a Reef that listens on `127.0.0.1`. So th
 address of the host, and give the rounds the usual address of Docker's bridge.
 
 Other machines may then reach Reef, and the token opens every route. So keep the token secret, and never use one from
-an example, such as `reef-local`. The first line keeps it in a file that only you can read, and each terminal reads it
+an example, such as `reef-local`. The first lines keep it in a file that only you can read, and each terminal reads it
 there.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario, `demo`, and

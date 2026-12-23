@@ -20,14 +20,15 @@ The recipe directory runs the method as a script in rounds, each in a Docker con
 Reef with a token:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_URL=http://127.0.0.1:8000
 reef serve -c recipes/ace/examples/serve.yaml \
   --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
 The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
-Desktop, leave them out. With them, other machines may reach Reef, so the first line makes a random token, in a file
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
 that only you can read.
 
 In another terminal, run the directory on a scenario that mounts no recipe file, here `ace`:

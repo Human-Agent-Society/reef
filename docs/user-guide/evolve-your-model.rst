@@ -33,13 +33,14 @@ Run every command from the root of the checkout.
 
 .. code:: bash
 
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token)
    reef serve -c recipes/sdft/examples/quickstart/serve.yaml \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
 The two flags are for Linux (`the minimal recipe <../../recipes/minimal/README.md#run-the-example>`__ explains them):
-with Docker Desktop, leave them out. With them, other machines may reach Reef, so the first line makes a random token,
+with Docker Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token,
 in a file that only you can read.
 
 The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets

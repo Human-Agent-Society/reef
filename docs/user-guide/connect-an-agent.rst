@@ -63,7 +63,8 @@ scenario names its model when it is created (`The model <recipes/recipe-file.rst
 ``responses`` or ``anthropic``.
 
 Then make the scenario, with the model that serves it. A scenario holds one workload: its records, its samples and
-its versions.
+its versions. The model of a scenario does not change. So skip the first command when your deployment has ``demo``
+already, as after `Use Reef <use-reef.rst>`__; for another model, use another name.
 
 .. code:: bash
 
@@ -278,13 +279,14 @@ environment active:
 
 .. code:: bash
 
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
    reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
 The two flags are for Linux (`Run the example <../../recipes/minimal/README.md#run-the-example>`__ of ``minimal``
-explains them): with Docker Desktop, leave them out. With them, other machines can reach Reef, so the first line makes
+explains them): with Docker Desktop, leave them out. With them, other machines can reach Reef, so the first lines make
 a random token, in a file that only you can read.
 
 In a second terminal, from the checkout root, with the environment active, start the recipe on ``demo`` and

@@ -59,13 +59,14 @@ workload, with its own model, records and versions.
 
 .. code:: bash
 
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token)
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/slime/serve.yaml \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
-The first line makes one random token, in a file that only you can read. Every later command reads the token from this
+The first lines make one random token, in a file that only you can read. Every later command reads the token from this
 file.
 
 Each round runs in a Docker container, which reaches Reef at ``reef.recipe-api-url``. The two flags are for Linux:
@@ -143,7 +144,8 @@ Every later step is the same. In the first terminal, from the checkout root:
    source .venv/bin/activate
    uv pip install -e '.[tinker]'
    export TINKER_API_KEY="..."
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token)
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/tinker/serve.yaml
