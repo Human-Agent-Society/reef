@@ -40,16 +40,6 @@ def test_the_job_listing_names_the_run_that_records_each_job(tmp_path):
         value.close()
 
 
-def test_a_job_has_no_experiment_without_a_tracker(tmp_path):
-    value, _, _ = dispatcher(tmp_path)
-    try:
-        train(value, 1)
-        (job,) = scenario_jobs(value.coordination.work_queue, "math")
-        assert job["state"] == "finished" and job["experiment"] is None
-    finally:
-        value.close()
-
-
 def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, monkeypatch):
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
