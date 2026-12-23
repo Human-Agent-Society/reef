@@ -73,8 +73,16 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
 
 
 @pytest.mark.unit
-def test_a_runtime_that_serves_one_model_binds_training_to_one_scenario(tmp_path) -> None:
-    dispatcher, _ = training_dispatcher(tmp_path, StubInferenceRuntime())
+@pytest.mark.parametrize(
+    ("runtime_shares", "component_shares"),
+    [(False, True), (True, False)],
+    ids=["runtime-cannot-share", "training-component-cannot-share"],
+)
+def test_training_binds_to_one_scenario_when_either_side_cannot_share(
+    tmp_path, runtime_shares: bool, component_shares: bool
+) -> None:
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=runtime_shares)
+    dispatcher, _ = training_dispatcher(tmp_path, runtime, shares_scenarios=component_shares)
     try:
         dispatcher.lifecycle.registry.get_or_create("math")
         with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
@@ -153,19 +161,6 @@ def test_a_creation_that_fails_gives_the_training_back(tmp_path, monkeypatch) ->
             with pytest.raises(ArtifactPublicationError):
                 dispatcher.lifecycle.create_scenario("math")
         assert dispatcher.lifecycle.create_scenario("code")[1]
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_a_shared_runtime_binds_one_scenario_when_the_training_component_does_not_share(tmp_path) -> None:
-    dispatcher, _ = training_dispatcher(
-        tmp_path, StubInferenceRuntime(shared_by_training_scenarios=True), shares_scenarios=False
-    )
-    try:
-        dispatcher.lifecycle.registry.get_or_create("math")
-        with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
-            dispatcher.lifecycle.registry.get_or_create("code")
     finally:
         dispatcher.close()
 
