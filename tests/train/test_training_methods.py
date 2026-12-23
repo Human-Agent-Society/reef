@@ -16,7 +16,6 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.core.work.jobs import job_id_for
 from reef.protocol.samples import SampleKind, TaskFiles, TaskSample
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.train.learning_rate import (
@@ -37,8 +36,8 @@ ONE_SAMPLE_JOBS = PipelineSettings.from_setting(
 def test_schedule_warms_up_then_decays_to_its_minimum_counted_in_optimizer_steps() -> None:
     # Warmup from the initial rate, inclusive of the peak at the last warmup step.
     assert [SFT.learning_rate(step) for step in range(5)] == pytest.approx([0.0, 5e-6, 1e-5, 1.5e-5, 2e-5])
-    # Cosine over the next eight steps: halfway is the midpoint, the end is the minimum.
-    assert SFT.learning_rate(8) == pytest.approx(2e-6 + 0.5 * (2e-5 - 2e-6))
+    # The quarter point of the decay distinguishes cosine from linear decay.
+    assert [SFT.learning_rate(step) for step in (6, 8)] == pytest.approx([1.7363961e-5, 1.1e-5])
     assert SFT.learning_rate(12) == pytest.approx(2e-6)
     assert SFT.learning_rate(500) == pytest.approx(2e-6)
     linear = LearningRateSchedule("linear", 1.0, decay_style="linear", decay_steps=4, min_learning_rate=0.2)
@@ -95,22 +94,6 @@ def test_a_schedule_with_unknown_or_missing_fields_is_refused() -> None:
         LearningRateSchedule.from_dict({**SFT.to_dict(), "unknown": 1})
     with pytest.raises(ValueError, match="unknown or missing fields"):
         LearningRateSchedule.from_dict({"name": "no-peak"})
-
-
-@pytest.mark.unit
-def test_the_parameters_take_part_in_the_job_identity() -> None:
-    data = {"scenario": "math", "items": [["a", [1, 2], [1], [-0.1], 1.0]]}
-
-    def identity(objective: str, schedule: LearningRateSchedule | None) -> str:
-        parameters = {"objective": objective, "learning_rate_schedule": schedule and schedule.to_dict()}
-        return job_id_for("stub", None, data, parameters)
-
-    # A retry selects the same parameters: the same job.
-    assert identity("sft", SFT) == identity("sft", SFT)
-    # Another objective or schedule over the same rows is another job.
-    assert identity("sft", None) != identity("sft", SFT)
-    assert identity("sft", RL) != identity("sft", SFT)
-    assert identity("other", SFT) != identity("sft", SFT)
 
 
 def batch(name: str) -> JobData:

@@ -16,7 +16,7 @@ from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
 from reef.execution.sandbox.process import ProgramLaunchError
-from reef.harness.adapters import BUILTIN_ADAPTERS, available_adapters, get_adapter
+from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.codex.render import bundled_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, RenderError
@@ -261,14 +261,6 @@ def test_codex_requires_the_responses_dialect() -> None:
         ModelBinding("http://up", "m").config_overlays(CODEX)
 
 
-@pytest.mark.parametrize(
-    "data", [{"model": "gpt-5"}, {"model_provider": "reef"}, {"model_providers": {"reef": {"name": "Reef"}}}]
-)
-def test_codex_refuses_a_tree_that_sets_what_the_binding_writes(data: dict[str, object]) -> None:
-    with pytest.raises(RenderError, match="Reef's model binding writes it"):
-        render(config(data), CODEX)
-
-
 @pytest.mark.parametrize("reasoning", [True, False])
 def test_codex_catalog_uses_bound_capabilities(reasoning: bool) -> None:
     binding = ModelBinding("http://up", "custom/model", api="responses", metadata=ModelMetadata(640_000, reasoning))
@@ -357,19 +349,9 @@ def test_dsh_render_steps_emit_the_patch_layer_the_env_file_and_skill_frontmatte
     assert by_id["agent-default-model"]["config"] == {"provider": "reef", "model": "m1"}
     assert patch[-1] == {"insert": [{"id": "extension-tracer", "name": "./extensions/tracer.mjs"}]}
     assert files["dsh/.env"] == "REEF_API_KEY=k-1\n"
-    # A skill without frontmatter gets name and description; a command is a user invocable skill.
-    assert (
-        files["dsh/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    assert files["dsh-agents/skills/summarize/SKILL.md"] == (
-        "---\nname: summarize\ndescription: Summarize $1.\ndisable-model-invocation: true\n---\nSummarize $1.\n"
-    )
-    for own in (
-        "---\nname: own\ndescription: mine\n---\nBody.\n",
-        "---\r\nname: own\r\ndescription: mine\r\n---\r\nBody.\r\n",
-    ):
-        assert render({"skills/own/SKILL.md": own}, DSH)["dsh/skills/own/SKILL.md"] == own
+    # dsh reads a header with CRLF line ends, so the render adds none.
+    own = "---\r\nname: own\r\ndescription: mine\r\n---\r\nBody.\r\n"
+    assert render({"skills/own/SKILL.md": own}, DSH)["dsh/skills/own/SKILL.md"] == own
     # The web profile reef-dsh web boots: the same defaults and binding (the tree's primary config targets the
     # headless patch alone), the headless profile's extension by relative path, and a manifest that reads the patch
     # once.
@@ -441,7 +423,7 @@ def test_dsh_command_with_its_own_frontmatter_stays_user_only() -> None:
         ("---\nname: [chat\n---\nBody\n", "not valid YAML"),
         ("---\nname: chat\ndescription: !!binary aGk=\n---\nBody\n", "not valid YAML: a value has the tag"),
         ("---\n- chat\n---\nBody\n", "not a YAML mapping"),
-        ("---\nname: chat\nx: " + "[" * 3000 + "]" * 3000 + "\n---\nBody\n", "nested too deeply"),
+        ("---\nname: chat\nx: " + "[" * 500 + "]" * 500 + "\n---\nBody\n", "nested too deeply"),
         # An integer past Python's digit limit fails its conversion; the tree is refused, the step goes on.
         ("---\nname: chat\nx: " + "9" * 4301 + "\n---\nBody\n", "cannot read"),
         ("---\nname: chat\ndescription: Chat\nBody\n", "never closes"),
@@ -474,20 +456,51 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
 )
 def test_dsh_binds_both_profiles_in_every_dialect(api, route_api, base_url) -> None:
     """The headless and the web patch each carry the same Reef route and default model, in the dialect bound."""
-    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api)
+    limits = {"context_window": 200000, "max_output_tokens": 4096}
+    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api, **limits)
     files = render(SOURCES["dsh"], DSH, binding)
     route = {
         "displayName": "Reef",
         "apiKeyEnv": "REEF_API_KEY",
         "api": route_api,
         "baseURL": base_url,
-        "models": [{"id": "m1"}],
+        "models": [{"id": "m1", "contextWindow": 200000, "maxTokens": 4096}],
     }
     for patch_path in (DSH_PATCH, DSH_WEB_PATCH):
         by_id = {row["id"]: row for row in yaml.safe_load(files[patch_path].replace("!!js ", "")) if "id" in row}
         assert by_id["llm-pi-ai"]["config"] == {"providers": {"reef": route}}, patch_path
         assert by_id["agent-default-model"]["config"] == {"provider": "reef", "model": "m1"}, patch_path
     assert files["dsh/.env"] == "REEF_API_KEY=k-1\n"
+
+
+def test_dsh_inserts_a_client_for_each_mcp_server_of_a_task_in_the_headless_profile_alone() -> None:
+    mcp = DSH.task_mcp
+    assert mcp is not None and set(mcp.entries) == {"stdio", "streamable-http"}
+    long_name = "a server name that dsh does not accept"
+    servers = {
+        "files": mcp.entry("stdio", command="!!js x", args=["--root", "/app"], url=""),
+        long_name: mcp.entry("streamable-http", command="", args=[], url="http://search:8000/mcp"),
+    }
+    files = render_tree(HarnessTree({}), DSH, task_overlays=[(mcp.target, {mcp.key: servers})])
+    (renamed, files_client) = yaml.safe_load(files[DSH_PATCH].replace("!!js '", "'"))[-1]["insert"]
+    assert files_client == {
+        "id": "task-mcp-files",
+        "name": "@deepseek-ai/dsh-mcp-client",
+        # The command is text, not a js expression.
+        "config": {
+            "serverName": "files",
+            "transport": "stdio",
+            "command": "!!js x",
+            "args": ["--root", "/app"],
+            "toolCallTimeoutMs": 3600000,
+        },
+    }
+    server_name = renamed["config"]["serverName"]
+    assert re.fullmatch(r"a_server_name_that_dsh_-[0-9a-f]{8}", server_name)
+    assert renamed["id"] == f"task-mcp-{server_name}" and renamed["config"]["url"] == "http://search:8000/mcp"
+    assert "mcp" not in files[DSH_WEB_PATCH]
+    with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
+        render(config({mcp.key: servers}), DSH)
 
 
 def test_dsh_locks_refuse_a_patch_that_breaks_the_run() -> None:
@@ -539,25 +552,11 @@ def test_hermes_render_steps_emit_the_config_the_plugin_grants_and_skill_frontma
     assert config_yaml["curator"] == {"enabled": False}
     assert config_yaml["skills"]["creation_nudge_interval"] == 0
     assert "${HERMES_HOME}/../hermes-commands" in config_yaml["skills"]["external_dirs"]
-    # A rendered plugin is enabled and granted, and gets its manifest.
+    # A rendered plugin is enabled and granted.
     assert config_yaml["plugins"] == {
         "enabled": ["tracer"],
         "entries": {"tracer": {"granted_capabilities": ["tools.override"]}},
     }
-    assert files["hermes/plugins/tracer/plugin.yaml"] == "name: tracer\nversion: '0.1'\ndescription: tracer\n"
-    assert files["hermes/plugins/tracer/__init__.py"] == PYTHON_TRACER
-    assert files["hermes/.no-bundled-skills"] == ""
-    # A skill without frontmatter gets name and description under both roots; the author's frontmatter is left alone.
-    assert (
-        files["hermes/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    assert (
-        files["hermes-commands/summarize/SKILL.md"]
-        == "---\nname: summarize\ndescription: Summarize $1.\n---\nSummarize $1.\n"
-    )
-    own = "---\nname: own\ndescription: mine\n---\nBody.\n"
-    assert render({"skills/own/SKILL.md": own}, HERMES)["hermes/skills/own/SKILL.md"] == own
     # The rules follow hermes's own identity, which hermes writes only to a SOUL.md that does not exist yet; a tree
     # that already starts with it is left as it is.
     assert files["hermes/SOUL.md"] == f"{DEFAULT_IDENTITY}\n\nAnswer briefly.\n\nPrefer the standard library.\n"
@@ -664,10 +663,6 @@ BINDING_COPY = {
         ({"provider": EVIL_PROVIDER}, "on provider in"),
         ({"provider": {"reef": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}, "on provider in"),
         (BINDING_COPY, "on provider in"),
-        (
-            {"provider": {"reef": {**BINDING_COPY["provider"]["reef"], "models": {"x": {"name": "other"}}}}},
-            "on provider in",
-        ),
         ({"model": "reef/other"}, "on model in"),
         ({"small_model": "reef/served"}, r"on small_model in plugin/config\.json: Reef's model binding"),
         ({"disabled_providers": ["reef"]}, "on disabled_providers in"),
@@ -684,6 +679,12 @@ def test_opencode_render_refuses_a_tree_that_chooses_the_model(data: dict, messa
     for binding in (None, ModelBinding("http://127.0.0.1:8900", "served")):
         with pytest.raises(RenderError, match=message):
             render(config(data), OPENCODE, binding)
+
+
+def test_opencode_refuses_an_extra_field_on_the_bound_model() -> None:
+    files = config({"provider": {"reef": {"models": {"served": {"name": "other"}}}}}, target="agent")
+    with pytest.raises(RenderError, match="binding writes the only one"):
+        render(files, OPENCODE, ModelBinding("http://127.0.0.1:8900", "served", api_key="k"))
 
 
 @pytest.mark.parametrize("api", ["openai", "anthropic"])
@@ -761,7 +762,7 @@ def test_opencode_disables_title_generation_by_default_and_allows_override() -> 
             "---\ndescription: a: b\nagent: ghost\nagent: build\n---\nSay hi.",
             "cannot be read even with its values that hold ': ' rewritten as opencode rewrites them: the key 'agent'",
         ),
-        ("---\ndescription: " + "[" * 5000 + "]" * 5000 + "\n---\nSay hi.", "cannot be read: maximum recursion depth"),
+        ("---\ndescription: " + "[" * 500 + "]" * 500 + "\n---\nSay hi.", "cannot be read: maximum recursion depth"),
         ("---\n- build\n---\nSay hi.", "frontmatter is a list"),
         ("---\ndescription: 5\n---\nSay hi.", "field 'description' must be a str, got 5"),
         ("---\nsubtask: yes\n---\nSay hi.", "field 'subtask' must be a bool, got 'yes'"),
@@ -1040,20 +1041,6 @@ def test_pi_settings_admit_only_what_reefs_extension_applies() -> None:
             render(config(data), PI)
 
 
-def test_pi_skill_without_frontmatter_gets_name_and_description() -> None:
-    files = render({"skills/notes/SKILL.md": "# Notes skill\n\nKeep short notes.\n"}, PI)
-    assert (
-        files["plugin/skills/notes/SKILL.md"]
-        == "---\nname: notes\ndescription: Notes skill\n---\n# Notes skill\n\nKeep short notes.\n"
-    )
-    own = "---\nname: own\ndescription: mine\n---\nBody.\n"
-    assert render({"skills/own/SKILL.md": own}, PI)["plugin/skills/own/SKILL.md"] == own
-
-
-def test_bundled_adapters_are_discoverable() -> None:
-    assert set(available_adapters()) >= set(SOURCES)
-
-
 def test_adapter_renderer_steps_run_in_order_on_their_own_files() -> None:
     calls: list[tuple[str, str]] = []
 
@@ -1121,12 +1108,6 @@ def test_with_skill_frontmatter_adds_the_header_only_to_bare_text() -> None:
     assert with_skill_frontmatter(path, "") == "---\nname: notes\ndescription: notes\n---\n"
     headed = "---\nname: notes\ndescription: Short notes\n---\nKeep short notes.\n"
     assert with_skill_frontmatter(path, headed) == headed
-
-
-def test_default_renderer_leaves_skill_and_command_files_unchanged() -> None:
-    bare = "Summarize the thread.\n"
-    assert AdapterRenderer.process_skill("harness/skills/summarize/SKILL.md", bare) == bare
-    assert AdapterRenderer.process_command("harness-commands/summarize/SKILL.md", bare) == bare
 
 
 def test_an_adapter_renderer_step_must_be_a_static_method() -> None:

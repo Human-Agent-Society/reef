@@ -295,7 +295,7 @@ def test_the_deployment_sets_how_many_batches_the_data_store_reads_at_once(tmp_p
         finally:
             store.close()
     for value, message in ((0, "at least 1"), (2.0, "an integer"), (True, "an integer")):
-        with pytest.raises(ValueError, match=f"storage.job_data_writers must be {message}"):
+        with pytest.raises(ValueError, match=f"storage.job-data-writers must be {message}"):
             ServiceSettings(job_data_writers=value)
 
 

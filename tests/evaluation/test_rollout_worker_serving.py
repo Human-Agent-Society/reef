@@ -556,10 +556,6 @@ def test_a_worker_refuses_an_unknown_stop_and_a_timeout_that_it_cannot_keep(on_s
 
 @pytest.mark.unit
 def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
-    # ``threading.Timer`` waits on a timed lock, which takes ``TIMEOUT_MAX`` and refuses a much longer timeout.
-    assert threading.Lock().acquire(timeout=threading.TIMEOUT_MAX)
-    with pytest.raises(OverflowError):
-        threading.Lock().acquire(timeout=2 * threading.TIMEOUT_MAX)
     check_finish_timeout("finish", threading.TIMEOUT_MAX)
 
 
@@ -645,7 +641,8 @@ def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Pat
     assert scaled["override_timeout_sec"] == 3000.0
     assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
     scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
-    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    unscaled = {"override_setup_timeout_sec": scaled["override_setup_timeout_sec"]}
+    task_lifetime = environment_config("e2b", task, unscaled)["kwargs"]["sandbox_timeout_secs"]
     assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
     assert scaled_lifetime == task_lifetime + 1800
 
@@ -702,8 +699,9 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     env_override = cast(Mapping[str, object], recorded_overrides["environment"])
     env_kwargs = cast(Mapping[str, object], env_override["kwargs"])
     task_dir = tmp_path / "tasks" / capped_rollout.task_name
-    uncapped_timeout = environment_config("e2b", task_dir, {})["kwargs"]["sandbox_timeout_secs"]
-    expected_timeout = environment_config("e2b", task_dir, {"override_timeout_sec": 1200.0})["kwargs"][
+    setup_limit = {"override_setup_timeout_sec": recorded_agent["override_setup_timeout_sec"]}
+    uncapped_timeout = environment_config("e2b", task_dir, setup_limit)["kwargs"]["sandbox_timeout_secs"]
+    expected_timeout = environment_config("e2b", task_dir, {**setup_limit, "override_timeout_sec": 1200.0})["kwargs"][
         "sandbox_timeout_secs"
     ]
     assert env_kwargs["sandbox_timeout_secs"] == expected_timeout

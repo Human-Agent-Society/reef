@@ -13,7 +13,7 @@ from typing import Any
 from reef.config.parsing import mounted_recipe_settings
 from reef.config.recipe_settings import RecipeSettings
 from reef.config.settings import ServiceSettings
-from reef.config.training import training_deployment_for, training_recipe_config
+from reef.config.training import recipe_config_name, training_deployment_for, training_recipe_config
 from reef.control.recipe.base import ALGORITHM_SECTION, Recipe, WeightTrainingRecipe
 from reef.control.recipe.config_fields import resolve_config_field_values
 from reef.control.recipe.loading import build_recipe, load_recipe, weight_training_selection
@@ -127,8 +127,8 @@ def composed_recipe_config(
     )
     if unknown:
         raise ValueError(
-            f"reef.{unknown[0]} is not a setting of {recipe_type.__name__}; a component's settings go under "
-            "components.<name>.config"
+            f"{recipe_config_name(unknown[0])} is not a setting of {recipe_type.__name__}; a component's settings go "
+            "under recipe.config.components.<name>.config"
         )
     if settings.model_path:
         config = {**config, "model": {**dict(config.get("model", {})), "path": settings.model_path}}

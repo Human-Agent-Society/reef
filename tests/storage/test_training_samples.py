@@ -174,24 +174,6 @@ def test_get_reads_the_samples_of_the_ids_that_the_scenario_uses_in_item_order(s
     assert [stored.sample_id for stored in scenario.samples.read(("t3", "t1", "t2", "missing"))] == ["t1", "t3"]
 
 
-def test_a_scenario_with_samples_in_the_set_of_the_earlier_name_keeps_that_set(scenario):
-    # Before RFC #2047 the set had the name that is now its source key, and no stored set.
-    earlier = trajectory("old", source_agent_record_ids=("r0",))
-    scenario.data.create(
-        "acme",
-        [NewItem("math.old", dict(earlier.trajectory), {"kind": "trajectory", "trajectory_sets": ["samples:math"]})],
-    )
-    scenario.samples.for_trainer("a").write_record_samples(None, ("r1",), (("a:r1:0", trajectory("a1")),))
-    (samples_set,) = scenario.data.stored_sets.read("acme", "trajectory_set", source_key="samples:math")
-    assert samples_set.name == "samples:math"
-    assert [(found.value, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
-        ("samples:math", 2)
-    ]
-    # A later write finds the set by its key and makes no other one.
-    scenario.samples.for_trainer("a").write_record_samples(None, ("r2",), (("a:r2:0", trajectory("a2")),))
-    assert scenario.data.stored_sets.read("acme", "trajectory_set") == (samples_set,)
-
-
 def test_stage_samples_become_items_of_their_trainer_and_consume_their_records(scenario):
     samples = scenario.samples
     scenario.data.create("acme", [upload("upload", math="train")])

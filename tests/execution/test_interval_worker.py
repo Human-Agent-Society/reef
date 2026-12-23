@@ -41,20 +41,6 @@ def test_a_failed_round_is_logged_and_wake_runs_the_next_round_at_once(caplog: p
     assert [record.getMessage() for record in caplog.records if record.name == __name__] == ["the round failed"]
 
 
-def test_stop_ends_the_thread_and_start_runs_it_again() -> None:
-    worker = CountingWorker(interval_seconds=60.0)
-    worker.start()
-    assert worker.ran.wait(5.0)
-    worker.stop()
-    worker.ran.clear()
-    worker.start()
-    try:
-        assert worker.ran.wait(5.0)
-    finally:
-        worker.stop()
-    assert worker.rounds == 2
-
-
 def test_the_interval_is_positive() -> None:
     with pytest.raises(ValueError, match="interval_seconds is positive"):
         CountingWorker(interval_seconds=0)

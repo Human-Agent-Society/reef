@@ -270,6 +270,8 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
    )
    #: The most records that one register_set takes.
    SET_RECORDS = 1000
+   #: The most characters of a report's ID in a title or a reason. The client chooses the ID, and Reef limits both texts.
+   ID_CHARACTERS = 200
 
    reef = Reef.from_env()
    config = reef.config
@@ -304,23 +306,38 @@ an older model's answer does not show what the served model does now:
        called = kept_record(report["references"][0])
        return called is not None and called.get("artifact_id") not in versions
 
-SDFT takes the next ``job_samples`` reports after the cursor that are not stale, oldest first:
+SDFT takes the next ``job_samples`` reports after the cursor that are not stale, oldest first. A report without a
+demonstration takes no place, and the cursor moves past it when no report before it waits for a job:
 
 .. code:: python
 
    reports: list[str] = []
+   count, first = plan["undemonstrated"]
+   # Whether the cursor stays: a report after it may still train in a later job.
+   held = False
    # The last report read: a round without a job waits for reports after it.
    plan["read"] = plan["through"]
    for report in reef.records(after_sequence=plan["through"], request_type="report"):
        plan["read"] = report["sequence"]
+       kept = kept_record(report["agent_record_id"])
+       if kept is None:
+           # Retention removed it since the list was read.
+           continue
+       if not has_demonstration(kept):
+           count, first = count + 1, first or report["agent_record_id"][:ID_CHARACTERS]
+           if not held:
+               plan["through"], plan["undemonstrated"] = plan["read"], [count, first]
+           continue
+       plan["demonstrated"] = held = True
        if stale(report, versions):
            continue
        reports.append(report["agent_record_id"])
        if len(reports) == job_samples:
            # The job takes these reports: the cursor moves past the last one, and the next round reads on from it.
-           plan["train"], plan["through"] = reports, plan["read"]
+           plan["train"], plan["through"], plan["undemonstrated"] = reports, plan["read"], [count, first]
            return plan
-   plan["missing"] = job_samples - len(reports)
+   # How many more reports the run needs: for a job, or to end while no report has a demonstration.
+   plan["missing"] = job_samples - (len(reports) if plan["demonstrated"] else count)
    return plan
 
 A round that proposes an artifact starts no job. The artifact serves once Reef decides the round, so the next round
@@ -330,10 +347,24 @@ Then the round registers the reports and trains. ``teacher_records`` writes a re
 teacher's request (`The samples: the teacher's request`_). ``register_set`` writes them as a trajectory set
 (`Register a trajectory set <../reference/http-api-recipe-runs.rst#register-a-trajectory-set>`__). It takes at most
 1000 records, so a larger job registers several sets. ``train`` starts a job of the ``sdft`` objective on the sets,
-with the parameters of the config:
+with the parameters of the config.
+
+The title of each set gives the number of the reports without a demonstration since the last job. When the first
+``job_samples`` reports of the run all have none, ``finish`` ends the run with that reason. ``reef recipe status``
+prints it:
 
 .. code:: python
 
+   undemonstrated, first_undemonstrated = plan["undemonstrated"]
+   without = f"{undemonstrated} without a demonstration in metadata.teacher_context, the first {first_undemonstrated}"
+   if undemonstrated:
+       print(f"reports left out: {without}")
+   if plan["train"] is None and plan["missing"] <= 0:
+       reef.finish(
+           f"no report has a demonstration, so nothing trains; reports left out: {without}. Send reports with the "
+           "demonstration, then start the recipe again"
+       )
+       raise SystemExit(0)
    if plan["train"] is not None and "sets" not in plan:
        # The key of each set, kept before its registration: an attempt that stopped after it finds the set by the key.
        keys = plan.setdefault("keys", [])
@@ -348,31 +379,35 @@ with the parameters of the config:
                reef.state.set(f"round-{number}", plan)
                if not records:
                    continue
-               made = reef.register_set(records, key=keys[index])
+               title = f"{keys[index]}; reports left out: {without}" if undemonstrated else None
+               made = reef.register_set(records, key=keys[index], title=title)
            if made.trajectory_count > 0:
                sets.append(made.name)
        # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
        plan["sets"] = sets
        reef.state.set(f"round-{number}", plan)
+   # The counts up to the cursor; a job that starts takes them into its title.
+   known = {key: plan[key] for key in ("through", "undemonstrated", "demonstrated", "versions")}
    if plan["train"] is None:
-       reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
+       reef.state.update(training=None, **known)
        # The next round opens once a report came after the last one read for each report that is missing, and reads
        # again from the cursor.
        reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
    elif not plan["sets"]:
-       # No report trains, such as reports whose teacher_context is no text, or that retention removed. The cursor moves
-       # past them all the same.
-       reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
+       # No report trains, such as reports of a call without a reply, or that retention removed. The cursor moves past
+       # them all the same.
+       reef.state.update(training=None, **known)
        reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
    else:
        reef.train(key=f"round-{number}-job", sets=plan["sets"], objective="sdft", parameters=job_parameters)
-       reef.state.update(training=f"round-{number}-job", through=plan["through"], versions=plan["versions"])
+       reef.state.update(training=f"round-{number}-job", **known | {"undemonstrated": [0, None]})
        reef.resume_when(done=f"round-{number}-job")
 
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
-came after the last one read for each report that is missing, and reads again from the cursor. A round that fails
-runs again, and repeats the same calls with the same keys, as in ``minimal``. The script also keeps the key and
-the name of each set: ``Reef.registered_set`` reads a set by its key (`Read a trajectory set
+came after the last one read for each report that is missing, and reads again from the cursor. While no report has a
+demonstration, the missing ones are those after which the run ends. A round that fails runs again, and repeats the
+same calls with the same keys, as in ``minimal``. The script also keeps the key and the name of each set:
+``Reef.registered_set`` reads a set by its key (`Read a trajectory set
 <../reference/http-api-recipe-runs.rst#read-a-trajectory-set>`__). So the round trains the same sets when retention
 removed a report in between.
 
@@ -428,7 +463,7 @@ template reads them (`Read one record <../reference/http-api-recipe-runs.rst#rea
    if call is None:
        continue
    teacher = {
-       "messages": teacher_messages(call["messages"], demonstration),
+       "messages": teacher_messages(call["messages"], report["payload"]["metadata"]["teacher_context"]),
        "tools": call["tools"],
        "max_tokens": max_teacher_tokens,
    }
@@ -437,10 +472,10 @@ template reads them (`Read one record <../reference/http-api-recipe-runs.rst#rea
    records.append({"agent_record_id": report_id, "teacher": teacher, "reward": reward})
 
 ``register_set`` writes each call's trajectory to the new trajectory set, with the teacher's request in it. The
-script leaves out a report that cannot train: one whose ``teacher_context`` is no text, one that does not name exactly
-one call, one whose call has no reply, and one that retention removed, or whose call it removed. The training backend
-later renders both sequences with the model's chat template: the student's request then the reply, and the teacher's
-request then the same reply tokens. So the teacher scores the student's own tokens.
+script leaves out a report that cannot train: one without a demonstration, one that does not name exactly one call,
+one whose call has no reply, and one that retention removed, or whose call it removed. The training backend later
+renders both sequences with the model's chat template: the student's request then the reply, and the teacher's request
+then the same reply tokens. So the teacher scores the student's own tokens.
 
 To change the demonstration block, change ``DEMONSTRATION_TEMPLATE`` in the script.
 

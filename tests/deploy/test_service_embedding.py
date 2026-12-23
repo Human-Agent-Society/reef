@@ -153,7 +153,7 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
     with pytest.raises(ConnectionError, match="unreachable") as raised:
         assembly.build_app(_settings(tmp_path, artifact_backend=UNREACHABLE_BACKEND), inference_handler=EchoHandler())
 
-    assert raised.value.__notes__ == ["while building storage.artifact_backend UnreachableArtifactBackend"]
+    assert raised.value.__notes__ == ["while building storage.artifact-backend UnreachableArtifactBackend"]
     assert closed == [True]
 
 

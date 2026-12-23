@@ -58,7 +58,8 @@ recipe file.
 ``POST /reef/scenarios``. Reef refuses a scenario that names none. A Spindle deployment is the one exception: it trains
 the repository of its ``training.options.base``, which is the model of a scenario that names none.
 
-**No removed keys.** A file that sets one of these keys fails to load, with a message that says what to write instead:
+**No removed keys.** A file or a flag that sets one of these keys is refused, with a message that says what
+to write instead:
 
 .. list-table::
    :header-rows: 1

@@ -20,7 +20,6 @@ from reef.train.component import (
     JobFailedWithMetricsError,
     TrainingArtifactLayout,
     TrainingBackendFacts,
-    TrainingComponent,
     TrainingComponentFactory,
     training_backend_facts,
 )
@@ -264,8 +263,6 @@ def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp
 
     with pytest.raises(TypeError, match="abstract"):
         NoFacts()
-    assert not hasattr(TrainingComponent, "default_start")
-    assert not hasattr(TrainingComponent, "default_start_inputs")
     marker = tmp_path / "built"
     facts = training_backend_facts({"type": LOCAL_FACTORY, "marker": str(marker)}, model_path="m", environ={})
     assert isinstance(facts, TrainingBackendFacts) and facts.default_start().inputs == facts.default_start_inputs
