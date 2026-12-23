@@ -150,7 +150,8 @@ def read_uses(tree: ast.Module, index: Index, public_module: bool) -> None:
             imported = node.name.rsplit(".", 1)[-1]
             index.used.add(imported)
             if public_module:
-                index.public.add(node.asname or imported)
+                # Both names are public: callers use the alias, and the class graph uses the imported name.
+                index.public.update({imported, node.asname or imported})
         elif isinstance(node, ast.keyword) and node.arg:
             index.used.add(node.arg)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in ignored:
@@ -172,8 +173,19 @@ def read_definitions(tree: ast.Module, path: str, index: Index) -> None:
                 special = node.name.startswith("__") and node.name.endswith("__")
                 if not special and not registers(node):
                     index.definitions.append(Definition(path, node.lineno, qualified_name))
-                if isinstance(node, ast.ClassDef):
-                    visit(node.body, f"{qualified_name}.")
+                visit(node.body, f"{qualified_name}.")
+            # A statement block does not change the scope of the definitions in it.
+            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                visit(node.body + node.orelse, prefix)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                visit(node.body, prefix)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                visit(node.body + node.orelse + node.finalbody, prefix)
+                for handler in node.handlers:
+                    visit(handler.body, prefix)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    visit(case.body, prefix)
 
     visit(tree.body, "")
 
@@ -221,7 +233,8 @@ def unused_definitions(index: Index) -> list[Definition]:
         if definition.name in index.used or definition.name in index.public:
             continue
         owner = definition.qualified_name.rpartition(".")[0].rsplit(".", 1)[-1]
-        if owner and exempt_class(index, owner):
+        # Only a class owner can exempt a definition; a function that contains a nested function cannot.
+        if owner in index.bases and exempt_class(index, owner):
             continue
         unused.append(definition)
     return sorted(unused)

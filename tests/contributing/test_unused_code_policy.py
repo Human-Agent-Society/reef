@@ -69,3 +69,35 @@ ROUTES = [Handler]
     public = "from reef.module import Plugin\n"
     reference = 'TARGET = "reef.module:referenced"\n'
     assert unused({"reef/module.py": source, "reef/plugins/kind.py": public, "recipes/run.py": reference}) == []
+
+
+def test_the_policy_reads_definitions_inside_statement_blocks_and_functions() -> None:
+    source = """
+import sys
+
+if sys.platform:
+    def only_tests() -> None: ...
+
+try:
+    import fast
+except ImportError:
+    def only_tests_too() -> None: ...
+
+def outer() -> None:
+    def nested_only_tests() -> None: ...
+"""
+    caller = "from reef.store import outer\nouter()\n"
+    assert unused({"reef/store.py": source, "reef/caller.py": caller}) == [
+        "only_tests",
+        "only_tests_too",
+        "outer.nested_only_tests",
+    ]
+
+
+def test_a_public_alias_makes_the_methods_of_the_imported_class_public() -> None:
+    source = """
+class InternalHook:
+    def external_hook(self) -> None: ...
+"""
+    for public in ("from reef.hooks import InternalHook\n", "from reef.hooks import InternalHook as ExportedHook\n"):
+        assert unused({"reef/hooks.py": source, "reef/plugins/kind.py": public}) == []
