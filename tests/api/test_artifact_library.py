@@ -14,7 +14,7 @@ from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import wait_until
+from tests.support.polling import async_wait_for_value, wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
@@ -86,9 +86,6 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
 def client_of(dispatcher: Dispatcher, tmp_path: Path) -> TestClient:
     imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
     return TestClient(TestServer(create_app(dispatcher, artifact_imports=imports)))
-
-
-from tests.support.polling import async_wait_for_value
 
 
 async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:

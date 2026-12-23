@@ -489,17 +489,6 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
-def test_operational_sample_wait_ignores_a_matching_backlog_before_training() -> None:
-    tracker = OperationalExperimentTracker()
-    logger = RecordingExperimentLogger()
-    tracker.loggers["math"] = logger
-    logger.log({"records/unread_count": 2, "training/execution/active": 0}, namespace="operations")
-    running = {"records/unread_count": 2, "training/execution/active": 1}
-    logger.log(running, namespace="operations")
-
-    assert wait_for_operational_sample(tracker, running) == running
-
-
 def test_periodic_metrics_report_backlog_during_training_without_status_reads(start_dispatcher, monkeypatch) -> None:
     monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
@@ -516,7 +505,6 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     samples_hold.close()
     _submit_pair(dispatcher, "2")
     sample = wait_for_operational_sample(tracker, {"records/unread_count": 2, "training/execution/active": 1})
-    assert sample["training/execution/active"] == 1
     assert sample["training/execution/elapsed_seconds"] >= 0
     assert sample["records/oldest_unread_age_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1

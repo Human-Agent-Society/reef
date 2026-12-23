@@ -11,14 +11,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
 from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher, mode_mount
 from tests.support.round_scripts import TOKEN, bearer
 from tests.support.task_service_stubs import packed, task_for
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, served
 
-from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
@@ -102,15 +101,11 @@ def with_round(
     dispatcher = dispatcher_for(tmp_path, Recipe(pipeline_stages=stages))
     dispatcher.lifecycle.round_loop.stop()
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            await check(Round(client, dispatcher, actions))
+    async def served_check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+        await check(Round(client, dispatcher, actions))
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, served_check, token=TOKEN)
 
 
 def selected(dispatcher: Dispatcher, benchmark: str) -> tuple[str, ...]:
@@ -377,20 +372,16 @@ def test_a_recipe_without_the_permission_and_a_train_split_that_nothing_trains_a
     dispatcher = harness_dispatcher(tmp_path / "untrained", Recipe(), live)
     dispatcher.lifecycle.round_loop.stop()
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            # Without a mounted recipe, the scenario takes any train task, for the scripts of the run.
-            dispatcher.settings.set_recipe("s", mode_mount("auto"))
-            opened = Round(client, dispatcher, ("register_tasks",))
-            body = {"key": "k", "archive": packed(tmp_path, "one")}
-            assert "does not train on imported tasks" in await opened.register(400, **body, split="train")
-            assert opened.plan("k") is None and tasks_of(dispatcher) == {}
+    async def served_check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+        # Without a mounted recipe, the scenario takes any train task, for the scripts of the run.
+        dispatcher.settings.set_recipe("s", mode_mount("auto"))
+        opened = Round(client, dispatcher, ("register_tasks",))
+        body = {"key": "k", "archive": packed(tmp_path, "one")}
+        assert "does not train on imported tasks" in await opened.register(400, **body, split="train")
+        assert opened.plan("k") is None and tasks_of(dispatcher) == {}
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, served_check, token=TOKEN)
 
 
 def test_a_script_reaches_the_tasks_of_its_scenario_and_run_alone(tmp_path: Path) -> None:
