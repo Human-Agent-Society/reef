@@ -16,12 +16,10 @@ import html
 import inspect
 import json
 import re
-from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import catalog, harness_dispatcher, report_records, train_request, wait_for_rows
@@ -133,16 +131,6 @@ def _chain(tmp_path: Path) -> Dispatcher:
     return dispatcher
 
 
-@pytest.fixture(scope="module")
-def chain_dispatcher(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Dispatcher]:
-    """Build the shared read-only snapshot chain once; mutation tests build their own."""
-    dispatcher = _chain(tmp_path_factory.mktemp("artifact-pages"))
-    try:
-        yield dispatcher
-    finally:
-        dispatcher.close()
-
-
 def _pages(dispatcher: Dispatcher, *paths: str) -> list[tuple[int, str, str]]:
     async def run() -> list[tuple[int, str, str]]:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -198,137 +186,140 @@ def _hero(page: str) -> str:
     return body
 
 
-def test_artifact_pages_show_the_chain_active_artifact_and_unknown_steps(chain_dispatcher: Dispatcher) -> None:
-    dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
-    page = _page(dispatcher, 1)
-    assert page.startswith("<!doctype html>") and "<title>Harness v1</title>" in page
-    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
-    assert "<h1>Harness v1</h1>" in page
-    assert _sections(page) == ["Why", "What changed", "Result", "Setup", "Chain"]
-    assert FIRST in _section(page, "Why") and "3f1c2a9d0b7e" in _section(page, "Why")
-    changed = _section(page, "What changed")
-    # The patch file by file, each updated file diffed against the snapshot the step ran on.
-    assert '<span class="tag operation-update">update</span><span class="node-id">rules.md</span>' in changed
-    assert (
-        '<span class="del">-Answer briefly.</span>' in changed and '<span class="add">+marker rules</span>' in changed
-    )
-    selection_result = _section(page, "Result")
-    assert '<span class="selected">Published</span>' in selection_result
-    assert "<dt>Wins</dt><dd>1</dd>" in selection_result and "<dt>Losses</dt><dd>0</dd>" in selection_result
-    assert (
-        "<dt>Candidate score</dt><dd>1.0</dd>" in selection_result
-        and "<dt>Current score</dt><dd>0.0</dd>" in selection_result
-    )
-    assert "<dt>Run failures</dt><dd>0</dd>" in selection_result
-    assert "nothing to set up" in _section(page, "Setup")
-    chain = _section(page, "Chain")
-    assert rows[0]["artifact_id"] in chain and rows[1]["artifact_id"] in chain
-    # The inactive extension update was evaluated against this head, so it is this snapshot's child.
-    assert f">v4</a><span class=\"id\">{rows[4]['artifact_id']}</span>" in chain
-    data = _data(page)
-    assert data["artifact_id"] == rows[1]["artifact_id"] and data["metrics"]["training_request"]["text"] == FIRST
-    assert data["metrics"]["training_request"]["requires"] == []
+def test_the_pages_of_a_live_chain_show_each_step_and_the_active_artifact(tmp_path: Path) -> None:
+    dispatcher = _chain(tmp_path)
+    try:
+        rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
+        page = _page(dispatcher, 1)
+        assert page.startswith("<!doctype html>") and "<title>Harness v1</title>" in page
+        assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+        assert "<h1>Harness v1</h1>" in page
+        assert _sections(page) == ["Why", "What changed", "Result", "Setup", "Chain"]
+        assert FIRST in _section(page, "Why") and "3f1c2a9d0b7e" in _section(page, "Why")
+        changed = _section(page, "What changed")
+        # The patch file by file, each updated file diffed against the snapshot the step ran on.
+        assert '<span class="tag operation-update">update</span><span class="node-id">rules.md</span>' in changed
+        assert (
+            '<span class="del">-Answer briefly.</span>' in changed
+            and '<span class="add">+marker rules</span>' in changed
+        )
+        selection_result = _section(page, "Result")
+        assert '<span class="selected">Published</span>' in selection_result
+        assert "<dt>Wins</dt><dd>1</dd>" in selection_result and "<dt>Losses</dt><dd>0</dd>" in selection_result
+        assert (
+            "<dt>Candidate score</dt><dd>1.0</dd>" in selection_result
+            and "<dt>Current score</dt><dd>0.0</dd>" in selection_result
+        )
+        assert "<dt>Run failures</dt><dd>0</dd>" in selection_result
+        assert "nothing to set up" in _section(page, "Setup")
+        chain = _section(page, "Chain")
+        assert rows[0]["artifact_id"] in chain and rows[1]["artifact_id"] in chain
+        # The inactive extension update was evaluated against this head, so it is this snapshot's child.
+        assert f">v4</a><span class=\"id\">{rows[4]['artifact_id']}</span>" in chain
+        data = _data(page)
+        assert data["artifact_id"] == rows[1]["artifact_id"] and data["metrics"]["training_request"]["text"] == FIRST
+        assert data["metrics"]["training_request"]["requires"] == []
 
-    page = _page(dispatcher, 0)
-    assert "<title>Harness v0</title>" in page
-    assert "no step made it" in _section(page, "Why")
-    assert "this snapshot is the seed tree" in _section(page, "What changed")
-    assert '<span class="creation">Starting point</span>' in _section(page, "Result")
-    chain = _section(page, "Chain")
-    # Only the win ran on the seed; the two rejected candidates ran on the win, whose id their rows carry.
-    assert chain.count('class="step-name"') == 1
-    assert f'>v1</a><span class="id">{rows[1]["artifact_id"]}</span><span class="selected">Published</span>' in chain
-    assert '<span class="rejected">' not in chain
-    # Each child links the page of its own step, opened the way this one was.
-    assert 'href="/reef/harness/artifacts/1/page"' in chain
-    head = _section(_page(dispatcher, 1), "Chain")
-    assert head.count('class="step-name"') == 3 and ">v1</a>" not in head
-    for step in (2, 3):
-        assert f'>v{step}</a><span class="id">{rows[1]["artifact_id"]}</span><span class="rejected"' in head
-    assert (
-        f'>v4</a><span class="id">{rows[4]["artifact_id"]}</span><span class="inactive">Waiting for activation</span>'
-        in head
-    )
+        page = _page(dispatcher, 0)
+        assert "<title>Harness v0</title>" in page
+        assert "no step made it" in _section(page, "Why")
+        assert "this snapshot is the seed tree" in _section(page, "What changed")
+        assert '<span class="creation">Starting point</span>' in _section(page, "Result")
+        chain = _section(page, "Chain")
+        # Only the win ran on the seed; the two rejected candidates ran on the win, whose id their rows carry.
+        assert chain.count('class="step-name"') == 1
+        assert (
+            f'>v1</a><span class="id">{rows[1]["artifact_id"]}</span><span class="selected">Published</span>' in chain
+        )
+        assert '<span class="rejected">' not in chain
+        # Each child links the page of its own step, opened the way this one was.
+        assert 'href="/reef/harness/artifacts/1/page"' in chain
+        head = _section(_page(dispatcher, 1), "Chain")
+        assert head.count('class="step-name"') == 3 and ">v1</a>" not in head
+        for step in (2, 3):
+            assert f'>v{step}</a><span class="id">{rows[1]["artifact_id"]}</span><span class="rejected"' in head
+        assert (
+            f'>v4</a><span class="id">{rows[4]["artifact_id"]}</span><span class="inactive">Waiting for activation</span>'
+            in head
+        )
 
-    (missing, letters, long, longer) = _pages(
-        dispatcher,
-        "/reef/harness/artifacts/9/page",
-        "/reef/harness/artifacts/x/page",
-        "/reef/harness/artifacts/9999999999/page",
-        f"/reef/harness/artifacts/{'9' * 5000}/page",
-    )
-    assert missing[0] == 404 and "has no step 9" in missing[2] and "steps 0 to 4" in missing[2]
-    assert letters[0] == 404
-    # Ten digits and more never match the route: no catalog is that long, and int() would balk past 4300.
-    assert long[0] == 404 and longer[0] == 404
+        (missing, letters, long, longer) = _pages(
+            dispatcher,
+            "/reef/harness/artifacts/9/page",
+            "/reef/harness/artifacts/x/page",
+            "/reef/harness/artifacts/9999999999/page",
+            f"/reef/harness/artifacts/{'9' * 5000}/page",
+        )
+        assert missing[0] == 404 and "has no step 9" in missing[2] and "steps 0 to 4" in missing[2]
+        assert letters[0] == 404
+        # Ten digits and more never match the route: no catalog is that long, and int() would balk past 4300.
+        assert long[0] == 404 and longer[0] == 404
 
-    # The newest row made an inactive artifact, so it is not active.
-    assert rows[4]["active"] is False and rows[1]["active"] is True
-    assert served_step(rows) == 1
-    assert '<span class="chip">Active selection</span>' in _sub(_page(dispatcher, 1))
-    for step in (0, 2, 3, 4):
-        assert "Active selection" not in _sub(_page(dispatcher, step))
+        # The newest row made an inactive artifact, so it is not active.
+        assert rows[4]["active"] is False and rows[1]["active"] is True
+        assert served_step(rows) == 1
+        assert '<span class="chip">Active selection</span>' in _sub(_page(dispatcher, 1))
+        for step in (0, 2, 3, 4):
+            assert "Active selection" not in _sub(_page(dispatcher, step))
 
+        # Step 4: an inactive extension, whose page diffs the file against the active selection.
+        page = _page(dispatcher, 4)
+        assert "<title>Harness v4</title>" in page
+        assert FOURTH.replace("<", "&lt;") in _section(page, "Why")
+        changed = _section(page, "What changed")
+        assert (
+            f'<span class="tag operation-update">update</span><span class="node-id">{EXTENSION_PATH}</span>' in changed
+        )
+        # A unified diff of the source file against the copy in the snapshot it ran on, the added line marked.
+        assert f"--- {EXTENSION_PATH} ({rows[1]['artifact_id'].removeprefix('artifact:')[:8]})" in changed
+        assert f"+++ {EXTENSION_PATH} ({rows[4]['artifact_id'].removeprefix('artifact:')[:8]})" in changed
+        assert '<span class="add">+  pi.on(&quot;session_start&quot;, () =&gt; {});</span>' in changed
+        assert "if (1 &lt; 2) return;" in changed
+        # The rules bump that made the patch win rides beside it.
+        assert '<span class="add">+marker marker rules</span>' in changed
+        selection_result = _section(page, "Result")
+        assert '<span class="inactive">Waiting for activation</span>' in selection_result
+        assert "a person activates it first" in selection_result
+        chain = _section(page, "Chain")
+        assert f'<dt>Parent</dt><dd class="id">{rows[1]["artifact_id"]}</dd>' in chain
+        assert rows[4]["artifact_id"] in chain and "<li>" not in chain
+        data = _data(page)
+        assert data["active"] is False and data["metrics"]["patch"][EXTENSION_PATH] == NEW_CODE
 
-def test_the_page_for_an_inactive_extension_step_diffs_the_file_against_the_head(chain_dispatcher: Dispatcher) -> None:
-    dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
-    page = _page(dispatcher, 4)
-    assert "<title>Harness v4</title>" in page
-    assert FOURTH.replace("<", "&lt;") in _section(page, "Why")
-    changed = _section(page, "What changed")
-    assert f'<span class="tag operation-update">update</span><span class="node-id">{EXTENSION_PATH}</span>' in changed
-    # A unified diff of the source file against the copy in the snapshot it ran on, the added line marked.
-    assert f"--- {EXTENSION_PATH} ({rows[1]['artifact_id'].removeprefix('artifact:')[:8]})" in changed
-    assert f"+++ {EXTENSION_PATH} ({rows[4]['artifact_id'].removeprefix('artifact:')[:8]})" in changed
-    assert '<span class="add">+  pi.on(&quot;session_start&quot;, () =&gt; {});</span>' in changed
-    assert "if (1 &lt; 2) return;" in changed
-    # The rules bump that made the patch win rides beside it.
-    assert '<span class="add">+marker marker rules</span>' in changed
-    selection_result = _section(page, "Result")
-    assert '<span class="inactive">Waiting for activation</span>' in selection_result
-    assert "a person activates it first" in selection_result
-    chain = _section(page, "Chain")
-    assert f'<dt>Parent</dt><dd class="id">{rows[1]["artifact_id"]}</dd>' in chain
-    assert rows[4]["artifact_id"] in chain and "<li>" not in chain
-    data = _data(page)
-    assert data["active"] is False and data["metrics"]["patch"][EXTENSION_PATH] == NEW_CODE
+        # Step 2: a rejected candidate, whose page names the active selection it ran on.
+        page = _page(dispatcher, 2)
+        assert SECOND in _section(page, "Why") and "s2" in _section(page, "Why")
+        # A rejected step ran on the head, so its patch reads against the head's files.
+        changed = _section(page, "What changed")
+        assert '<span class="del">-marker rules</span>' in changed
+        assert '<span class="add">+Answer briefly, with care.</span>' in changed
+        selection_result = _section(page, "Result")
+        assert '<span class="rejected">Not selected</span>' in selection_result
+        assert (
+            "Did not pass the checks" in selection_result and "The active selection did not change" in selection_result
+        )
+        assert "<dt>Wins</dt><dd>0</dd>" in selection_result and "<dt>Losses</dt><dd>1</dd>" in selection_result
+        chain = _section(page, "Chain")
+        assert rows[2]["artifact_id"] == rows[1]["artifact_id"]
+        assert (
+            f'{rows[1]["artifact_id"]} (the active selection at this step; the candidate published nothing)' in chain
+        )
+        assert before_artifact_id(rows[2]) == rows[1]["artifact_id"]
 
-
-def test_the_page_for_a_rejected_step_names_the_head_it_ran_on_and_the_candidate(chain_dispatcher: Dispatcher) -> None:
-    dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
-    page = _page(dispatcher, 2)
-    assert SECOND in _section(page, "Why") and "s2" in _section(page, "Why")
-    # A rejected step ran on the head, so its patch reads against the head's files.
-    changed = _section(page, "What changed")
-    assert '<span class="del">-marker rules</span>' in changed
-    assert '<span class="add">+Answer briefly, with care.</span>' in changed
-    selection_result = _section(page, "Result")
-    assert '<span class="rejected">Not selected</span>' in selection_result
-    assert "Did not pass the checks" in selection_result and "The active selection did not change" in selection_result
-    assert "<dt>Wins</dt><dd>0</dd>" in selection_result and "<dt>Losses</dt><dd>1</dd>" in selection_result
-    chain = _section(page, "Chain")
-    assert rows[2]["artifact_id"] == rows[1]["artifact_id"]
-    assert f'{rows[1]["artifact_id"]} (the active selection at this step; the candidate published nothing)' in chain
-    assert before_artifact_id(rows[2]) == rows[1]["artifact_id"]
-
-
-def test_the_page_for_an_automatic_step_without_a_request_says_a_failure_in_the_job_data(
-    chain_dispatcher: Dispatcher,
-) -> None:
-    dispatcher = chain_dispatcher
-    page = _page(dispatcher, 3)
-    assert "A failure in the job data" in _section(page, "Why")
-    changed = _section(page, "What changed")
-    assert (
-        '<span class="tag operation-create">create</span><span class="node-id">skills/notes/SKILL.md</span>' in changed
-    )
-    assert "<pre># notes\n</pre>" in changed
-    assert '<span class="rejected">Not selected</span>' in _section(page, "Result")
-    # The trainer writes training_request on every request step's row; an automatic step has none.
-    assert "training_request" not in _data(page)["metrics"]
+        # Step 3: an automatic step, which no request asked for.
+        page = _page(dispatcher, 3)
+        assert "A failure in the job data" in _section(page, "Why")
+        changed = _section(page, "What changed")
+        assert (
+            '<span class="tag operation-create">create</span><span class="node-id">skills/notes/SKILL.md</span>'
+            in changed
+        )
+        assert "<pre># notes\n</pre>" in changed
+        assert '<span class="rejected">Not selected</span>' in _section(page, "Result")
+        # The trainer writes training_request on every request step's row; an automatic step has none.
+        assert "training_request" not in _data(page)["metrics"]
+    finally:
+        dispatcher.close()
 
 
 def test_the_page_carries_the_shared_layout_and_links_the_other_steps_with_the_query_it_was_opened_with() -> None:
@@ -348,7 +339,6 @@ def test_the_page_carries_the_shared_layout_and_links_the_other_steps_with_the_q
     page = build_artifact_page(0, [creation, row], link_query=query)
     page.encode("ascii")
     logo = (REPO_ROOT / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
-    # The same logo the request page carries, which its own test pins against the same file.
     assert logo in page
     assert page.startswith("<!doctype html>") and '<html lang="en">' in page
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
@@ -623,24 +613,38 @@ def test_each_file_of_the_patch_reads_against_the_artifact_the_step_ran_on() -> 
 
 
 def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> None:
-    dispatcher = _chain(tmp_path)
+    dispatcher = _dispatcher(tmp_path)
     try:
         scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
-        artifact_id = list(reversed(catalog(scenario)))[4]["artifact_id"]
+        assert scenario is not None
+
+        async def run() -> None:
+            async with TestClient(TestServer(create_app(dispatcher))) as client:
+                headers = {"x-reef-scenario": SCENARIO}
+                response = await client.post("/reef/train", headers=headers, json=train_request(FOURTH))
+                assert response.status == 200, await response.text()
+                await wait_for_rows(scenario, 2)
+
+        asyncio.run(run())
+        creation, inactive = reversed(catalog(scenario))
+        assert creation["active"] is True and result_of(inactive) == "inactive"
+        artifact_id = inactive["artifact_id"]
         assert dispatcher.serving.activate(SCENARIO, artifact_id).artifact_id == artifact_id
         rows = list(reversed(catalog(scenario)))
-        assert len(rows) == 5 and rows[4]["active"] is True and rows[1]["active"] is False
-        assert result_of(rows[4]) == "selected"
-        assert served_step(rows) == 4
-        page = _page(dispatcher, 4)
+        assert [row["active"] for row in rows] == [False, True]
+        assert result_of(rows[1]) == "selected"
+        assert served_step(rows) == 1
+        page = _page(dispatcher, 1)
         assert '<span class="selected">Published</span>' in _hero(page)
         assert '<span class="chip">Active selection</span>' in _sub(page)
         assert "a person activates it first" not in _section(page, "Result")
         # The step still diffs against the snapshot it was evaluated on.
         assert f"+++ {EXTENSION_PATH} ({artifact_id.removeprefix('artifact:')[:8]})" in _section(page, "What changed")
-        assert "Active selection" not in _sub(_page(dispatcher, 1))
-        head = _section(_page(dispatcher, 1), "Chain")
-        assert f'>v4</a><span class="id">{artifact_id}</span><span class="selected">Published</span>' in head
+        start = _page(dispatcher, 0)
+        assert "Active selection" not in _sub(start)
+        assert f'>v1</a><span class="id">{artifact_id}</span><span class="selected">Published</span>' in _section(
+            start, "Chain"
+        )
     finally:
         dispatcher.close()
 
@@ -757,10 +761,7 @@ def test_a_step_that_failed_reads_as_failed_names_its_error_and_published_nothin
         assert "<h3>Error</h3>" not in build_artifact_page(1, [creation, without])
 
 
-@pytest.mark.parametrize("legacy_policy_version", [False, True])
-def test_the_result_lists_the_floor_metrics_and_omits_the_current_score_when_no_current_side_ran(
-    legacy_policy_version: bool,
-) -> None:
+def test_the_result_lists_the_floor_metrics_and_omits_the_current_score_when_no_current_side_ran() -> None:
     creation = {"artifact_id": "rel-0", "parent_artifact_id": None, "operation": "creation"}
     row = {
         "artifact_id": "rel-1",
@@ -781,8 +782,6 @@ def test_the_result_lists_the_floor_metrics_and_omits_the_current_score_when_no_
             },
         },
     }
-    if legacy_policy_version:
-        row["metrics"]["selection"]["policy_version"] = "1"
     selection_result = _section(build_artifact_page(1, [creation, row]), "Result")
     assert '<span class="selected">Published</span>' in selection_result
     assert "<dt>Passed</dt><dd>1</dd>" in selection_result and "<dt>Failed</dt><dd>0</dd>" in selection_result
@@ -801,9 +800,11 @@ def test_the_result_lists_the_floor_metrics_and_omits_the_current_score_when_no_
     assert "<dt>Evaluation tokens</dt><dd>300 in, 20 out</dd>" in selection_result
     assert "candidate met the floor on all 1 tasks" in selection_result
     both = {**row, "metrics": {**row["metrics"], "evaluation_sides": ["candidate", "current"], "ties": 0}}
+    both["metrics"]["selection"] = {**row["metrics"]["selection"], "policy_version": "1"}
     selection_result = _section(build_artifact_page(1, [creation, both]), "Result")
     assert "<dt>Evaluation sides</dt><dd>candidate, current</dd>" in selection_result
     assert selection_result.index("<dt>Ties</dt>") < selection_result.index("<dt>Passed</dt>")
+    assert "candidate met the floor on all 1 tasks" in selection_result
     # The headline already says the step was published, so the record's own selected flag is no metric of its own.
     assert "<dt>Selected</dt>" not in selection_result
 
