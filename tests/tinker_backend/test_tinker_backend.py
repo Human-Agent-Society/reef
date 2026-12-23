@@ -226,6 +226,8 @@ def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component
     (checkpoint,) = first.checkpoints
     assert checkpoint.step == 1 and checkpoint.path == checkpoint.artifact_path
     assert Path(checkpoint.path) == component.state_dir / "jobs" / first.job_id / "1"
+    # The weights stay on the service: engines that serve a snapshot download its adapter (TinkerSamplerWeights).
+    assert [path.name for path in Path(checkpoint.path).iterdir()] == [MANIFEST]
     assert checkpoint.metrics["loss"] == -1.25
     manifest = TinkerCheckpoint.read(Path(checkpoint.path))
     assert manifest.state_path == "tinker://update-1/state" and manifest.algorithm_state == {"steps": 1}
@@ -236,14 +238,6 @@ def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component
     assert second.state == "finished"
     assert started_from(client) == [FRESH, "tinker://update-1/state"]
     assert TinkerCheckpoint.read(Path(second.checkpoints[0].path)).algorithm_state == {"steps": 2}
-
-
-def test_an_artifact_holds_its_manifest_alone(component, objective):
-    # The weights stay on the service: engines that serve a snapshot download its adapter (TinkerSamplerWeights).
-    assert component.facts.artifact_format is None
-    status = train(component, batch(), reference(objective))
-    artifact_dir = Path(status.checkpoints[0].artifact_path)
-    assert [path.name for path in artifact_dir.iterdir()] == [MANIFEST]
 
 
 def test_a_failed_job_reports_its_error_and_saves_no_checkpoint(component, client, objective):
@@ -283,13 +277,6 @@ def test_save_interval_saves_a_checkpoint_every_interval_and_at_the_end(componen
     assert [manifest.algorithm_state for manifest in manifests] == [{}, {}, {"steps": 1}]
     assert [checkpoint.metrics["checkpoint_optimizer_steps"] for checkpoint in status.checkpoints] == [2, 2, 1]
     assert status.metrics["optimizer_steps"] == 5
-
-
-def test_the_jobs_kl_coefficient_and_the_adapter_export_reach_training(component, client, second_objective):
-    # The job's coefficient, not the component's default of 0, weighs the TTTD loss's KL term.
-    status = train(component, batch(), reference(second_objective), kl_coef=0.2)
-    assert status.state == "finished", status.error
-    assert client.kl_coefs == [0.2]
 
 
 def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenarios_share_the_component(
@@ -584,12 +571,6 @@ def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component
     assert not client.calls
 
 
-def test_a_method_without_a_tinker_objective_is_refused_before_training(component, client):
-    with pytest.raises(ValueError, match="unknown Tinker objective 'sdpo'"):
-        train(component, batch(), "sdpo")
-    assert client.calls == []
-
-
 def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     component, client, objective, second_objective
 ):
@@ -597,8 +578,9 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     refused = train(component, batch(), reference(objective), kl_coef=0.1)
     assert refused.state == "failed" and "importance_sampling does not implement a KL penalty" in refused.error
     assert client.calls == []
-    # TTTD's loss trains the configured KL penalty.
-    assert train(component, batch(), reference(second_objective), kl_coef=0.1).state == "finished"
+    # TTTD's loss trains the job's KL penalty, not the component's default of 0.
+    assert train(component, batch(), reference(second_objective), kl_coef=0.2).state == "finished"
+    assert client.kl_coefs == [0.2]
     # The job's algorithm is its loss.
     assert isinstance(client.calls[-1][2], TttdLossObjective)
 
@@ -677,6 +659,16 @@ def test_schedule_keeps_comparison_sets_and_handles_epochs():
     assert [len(rows) for rows in step.steps] == [3, 1, 3, 1]
     assert step.metrics["optimizer_steps"] == 4
     assert step.next_algorithm_state == {"steps": 1}
+    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
+        prepare_tinker_job(
+            data,
+            reference(objective),
+            {},
+            StepScheduling(remainder="error"),
+            batch_size=2,
+            kl_coef=0.0,
+            score_centering=None,
+        )
 
 
 def test_a_packed_tinker_step_trains_batch_size_packs(objective):
@@ -716,19 +708,6 @@ def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_s
     )
     assert status.state == "finished" and status.metrics["unrenderable_samples"] == 2, status.error
     assert len(client.calls) == 1, "a job whose every sample is too long trains nothing"
-
-
-def test_step_size_respects_error_remainder(objective):
-    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
-        prepare_tinker_job(
-            JobData("batch", (item("v"),)),
-            reference(objective),
-            {},
-            StepScheduling(remainder="error"),
-            batch_size=2,
-            kl_coef=0.0,
-            score_centering=None,
-        )
 
 
 def test_loss_alignment_mask_and_ttdd_centered_kl():

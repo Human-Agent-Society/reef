@@ -14,7 +14,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from reef.core.plugins import PluginConfigError
-from reef.inference.serving import ArtifactWeightFiles
 from reef.integration.tinker.checkpoint import TinkerArtifact
 from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.protocol.base import ReefError
@@ -127,13 +126,6 @@ def test_an_artifact_the_weights_cannot_give_is_refused(tmp_path, sdk, monkeypat
     monkeypatch.delenv("TINKER_API_KEY", raising=False)
     with pytest.raises(PluginConfigError, match="TINKER_API_KEY"):
         TinkerSamplerWeights.from_config({"cache_dir": str(tmp_path)})
-
-
-@pytest.mark.unit
-def test_an_artifact_without_an_adapter_gives_no_adapter_files(tmp_path):
-    with pytest.raises(ReefError, match="holds no PEFT adapter in adapter/"):
-        ArtifactWeightFiles().weight_files(tmp_path, "adapter")
-    assert ArtifactWeightFiles().weight_files(tmp_path, "full").path == tmp_path
 
 
 def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():

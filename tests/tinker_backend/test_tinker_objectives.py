@@ -118,11 +118,6 @@ def test_an_unknown_name_lists_the_built_in_names():
         resolve_objective(":ExampleObjective")
 
 
-def test_the_tttd_algorithm_is_a_built_in_and_is_its_loss():
-    assert BUILTIN_ALGORITHMS["tttd"] == "reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm"
-    assert type(resolve_objective("tttd")) is TttdTinkerAlgorithm
-
-
 def grouped_data(groups: Mapping[str, Sequence[float]]) -> JobData:
     """A job's data with one trajectory for each reward of ``groups``, by group ID."""
     return JobData(

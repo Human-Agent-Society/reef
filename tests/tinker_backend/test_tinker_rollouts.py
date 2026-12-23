@@ -351,18 +351,6 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
 
 
 @pytest.mark.unit
-def test_the_sampler_chat_refuses_a_request_that_tinker_cannot_serve():
-    with ChatEndpoint(
-        SamplerChat(Sampler(), None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=0)
-    ) as endpoint:
-        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function"}]})
-        request = urllib.request.Request(f"{endpoint.url}/v1/chat/completions", data=body.encode(), method="POST")
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            urllib.request.urlopen(request, timeout=10)
-    assert refused.value.code == 400
-
-
-@pytest.mark.unit
 def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their_status():
     class Failing(Sampler):
         def sample(self, sampler_path, prompt, params, *, topk_logprobs):
@@ -376,12 +364,14 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
 
-    chat = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+    chat = {"messages": [{"role": "user", "content": "hi"}]}
+    unsupported = {**chat, "tools": [{"type": "function"}]}
     with ChatEndpoint(
         SamplerChat(Failing(), None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=0)
     ) as endpoint:
         assert post(endpoint.url, b"{not json")[0] == 400
-        status, body = post(endpoint.url, chat)
+        assert post(endpoint.url, json.dumps(unsupported).encode())[0] == 400
+        status, body = post(endpoint.url, json.dumps(chat).encode())
     assert status == 502 and "non-finite" in body
 
 
@@ -432,7 +422,7 @@ def finished(component, job_id):
     return status
 
 
-def grouped(tmp_path: Path) -> TaskJobRollouts:
+def grouped() -> TaskJobRollouts:
     def sample(name: str, reward: float) -> TrajectorySample:
         training = {"tokens": [1, 2, 3, 7, 8], "loss_mask": [1, 1], "rollout_log_probs": [-0.1, -0.2]}
         trajectory = {
@@ -444,7 +434,7 @@ def grouped(tmp_path: Path) -> TaskJobRollouts:
         return TrajectorySample(trajectory, group_id=name)
 
     scores = RolloutScores((("add", (RolloutScore.scored(1.0), RolloutScore.scored(0.0))),))
-    tokens = (RolloutTokens("add", 2, 2, assembled=True), RolloutTokens("add", 2, 2, assembled=True))
+    tokens = (RolloutTokens("add", 2, 2, assembled=True), RolloutTokens("add", 3, 2, assembled=True))
     return TaskJobRollouts((sample("add", 1.0), sample("add", 0.0)), scores, tokens)
 
 
@@ -490,7 +480,7 @@ def test_a_task_job_trains_its_rollouts_and_a_resumed_job_trains_the_same_ones(t
 
     def fake_roll_out(tasks, settings, chat, **options):
         calls.append((tuple(task.task_path.name for task in tasks), chat.sampler_path))
-        return grouped(tmp_path)
+        return grouped()
 
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     client = Client()
@@ -514,49 +504,17 @@ def test_a_task_job_trains_its_rollouts_and_a_resumed_job_trains_the_same_ones(t
         # The job starts from the default start, a new LoRA, so its rollouts sample the base model.
         assert calls == [(("add",), None)] and client.trained == [2]
         assert status.metrics["rollout_rewards"] == {"add": [1.0, 0.0]}
-        # The rollouts are kept: running the job again trains them without new rollouts.
-        kept = json.loads((component.job_directory("job-0") / ROLLOUTS_FILE).read_text())
-        assert kept["scores"] == [{"task": "add", "scores": [1.0, 0.0]}]
-        settings = component.job_parameters(parameters).rollout
-        assert component.task_rollouts(job, component.job_directory("job-0"), component._base, settings) == grouped(
-            tmp_path
-        )
-        assert len(calls) == 1
-    finally:
-        component.close()
-
-
-@pytest.mark.unit
-def test_a_task_job_reports_its_rollout_tokens_and_a_resumed_job_keeps_them(tmp_path, monkeypatch):
-    counted = replace(
-        grouped(tmp_path),
-        tokens=(RolloutTokens("add", 2, 2, assembled=True), RolloutTokens("add", 3, 2, assembled=True)),
-    )
-    monkeypatch.setattr(component_module, "run_train_tasks", lambda tasks, settings, chat, **options: counted)
-    component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
-    )
-    component.start_jobs()
-    try:
-        parameters = {"objective": TASK_OBJECTIVE, "rollout": ROLLOUT, "batch_size": 2}
-        job = TrainingJob(
-            "job-0",
-            "tinker",
-            component.base_start,
-            job_data_ref(JobData("d", (harbor_task(tmp_path, "add"),))),
-            parameters,
-            scenario="s",
-        )
-        component.submit(job)
-        status = finished(component, "job-0")
-        assert status.state == "finished"
         assert status.metrics["rollout_tokens"] == {
             "add": [{"response_tokens": 2, "trained_tokens": 2}, {"response_tokens": 3, "trained_tokens": 2}]
         }
         assert (status.metrics["rollout_response_tokens"], status.metrics["rollout_trained_tokens"]) == (5, 4)
         assert status.metrics["removed_rollouts"] == 0
+        # The rollouts are kept: running the job again trains them without new rollouts.
+        kept = json.loads((component.job_directory("job-0") / ROLLOUTS_FILE).read_text())
+        assert kept["scores"] == [{"task": "add", "scores": [1.0, 0.0]}]
         settings = component.job_parameters(parameters).rollout
-        assert component.task_rollouts(job, component.job_directory("job-0"), component._base, settings) == counted
+        assert component.task_rollouts(job, component.job_directory("job-0"), component._base, settings) == grouped()
+        assert len(calls) == 1
     finally:
         component.close()
 
@@ -565,7 +523,7 @@ def test_a_task_job_reports_its_rollout_tokens_and_a_resumed_job_keeps_them(tmp_
 def test_a_task_job_is_checked_at_submit(tmp_path):
     task = harbor_task(tmp_path, "add")
     method = {"objective": TASK_OBJECTIVE}
-    trajectory = grouped(tmp_path).samples[0]
+    trajectory = grouped().samples[0]
     without_sampler = TinkerTrainingComponent(
         MODEL, TinkerSettings(state_dir=str(tmp_path / "a")), SingleModelClients(MODEL, Client())
     )
@@ -632,7 +590,7 @@ def test_a_task_job_waits_for_its_start_sampler_before_the_rollouts(tmp_path, mo
 
     def fake_roll_out(tasks, settings, chat, **options):
         rolled_out_after.append(len(sampler.requests))
-        return grouped(tmp_path)
+        return grouped()
 
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     component = TinkerTrainingComponent(
