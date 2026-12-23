@@ -175,6 +175,10 @@ pytest tests/ -n 8
 Run the suite in parallel, as CI does; `pytest-xdist` ships in the `dev`
 extra. Use `-n 0` for a serial run when you diagnose a failure.
 
+The full suite needs the training packages, but no GPU. See the
+[development checks](https://reefinfra.ai/docs/contributing/development/#checks)
+for these packages and for focused commands.
+
 ### Keep the root READMEs synchronized
 
 `README.md` and `README.zh.md` are one reviewed documentation pair. A change to
@@ -190,10 +194,6 @@ python .github/scripts/check_readme_i18n.py
 The record in `README.i18n.yaml` makes any later one-sided edit fail local
 pre-commit checks and CI. The structural check does not judge translation
 quality, so its success does not replace human review of meaning and wording.
-
-The full test suite needs the supported container environment and training
-dependencies. See the [development checks](https://reefinfra.ai/docs/contributing/development/#checks) for
-focused commands and dependency details.
 
 ## Understand the codebase
 
@@ -410,9 +410,11 @@ acceptance. Do not mix a functional change with drive-by formatting, generated
 rewrites, or unrelated cleanup.
 
 Draft pull requests run lint, type checks, and static Dockerfile checks only.
-Once ready, each update automatically runs the source, sandbox, and installed-
-wheel suites on Python 3.12, including the combined coverage check. Documentation
-builds and real-harness smoke tests run automatically when their files change.
+Once ready, each update automatically runs the source and sandbox suites on
+Python 3.12, with the combined coverage check, and builds and starts the wheel.
+The installed-wheel tests run only when the change can make the wheel differ from
+the source tree. Documentation builds and real-harness smoke tests run
+automatically when their files change.
 Run relevant checks locally and batch each round of review fixes before pushing.
 
 Before merging, the required checks must pass on the latest revision:
