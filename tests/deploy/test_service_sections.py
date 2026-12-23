@@ -28,10 +28,15 @@ def test_sections_form_disjoint_partition_of_service_settings() -> None:
     assert set(seen) == service_fields
 
 
+NAMED_MODEL = {"url": "https://models.example/v1", "model": "judge-1", "api_key_env": "JUDGE_KEY"}
+
+
 def test_from_sections_round_trips_with_flat_service_settings() -> None:
     settings = ServiceSettings.from_sections(
         server=ServerSection(host="127.0.0.1", port=9001),
-        inference=InferenceSection(inference_timeout_s=45.0, inference_max_loaded_adapters=3),
+        inference=InferenceSection(
+            inference_timeout_s=45.0, inference_max_loaded_adapters=3, inference_models={"judge": NAMED_MODEL}
+        ),
         training=TrainingSection(training_max_jobs=2),
         teacher=TeacherSection(teacher_model_path="/models/teacher", teacher_num_gpus=2),
         storage=StorageSection(work_max_attempts=5),
@@ -40,6 +45,7 @@ def test_from_sections_round_trips_with_flat_service_settings() -> None:
     )
     assert settings.server.host == "127.0.0.1"
     assert settings.inference.inference_max_loaded_adapters == 3
+    assert settings.inference_models == settings.inference.inference_models == {"judge": NAMED_MODEL}
     assert settings.training.training_max_jobs == 2
     assert settings.teacher.teacher_model_path == "/models/teacher"
     assert settings.storage.work_max_attempts == 5

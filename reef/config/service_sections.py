@@ -106,7 +106,7 @@ class ServerSection:
 class InferenceSection:
     """Inference backend, engine, upstream, retry, and runtime fields of ``ServiceSettings``.
 
-    Values: matches the 22 ``inference.*`` fields of ``ServiceSettings`` plus
+    Values: matches the 23 ``inference.*`` fields of ``ServiceSettings`` plus
     ``inference_runtime``. ``inference_connection_limit`` is None or a positive
     integer (not bool). ``inference_max_loaded_adapters`` is a positive integer
     (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
@@ -131,6 +131,7 @@ class InferenceSection:
     upstream_api: str = "openai"
     upstream_apis: tuple[str, ...] = ()
     inference_timeout_s: float = 300.0
+    inference_models: Mapping[str, Any] = field(default_factory=dict)
     inference_connection_limit: int | None = None
     inference_handler_factory: str | None = None
     inference_handler_config: Mapping[str, Any] = field(default_factory=dict)
