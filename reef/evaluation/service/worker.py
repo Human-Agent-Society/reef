@@ -270,7 +270,10 @@ class EvaluationRolloutWorker(QueueWorker):
     ``endpoints`` opens the candidate's model for each rollout; ``lab`` runs each Harbor trial, None for reef-eval's
     lab; ``trial_observer`` reads each trial before its directory is removed, None for none; ``sandbox_handoff`` moves
     the sandboxes of an attempt when their sandbox service asks for it, None for none; ``agent_host`` is the
-    address at which a task's container reaches this host. ``on_stop`` is one of ``ON_STOP_CHOICES``: what the worker
+    address at which a task's container reaches this host. ``work_directory`` is the directory under which each trial
+    has its own directory while it runs, made when it is missing, or None for the system's temp directory. Harbor
+    bind-mounts log directories of the trial into the task's container, so the Docker daemon must see
+    ``work_directory`` at the same path. ``on_stop`` is one of ``ON_STOP_CHOICES``: what the worker
     does with the rollouts that run when it begins to stop (``begin_stop``). With ``requeue``, it cancels each one and
     gives it back to the queue. With ``finish``, it takes no new rollout, and ``stop`` returns when each running one
     has finished, so a process that a scale-down or a deploy stops loses no work in its grace period.
@@ -305,6 +308,7 @@ class EvaluationRolloutWorker(QueueWorker):
         slots: int = 1,
         on_stop: str = "requeue",
         finish_timeout_s: float | None = None,
+        work_directory: Path | None = None,
     ) -> None:
         if on_stop not in ON_STOP_CHOICES:
             raise ValueError(f"on_stop must be one of {', '.join(ON_STOP_CHOICES)}, not {on_stop!r}")
@@ -324,6 +328,7 @@ class EvaluationRolloutWorker(QueueWorker):
         self.agent_host = agent_host
         self.on_stop = on_stop
         self.finish_timeout_s = finish_timeout_s
+        self.work_directory = work_directory
         #: The event that cancels the running rollouts: the worker's stop with ``requeue``; with ``finish``, the end of
         #: ``finish_timeout_s``, and never without it.
         self.rollouts_cancelled = self.stopped if on_stop == "requeue" else threading.Event()
@@ -566,8 +571,10 @@ class EvaluationRolloutWorker(QueueWorker):
                     )
             served = None if rollout.model is None else self.served_candidate(rollout, lease_lost, attempt)
             calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
+            if self.work_directory is not None:
+                self.work_directory.mkdir(parents=True, exist_ok=True)
             with (
-                tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
+                tempfile.TemporaryDirectory(prefix="reef-evaluation-", dir=self.work_directory) as work,
                 (
                     contextlib.nullcontext() if rollout.model is None else self.endpoints.open(rollout, served)
                 ) as endpoint,

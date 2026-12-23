@@ -77,7 +77,9 @@ Start a recipe run
 
    **Served by:** `control <services.rst#control>`__
 
-Starts a run of an uploaded recipe directory. ``reef recipe run SCENARIO DIRECTORY`` does the whole work from a
+Starts a run of an uploaded recipe directory on a scenario that exists. To create the scenario and start the run in one
+request, send the body of this route as ``recipe_run`` of `POST /reef/scenarios
+<http-api-scenarios.rst#create-a-scenario>`__: a run that Reef refuses then creates no scenario. ``reef recipe run SCENARIO DIRECTORY`` does the whole work from a
 directory on disk (`CLI <cli.rst>`__):
 
 - It checks ``recipe.yml`` and uploads the directory.

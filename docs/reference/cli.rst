@@ -225,13 +225,13 @@ Starts a run of a recipe directory on a scenario, and creates the scenario when 
      - `Common options`_
      - The Reef server and the service token.
 
-The command does four steps:
+The command does three steps:
 
 #. It checks ``recipe.yml``.
 #. It packs the directory without caches such as ``__pycache__`` and ``.git``, and uploads it to
    ``PUT /reef/recipe-sources/{sha256}``. The same files give the same digest.
-#. It creates the scenario when it does not exist.
-#. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``.
+#. It sends ``POST /reef/scenarios`` with ``recipe_run``. Reef checks the run, creates the scenario when it does not
+   exist, and starts the run. A run that Reef refuses creates no scenario.
 
 **Result.** The run:
 

@@ -71,7 +71,6 @@ class HarborSettings:
     concurrency: int = 2
     verifier_timeout_reward: float | None = None
     scaffold_tolerance: int = 8
-    step_deadline_seconds: float | None = None
 
     def __post_init__(self) -> None:
         for name, value, least in (
@@ -91,14 +90,6 @@ class HarborSettings:
             isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
         ):
             raise ValueError("verifier_timeout_reward must be a finite number or None")
-        deadline = self.step_deadline_seconds
-        if deadline is not None and (
-            isinstance(deadline, bool)
-            or not isinstance(deadline, (int, float))
-            or not math.isfinite(deadline)
-            or deadline <= 0
-        ):
-            raise ValueError("step_deadline_seconds must be a positive finite number or None")
 
 
 def remaining_step_seconds(deadline: float | None, *, now: float | None = None) -> float | None:
@@ -148,12 +139,14 @@ class RolloutSettings(HarborSettings):
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
     ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a number greater than 0 and
-    less than 1, or None for no limit.
+    less than 1, or None for no limit. ``step_deadline_seconds`` is a positive finite number, the seconds after which no
+    further batch of tasks starts (``run_task_batches``), or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
 
     rollouts_per_task: int = field(kw_only=True)
     max_failed_fraction: float | None = field(default=None, kw_only=True)
+    step_deadline_seconds: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         count = self.rollouts_per_task
@@ -164,6 +157,14 @@ class RolloutSettings(HarborSettings):
             isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction < 1
         ):
             raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
+        deadline = self.step_deadline_seconds
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
+        ):
+            raise ValueError("step_deadline_seconds must be a positive finite number or None")
         super().__post_init__()
 
 
