@@ -389,7 +389,11 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     )
     second = dataclasses.replace(
         _event(commit_number=2, run_step=1),
-        metrics={"train/loss": 0.2, "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}]},
+        metrics={
+            "train/loss": 0.2,
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}],
+        },
     )
 
     tracker.record(first)
