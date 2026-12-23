@@ -1422,7 +1422,8 @@ One earlier round, in ``history``.
        The numbers of the tests, with ``reward``. Empty for ``src``.
 
    ``reason`` : ``str | None``
-       The reason of the tests. None for ``src``, and empty for a round without tests.
+       The reason of the tests. For a round without tests, Reef writes it, such as ``the round has no tests``. None for
+       ``src``.
 
 TrajectorySet
 ~~~~~~~~~~~~~
