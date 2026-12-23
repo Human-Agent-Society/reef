@@ -144,7 +144,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
      - Absolute container paths that ``src`` of the next round finds again (`Keep data between rounds`_)
    * - ``config``
      - ``{}``
-     - A JSON object that both scripts read. ``reef recipe run --config`` replaces its keys for one run
+     - A JSON object that both scripts read. ``reef recipe run --config`` merges into it for one run:
+       nested objects merge key by key, and any other value replaces
    * - ``permissions.actions``
      - ``[]``
      - What the scripts may do (`Permissions`_)

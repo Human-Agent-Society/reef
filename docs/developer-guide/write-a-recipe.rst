@@ -284,7 +284,7 @@ Start the deployment (`Use Reef <../user-guide/use-reef.rst>`__). Then start the
 
 ``reef recipe run`` checks ``recipe.yml``, uploads the directory, creates the scenario with the model of
 ``--model`` when it does not exist, and starts a run. It prints the run: its ``run_id``, its ``config``, and the
-state ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and replaces the keys of the
+state ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and merges into the
 manifest's ``config``, key by key. Here it gives the Slime job parameters
 (`config.json <../../recipes/minimal/examples/slime/config.json>`__).
 
