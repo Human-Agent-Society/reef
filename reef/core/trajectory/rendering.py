@@ -391,7 +391,7 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
     left_out: dict[int, str] = {}
     # The samples of ``data`` keep each document alive, so an ID names one document during the call.
     uses = Counter(id(sample.trajectory) for sample in data.samples if isinstance(sample, TrajectorySample))
-    shared: dict[int, list[TrajectorySample] | SampleLeftOutError] = {}
+    shared: dict[int, list[TrajectorySample] | str] = {}
     for index, sample in enumerate(data.samples):
         if not isinstance(sample, TrajectorySample) or sample.training.get("tokens"):
             samples.append(sample)
@@ -400,8 +400,8 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
         rendered = shared[document] if document in shared else samples_or_reason(sample, template)
         if uses[document] > 1:
             shared[document] = rendered
-        if isinstance(rendered, SampleLeftOutError):
-            left_out[index] = str(rendered)
+        if isinstance(rendered, str):
+            left_out[index] = rendered
         else:
             records = sample.source_agent_record_ids
             samples.extend(
@@ -451,12 +451,13 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
     return RenderedTrajectory(tokens, [1] * len(completion))
 
 
-def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | SampleLeftOutError:
-    """The ``rendered_samples`` of ``sample``, or the error that says why it is left out."""
+def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | str:
+    """The ``rendered_samples`` of ``sample``, or the reason why it is left out. Only the text stays: the
+    error would keep the tokens of its frames alive while ``render_job_data`` shares the result."""
     try:
         return rendered_samples(sample, template)
     except SampleLeftOutError as exc:
-        return exc
+        return str(exc)
 
 
 def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample]:
