@@ -115,6 +115,9 @@ class SlimeArguments(Namespace):
     loss_type: str
     custom_megatron_before_train_step_hook_path: str | None = None
     reef_chained_before_train_step_hook_path: str | None = None
+    # Slime's other hooks that its training workers call at each rollout.
+    custom_megatron_before_log_prob_hook_path: str | None = None
+    rollout_data_postprocess_path: str | None = None
     reef_learning_rate_schedule_state: dict[str, object] | None = None
     decoupled_lr: float | None = None
     reef_chained_megatron_init_path: str | None = None

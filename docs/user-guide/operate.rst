@@ -266,8 +266,9 @@ With ``conflict``, later commits wait and the earlier commit stays; ``error`` gi
 `commit order <../concepts/state-model.rst#commit-ordering>`__.
 
 If a Slime OPSD job with ``--no-save-optim`` skipped every optimizer step and stopped during a save, the teacher
-and student checkpoints may no longer match. Before downgrading Reef, restore the scenario's ``save`` directory
-and its sibling ``opsd-self-teacher`` from the same backup.
+and student checkpoints may no longer match. Before downgrading Reef, stop all writers and restore the entire
+deployment from one `backup <production.rst#back-up-a-deployment>`__ taken before that job. Include both
+``save`` and ``opsd-self-teacher`` so the checkpoints agree with the restored job records and artifacts.
 
 Troubleshoot
 ------------

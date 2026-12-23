@@ -42,6 +42,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train import local_jobs
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
@@ -138,6 +139,9 @@ def parsed(tmp_path, monkeypatch):
         args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
         # Slime sets these itself for a save root without a checkpoint, as in the service.
         args.no_load_optim = args.no_load_rng = args.finetune = True
+        # As finalize_reef_slime_args does: Slime calls Reef's own hooks, which call the deployment's.
+        args.custom_megatron_init_path = "reef.initialize"
+        args.custom_megatron_before_train_step_hook_path = "reef.before_step"
         for argument in arguments:
             if argument.startswith("--megatron-config-path="):
                 args.megatron_config_path = argument.split("=", 1)[1]
@@ -959,6 +963,42 @@ def test_cancellation_releases_the_driver_only_if_it_wins_completion(stepped, mo
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("released", [True, False])
+def test_a_job_whose_result_cannot_be_written_leaves_no_idle_driver(stepped, monkeypatch, released):
+    directory = stepped.job_directory("job-0")
+    directory.mkdir()
+    if not released:
+        (directory / "failing-close").touch()
+
+    def refuse_result(path, value):
+        if path.name == RESULT_FILE:
+            assert stepped.idle_driver.job.job_id == "job-0"
+            raise OSError("no space left on device")
+        write_json(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_jobs, "write_json", refuse_result)
+        # A failed release does not hide the error of the write.
+        with pytest.raises(OSError, match="no space left"):
+            ran(stepped, sft_job(stepped))
+
+    assert stepped.idle_driver is None and stepped.reusable_job is None
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+    # The job keeps its checkpoint and has not ended, so a restart resumes it.
+    status = stepped.status("job-0")
+    assert status.state == "running" and len(status.checkpoints) == 1
+
+    following = ran(stepped, continuing_job(stepped, "job-0", "job-1"))
+    events = [event for _, event in driver_events(stepped)][3:]
+    if released:
+        assert following.state == "finished", following.error
+        assert events == ["start", "train job-1"] and stepped.idle_driver.job.job_id == "job-1"
+    else:
+        assert following.state == "failed" and "driver of job job-0 did not confirm the release" in following.error
+        assert events == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("archived", [False, True])
 def test_a_job_that_fails_before_it_has_a_driver_stops_the_idle_one(stepped, tmp_path, monkeypatch, archived):
     # Reef derives no layout of this model type, so a job of the model fails while the component prepares its driver.
@@ -1348,17 +1388,32 @@ def test_a_custom_critic_hook_needs_new_workers(parsed, monkeypatch, objective, 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("hook", "can_reuse"), [(None, True), ("deployment.hooks.initialize", False)])
-def test_a_custom_megatron_init_hook_needs_new_workers(parsed, monkeypatch, hook, can_reuse):
+@pytest.mark.parametrize(
+    "field",
+    [
+        # Reef's own hook calls the deployment's.
+        "reef_chained_megatron_init_path",
+        "reef_chained_before_train_step_hook_path",
+        # An algorithm replaces Reef's own hook.
+        "custom_megatron_init_path",
+        "custom_megatron_before_train_step_hook_path",
+        # Slime calls the deployment's hook itself.
+        "custom_megatron_before_log_prob_hook_path",
+        "rollout_data_postprocess_path",
+    ],
+)
+def test_a_custom_worker_hook_needs_new_workers(parsed, monkeypatch, field):
+    component = Component(SETTINGS)
+    # Reef's own hooks alone keep the workers.
+    assert component.can_keep_workers(sft_job(component))
+
     def configure(args, family, arguments):
-        # As finalize_reef_slime_args does: each worker's start runs Reef's own hook, which calls the deployment's.
-        args.custom_megatron_init_path = "reef.initialize"
-        args.reef_chained_megatron_init_path = hook
+        setattr(args, field, "deployment.hooks.keep_state")
         return args, None
 
     monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
     component = Component(SETTINGS)
-    assert component.can_keep_workers(sft_job(component)) is can_reuse
+    assert not component.can_keep_workers(sft_job(component))
 
 
 @pytest.mark.unit
@@ -1376,9 +1431,12 @@ def test_a_custom_megatron_init_hook_needs_new_workers(parsed, monkeypatch, hook
         ({"ckpt_step": 3}, False),
         ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
         ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
+        ({"custom_megatron_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
+        ({"reef_chained_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
+        ({"custom_megatron_before_log_prob_hook_path": "deployment.hooks.before_log_prob"}, False),
     ],
 )
-def test_a_critics_override_of_what_it_loads_needs_new_workers(role_config, monkeypatch, overrides, can_reuse):
+def test_a_critics_overrides_can_need_new_workers(role_config, monkeypatch, overrides, can_reuse):
     def configure(args, family, arguments):
         args.use_critic = True
         return args, None
@@ -1411,6 +1469,10 @@ def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config
         ({"ckpt_step": 3}, False),
         ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
         ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
+        ({"custom_megatron_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
+        ({"reef_chained_before_train_step_hook_path": "deployment.hooks.before_step"}, False),
+        ({"custom_megatron_before_log_prob_hook_path": "deployment.hooks.before_log_prob"}, False),
+        ({"rollout_data_postprocess_path": "deployment.hooks.postprocess"}, False),
     ):
         write_actor_overrides(role_config, overrides)
         component.write_driver_files(job, component.job_directory(job.job_id))

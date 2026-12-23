@@ -13,6 +13,8 @@ the inference component.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +26,11 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
 
 logger = logging.getLogger(__name__)
+
+#: How long Ray can take to remove the driver's placement group. With the process retirement (``retire_lease``), it
+#: must fit into the time that the component gives a driver to stop (``DRIVER_STOP_TIMEOUT_S``).
+REMOVAL_TIMEOUT_S = 10.0
+REMOVAL_POLL_S = 0.1
 
 
 class SlimeDeploymentResources(DeploymentResources):
@@ -86,6 +93,11 @@ class SlimeDeploymentResources(DeploymentResources):
         self.placement_groups = dict(placement_groups)
 
     def close(self) -> None:
+        """Remove this object's placement group, retire the job's processes and disconnect.
+
+        Each step runs even if an earlier one failed. The first error is then raised, also when Ray does not confirm
+        the removal (``wait_until_removed``): the next driver could otherwise start while the GPUs are still reserved.
+        """
         if self._closed:
             return
         self._closed = True
@@ -94,6 +106,7 @@ class SlimeDeploymentResources(DeploymentResources):
             if self._group is not None:
                 try:
                     ray.util.remove_placement_group(self._group)
+                    wait_until_removed(self._group)
                 except Exception as exc:
                     errors.append(exc)
         finally:
@@ -114,6 +127,26 @@ class SlimeDeploymentResources(DeploymentResources):
 
     def _retire_processes(self) -> None:
         retire_lease(self._process_lease, self._nodes)
+
+
+def wait_until_removed(group: Any) -> None:
+    """Wait until Ray reports the placement ``group`` as removed, which ``remove_placement_group`` only requests.
+
+    ``RuntimeError``: Ray does not report it within ``REMOVAL_TIMEOUT_S``. An answer without a known state, such as
+    the empty one for a group that Ray does not know, confirms nothing.
+    """
+    deadline = time.monotonic() + REMOVAL_TIMEOUT_S
+    while True:
+        entry = ray.util.placement_group_table(group)
+        state = entry.get("state") if isinstance(entry, Mapping) else None
+        if state == "REMOVED":
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Ray did not confirm the removal of the driver's placement group within {REMOVAL_TIMEOUT_S:g} s "
+                f"(last state: {state})"
+            )
+        time.sleep(REMOVAL_POLL_S)
 
 
 def retire_lease(lease: str, nodes: list[str]) -> None:

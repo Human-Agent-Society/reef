@@ -23,6 +23,8 @@ def ray_session(monkeypatch):
             self.initialized = False
             self.options = None
             self.args = None
+            # What Ray answers for the group after the removal request, in order. The last answer stays.
+            self.answers = [{"state": "REMOVED"}]
 
         def event(self, name):
             self.events.append(name)
@@ -47,10 +49,16 @@ def ray_session(monkeypatch):
         actor = ("group", [0, 1], [0, 1])
         return {"actor": actor, "critic": actor if args.use_critic else None, "rollout": ("group", [], [])}
 
+    def placement_group_table(group):
+        assert group == "group" and session.initialized
+        session.event("check")
+        return session.answers.pop(0) if len(session.answers) > 1 else session.answers[0]
+
     placement = types.ModuleType("slime.ray.placement_group")
     placement.create_placement_groups = create_placement_groups  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "slime.ray.placement_group", placement)
     monkeypatch.setattr(resources.ray.util, "remove_placement_group", lambda group: session.event("release"))
+    monkeypatch.setattr(resources.ray.util, "placement_group_table", placement_group_table)
     monkeypatch.setattr(resources.ray, "is_initialized", lambda: session.initialized)
     monkeypatch.setattr(resources.ray, "init", connect)
     monkeypatch.setattr(resources.ray, "shutdown", disconnect)
@@ -58,14 +66,14 @@ def ray_session(monkeypatch):
     return session
 
 
-def component_resources(*, use_critic=False):
+def component_resources(*, use_critic=False, place=True):
     args = SlimeArguments(
         actor_num_nodes=1,
         actor_num_gpus_per_node=2,
         use_critic=use_critic,
     )
     return resources.SlimeDeploymentResources(
-        args, ray_address="external", namespace="test", runtime_env={"env_vars": {"PYTHONPATH": "/repo"}}
+        args, ray_address="external", namespace="test", runtime_env={"env_vars": {"PYTHONPATH": "/repo"}}, place=place
     )
 
 
@@ -95,7 +103,54 @@ def test_the_driver_connects_once_reserves_slimes_placement_group_and_releases_i
         owned.start()
     owned.close()
     owned.close()
-    assert ray_session.events == ["connect", "reserve", "release", "disconnect"]
+    assert ray_session.events == ["connect", "reserve", "release", "check", "disconnect"]
+    assert owned.placement_groups == {}
+
+
+def test_closing_waits_until_ray_removed_the_placement_group(ray_session, monkeypatch):
+    monkeypatch.setattr(resources, "REMOVAL_POLL_S", 0)
+    ray_session.answers = [{"state": "CREATED"}, {"state": "CREATED"}, {"state": "REMOVED"}]
+    owned = component_resources()
+    owned.start()
+    owned.close()
+    assert ray_session.events == ["connect", "reserve", "release", "check", "check", "check", "disconnect"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "failure", "error"),
+    [
+        ({"state": "CREATED"}, None, "last state: CREATED"),
+        # Ray gives an empty answer for a group that it does not know.
+        ({}, None, "last state: None"),
+        ({"state": "UNKNOWN"}, None, "last state: UNKNOWN"),
+        (None, None, "last state: None"),
+        ("REMOVED", None, "last state: None"),
+        ({"state": "REMOVED"}, "check", "failed check"),
+    ],
+)
+def test_a_removal_that_ray_does_not_confirm_fails_after_the_rest_of_the_cleanup(
+    ray_session, monkeypatch, answer, failure, error
+):
+    monkeypatch.setattr(resources, "REMOVAL_TIMEOUT_S", 0)
+    ray_session.answers, ray_session.failure = [answer], failure
+    owned = component_resources()
+    owned.start()
+    owned._nodes = ["node"]
+    monkeypatch.setattr(owned, "_retire_processes", lambda: ray_session.event("retire-processes"))
+    # The driver reports this error with RELEASE_FAILED_EXIT_STATUS, so no other driver starts.
+    with pytest.raises(RuntimeError, match=error):
+        owned.close()
+    assert ray_session.events == ["connect", "reserve", "release", "check", "retire-processes", "disconnect"]
+
+
+def test_closing_neither_removes_nor_checks_the_placements_of_the_serving_session(ray_session, monkeypatch):
+    owned = component_resources(place=False)
+    owned.start()
+    owned._nodes = ["node"]
+    monkeypatch.setattr(owned, "_retire_processes", lambda: ray_session.event("retire-processes"))
+    owned.adopt({"actor": GpuBundles("group", [0, 1], [0, 1]), "critic": None})
+    owned.close()
+    assert ray_session.events == ["connect", "retire-processes", "disconnect"]
     assert owned.placement_groups == {}
 
 
@@ -138,4 +193,4 @@ def test_closing_retires_the_deployments_processes_before_disconnecting(ray_sess
     else:
         with pytest.raises(RuntimeError, match="unconfirmed"):
             owned.close()
-    assert ray_session.events[-3:] == ["release", "retire-processes", "disconnect"]
+    assert ray_session.events[-4:] == ["release", "check", "retire-processes", "disconnect"]

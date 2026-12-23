@@ -178,7 +178,8 @@ class SlimeTrainingComponent(SlimeJobs):
     after a failure or lost lease, the scenario is archived or the component closes.
     A new driver can replace a lost idle driver. Once a driver accepts a job, a replacement requires a confirmed
     release before the first rollout (``ROLLOUT_FILE``).
-    Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
+    Cancelled jobs, jobs whose scenario was archived during training and jobs whose result cannot be written leave no
+    idle driver.
     When a stopped driver does not confirm the release of its workers, or a driver reports that the release failed,
     those workers can still hold their GPUs and write to the save root. The component then starts no driver and
     archives no scenario, and each job, archive and ``close`` raises the failure (``release_failure``). An operator
@@ -463,10 +464,11 @@ class SlimeTrainingComponent(SlimeJobs):
 
         Some settings apply only when workers start, so each job needs new ones: an override of what a role loads,
         such as ``no_load_optim``, and a ``--custom-megatron-init-path`` of the deployment or a role, which can change
-        what its workers load. A critic also needs new workers when ``reef_load_optimizer_state`` or a custom hook can
-        change whether it loads its optimizer state. So does each job when a role overrides ``no_save_optim`` with
-        another value. ``write_driver_files`` must run first: the check reads the job's copy of the overrides
-        (``ROLE_CONFIG_FILE``), as the driver does.
+        what its workers load. A custom hook that Slime calls before a training step, before the log-probabilities or
+        on the rollout data can keep state in the workers, so each job needs new ones then too. A critic also needs
+        new workers when ``reef_load_optimizer_state`` or a custom hook can change whether it loads its optimizer
+        state. So does each job when a role overrides ``no_save_optim`` with another value. ``write_driver_files``
+        must run first: the check reads the job's copy of the overrides (``ROLE_CONFIG_FILE``), as the driver does.
         """
         # Slime applies a custom config after parsing flags. It can replace even the job's role file.
         if "custom-config-path" in written_flags(self.settings.arguments):
@@ -510,9 +512,16 @@ class SlimeTrainingComponent(SlimeJobs):
                 or role_args.no_load_optim
                 or role_args.no_load_rng
                 or role_args.finetune
-                # Reef's own init hook calls the deployment's. An override can also replace Reef's hook.
+                # Reef's own init and before-step hooks call the deployment's. An algorithm or an override can also
+                # replace Reef's.
                 or role_args.reef_chained_megatron_init_path
-                or role_args.custom_megatron_init_path != args.custom_megatron_init_path
+                or role_args.custom_megatron_init_path != self.args.custom_megatron_init_path
+                or role_args.reef_chained_before_train_step_hook_path
+                or role_args.custom_megatron_before_train_step_hook_path
+                != self.args.custom_megatron_before_train_step_hook_path
+                # Reef sets no hook of its own here.
+                or role_args.custom_megatron_before_log_prob_hook_path
+                or role_args.rollout_data_postprocess_path
             ):
                 return False
         known_functions: set[str | None] = {None}
@@ -686,20 +695,31 @@ class SlimeTrainingComponent(SlimeJobs):
                 self.is_session_released = True
 
     def run_job(self, job_id: str) -> None:
-        """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time.
+        """Run the job. Then release its driver if cancellation won after ``driver_metrics`` checked the job for the
+        last time, or if the job's result could not be written.
 
+        The error of that write is raised and ends the job thread. A restart resumes the job from its checkpoints.
         A closing component writes no result. ``close_resources`` then stops the driver and raises its error.
         """
-        super().run_job(job_id)
-        with self.idle_driver_lock:
-            self.reusable_job = None
-            idle = self.idle_driver
-            if idle is not None and idle.job.job_id == job_id and self.status(job_id).state == "failed":
-                try:
-                    self.stop_idle_driver()
-                except (OSError, RuntimeError):
-                    # The job stays cancelled, and the job thread that calls this must go on to the next job.
-                    logger.exception("could not release the Slime driver of the cancelled job %s", job_id)
+        is_recorded = False
+        try:
+            super().run_job(job_id)
+            is_recorded = True
+        finally:
+            with self.idle_driver_lock:
+                self.reusable_job = None
+                idle = self.idle_driver
+                if (
+                    idle is not None
+                    and idle.job.job_id == job_id
+                    and (not is_recorded or self.status(job_id).state == "failed")
+                ):
+                    try:
+                        self.stop_idle_driver()
+                    except (OSError, RuntimeError):
+                        # A cancelled job stays cancelled, and the job thread goes on to the next job. The error of
+                        # a failed write must reach the caller.
+                        logger.exception("could not release the Slime driver of job %s", job_id)
 
     def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
         """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
