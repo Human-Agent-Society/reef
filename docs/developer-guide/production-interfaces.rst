@@ -61,7 +61,8 @@ of each plug point except the activation rule. The recipe file holds that one, s
 Each section below has the same five parts, in this order:
 
 - **What it does:** its job, and which service calls it when.
-- **Base class:** the class to extend, and its members.
+- **Base class:** the class to extend, its members, and the types of their arguments and results. The table *Errors*
+  says what to raise, and what Reef then does.
 - **Setting:** the key that selects it, its file, and the built-in options.
 - **Minimal example:** the smallest class of your own, and the setting that names it.
 - **Guarantees and limits:** what Reef checks and tests, and what it does not do.
@@ -76,8 +77,14 @@ recipe or an algorithm from ``reef.protocol``. For example, ``reef.plugins.infer
 ``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
 
 Each section below links the file that defines a class, so you can read its docstrings. Do not import from that
-file: Reef can move or rename a module that no kind lists. When your code needs a name that no kind lists, open an
-issue.
+file when a kind lists the name: Reef can move or rename the module.
+
+These classes are in no kind yet. Import them from the module that defines them, and expect it to change:
+
+- ``ActivationRule`` and ``MadeArtifact``: ``reef.core.activation``;
+- ``RemoteExecutor`` and ``RemoteSession``: ``reef.execution.sandbox.remote``;
+- ``TrainingManager``: ``reef.train.manager``;
+- ``Executor``: ``reef.execution.executor.base``.
 
 Name a class in a setting
 -------------------------
@@ -121,8 +128,29 @@ Control answers each report, and checks it with the recipe's
 `report type <../user-guide/recipes/recipe-classes.rst#report>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
-**Base class.** None: a client needs no Reef package. This table is the whole contract; the
+**Base class.** None: a client needs no Reef package. These two calls are the whole contract. The
 `HTTP API <../reference/http-api.rst>`__ has every route.
+
+Both calls take these request headers:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Header
+     - Required
+     - Meaning
+   * - ``Authorization: Bearer <token>``
+     - When the deployment sets a token
+     - One entry of ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
+       ``Authorization`` header.
+   * - ``x-reef-scenario``
+     - Yes
+     - The scenario. A client that cannot send headers makes the model call at
+       ``POST /reef/scenarios/{scenario}/v1/chat/completions``.
+
+**The model call:** ``POST /v1/chat/completions`` with the request body of the provider's API. ``/v1/responses`` takes
+the body of the Responses API, and ``/v1/messages`` and ``/v1/messages/count_tokens`` the body of the Anthropic API.
+`The model call <../user-guide/connect-an-agent.rst#the-model-call>`__ says which model answers which route.
 
 .. list-table::
    :header-rows: 1
@@ -131,61 +159,77 @@ Control answers each report, and checks it with the recipe's
      - Where
      - Required
      - Meaning
-   * - ``POST /v1/chat/completions``
-     - Model call: the route
-     - Yes
-     - The body is the request body of the provider's API. ``/v1/responses``, ``/v1/messages`` and
-       ``/v1/messages/count_tokens`` take the Responses and the Anthropic bodies, when the model behind Reef
-       answers that route (`Connect an agent <../user-guide/connect-an-agent.rst#the-model-call>`__).
-   * - ``Authorization: Bearer <token>``
-     - Both calls: request header
-     - Yes, when the deployment sets a token
-     - One entry in ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
-       ``Authorization`` header.
-   * - ``x-reef-scenario``
-     - Both calls: request header
-     - Yes; the model call also has a path form
-     - The scenario. A client that cannot send headers calls
-       ``POST /reef/scenarios/{scenario}/v1/chat/completions`` for the model call.
    * - ``model``
-     - Model call: body
+     - Request body
      - As the provider's API requires
      - The ID of a served version selects that version. Any other value selects the active version.
-   * - ``x-reef-session-key``, ``x-reef-tag-<name>``
-     - Model call: request headers
+   * - ``x-reef-session-key``
+     - Request header
      - No
-     - The session key keeps a conversation on one version of a traffic split. Reef stores each tag in the
-       record.
+     - Keeps a conversation on one version of a traffic split
+   * - ``x-reef-tag-<name>``
+     - Request header
+     - No
+     - A tag that Reef stores in the record
    * - ``x-reef-agent-record-id``
-     - Model call: response header
+     - Response header
      - Reef sends it
-     - The receipt: the ID of the stored call. A stream sends it as ``reef.agent_record_id`` in an event at
+     - The receipt: the ID of the stored call. A stream has it as ``reef.agent_record_id`` in an event at
        its end.
    * - ``x-reef-artifact-id``
-     - Model call: response header
+     - Response header
      - Reef sends it
-     - The version that answered.
-   * - ``POST /reef/report``
-     - Report: the route
-     - Yes, for a run to train
-     - Reef answers 200 with ``{agent_record_id, scenario, request_type}``, or 400 with the name of the field
-       that it refuses.
+     - The version that answered
+
+**The report:** ``POST /reef/report`` with a JSON object. It scores one or more runs, so that they can train.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Type
+     - Required
+     - Meaning
    * - ``references``
-     - Report: body
+     - List of strings
      - Yes, for a run to train
-     - A list with the receipt of the last model call of each run that the report scores.
+     - The receipt of the last model call of each run that the report scores
    * - ``score``
-     - Report: body
+     - Number
      - When the recipe's report type requires it
-     - A finite number.
+     - A finite number
    * - ``metadata``
-     - Report: body
+     - Object
      - When the recipe's report type has fields
-     - An object with the other fields of the report type.
+     - The other fields of the report type
    * - ``agent_record_id``
-     - Report: body
+     - String
      - No
-     - An ID of the report that the client chooses. The same report with the same ID is stored once.
+     - An ID of the report that the client chooses. Reef stores the same report with the same ID once.
+
+Reef answers 200 with ``{agent_record_id, scenario, request_type}``.
+
+**Errors** of the two calls:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Status
+     - Cause
+     - What the client does
+   * - 400
+     - ``x-reef-scenario`` is missing, the model does not take the body, or Reef refuses a field of the report, which the
+       message names
+     - Correct the request
+   * - 401
+     - The token is wrong
+     - Send a token of ``reef.tokens``
+   * - 404
+     - The scenario does not exist
+     - Create it (below)
+   * - 503
+     - No engine serves the version: it starts, or its startup failed
+     - Send the call again later. When it stays 503, read ``GET /reef/scenarios/{scenario}/inference/status``.
 
 **Setting.** The client sets its base URL to Reef's address, and its API key to a token of the deployment. The
 deployment file, ``serve.yaml``, sets the address and the tokens
@@ -219,7 +263,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      - The client's host
      - ``pip install reef-client``; it has no dependency
      - The token, as ``ReefClient(url, token=...)``
-     - Reef pins version 0.5.0 or later
+     - Reef itself requires version 0.18 or later
      - Fake: `test_reef_client.py <../../tests/reef_client/test_reef_client.py>`__ calls a stand-in HTTP server
    * - ``reef-client harness connect``
      - A person's machine, with Claude Code, Codex, OpenCode or pi
@@ -317,10 +361,83 @@ of the serving itself.
      - Reef plans what the runtime serves, before it activates a version
      - What the runtime can serve. The defaults describe a runtime that serves the full weights of one model to one
        scenario. The docstring of ``InferenceRuntime`` lists each capability.
+   * - ``client_apis``
+     - No
+     - Reef asks which model APIs it can accept
+     - The APIs that a client can call: ``openai``, ``responses``, ``anthropic``. When the handler lists ``openai`` in
+       its ``native_apis``, Reef converts the calls of the other APIs.
    * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
      - No
      - The engine owner starts, takes over after a restart, releases what no route uses, and stops
      - See the docstring of each in ``contracts.py``
+
+The arguments and results:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Name
+     - Type
+     - Meaning
+   * - ``config``
+     - ``Mapping[str, Any]``, or the dataclass of ``config_type()``
+     - The settings of the runtime
+   * - ``model_path``
+     - ``str``
+     - The model of the deployment
+   * - ``recipe_config``
+     - ``Mapping[str, Any]``
+     - Reef passes an empty mapping
+   * - ``environ``
+     - ``Mapping[str, str]``
+     - The environment variables of the process
+   * - ``artifact``
+     - ``Artifact``
+     - The published version
+   * - ``scenario``
+     - ``str``, or ``None`` in ``activate_checkpoint``
+     - The scenario of the version. ``activate_checkpoint`` gets it only when the runtime sets
+       ``binds_per_scenario``.
+   * - ``artifact_id``
+     - ``str``
+     - The ID of the version
+   * - ``override``
+     - ``Mapping[str, JsonValue]``
+     - The scenario's own values, by field name
+   * - Runtime load ID
+     - ``str``
+     - Your name for one load of weights. A runtime that loads weights makes a new one for each load.
+   * - ``ServedArtifact``
+     - Dataclass
+     - ``artifact_id``; ``url``, an HTTP(S) base URL without credentials or query; ``model_name``, the name under which
+       the engine at ``url`` answers
+
+The handler has one abstract method, ``async inference(artifact, path, payload) -> dict[str, Any]``. ``path`` is the
+route, such as ``/v1/chat/completions``. ``payload`` is the request body, and the result is the body of the answer.
+
+**Errors:**
+
+.. list-table::
+   :header-rows: 1
+
+   * - Raised by
+     - Error
+     - What Reef does
+   * - ``RuntimeFactory.__call__``
+     - ``TypeError`` from Reef, for a result that is no ``InferenceRuntime``
+     - The process does not start
+   * - ``activate_checkpoint``
+     - Any error
+     - The activation failed. Reef does not expect that the version before is still loaded.
+   * - ``served_artifact``
+     - The result ``None`` after an activation
+     - The startup of the version fails
+   * - ``serving_config``
+     - ``ValueError`` for a field that the runtime does not have, or a value that the field does not take
+     - Reef refuses the setting of the scenario
+   * - ``inference``
+     - ``UpstreamStatusError(message, status=...)``
+     - The client gets that HTTP status
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
 (`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
@@ -351,6 +468,10 @@ of the serving itself.
      - An HTTP provider, for a recipe that trains no weights. ``upstream-api`` is ``openai``, ``responses`` or
        ``anthropic``.
      - Unset
+   * - ``inference.upstream-apis``
+     - A list of the APIs that the provider answers. With ``openai`` in the list, Reef converts the calls of the other
+       APIs to it.
+     - Empty: each call goes to the provider unchanged
    * - ``inference.serving-config``
      - The settings of a ``RuntimeFactory`` of your own
      - Empty
@@ -390,8 +511,8 @@ of the serving itself.
      - Tinker's sampler, or the Spindle service
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
-     - Tinker's sampler: text messages on ``/v1/chat/completions`` only, no tool calls, and a stream arrives
-       as one event
+     - Tinker's sampler: text messages only, no tools, and ``n`` is 1. It refuses other fields (400). A stream
+       starts only after the whole reply exists.
      - Fake: `test_tinker_backend.py <../../tests/tinker_backend/test_tinker_backend.py>`__ replaces the Tinker
        SDK
    * - An upstream provider: ``inference.upstream-url``
@@ -553,6 +674,125 @@ process: the subclass names only its factory.
      - The backend's own default parameters of a job of that kind. Reef puts them under the job's parameters, so
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
+
+The arguments and results:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Name
+     - Type
+     - Meaning
+   * - ``config`` of ``prepare``
+     - ``dict[str, Any]``
+     - The configuration of the deployment. ``prepare`` can write values of its processes into it.
+   * - ``settings``
+     - ``Mapping[str, Any]``
+     - The settings of the deployment, by field name of ``ServiceSettings``, such as ``training_backend_options``
+   * - ``config``, ``model_path``, ``environ`` of the factory
+     - The dataclass of ``config_type()`` or a mapping; ``str``; ``Mapping[str, str]``
+     - The config that ``component_config`` returned, the model of the deployment, and the environment variables
+   * - ``kind``
+     - ``str``
+     - The kind of the samples of a job: ``trajectory`` or ``task``
+   * - ``root``
+     - ``ScenarioRoot``
+     - The first version of a scenario. ``root.local_directory()`` gives its files.
+   * - ``artifact_dir``
+     - ``Path``
+     - The files of a published version. Reef can remove the directory later, so ``import_start`` copies what it
+       needs.
+   * - ``job``
+     - ``TrainingJob``
+     - One job (below)
+   * - ``job_id``
+     - ``str``
+     - The ID of a job
+
+``TrainingJob``, which ``check_job`` and ``submit`` get:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Type
+     - Meaning
+   * - ``job_id``
+     - ``str``
+     - The ID. A retry of the same job has the same one.
+   * - ``backend``
+     - ``str``
+     - The name of the backend
+   * - ``scenario``
+     - ``str``
+     - The scenario whose trainer submits the job
+   * - ``start``
+     - ``str``
+     - What the job trains from: a start that ``import_start`` or ``root_start`` returned, or the ``path`` of a checkpoint
+   * - ``data``
+     - ``JobDataRef``
+     - The job data directory (below)
+   * - ``parameters``
+     - ``Mapping[str, Any]``
+     - The JSON parameters, such as ``objective`` and ``algorithm_options``
+   * - ``request_id``, ``component``, ``previous_job_id``, ``train_from_artifact_id``, ``model``
+     - ``str | None``
+     - The training request, the component of the scenario, the job before, the version that gave the start, and the
+       model. ``None`` when the job has none.
+
+``JobStatus``, which ``status`` returns:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Field
+     - Type
+     - Meaning
+   * - ``job_id``
+     - ``str``
+     - The job
+   * - ``state``
+     - ``str``
+     - ``running``, ``finished`` or ``failed``
+   * - ``checkpoints``
+     - ``tuple[SavedCheckpoint, ...]``
+     - The checkpoints so far, in increasing order of ``step``. Each has ``step``; ``path``, the directory from which a
+       later job can start; ``artifact_path``, the directory that Reef publishes as a version; and ``metrics``.
+   * - ``metrics``
+     - ``Mapping[str, Any]``
+     - JSON metrics of the job
+   * - ``error``
+     - ``str | None``
+     - Why the job failed: a text exactly when ``state`` is ``failed``
+
+A finished job without checkpoints makes no version.
+
+**Errors:**
+
+.. list-table::
+   :header-rows: 1
+
+   * - Raised by
+     - Error
+     - Meaning
+   * - ``check_job``, ``submit``
+     - ``ValueError``
+     - The backend refuses the job, for example its parameters. ``submit`` then records nothing.
+   * - ``submit``
+     - ``JobCheckPendingError``
+     - Another process has not checked the job yet. Reef submits the same job again.
+   * - ``submit``
+     - ``RuntimeError``
+     - The component is closed
+   * - ``status``
+     - ``KeyError``
+     - The component never got this job
+   * - ``import_start``, ``check_import_start``, ``check_root_start``
+     - ``ValueError``
+     - The backend cannot start from these files
+
+``cancel`` of a job that is unknown or has ended does nothing, and so does a second ``submit`` of one job ID. After a
+restart, the component continues each job that has not ended, or reports it as failed.
 
 **Job data.** ``TrainingJob.data`` names the job data directory of the job: its samples, in job order. A
 component that trains in the Reef host reads ``job.data.read()``. A component that runs the job elsewhere copies
@@ -782,6 +1022,31 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
      - Reef builds the rule, with the ``config`` of the ``activation`` section
      - The rule
 
+The arguments:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Name
+     - Type
+     - Fields
+   * - ``made``
+     - ``MadeArtifact``
+     - ``component: str | None`` and ``changed_kinds: frozenset[str]``, as above
+   * - ``artifact_id``
+     - ``str``
+     - The ID of the evaluated version
+   * - ``evaluation``
+     - ``PolicyEvaluation``
+     - ``mean_score: float | None``; ``scores``, the
+       `RolloutScores <../reference/python-protocols.rst#rolloutscores>`__; ``harness`` and ``model``, which each rollout ran
+   * - ``config``
+     - ``Mapping[str, Any]``
+     - The ``config`` of the section
+
+**Errors.** Raise ``PluginConfigError`` (``reef.core.plugins``) in ``from_config`` for a config that the rule cannot
+use: Reef refuses the mount (400).
+
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
 (`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,
 the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides>`__):
@@ -841,7 +1106,9 @@ must not choose the code that the service imports:
      - Control, after the evaluation service scored the version
      - None
      - Those of the `sandbox <#sandbox>`__ of the evaluation
-     - Needs ``config.min_mean_score``, and the scenario setting ``artifact_evaluation``. A scenario update that
+     - Activates a version whose mean score is at least ``config.min_mean_score``, which is required. With
+       ``config.min_scored_share``, from 0 to 1, at least that share of the rollouts must also have a score. The
+       default, 0, sets no limit. The rule needs the scenario setting ``artifact_evaluation``. A scenario update that
        selects the rule without that setting is refused. A scenario whose recipe file selects it without that
        setting serves no new version, and Reef logs a warning when the scenario loads.
      - Fake: `test_artifact_evaluations.py <../../tests/api/test_artifact_evaluations.py>`__ runs the
@@ -892,7 +1159,8 @@ Sandbox
 
 **What it does.** It runs a task away from the Reef process. Two services start sandboxes:
 
-- The evaluation service runs each rollout of an evaluation in one Harbor environment: Docker, E2B or Modal
+- The evaluation service runs each rollout of an evaluation, and each round of a `recipe directory
+  <../user-guide/recipes/recipe-directory.rst>`__, in one Harbor environment: Docker, E2B or Modal
   (``sandbox.tasks``).
 - The training service runs the evaluation runs of a harness recipe (``sandbox.harness-runs``) and the coding agent of
   a harness method (``sandbox.harness-agent``) on a program executor.
@@ -969,6 +1237,58 @@ The session's abstract methods, as the base class declares them:
    @abstractmethod
    def stop(self) -> None:
        """Stop the sandbox."""
+
+``launch`` gets these arguments:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Type
+     - Default
+     - Meaning
+   * - ``argv``
+     - ``Sequence[str]``
+     - Required
+     - The program and its arguments
+   * - ``root``
+     - ``Path``
+     - Required
+     - The directory of the run on the Reef host. The session copies it into the sandbox.
+   * - ``workspace``
+     - ``Path``
+     - Required
+     - The working directory, inside ``root``
+   * - ``env``
+     - ``Mapping[str, str]``
+     - Required
+     - The variables of the process. The explicit environment of the deployment goes over them.
+   * - ``timeout``
+     - ``float``
+     - Required
+     - Seconds. Kill the whole process tree when they pass.
+   * - ``writable_paths``, ``readonly_paths``
+     - ``Sequence[Path]``
+     - ``()``
+     - More paths that the process can write or read
+
+It returns ``ProcessOutcome(exit_code: int, stdout: str, stderr: str)``. The arguments of the executor's methods:
+``section`` is a ``Mapping[str, object]``, ``environ`` a ``Mapping[str, str]``, ``program`` the ``SandboxProgram`` to
+run, and ``binary`` the ``str`` name of its executable in the image.
+
+**Errors:**
+
+.. list-table::
+   :header-rows: 1
+
+   * - Error
+     - Raise it when
+   * - ``SandboxUnavailableError``
+     - The provider cannot run on this host, or an option is wrong. Raised in ``preflight``, it stops the startup.
+   * - ``ProgramLaunchError``
+     - The process did not start
+   * - ``ProgramTimeoutError``
+     - The process ran longer than ``timeout``
 
 **Setting.** The ``sandbox`` section of the deployment file, ``serve.yaml``, has one subsection for each purpose.
 Each subsection names a ``provider``:
@@ -1102,10 +1422,10 @@ its keys can name optional classes.
 .. list-table::
    :header-rows: 1
 
-   * - Member
+   * - Key of ``adapter.yaml``
      - Required
-     - Called when
-     - Returns
+     - Reef reads it when
+     - What it gives
    * - ``name``, ``binary``
      - Yes
      - Reef resolves the adapter and starts the agent
@@ -1146,6 +1466,9 @@ its keys can name optional classes.
      - No
      - Before a run
      - Nothing; a raise refuses the executor for this adapter
+
+**Errors.** Reef raises ``DescriptorError`` for an ``adapter.yaml`` that it cannot read, such as one with an unknown
+key, a missing key or a wrong type. The message names the key. A render step raises ``RenderError`` to refuse a tree.
 
 **Setting.** ``harness.adapter`` in the deployment file, ``serve.yaml``, names the adapter; the default is ``pi``
 (`serve.yaml <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__):
@@ -1295,7 +1618,7 @@ hosts must all reach the same ones.
      - ``from_config`` gets
      - Implementation to read
    * - ``storage.artifact-backend``
-     - ``ArtifactBackend`` (`repository.py <../../reef/artifact/repository.py>`__)
+     - ``ArtifactBackend`` (`backend.py <../../reef/artifact/backend.py>`__)
      - ``config``, and ``context`` with ``work_dir`` and ``cache_dir``
      - ``InMemoryRepositoryBackend`` (`memory.py <../../reef/artifact/memory.py>`__)
    * - ``storage.segment-backend``
@@ -1348,7 +1671,7 @@ The artifact backend is the store that an object store such as S3 or GCS replace
        ``discard_all``), ``RepositoryBackend.publish_parts``
      - Yes
      - The training service stores a checkpoint's files, and control commits them as a version by name
-     - See the docstring of each in ``contents.py`` and ``repository.py``
+     - See the docstring of each in `contents.py <../../reef/artifact/contents.py>`__ and ``backend.py``
    * - ``RepositoryBackend.artifact_snapshot``
      - Yes
      - Reef reads the ID of an artifact. ``register``, ``publish`` and ``publish_parts`` bind the IDs of the version
@@ -1360,7 +1683,54 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - After the scenario commits a version that was published without moving the head
      - Nothing
 
-The segment store is the smallest of the five contracts. Its abstract methods for segments, as the base class
+The signatures of the abstract methods of a ``RepositoryBackend``. ``materialize(ref) -> Artifact`` is abstract too, in
+its base class ``ArtifactRepository``:
+
+.. code-block:: python
+
+   register(root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef
+   current() -> SnapshotRef
+   metadata() -> Mapping[str, object] | None
+   publish(artifact: Artifact, *, expected_parent: SnapshotRef, advance_head: bool = True) -> SnapshotRef
+   publish_parts(parts: Mapping[str | None, StoredFiles], *, metadata: Mapping[str, object],
+                 expected_parent: SnapshotRef, advance_head: bool) -> SnapshotRef
+   commit_snapshot(ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None
+   resolve_snapshot(revision: str) -> SnapshotRef
+   artifact_snapshot(artifact_id: str) -> SnapshotRef
+
+.. list-table::
+   :header-rows: 1
+
+   * - Name
+     - Meaning
+   * - ``SnapshotRef``
+     - The place of a stored version: ``revision``, and ``parent_revision``, which is ``None`` for the first one
+   * - Head
+     - The version that ``current`` returns
+   * - ``expected_parent``
+     - The version that must be the head now, so that two writers cannot both move it
+   * - ``advance_head``
+     - ``False`` stores the version and leaves the head. ``commit_snapshot`` moves the head later.
+   * - ``metadata``
+     - JSON values that Reef stores with the version. They hold the IDs of its artifacts.
+
+**Errors** of an artifact backend:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Error
+     - Raise it when
+   * - ``ArtifactConflictError``
+     - The head is not ``expected_parent``, or an artifact ID already names other content
+   * - ``ArtifactNotFoundError``
+     - The repository holds no such version, artifact ID or stored content, or the scenario has no head
+   * - ``ArtifactPublicationError``
+     - The files cannot be stored
+   * - ``ValueError``
+     - ``from_config`` cannot use the config
+
+The segment store is the smallest of the three contracts. Its abstract methods for segments, as the base class
 declares them:
 
 .. code:: python
@@ -1373,6 +1743,22 @@ declares them:
 
    @abstractmethod
    def delete(self, partition: str, segment_id: str) -> None: ...
+
+.. list-table::
+   :header-rows: 1
+
+   * - Name
+     - Meaning
+   * - ``partition``, ``segment_id``
+     - Two strings that name one segment together. The data store never writes one name twice.
+   * - ``data``
+     - The bytes of the segment. It must be durable when ``write`` returns.
+   * - ``lines``
+     - The places to read. A ``SegmentLine`` has ``segment_id``, and ``offset`` and ``length`` in bytes. ``read``
+       returns the bytes of each line in order, without the newline.
+
+``read`` raises ``SegmentNotFoundError`` for a segment that is missing, or a line past its end. ``delete`` of a
+missing segment does nothing.
 
 A segment store also gives its ``DirectoryStore`` to ``SegmentStore.__init__``. The data store keeps the data
 directories of training jobs in it, as ``segments.directories``. Its abstract methods:
@@ -1391,18 +1777,63 @@ directories of training jobs in it, as ``segments.directories``. Its abstract me
    @abstractmethod
    def delete_directory(self, key: str) -> None: ...
 
+.. list-table::
+   :header-rows: 1
+
+   * - Method
+     - What it does
+   * - ``read_directory_uri``
+     - Returns the URI of the directory ``key``, or ``None`` when the store does not hold all of it
+   * - ``write_directory``
+     - Copies the files under ``source`` as the directory ``key``, and returns its URI. When the store holds the key
+       already, it keeps the first copy.
+   * - ``open_directory``
+     - Returns a local directory with the files at ``uri``
+   * - ``delete_directory``
+     - Removes the directory. A missing one is no error.
+
 The base class also has ``check_readable(partition, segment_ids)``, which is not abstract. The data store calls it
 before it publishes a reference to a segment. The default reads the first byte of each segment with ``read``. If
 your ``read`` can answer from a cache, override ``check_readable`` to read the place that keeps the segments, and
 raise ``SegmentNotFoundError`` for a segment that is not there.
 
 The task file store keeps each task directory under the digest of its files, in a partition: one for each scenario,
-and ``data/<owner>`` for the task items of each data owner. Its abstract methods are ``from_config``,
-``write(partition, source)``, ``path(partition, digest)``, ``contains(partition, digest, name)`` and
-``archive(partition)``; the scenario storage calls ``archive`` when it archives a scenario. Three methods have a
-default. ``stored_path(partition, digest)`` is ``path``: override it if your ``path`` gives a changed view of the
-files, because a template build reads the files as ``write`` saved them. ``hold(path)`` holds nothing: override it
-if your store removes the directories of a local cache, and keep each held directory. ``close()`` releases nothing.
+and ``data/<owner>`` for the task items of each data owner. The members of ``TaskFileStore``, beside ``from_config``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Method
+     - Required
+     - What it does
+   * - ``write(partition: str, source: Path) -> str``
+     - Yes
+     - Saves a copy of the task directory ``source``, and returns the digest of its files. The copy is durable when the
+       method returns.
+   * - ``path(partition: str, digest: str) -> Path``
+     - Yes
+     - Returns a local task directory with these files. It has the name of the saved directory.
+   * - ``contains(partition: str, digest: str, name: str) -> bool``
+     - Yes
+     - Whether the partition holds a complete directory ``name`` with these files
+   * - ``archive(partition: str) -> tuple[str, ...]``
+     - Yes
+     - Moves the files of the partition into an archive, and returns where it is. The scenario storage calls it when it
+       archives a scenario.
+   * - ``stored_path(partition: str, digest: str) -> Path``
+     - No. The default is ``path``.
+     - Returns the files as ``write`` saved them, for a template build. Override it if your ``path`` gives a changed view of
+       the files.
+   * - ``hold(path: Path)``
+     - No. The default holds nothing.
+     - Returns a context manager that keeps the directory on disk. Override it if your store removes the directories of a
+       local cache, and keep each held directory.
+   * - ``close()``
+     - No. The default does nothing.
+     - Releases the resources of the store
+
+``write`` raises ``TaskStoreError`` for a source that holds an entry other than a file or a directory. ``path`` raises
+it for a digest that the store does not hold.
 
 **Setting.** Each store has one key of the ``storage`` section of the deployment file, ``serve.yaml``. A class of your
 own takes the mapping form, with ``module`` and ``config``.
@@ -1564,12 +1995,12 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``TrainingManager``
      - Control, at an interval, for each trainer of a scenario in ``auto`` mode. It decides what trains, in
        place of the ``job-samples`` rule.
-     - `Training backend <#training-backend>`__
+     - `manager.py <../../reef/train/manager.py>`__
    * - Trial observer
      - ``evaluation.trial-observer``
      - ``TrialObserver``
      - The evaluation service, after each trial and before it removes the trial directory
-     - `Sandbox <#sandbox>`__
+     - `trials.py <../../reef/evaluation/service/trials.py>`__
    * - Task template builder
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
@@ -1590,12 +2021,27 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``execution.<role>.backend``
      - ``Executor``
      - ``reef serve``, for the processes and the workers that it starts
-     - `Sandbox <#sandbox>`__
+     - `base.py <../../reef/execution/executor/base.py>`__
+   * - Recipe sources
+     - ``reef.recipe-sources``
+     - ``RecipeSources``. Built in: ``DirectorySources``, a directory.
+     - Control, when a client uploads a recipe directory
+     - `sources.py <../../reef/control/recipe/sources.py>`__
+   * - Recipe host
+     - ``reef.recipe-host``
+     - ``RecipeHost``. Built in: ``in_process`` and ``subprocess``.
+     - Control, when it starts the recipe class of a trainer
+     - `host.py <../../reef/control/recipe/host.py>`__
+   * - Data service credentials
+     - ``data.credentials``
+     - ``DataServiceCredentials``
+     - A service that reads scenarios at ``data.url``, for the token of each read
+     - `data_service.py <../../reef/storage/scenario/data_service.py>`__
 
 Next steps
 ----------
 
 - `Run Reef in production <../user-guide/production.rst>`__: the same choices, as tasks.
-- `Write a recipe <write-a-recipe.rst>`__: the classes that belong to the method.
+- `Write a recipe <write-a-recipe.rst>`__: the recipe directory, or the recipe classes, of a method.
 - `Settings <../reference/configuration-settings.rst>`__: every key of the deployment file and of the recipe file.
 - `Services <../reference/services.rst>`__: the routes and the work queues of each service.

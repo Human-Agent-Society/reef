@@ -1,9 +1,10 @@
 Scenario routing between students and teachers
 ==============================================
 
-This page covers routing in the deployment file (``serve.yaml``): ``reef.routing-manifest``, which names a routing
-manifest, and ``reef.routing-deployment``, which sets how the Semantic Router runs. The `settings reference
-<configuration-settings.rst#server>`__ lists every key and default.
+With routing, Reef sends each request of a scenario to one of several model endpoints, such as a student and a teacher.
+A `Semantic Router <https://github.com/vllm-project/semantic-router>`__ picks the endpoint by the rules of a routing
+manifest. Two keys of the deployment file (``serve.yaml``) set it up: ``reef.routing-manifest``, the path of the
+manifest, and ``reef.routing-deployment``, which says how the router runs. A deployment with routing trains nothing.
 
 A minimal example
 -----------------
@@ -31,19 +32,182 @@ This deployment file (``serve.yaml``) routes requests by a version 2 `routing ma
 - The routed scenarios mount no recipe: they keep their records and train nothing.
 - Start each model endpoint before you start Reef.
 
-The `Semantic Router tutorial <../../tutorials/semantic-router/README.md>`__ walks through a full setup.
+The `settings reference <configuration-settings.rst#server>`__ lists the keys of ``reef.routing-deployment``. The
+`Semantic Router tutorial <../../tutorials/semantic-router/README.md>`__ walks through a full setup.
 
 Write the manifest
 ------------------
 
-- Give each target a model name, an immutable revision and an HTTP URL. Use ``api_key_env`` for credentials.
-- List each scenario's allowed targets and its default target. The first matching keyword or domain rule wins.
-- Only enabled targets can be defaults or rule targets.
-- Set ``automatic_model`` to a name that differs from every target. A client can request it, or
-  `pin a target <http-api-inference.rst#routed-deployments>`__.
-- Include ``deployment``, even when it is empty.
-- For domain rules, follow the `classifier setup
-  <../../tutorials/semantic-router/README.md#route-by-a-pretrained-domain-classifier>`__.
+The manifest is a YAML or JSON file. This one routes a request that contains ``reef_teacher_required`` to the teacher,
+and every other request to the student. Use an immutable revision of each model:
+
+.. code:: yaml
+
+   schema_version: 2
+   automatic_model: auto
+   deployment: {}
+   targets:
+     code-student:
+       provider_model: code-student
+       revision: 0123456789abcdef0123456789abcdef01234567
+       url: http://127.0.0.1:8101
+       role: student
+     code-teacher:
+       provider_model: code-teacher
+       revision: 89abcdef0123456789abcdef0123456789abcdef
+       url: http://127.0.0.1:8102
+       role: teacher
+   scenarios:
+     code-opd:
+       default_target: code-student
+       targets: [code-student, code-teacher]
+       rules:
+         - name: teacher_requested
+           keywords: [reef_teacher_required]
+           target: code-teacher
+
+Reef refuses an unknown key and a null value. The keys of the manifest take underscores:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 13 15 47
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``schema_version``
+     - integer
+     - Required
+     - ``2``.
+   * - ``automatic_model``
+     - string
+     - Required
+     - The model name with which a client asks Reef to choose. It must differ from every target. A client can also
+       `pin a target <http-api-inference.rst#routed-deployments>`__.
+   * - ``deployment``
+     - object
+     - Required
+     - The router image (``semantic_router_image``) and the domain classifier (``domain_classifier``). It can be empty:
+       ``{}``.
+   * - ``targets``
+     - object
+     - Required
+     - The model endpoints by target name. A name must not start with ``reef-entrypoint/``.
+   * - ``scenarios``
+     - object
+     - Required
+     - The routed scenarios by name. ``default`` and ``global`` are reserved.
+
+Each entry of ``targets``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 13 15 47
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``provider_model``
+     - string
+     - Required
+     - The model name that the endpoint answers to.
+   * - ``revision``
+     - string
+     - Required
+     - The immutable revision of the model.
+   * - ``url``
+     - string
+     - Required
+     - The HTTP(S) URL of the endpoint, without credentials, query or fragment.
+   * - ``role``
+     - string
+     - Unset
+     - A label of your choice, such as ``student`` or ``teacher``.
+   * - ``api_key_env``
+     - string
+     - Unset
+     - The environment variable that holds the key of the endpoint.
+   * - ``enabled``
+     - boolean
+     - ``true``
+     - ``false`` keeps the target in the manifest, but no request reaches it. A default or a rule needs an enabled
+       target.
+
+Each entry of ``scenarios``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 13 15 47
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``default_target``
+     - string
+     - Required
+     - The target of a request that matches no rule.
+   * - ``targets``
+     - list
+     - Required
+     - The targets that the scenario can use.
+   * - ``rules``
+     - list
+     - ``[]``
+     - The rules, in order. The first match wins.
+
+Each rule has either ``keywords`` or ``domains``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 13 15 47
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``name``
+     - string
+     - Required
+     - 1 to 64 letters, digits, ``_`` or ``-``, starting with a letter. ``default`` is reserved.
+   * - ``target``
+     - string
+     - Required
+     - The target of a matching request.
+   * - ``keywords``
+     - list
+     - Unset
+     - Texts to find in the request.
+   * - ``match``
+     - string
+     - ``any``
+     - ``any`` needs one of the keywords, and ``all`` needs every one.
+   * - ``case_sensitive``
+     - boolean
+     - ``false``
+     - Whether a keyword must match the case.
+   * - ``domains``
+     - list
+     - Unset
+     - Domains that the classifier can predict. They need ``deployment.domain_classifier`` (`classifier setup
+       <../../tutorials/semantic-router/README.md#route-by-a-pretrained-domain-classifier>`__).
+
+Check a manifest before you start Reef:
+
+.. code:: bash
+
+   python -m reef.deploy.routing.cli validate --config serve.yaml
+
+Output:
+
+.. code:: json
+
+   {"valid": true, "snapshot_version": null, "docker_mutations": 0, "image_resolution_required": true}
+
+``image_resolution_required`` means that the manifest names no router image, so ``reef serve`` builds the pinned one on
+its first start. An invalid manifest prints ``routing validate failed:`` with the reason, and exits with status 1.
 
 Choose who runs the router
 --------------------------
@@ -67,12 +231,7 @@ Managed routing lifecycle
 Use Linux, Docker Compose and the local ``uni`` executor for every process. Bind Reef to loopback. Give each
 deployment a unique ``reef.routing-deployment.deployment-id`` per user and host.
 
-.. code:: bash
-
-   python -m reef.deploy.routing.cli validate --config serve.yaml
-   reef serve -c serve.yaml
-
-Reef starts Semantic Router. To change targets or rules:
+``reef serve -c serve.yaml`` starts Semantic Router and then Reef. To change targets or rules:
 
 #. Keep the old endpoints available.
 #. Send ``SIGHUP`` to Reef. New requests get 503 while the admitted requests drain.
@@ -83,8 +242,9 @@ Image, classifier and deployment changes need a restart. For recovery and image 
 External router lifecycle
 -------------------------
 
-Set ``reef.routing-deployment.lifecycle: external``. Supply a Semantic Router image built from the pinned commit of
-this Reef release. Each inference replica needs its own router on loopback.
+Set ``reef.routing-deployment.lifecycle: external``. Build a Semantic Router image from the pinned commit of this Reef
+release, and name it in ``deployment.semantic_router_image`` of the manifest. Each inference replica needs its own router
+on loopback.
 
 #. Set ``REEF_SR_MANAGEMENT_TOKEN`` and ``REEF_SR_SELECTION_TOKEN``.
 #. Generate the config, and start the router in the replica's network namespace. Run it as the user who generated
