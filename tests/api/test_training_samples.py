@@ -27,6 +27,7 @@ from reef.core.work.samples import (
     SAMPLES_QUEUE,
     RecordSelection,
 )
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.jobs.base import Jobs
 
@@ -284,7 +285,7 @@ def test_the_copies_of_a_repeated_set_count_toward_the_limit_of_a_job(tmp_path):
 
 
 def test_a_listing_pages_through_the_store(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, replace(UploadRecipe()))
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -309,10 +310,12 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            scenario = dispatcher.lifecycle.registry.get("s")
+            [trainer] = scenario.trainers
             # The tasks remain in the queue, without a worker racing these reads.
             queue = dispatcher.coordination.work_queue
-            first = add_idle_selection(queue, "first", "weights")
-            add_idle_selection(queue, "last", "weights")
+            first = add_idle_selection(queue, "first", trainer.component)
+            add_idle_selection(queue, "last", trainer.component)
             add_idle_selection(queue, "foreign", "weights", scenario="other")
             queue.cancel("samples", first.id, "test failure")
             path = "/reef/scenarios/s/sample-processing"
@@ -321,6 +324,7 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
             listing = await response.json()
             assert listing["tasks"][0]["id"] == "last"
             assert listing["counts"]["failed"] == 1
+            assert listing["records_waiting"] is None, "no task says what a trainer read"
             assert listing["retention_seconds"] == 604800
             next_page = await (await client.get(path + f"?before={listing['next']}&limit=1", headers=AUTH)).json()
             assert next_page["tasks"][0]["id"] == "first"
@@ -331,6 +335,20 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
             for query in ("limit=0", "before=0", "state=bad", "limit=x"):
                 assert (await client.get(path + "?" + query, headers=AUTH)).status == 400
             assert (await client.get(path)).status == 401
+
+            # The backlog is the records after the last one that the trainer read.
+            inferences = [
+                AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={}) for _ in range(4)
+            ]
+            records = scenario.store.records
+            records.append_many(inferences[:2])
+            first_read, last_read = (sequence for sequence, _ in records.replay_page("s"))
+            assert take_idle(queue).id == "last"
+            result = {"changed": True, "background": False, "record_sequences": [first_read, last_read]}
+            queue.finish(SAMPLES_QUEUE, "last", "w", result)
+            assert (await (await client.get(path, headers=AUTH)).json())["records_waiting"] == 0
+            records.append_many(inferences[2:])
+            assert (await (await client.get(path, headers=AUTH)).json())["records_waiting"] == 2
 
     asyncio.run(run())
 
@@ -413,45 +431,28 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
             rest = await (await client.get(path + f"?after={page['next']}", headers=AUTH)).json()
             assert [line["number"] for line in rest["lines"]] == [2] and rest["next"] is None
 
-            for query in ("attempt=2", "attempt=x", "limit=0", "after=-2"):
+            assert (await client.get(path + "?attempt=2", headers=AUTH)).status == 400
+
+            # A retry has its own log, and the log of the first attempt stays readable.
+            queue.fail(SAMPLES_QUEUE, "task", "w", "selection stopped", retryable=False)
+            queue.retry(SAMPLES_QUEUE, "task")
+            assert take_idle(queue).attempt_count == 2
+            queue.logs.append(SAMPLES_QUEUE, "task", 2, [WorkLogLine(0, 2.0, "INFO", "reef.test", "retry began")])
+            for query, attempt, running, messages in (
+                ("", 2, True, ["retry began"]),
+                ("?attempt=1", 1, False, ["line 0", "line 1", "line 2"]),
+            ):
+                page = await (await client.get(path + query, headers=AUTH)).json()
+                assert (page["attempt"], page["attempt_count"], page["running"]) == (attempt, 2, running)
+                assert [line["message"] for line in page["lines"]] == messages
+
+            for query in ("attempt=3", "attempt=x", "limit=0", "after=-2"):
                 assert (await client.get(path + "?" + query, headers=AUTH)).status == 400
             assert (await client.get("/reef/scenarios/s/sample-processing/missing/logs", headers=AUTH)).status == 404
             assert (await client.get(path)).status == 401
 
     try:
         asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_sample_processing_counts_the_records_after_the_last_one_that_each_trainer_read(tmp_path):
-    from reef.control.operations.sample_processing import list_processing
-
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    queue = dispatcher.coordination.work_queue
-    try:
-        dispatcher.lifecycle.registry.get_or_create("s")
-        with dispatcher.lifecycle.access.locked("s") as current:
-            components = [component.component for component in current.trainers if component.trainer.trains]
-            records = current.store.records
-        assert (
-            list_processing(
-                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
-            )["records_waiting"]
-            is None
-        ), "no task says what a trainer read"
-        for number, component in enumerate(components):
-            add_idle_selection(queue, f"read-{number}", component)
-            assert take_idle(queue).id == f"read-{number}"
-            result = {"changed": True, "background": False, "record_sequences": [1, 1]}
-            queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", result)
-        expected = records.count("s", after_sequence=1) if components else None
-        assert (
-            list_processing(
-                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
-            )["records_waiting"]
-            == expected
-        )
     finally:
         dispatcher.close()
 
