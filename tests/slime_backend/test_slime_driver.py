@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -46,6 +47,7 @@ from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
+from reef.train.slime_backend import runner as slime_runner
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
     STARTUP_JOB_ARGUMENTS,
@@ -493,8 +495,8 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
 #: ``SlimeJobRunner`` does, and adds a line ``<process ID> <event>`` to ``driver-events`` in the component's save root
 #: when it starts, trains and closes. It copies the file of the last ``--megatron-config-path``, which Slime reads, to
 #: ``parsed-role-config`` in its first job's directory. An empty file in the job's directory, the driver's working
-#: directory, changes a job: ``lost-worker`` fails the check of the workers, ``skipping`` saves no checkpoint, and
-#: ``failing`` and ``hanging`` stop the job after its training started.
+#: directory, changes a job: ``lost-worker`` fails the check of the workers, ``skipping`` saves no checkpoint,
+#: ``failing`` and ``hanging`` stop the job after its training started, and with ``stuck`` the workers' release hangs.
 REUSABLE_DRIVER = """
 import os, sys, time, types
 from pathlib import Path
@@ -543,6 +545,9 @@ class Runner:
         return {"rollout_id": rollout_id}
 
     def close(self):
+        if Path("stuck").exists():
+            self.record("stuck")
+            time.sleep(600)
         self.record("close")
 
 runner = types.ModuleType("reef.train.slime_backend.runner")
@@ -1277,12 +1282,16 @@ def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(t
     component.start_jobs()
     root = component.root
     # No session: closing starts no disposal.
-    component.dispose_command = lambda: [sys.executable, "-c", "raise SystemExit(5)"]  # type: ignore[method-assign]
+    component.dispose_command = lambda lease: [  # type: ignore[method-assign]
+        sys.executable,
+        "-c",
+        "raise SystemExit(5)",
+    ]
     component.close()
     component = Component(SETTINGS)
     component.start_jobs()
     write_json(root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
-    component.dispose_command = lambda: [  # type: ignore[method-assign]
+    component.dispose_command = lambda lease: [  # type: ignore[method-assign]
         sys.executable,
         "-c",
         f"import pathlib; print('disposed'); pathlib.Path({str(root / SERVING_FILE)!r}).unlink()",
@@ -1290,6 +1299,34 @@ def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(t
     component.close()
     assert not (root / SERVING_FILE).exists()
     assert "disposed" in (root / SERVING_LOG).read_text()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_replaced", [False, True])
+def test_the_disposal_leaves_a_session_that_started_after_the_components_check(
+    tmp_path, parsed, monkeypatch, is_replaced
+):
+    component = Component(SETTINGS)
+    session, lease = component.root / SERVING_FILE, "0" * 32
+    newer = {"session": "rollout:abc", "lease": "1" * 32}
+    write_json(session, {"session": "rollout:abc", "lease": lease})
+    disposed: list[str] = []
+
+    def run_disposal(command, **options):
+        # The component read the record, and the disposal process did not yet.
+        if is_replaced:
+            write_json(session, newer)
+        driver.main(command[3:])
+
+    monkeypatch.setattr(subprocess, "run", run_disposal)
+    monkeypatch.setattr("ray.init", lambda **options: None)
+    monkeypatch.setattr("ray.shutdown", lambda: None)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda name, timeout_s: disposed.append(name))
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda retired, nodes: disposed.append(retired))
+    component.close()
+
+    assert disposed == ([] if is_replaced else ["rollout:abc", lease])
+    assert read_json(session) == (newer if is_replaced else None)
 
 
 #: A disposal of the serving session, which runs in the save root. It adds a line to ``disposals``, and it fails while
@@ -1305,9 +1342,16 @@ Path({SERVING_FILE!r}).unlink()
 """
 
 
-def refuse_signal(process_group: int, signal_number: int) -> None:
-    """``os.killpg`` for a driver that cannot stop."""
-    raise PermissionError("the driver takes no signal")
+def prevent_stop(component: SlimeTrainingComponent, patch: pytest.MonkeyPatch) -> None:
+    """Make each stop of the idle driver of ``component`` fail soon: the driver takes no signal, and it hangs when its
+    input ends, after the event ``stuck``. Without ``patch``, SIGTERM then ends it."""
+
+    def _refuse(process_group: int, signal_number: int) -> None:
+        raise PermissionError("the driver takes no signal")
+
+    (component.job_directory(component.idle_driver.job.job_id) / "stuck").touch()
+    patch.setattr(os, "killpg", _refuse)
+    patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
 
 
 @pytest.mark.unit
@@ -1316,11 +1360,11 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     assert ran(stepped, sft_job(stepped)).state == "finished"
     process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
-    stepped.dispose_command = lambda: [sys.executable, "-c", DISPOSAL]
+    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
 
     with monkeypatch.context() as patch:
         if "driver" in failing:
-            patch.setattr(os, "killpg", refuse_signal)
+            prevent_stop(stepped, patch)
         if "session" in failing:
             (stepped.root / "unreachable").touch()
         expected = subprocess.CalledProcessError if "session" in failing else PermissionError
@@ -1329,9 +1373,12 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
 
     # The failure of one resource leaves the other released, and the error of each failure is in the traceback.
     assert (process.poll() is None) is ("driver" in failing)
+    assert process.stdin.closed
     assert session.exists() is ("session" in failing)
     if failing == ("driver", "session"):
         assert isinstance(raised.value.__context__, PermissionError)
+    last_event = "stuck" if "driver" in failing else "close"
+    wait_until(lambda: driver_events(stepped)[-1][1] == last_event)
 
     (stepped.root / "unreachable").unlink(missing_ok=True)
     stepped.close()
@@ -1342,7 +1389,7 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     stepped.close()
     assert read_json(session) == newer
     assert len((stepped.root / "disposals").read_text().splitlines()) == (2 if "session" in failing else 1)
-    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", last_event]
 
 
 @pytest.mark.unit
@@ -1361,16 +1408,18 @@ def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypa
     process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
     disposals = stepped.root / "disposals"
     disposals.touch()
-    stepped.dispose_command = lambda: [sys.executable, "-c", DISPOSAL]
+    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
     if has_session:
         write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
     with monkeypatch.context() as patch:
         if failing == "driver":
-            patch.setattr(os, "killpg", refuse_signal)
+            prevent_stop(stepped, patch)
         else:
             (stepped.root / "unreachable").touch()
         with pytest.raises(PermissionError if failing == "driver" else subprocess.CalledProcessError):
             stepped.close()
+    if failing == "driver":
+        wait_until(lambda: driver_events(stepped)[-1][1] == "stuck")
     (stepped.root / "unreachable").unlink(missing_ok=True)
 
     # The sessions of one save root have the same name, and each has a lease of its own.
@@ -1402,6 +1451,86 @@ def test_a_driver_that_ends_just_before_its_signal_counts_as_stopped(stepped, mo
         patch.setattr(os, "killpg", end_then_signal)
         stepped.close()
     assert stepped.idle_driver is None and idle.requests.closed
+
+
+@pytest.mark.unit
+def test_a_driver_whose_stop_failed_gets_no_other_job(stepped, monkeypatch):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    with monkeypatch.context() as patch:
+        prevent_stop(stepped, patch)
+        with pytest.raises(PermissionError):
+            stepped.stop_idle_driver()
+    wait_until(lambda: driver_events(stepped)[-1][1] == "stuck")
+
+    # The next job stops the driver, whose input is closed, and trains in a new one.
+    assert ran(stepped, continuing_job(stepped, "job-0", "job-1")).state == "finished"
+    assert [event for _, event in driver_events(stepped)] == [
+        "start",
+        "train job-0",
+        "stuck",
+        "start",
+        "train job-1",
+    ]
+
+
+class FakeDriver:
+    """A driver process that runs until one of ``ends_on``: the name of a signal, or ``eof`` for the end of its input.
+
+    The signals in ``refused`` cannot be sent to it. ``steps`` is what ``stop_driver`` did with it, in order.
+    """
+
+    pid = 4242
+
+    def __init__(self, ends_on: str, refused: tuple[str, ...]) -> None:
+        self.ends_on, self.refused = ends_on, refused
+        self.stdin = types.SimpleNamespace(close=self.close_input)
+        self.steps: list[str] = []
+
+    def poll(self) -> int | None:
+        return 0 if self.ends_on in self.steps else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.steps.append("wait" if timeout is None else "wait with timeout")
+        if self.poll() is None:
+            assert timeout is not None, "the driver never ends"
+            raise subprocess.TimeoutExpired("driver", timeout)
+        return 0
+
+    def close_input(self) -> None:
+        if "eof" not in self.steps:
+            self.steps.append("eof")
+
+    def signal_group(self, process_group: int, signal_number: int) -> None:
+        name = signal.Signals(signal_number).name
+        if name in self.refused:
+            self.steps.append(f"refused {name}")
+            raise PermissionError(name)
+        self.steps.append(name)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("ends_on", "refused", "steps"),
+    [
+        # The input of a driver that takes SIGTERM stays open until the driver ended.
+        ("SIGTERM", (), ["SIGTERM", "wait with timeout", "eof"]),
+        ("SIGKILL", (), ["SIGTERM", "wait with timeout", "SIGKILL", "wait", "eof"]),
+        ("eof", ("SIGTERM",), ["refused SIGTERM", "eof", "wait with timeout"]),
+        ("SIGKILL", ("SIGTERM",), ["refused SIGTERM", "eof", "wait with timeout", "SIGKILL", "wait"]),
+        # No signal ends the driver: the stop fails after one wait with a timeout, and the input is closed.
+        ("nothing", ("SIGKILL",), ["SIGTERM", "wait with timeout", "refused SIGKILL", "eof"]),
+        ("nothing", ("SIGTERM", "SIGKILL"), ["refused SIGTERM", "eof", "wait with timeout", "refused SIGKILL"]),
+    ],
+)
+def test_a_stop_escalates_and_closes_the_drivers_input(monkeypatch, ends_on, refused, steps):
+    process = FakeDriver(ends_on, refused)
+    monkeypatch.setattr(os, "killpg", process.signal_group)
+    if ends_on == "nothing":
+        with pytest.raises(PermissionError, match="SIGKILL"):
+            slime_component.stop_driver(process)
+    else:
+        slime_component.stop_driver(process)
+    assert process.steps == steps
 
 
 class Runner:

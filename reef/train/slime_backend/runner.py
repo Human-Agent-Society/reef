@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import math
 import os
@@ -76,6 +77,9 @@ logger = logging.getLogger(__name__)
 
 #: How long the disposal of another scenario's serving session may take, in seconds.
 SERVING_DISPOSE_TIMEOUT_S = 120.0
+#: Beside ``SERVING_FILE``, the empty file whose ``flock`` a process holds while it replaces or disposes the recorded
+#: session. The file stays, so all processes lock the same one.
+SERVING_LOCK_FILE = "reef-serving.lock"
 
 
 class SlimeJobRunner(SlimeJobs):
@@ -751,34 +755,43 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
     has a session of its own, which holds the rollout engines' GPUs, so the session of another scenario that still
     runs is disposed first. A new lease is recorded before the session starts, so the component disposes a session
-    whose driver failed while starting it.
+    whose driver failed while starting it. A save root serves one deployment: a second one would attach to the running
+    session under the same lease.
     """
     session = serving_session(args)
-    record = read_json(root / SERVING_FILE)
-    if record is not None and record["session"] == session and serving_exists(session):
-        return record["lease"]
-    if record is not None and record["session"] != session and serving_exists(record["session"]):
-        dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
-        retire_lease(record["lease"], [])
-    lease = uuid.uuid4().hex
-    write_json(root / SERVING_FILE, {"session": session, "lease": lease})
-    return lease
+    with open(root / SERVING_LOCK_FILE, "ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = read_json(root / SERVING_FILE)
+        if record is not None and record["session"] == session and serving_exists(session):
+            return record["lease"]
+        if record is not None and record["session"] != session and serving_exists(record["session"]):
+            dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
+            retire_lease(record["lease"], [])
+        lease = uuid.uuid4().hex
+        write_json(root / SERVING_FILE, {"session": session, "lease": lease})
+        return lease
 
 
-def dispose_component_serving(root: Path, *, ray_address: str, namespace: str, timeout_s: float) -> None:
-    """Dispose the serving session that ``root``'s ``SERVING_FILE`` records, and retire its processes."""
+def dispose_component_serving(root: Path, lease: str, *, ray_address: str, namespace: str, timeout_s: float) -> None:
+    """Dispose the serving session that ``root``'s ``SERVING_FILE`` records under ``lease``, and retire its processes.
+
+    A record with another lease is a later session, which can have the same name, and stays. The lock is held until
+    the record is gone, so a driver that starts a session meanwhile (``serving_record``) waits for the end of this one.
+    """
     import ray
 
-    record = read_json(root / SERVING_FILE)
-    if record is None:
-        return
-    ray.init(address=ray_address, namespace=namespace)
-    try:
-        dispose_serving(record["session"], timeout_s)
-        retire_lease(record["lease"], [])
-    finally:
-        ray.shutdown()
-    (root / SERVING_FILE).unlink()
+    with open(root / SERVING_LOCK_FILE, "ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = read_json(root / SERVING_FILE)
+        if record is None or record["lease"] != lease:
+            return
+        ray.init(address=ray_address, namespace=namespace)
+        try:
+            dispose_serving(record["session"], timeout_s)
+            retire_lease(lease, [])
+        finally:
+            ray.shutdown()
+        (root / SERVING_FILE).unlink()
 
 
 __all__ = ["SlimeJobRunner", "dispose_component_serving", "serving_record", "start_slime_runner"]

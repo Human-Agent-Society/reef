@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import sys
+import threading
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -1602,6 +1603,52 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     other = slime_runner.serving_record(code, tmp_path)
     assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
     assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("first", "session"),
+    # A driver starts a session of the same name while the component disposes the old one. Or the component's disposal
+    # starts while the driver of another scenario replaces the session.
+    [("disposal", "rollout:math"), ("driver", "rollout:code")],
+)
+def test_a_disposal_and_a_driver_take_the_serving_session_in_turn(tmp_path, monkeypatch, first, session) -> None:
+    lease = "0" * 32
+    write_json(tmp_path / SERVING_FILE, {"session": "rollout:math", "lease": lease})
+    running, disposed, new_leases = {"rollout:math"}, [], []
+
+    def dispose() -> None:
+        slime_runner.dispose_component_serving(
+            tmp_path, lease, ray_address="ray://head:10001", namespace="test", timeout_s=1.0
+        )
+
+    def start_session() -> None:
+        new_leases.append(slime_runner.serving_record(SimpleNamespace(), tmp_path))
+
+    calls = [dispose, start_session] if first == "disposal" else [start_session, dispose]
+    second = threading.Thread(target=calls[1], daemon=True)
+
+    def dispose_serving(name: str, timeout_s: float) -> None:
+        disposed.append(name)
+        running.discard(name)
+        if second.ident is None:
+            second.start()
+            # Without the lock, the second call ends here, before the first one changes the record.
+            second.join(timeout=0.2)
+
+    monkeypatch.setattr("ray.init", lambda **options: None)
+    monkeypatch.setattr("ray.shutdown", lambda: None)
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: session)
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda name: name in running)
+    monkeypatch.setattr(slime_runner, "dispose_serving", dispose_serving)
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda retired, nodes: None)
+    calls[0]()
+    second.join(timeout=10)
+
+    assert not second.is_alive()
+    # The old session is disposed once, and the record of the new one stays.
+    assert disposed == ["rollout:math"]
+    assert read_json(tmp_path / SERVING_FILE) == {"session": session, "lease": new_leases[0]}
 
 
 @pytest.mark.unit

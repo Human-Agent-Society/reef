@@ -15,8 +15,8 @@ The component can send another job ID as a JSON string on one line of standard i
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. A failed job exits with a non-zero status and logs the error.
 
-``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
-save root records: the component runs it when it closes.
+``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
+save root records under ``LEASE``: the component runs it when it closes.
 """
 
 from __future__ import annotations
@@ -47,16 +47,16 @@ DISPOSE_TIMEOUT_S = 120.0
 def main(argv: Sequence[str] | None = None) -> None:
     started_at = time.monotonic()
     arguments = sys.argv[1:] if argv is None else list(argv)
-    if arguments[:1] == ["--dispose"] and len(arguments) == 4:
-        root, ray_address, namespace = arguments[1:]
+    if arguments[:1] == ["--dispose"] and len(arguments) == 5:
+        root, lease, ray_address, namespace = arguments[1:]
         dispose_component_serving(
-            Path(root), ray_address=ray_address, namespace=namespace, timeout_s=DISPOSE_TIMEOUT_S
+            Path(root), lease, ray_address=ray_address, namespace=namespace, timeout_s=DISPOSE_TIMEOUT_S
         )
         return
     if len(arguments) != 1:
         raise SystemExit(
             "usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY\n"
-            "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT RAY_ADDRESS NAMESPACE"
+            "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE"
         )
     directory = Path(arguments[0])
     job = read_job(directory)

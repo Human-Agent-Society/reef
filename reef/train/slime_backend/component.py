@@ -413,8 +413,9 @@ class SlimeTrainingComponent(SlimeJobs):
         python = os.environ.get("REEF_PYTHON", sys.executable)
         return [python, "-m", "reef.train.slime_backend.driver", str(directory)]
 
-    def dispose_command(self) -> list[str]:
-        """The command that disposes the component's Slime serving session, in a Ray session of its own."""
+    def dispose_command(self, lease: str) -> list[str]:
+        """The command that disposes the Slime serving session recorded under ``lease``, in a Ray session of its own. A
+        later session, with another lease, stays."""
         python = os.environ.get("REEF_PYTHON", sys.executable)
         settings = self.settings
         return [
@@ -423,6 +424,7 @@ class SlimeTrainingComponent(SlimeJobs):
             "reef.train.slime_backend.driver",
             "--dispose",
             str(self.root),
+            lease,
             settings.ray_address,
             settings.namespace,
         ]
@@ -504,7 +506,8 @@ class SlimeTrainingComponent(SlimeJobs):
         """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot."""
         with self.idle_driver_lock:
             idle = self.idle_driver
-            if idle is not None and self.continues_job(idle.job, job):
+            # A stop that failed closed the input (``stop_driver``), so the driver cannot get another job.
+            if idle is not None and not idle.requests.closed and self.continues_job(idle.job, job):
                 try:
                     idle.requests.write(f"{json.dumps(job.job_id)}\n".encode())
                 except BrokenPipeError:
@@ -578,7 +581,11 @@ class SlimeTrainingComponent(SlimeJobs):
                 if session is not None and session == self.closing_session:
                     with open(self.root / SERVING_LOG, "ab") as log:
                         subprocess.run(
-                            self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True
+                            self.dispose_command(session["lease"]),
+                            cwd=self.root,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            check=True,
                         )
                 self.is_session_released = True
 
@@ -699,21 +706,32 @@ class SlimeTrainingComponent(SlimeJobs):
 
 
 def stop_driver(driver: subprocess.Popen[bytes]) -> None:
-    """Stop a driver that still runs: SIGTERM to its process group, then SIGKILL after ``DRIVER_STOP_TIMEOUT_S``. Close
-    its standard input afterwards: SIGTERM would interrupt a driver that releases its workers at the end of the input.
+    """Stop a driver that still runs: SIGTERM to its process group, then SIGKILL after ``DRIVER_STOP_TIMEOUT_S``.
+
+    Its standard input closes afterwards, also when the call fails: SIGTERM would interrupt a driver that releases its
+    workers at the end of the input. When SIGTERM cannot be sent, the input closes first instead, which ends an idle
+    driver. ``OSError``: the driver still runs, and SIGKILL cannot be sent. A further call tries again.
     """
-    if driver.poll() is None:
-        # The driver can end just before a signal. ``wait`` then returns at once.
-        with suppress(ProcessLookupError):
-            os.killpg(driver.pid, signal.SIGTERM)
-        try:
-            driver.wait(timeout=DRIVER_STOP_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(driver.pid, signal.SIGKILL)
-            driver.wait()
-    if driver.stdin is not None:
-        driver.stdin.close()
+    try:
+        if driver.poll() is None:
+            try:
+                os.killpg(driver.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                # The driver ended just before the signal, so ``wait`` returns at once.
+                pass
+            except OSError:
+                logger.warning("cannot send SIGTERM to the Slime driver %d", driver.pid, exc_info=True)
+                if driver.stdin is not None:
+                    driver.stdin.close()
+            try:
+                driver.wait(timeout=DRIVER_STOP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(driver.pid, signal.SIGKILL)
+                driver.wait()
+    finally:
+        if driver.stdin is not None:
+            driver.stdin.close()
 
 
 def scenario_save_root(root: Path, scenario: str) -> Path:
