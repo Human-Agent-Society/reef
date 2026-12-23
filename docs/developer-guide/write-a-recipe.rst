@@ -398,7 +398,7 @@ that report. ``context`` holds the report and the model calls of the runs that i
   is the request and ``payload["response"]`` is the model's answer, in the form of the API that the client called
   (Chat Completions, Responses or Messages).
 - ``context.ends`` holds the last call of each run. For a run of several calls, its request holds the whole run.
-- To read the text of a reply, use ``recorded_response(call.payload)`` from ``reef.samples.recorded``: on Slime and
+- To read the text of a reply, use ``recorded_response(call.payload)`` from ``reef.plugins.samples``: on Slime and
   Tinker, Reef records the reply in one form, whatever API the client called. A rule on the replies of a run reads
   every call, such as ``max(len(recorded_response(call.payload)) for call in context.inferences)``.
 

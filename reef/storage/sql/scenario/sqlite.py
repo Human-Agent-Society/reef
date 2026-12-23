@@ -29,7 +29,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
@@ -42,7 +42,9 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
+from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
+from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import enable_wal
 from reef.storage.sql.tables import ScopedTable
 
@@ -88,8 +90,9 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         database: every database of one name in this process reads and writes the same state while one of them is
         open. Transactions on one named memory database share a process-local lock across all instances.
 
-        ``prepared`` says that this process opened the same database before, so that its older rows are moved. The
-        constructor then reads whether the tables exist, and when they do it makes no table and moves no row."""
+        ``prepared`` says that this process opened the same database before, so that its tables are at the current
+        version. The constructor then reads whether the tables exist, and when they do it makes no table and runs
+        no schema step."""
         if memory_name is not None and database is not None:
             raise ValueError("a database is in a file or in a named memory database, not both")
         self._database = ":memory:" if database is None else str(database)
@@ -150,7 +153,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                 self._connection.commit()
             if prepared:
                 # One read, without the write lock that the table creation takes.
-                names = tuple(_METADATA.tables)
+                names = (*_METADATA.tables, SCENARIO_VERSION_TABLE)
                 placeholders = ", ".join("?" * len(names))
                 table_count = self._connection.exec_driver_sql(
                     f"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", names
@@ -161,10 +164,14 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             with self._connection.begin():
                 # Serialize the table creation across concurrent openers.
                 self._connection.exec_driver_sql("BEGIN IMMEDIATE")
-                _METADATA.create_all(self._connection)
-                # A SQLite record database has no version: each open runs the moves, which find no row after the first.
-                move_older_samples_config(self._connection, _SCENARIO_SETTING)
-                move_older_recipes(self._connection, _SCENARIO_SETTING)
+                upgrade_schema(
+                    self._connection,
+                    _METADATA,
+                    SCENARIO_SCHEMA_STEPS,
+                    version_table=SCENARIO_VERSION_TABLE,
+                    first_table=_SCENARIO_SETTING.name,
+                    first_version=SCENARIO_FIRST_VERSION,
+                )
 
     @contextmanager
     def _transaction(self, *, write: bool) -> Iterator[Connection]:

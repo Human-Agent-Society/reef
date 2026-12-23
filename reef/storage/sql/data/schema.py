@@ -670,32 +670,47 @@ class CurrentNames(SchemaStep):
                 Column("digest", String(64)),
                 Column("content_json", Text),
             )
-            moved: list[dict[str, Any]] = []
-            for row in connection.execute(
-                select(items.c.owner, items.c.item_id, items.c.content_json).where(
+            after: tuple[str, str] | None = None
+            while True:
+                statement = select(items.c.owner, items.c.item_id, items.c.content_json).where(
                     items.c.kind == "artifact", items.c.content_json.contains('"harness_plugin"', autoescape=True)
                 )
-            ):
-                content = json.loads(row.content_json)
-                if content.get("kind") != "harness_plugin":
-                    continue
-                content["kind"] = "harness"
-                moved.append(
-                    {
-                        "row_owner": row.owner,
-                        "row_item_id": row.item_id,
-                        "content_json": canonical_json(content),
-                        "digest": json_digest(content),
-                    }
-                )
-            if moved:
-                connection.execute(
-                    update(items)
-                    .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
-                    .values(content_json=bindparam("content_json"), digest=bindparam("digest")),
-                    moved,
-                )
-            artifact_count += len(moved)
+                if after is not None:
+                    after_owner, after_item_id = after
+                    statement = statement.where(
+                        or_(
+                            items.c.owner > after_owner,
+                            and_(items.c.owner == after_owner, items.c.item_id > after_item_id),
+                        )
+                    )
+                rows = connection.execute(
+                    statement.order_by(items.c.owner, items.c.item_id).limit(MAX_QUERY_LIMIT)
+                ).all()
+                if not rows:
+                    break
+                moved: list[dict[str, Any]] = []
+                for row in rows:
+                    content = json.loads(row.content_json)
+                    if content.get("kind") != "harness_plugin":
+                        continue
+                    content["kind"] = "harness"
+                    moved.append(
+                        {
+                            "row_owner": row.owner,
+                            "row_item_id": row.item_id,
+                            "content_json": canonical_json(content),
+                            "digest": json_digest(content),
+                        }
+                    )
+                if moved:
+                    connection.execute(
+                        update(items)
+                        .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
+                        .values(content_json=bindparam("content_json"), digest=bindparam("digest")),
+                        moved,
+                    )
+                    artifact_count += len(moved)
+                after = (rows[-1].owner, rows[-1].item_id)
         item_sets = Table(
             "data_item_set", tables, Column("owner", Text), Column("kind", String(16)), Column("name", Text)
         )

@@ -73,13 +73,6 @@ def request_from_parameters(parameters: Mapping[str, Any]) -> TrainingRequest | 
 SourceMembers = tuple[tuple[TrainingSource, tuple[int, ...]], ...]
 
 
-def read_members(value: object, size: int) -> SourceMembers:
-    """Read a stored selection. Each source is non-empty and their union covers every sample."""
-    members = decode_members(value)
-    validate_members(members, size)
-    return members
-
-
 def decode_members(value: object) -> SourceMembers:
     """Convert the stored selectors and position arrays to the request's tuple representation."""
     if not isinstance(value, list) or not value:
@@ -239,7 +232,6 @@ __all__ = [
     "SourceMembers",
     "TrainingRequest",
     "parse_client",
-    "read_members",
     "request_from_parameters",
     "request_parameter",
     "source_fields",

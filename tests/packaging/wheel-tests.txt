@@ -1,4 +1,3 @@
-tests/artifact/test_peft_validator.py
 tests/artifact/test_reef_artifacts.py
 tests/artifact/test_reef_git_lfs.py
 tests/artifact/test_snapshot_components.py

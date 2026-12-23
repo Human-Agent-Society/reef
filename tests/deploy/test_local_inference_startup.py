@@ -23,11 +23,8 @@ from reef.deploy import orchestrator
 
 
 @pytest.fixture
-def isolated(tmp_path, monkeypatch):
+def isolated(tmp_path, monkeypatch, clean_environment):
     monkeypatch.chdir(tmp_path)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
 @pytest.mark.usefixtures("isolated")

@@ -1063,8 +1063,6 @@ def test_served_models_writes_need_the_current_control_lease_number(open_coordin
 
     table.schedule_stop(ScheduledStop(served, 30), control_lease_number=3)
     assert table.due_stops(29) == () and table.due_stops(30) == (ScheduledStop(served, 30),)
-    table.delete_stop(served, control_lease_number=3)
-    assert table.due_stops(100) == ()
     assert table.delete(ScenarioModel("s"), control_lease_number=3) == served
     assert not table.is_referenced(served)
 

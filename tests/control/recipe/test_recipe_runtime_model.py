@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from reef.control.recipe.config import load_recipe_config
+from tests.support.recipe_files import load_recipe_config
 
 
 def test_recipe_loader_preserves_environment_references(tmp_path, monkeypatch) -> None:

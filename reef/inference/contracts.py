@@ -323,7 +323,7 @@ EngineState = Literal["warm", "starting", "idle"]
 #: The session key of the model call that runs in this context, or None. All calls of one conversation have the same
 #: key, and calls of other conversations have other keys. A handler can send the calls of one key to the same engine
 #: replica, so that each turn reuses the prefix cache of the turns before it. An evaluation's ``ArtifactEndpoint`` sets
-#: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
+#: it to its rollout. The inference service sets it from the ``x-reef-session-key`` header of a request.
 REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
 
 

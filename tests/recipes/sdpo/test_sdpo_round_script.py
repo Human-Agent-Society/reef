@@ -13,15 +13,6 @@ from reef.control.operations import recipe_actions
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path)
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def accept_grid(
     reef: ServedReef,
     step: int,
