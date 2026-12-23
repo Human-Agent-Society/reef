@@ -312,7 +312,7 @@ The content of an **artifact** has exactly these keys. Its metadata has no ``ori
 
    ``kind`` : string or null
        ``model``, ``model_adapter``, ``harness`` or null. Reef also takes ``harness_plugin``, the old name of
-       ``harness``, and returns ``harness``.
+       ``harness``, and stores and returns ``harness``. The digest covers ``harness``.
 
    ``component`` : null
        Always null.
