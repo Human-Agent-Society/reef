@@ -704,14 +704,16 @@ def finished_template(queue: WorkQueue, value: EvaluationRollout, error: str | N
 
 
 class EnvironmentLab(CalledThenFailedLab):
-    """A ``CalledThenFailedLab`` that keeps the Harbor environment config of each trial in ``environments``."""
+    """A lab whose agent calls the model, as in ``CalledThenFailedLab``, and whose trial then scores 1. It keeps the
+    Harbor environment config of each trial in ``environments``."""
 
     def __init__(self) -> None:
         self.environments: list[Mapping[str, object]] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.environments.append(overrides["environment"])
-        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        return RolloutRow(rewards={"reward": 1.0}, error=None, trial_uri=None)
 
 
 PREPARED_ENTRY: dict[str, str | None] = {

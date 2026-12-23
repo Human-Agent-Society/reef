@@ -105,12 +105,20 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
                 rollouts = await (
                     await client.get(f"{ROUTE}/{accepted['evaluation_id']}/rollouts", headers=AUTH)
                 ).json()
+                # A trial that gave no reward is a failed attempt, not a score of 0. A trial that failed with an
+                # error runs again. A trial with no error ran its verifier, which wrote no reward: a failed verifier
+                # counts with no retry.
+                verifier_failed = name == "oracle" and not error
                 assert [(row["score"], row["error"], row["calls"]) for row in rollouts["rollouts"]] == [
-                    (mean, None, None)
-                ] * 2
-                assert [row["verifier_calls"]["count"] for row in rollouts["rollouts"]] == [1, 1]
-                # A trial that gave no reward is a failed attempt, not a score of 0.
-                assert rollouts["rollouts"][1]["attempt_count"] == (2 if name == "oracle" else 1)
+                    (mean, None, None),
+                    (None, "the verifier gave no finite reward: {}", None) if verifier_failed else (mean, None, None),
+                ]
+                verifier_calls = [row["verifier_calls"] for row in rollouts["rollouts"]]
+                assert [None if calls is None else calls["count"] for calls in verifier_calls] == [
+                    1,
+                    None if verifier_failed else 1,
+                ]
+                assert rollouts["rollouts"][1]["attempt_count"] == (2 if name == "oracle" and error else 1)
                 export = await client.get(f"{ROUTE}/{accepted['evaluation_id']}/trajectories", headers=AUTH)
                 assert (export.status, await export.text()) == (200, "")
             for query in ("", "?summary=true"):
@@ -118,7 +126,8 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
                 assert [row["request"]["artifact_id"] for row in listed["evaluations"]] == [None, None]
             replay = await client.post(ROUTE, headers=AUTH, json={"harness": {"name": "nop"}, "start_id": "nop"})
             assert (await replay.json())["evaluation_id"] == accepted["evaluation_id"]
-            assert lab.agents.count({"name": "oracle"}) == 3 and lab.agents.count({"name": "nop"}) == 2
+            assert lab.agents.count({"name": "oracle"}) == (3 if error else 2)
+            assert lab.agents.count({"name": "nop"}) == 2
             assert dispatcher.coordination.work_queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
 
     asyncio.run(run())
