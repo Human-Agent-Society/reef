@@ -114,33 +114,3 @@ def recipe_fields(supplied: Mapping[str, Any], sections: tuple[str, ...], path: 
         if name in resolved and not isinstance(resolved[name], Mapping):
             raise RecipeConfigError(f"{path}.config.{name} must be an object")
     return resolved
-
-
-def recipe_config_from_file_layout(loaded: Any) -> dict[str, Any]:
-    """Read a recipe file's public sections into a flat recipe config.
-
-    The file selects its class under ``recipe.implementation``, its fields under
-    ``recipe.config``, the config of its stages under ``recipe.samples`` and
-    ``recipe.jobs`` (``stage_config_in_pipeline``) and its report type under ``recipe.report``. A standalone file
-    names its model in the ``inference`` section; a deployment supplies its already resolved runtime instead.
-    """
-    if not isinstance(loaded, Mapping):
-        raise RecipeConfigError("recipe config must be a YAML object")
-    config = stage_config_in_pipeline(loaded)
-    resolved = recipe_config_from_section(config.get("recipe"), "recipe")
-    for section in ("execution", "executors", "pipeline", "activation"):
-        if section in config:
-            resolved[section] = config[section]
-    # A deployment provides its already resolved runtime. Standalone recipe
-    # files carry the model identifier for their embedding driver instead.
-    inference = config.get("inference", {})
-    if not isinstance(inference, Mapping):
-        raise RecipeConfigError("inference must be an object")
-    if "reef" not in config:
-        # An explicit model, even null, is kept so that it is not replaced by the deployment's model.
-        supplied_names = [
-            name for name in ("upstream-model", "upstream_model", "model-path", "model_path") if name in inference
-        ]
-        if supplied_names:
-            resolved["model"] = {"path": inference[supplied_names[0]]}
-    return recipe_config_from_mapping(resolved)

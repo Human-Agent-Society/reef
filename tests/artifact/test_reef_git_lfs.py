@@ -35,6 +35,7 @@ from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import (
     HUB_REFS,
+    WORKSPACE_LOCKS,
     GitWorkspace,
     LocalLFSObjects,
     encoded_scenario,
@@ -619,6 +620,33 @@ def test_a_delete_ends_while_git_runs_in_the_clone(
     assert not clone.parent.exists()
     if delete == "archive_registration":
         assert factory.list_registrations() == ()
+
+
+@pytest.mark.integration
+def test_a_clone_that_a_build_makes_after_the_delete_goes_with_the_build(tmp_path: Path, fake_git_lfs: None) -> None:
+    """A training service opens the scenario while an operation holds its clone, and answers the archive check of the
+    delete before the clone is free."""
+    control, training = (
+        GitLFSRepositoryBackend.factory(
+            tmp_path / "artifacts.git", work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
+        )
+        for name in ("control", "training")
+    )
+    control("demo").register(root_tree(tmp_path / "root"), metadata={})
+    work = tmp_path / "training" / "work" / encoded_scenario("demo")
+    with ThreadPoolExecutor(1) as pool:
+        with WORKSPACE_LOCKS.setdefault(work.resolve(), threading.RLock()):
+            build = pool.submit(training, "demo")
+            assert became_true(work.exists, timeout_seconds=60)
+            control.archive_registration("demo")
+            training.forget_scenario("demo")
+            assert not build.done()
+        build.result(60)
+    assert not work.exists() and training.local_scenarios() == ()
+    # The cleanup opens the scenario in its own process.
+    control.open_deleted("demo").contents.discard_all()
+    control.forget_scenario("demo")
+    assert control.local_scenarios() == ()
 
 
 @pytest.mark.integration
@@ -1704,4 +1732,159 @@ def test_publish_recovers_when_git_loses_the_reply_after_advancing_head(tmp_path
     monkeypatch.setattr(GitWorkspace, "push", lose_reply)
     published = backend.publish(root_tree(tmp_path / "next", {"model.txt": "new"}), expected_parent=parent)
     assert lost == [(backend.ref_name, parent.revision)]
+    assert backend.current() == published
+
+
+@pytest.mark.integration
+def test_register_and_publish_drop_clone_lfs_objects_and_allow_reclamation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After register() and publish() push to a local bare repo, the scenario clone drops its LFS objects so
+    reclamation frees unreferenced weights while the bare repo and checkouts keep the bytes."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    work_dir = tmp_path / "work"
+    cache_dir = tmp_path / "cache"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=work_dir, cache_dir=cache_dir)("agent")
+    clone_objects = work_dir / encoded_scenario("agent") / "repository" / ".git" / "lfs" / "objects"
+    remote_objects = remote / "lfs" / "objects"
+    byte_count = 64 * 1024 + 17
+
+    root_dir = tmp_path / "root"
+    root_dir.mkdir()
+    root_weights = b"root-weights:".ljust(byte_count, b"r")
+    (root_dir / "model.safetensors").write_bytes(root_weights)
+    root_oid = hashlib.sha256(root_weights).hexdigest()
+    root_artifact = Artifact.local(root_dir)
+    root = backend.register(root_artifact, metadata={})
+
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    direct_weights = b"direct-weights:".ljust(byte_count + 1, b"d")
+    (direct_dir / "model.safetensors").write_bytes(direct_weights)
+    direct_oid = hashlib.sha256(direct_weights).hexdigest()
+    direct_artifact = Artifact.local(direct_dir)
+    direct = backend.publish(direct_artifact, expected_parent=root)
+
+    target_file = tmp_path / "targets" / "model.safetensors"
+    target_file.parent.mkdir()
+    linked_weights = b"linked-weights:".ljust(byte_count + 2, b"l")
+    target_file.write_bytes(linked_weights)
+    linked_oid = hashlib.sha256(linked_weights).hexdigest()
+    linked_dir = tmp_path / "linked"
+    linked_dir.mkdir()
+    (linked_dir / "model.safetensors").symlink_to(target_file)
+    linked_artifact = Artifact.local(linked_dir)
+    linked = backend.publish(linked_artifact, expected_parent=direct)
+
+    assert not list(clone_objects.rglob("*/*/*"))
+    fresh = GitLFSRepositoryBackend.factory(
+        remote, work_dir=tmp_path / "fresh-work", cache_dir=tmp_path / "fresh-cache"
+    )("agent")
+    for ref, oid, expected in (
+        (root, root_oid, root_weights),
+        (direct, direct_oid, direct_weights),
+        (linked, linked_oid, linked_weights),
+    ):
+        assert not (clone_objects / oid[:2] / oid[2:4] / oid).exists()
+        assert (remote_objects / oid[:2] / oid[2:4] / oid).read_bytes() == expected
+        cached = backend.materialize(ref).local_path
+        assert cached is not None and (cached / "model.safetensors").read_bytes() == expected
+        cloned = fresh.materialize(ref).local_path
+        assert cloned is not None and (cloned / "model.safetensors").read_bytes() == expected
+
+    # Remove every ref and copy of the non-linked published snapshot and confirm reclamation frees its bytes.
+    run_git("--git-dir", str(remote), "update-ref", "-d", backend.artifact_ref_name(direct_artifact.artifact_id))
+    run_git("--git-dir", str(remote), "update-ref", "-d", backend.artifact_ref_name(linked_artifact.artifact_id))
+    run_git("--git-dir", str(remote), "update-ref", backend.ref_name, root.revision)
+    for directory in (
+        direct_dir,
+        cache_dir / direct.revision,
+        tmp_path / "fresh-cache" / direct.revision,
+        cache_dir / linked.revision,
+        tmp_path / "fresh-cache" / linked.revision,
+    ):
+        shutil.rmtree(directory)
+    reclaimed = LocalLFSObjects(remote).reclaim(GitClient(tmp_path))
+    assert reclaimed == tuple(sorted((direct_oid, linked_oid)))
+    assert copies_of(tmp_path, len(direct_weights)) == 0
+    assert not (remote_objects / direct_oid[:2] / direct_oid[2:4] / direct_oid).exists()
+    assert not (remote_objects / linked_oid[:2] / linked_oid[2:4] / linked_oid).exists()
+
+
+@pytest.mark.integration
+def test_register_drops_clone_lfs_objects_after_a_rejected_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a concurrent registration wins the scenario head, the losing clone drops its commit's LFS objects."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    loser_work = tmp_path / "loser-work"
+    loser = GitLFSRepositoryBackend.factory(remote, work_dir=loser_work, cache_dir=tmp_path / "loser-cache")("agent")
+    winner = GitLFSRepositoryBackend.factory(
+        remote, work_dir=tmp_path / "winner-work", cache_dir=tmp_path / "w-cache"
+    )("agent")
+    clone_objects = loser_work / encoded_scenario("agent") / "repository" / ".git" / "lfs" / "objects"
+
+    winner_dir = tmp_path / "winner"
+    winner_dir.mkdir()
+    winner_weights = b"winner-weights" * 512
+    (winner_dir / "model.safetensors").write_bytes(winner_weights)
+
+    loser_dir = tmp_path / "loser"
+    loser_dir.mkdir()
+    loser_weights = b"loser-weights" * 512
+    (loser_dir / "model.safetensors").write_bytes(loser_weights)
+    loser_oid = hashlib.sha256(loser_weights).hexdigest()
+
+    push = GitWorkspace.push
+    winner_ref: list[SnapshotRef] = []
+
+    def win_first(
+        workspace: GitWorkspace, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True
+    ) -> None:
+        if workspace.work_dir == (loser_work / encoded_scenario("agent")).resolve() and refs[0].endswith(
+            f":{loser.ref_name}"
+        ):
+            winner_ref.append(winner.register(Artifact.local(winner_dir), metadata={}))
+        push(workspace, *refs, expected=expected, uploads_lfs=uploads_lfs)
+
+    monkeypatch.setattr(GitWorkspace, "push", win_first)
+    returned = loser.register(Artifact.local(loser_dir), metadata={})
+
+    assert len(winner_ref) == 1
+    assert returned == winner_ref[0]
+    assert not (clone_objects / loser_oid[:2] / loser_oid[2:4] / loser_oid).exists()
+    assert not list(clone_objects.rglob("*/*/*"))
+    materialized = loser.materialize(returned).local_path
+    assert materialized is not None and (materialized / "model.safetensors").read_bytes() == winner_weights
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [OSError("too many open files"), ArtifactPublicationError("lfs ls-files failed")])
+def test_publish_returns_snapshot_when_dropping_clone_objects_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")(
+        "agent"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"root-weights" * 256)
+    head = backend.register(Artifact.local(root), metadata={})
+
+    next_dir = tmp_path / "next"
+    next_dir.mkdir()
+    (next_dir / "model.safetensors").write_bytes(b"next-weights" * 256)
+
+    def fail_drop(workspace: GitWorkspace, commit: str) -> None:
+        raise error
+
+    monkeypatch.setattr(GitWorkspace, "drop_objects", fail_drop)
+    published = backend.publish(Artifact.local(next_dir), expected_parent=head)
     assert backend.current() == published

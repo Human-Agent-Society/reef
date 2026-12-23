@@ -1,5 +1,7 @@
 """The SciKnowEval example: the training order, the reference's scorer, and the requests the stage builds.
 
+The stage's wait for a new artifact runs against a Reef app with a stub trainer.
+
 Torch/ray free and offline: the container-side module is loaded directly and
 its dataset directory is pointed at a fixture, the way
 ``tests/recipes/sdft/test_sdft_skill_stream.py`` loads the skill stream's.
@@ -10,15 +12,18 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.config_helpers import offline_pipeline
-
-from recipes.sdpo.jobs import SiblingDemonstrationJobData
-from recipes.sdpo.report import GridRolloutReport
-from recipes.sdpo.samples import GridSamples
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, TOKEN, ServedReef
+from tests.support.running_rounds import RunningRounds
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval"
@@ -138,34 +143,73 @@ def test_evaluation_is_unreported_and_asks_one_choice_per_request(chemistry) -> 
     assert all(payload["temperature"] == 0.6 and payload["top_p"] == 0.95 for payload in asked)
 
 
-@pytest.mark.unit
-def test_the_recipe_file_names_the_sdpo_algorithm_and_the_grid_stages(monkeypatch) -> None:
-    monkeypatch.setenv("SDPO_MODEL_PATH", "/models/qwen3-8b")
-    monkeypatch.setenv("SDPO_RUN_DIR", "/tmp/reef-sdpo-recipe-test")
-    # The stack binds every address, so it needs a token to start.
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
+@pytest.mark.integration
+def test_the_stage_samples_the_next_grid_only_after_the_new_artifact_serves(
+    chemistry, reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chemistry, "SERVICE_URL", f"http://127.0.0.1:{reef.served.port}")
+    monkeypatch.setattr(chemistry, "TOKEN", TOKEN)
+    monkeypatch.setattr(chemistry, "SCENARIO", "s")
+    monkeypatch.setattr(chemistry, "time", SimpleNamespace(time=time.time, sleep=lambda _: time.sleep(0.05)))
+    config = {"groups_per_step": 1, "rollouts_per_group": 2}
+    with RunningRounds(tmp_path, reef, "sdpo", config):
+        first = chemistry.wait_for_artifact(None, 60)
+        for rollout in range(2):
+            messages = [{"role": "user", "content": "Which molecule?"}]
+            called = inference(f"i{rollout}", scenario="s", messages=messages, response=REPLY)
+            reef.dispatcher.records.accept_record(replace(called, artifact_id=first))
+            metadata = {"step": 1, "group": 0, "rollout": rollout, "teacher_context": ""}
+            graded = report(f"r{rollout}", f"i{rollout}", scenario="s", score=float(rollout), metadata=metadata)
+            reef.dispatcher.records.accept_record(graded)
+        trained = chemistry.wait_for_artifact(first, 60)
+    assert len(reef.batches) == 1
+    rows = reef.dispatcher.lifecycle.registry.require("s").artifact_catalog.artifacts()
+    assert [(row["artifact_id"], row["active"]) for row in rows] == [(trained, True), (first, False)]
 
-    assert pipeline.recipe.report_type is GridRolloutReport
-    samples, jobs = pipeline.pipeline.classic_recipe.samples, pipeline.pipeline.classic_recipe.jobs
-    assert isinstance(samples, GridSamples) and isinstance(jobs, SiblingDemonstrationJobData)
-    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (32, 8)
-    assert (jobs.job_samples, jobs.max_job_samples) == (256, 256)
-    assert jobs.settings.success_reward_threshold == 0.5
-    # On-policy: a grid of an artifact that no longer serves does not train.
-    assert pipeline.recipe.max_artifact_lag == 0
-    # Every sample kind gets the job parameters: Slime's built-in sdpo algorithm with its options.
-    parameters = pipeline.pipeline.context.job_parameters
-    assert set(parameters) == {"trajectory", "task"}
-    assert parameters["trajectory"]["objective"] == "sdpo"
-    assert parameters["trajectory"]["algorithm_options"] == {
-        "teacher": "self",
-        "divergence": "jsd",
-        "jsd-beta": "0.5",
-        "top-k": "100",
-        "top-k-source": "student",
-        "top-k-distribution": "tail",
-        "teacher-update-rate": "0.05",
-        "importance-sampling-level": "token",
-        "importance-sampling-cap": "2.0",
+
+@pytest.mark.unit
+def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
+    chemistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chemistry, "SERVICE_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError, match="is gone or rejects"):
+        chemistry.wait_for_artifact(None, 60)
+    monkeypatch.setattr(chemistry, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
+    with pytest.raises(TimeoutError, match="no artifact after v1"):
+        chemistry.wait_for_artifact("v1", -1)
+
+
+@pytest.mark.unit
+def test_a_status_that_reef_cannot_read_is_asked_again(chemistry, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(code: int) -> None:
+        def answer(request: urllib.request.Request, timeout: float) -> None:
+            raise urllib.error.HTTPError(request.full_url, code, "refused", Message(), None)
+
+        monkeypatch.setattr(urllib.request, "urlopen", answer)
+
+    refuse(503)
+    assert chemistry.serving_status() is None
+    refuse(401)
+    with pytest.raises(RuntimeError, match="is gone or rejects"):
+        chemistry.serving_status()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("state", "training", "message"),
+    [
+        ("stopped", None, "no recipe run trains"),
+        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full"),
+    ],
+)
+def test_waiting_ends_when_the_step_cannot_train(
+    chemistry, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str
+) -> None:
+    answers = {
+        "inference/status": {"state": "ready", "artifact_id": "v1"},
+        "recipe-runs": {"runs": [{"run_id": "r", "state": state}]},
+        "recipe-runs/r": {"rounds": [{"training": None}, {"training": training}]},
     }
+    monkeypatch.setattr(chemistry, "read_scenario", answers.__getitem__)
+    with pytest.raises(RuntimeError, match=message):
+        chemistry.wait_for_artifact("v1", 60)

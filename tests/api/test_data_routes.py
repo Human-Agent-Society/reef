@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
@@ -48,7 +49,6 @@ from reef.storage.scenario.data_service import (
     ServiceTaskReads,
     StaticDataServiceCredentials,
 )
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -213,6 +213,40 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
             assert refused.status == 400, body
         for query in ("?split=train", "?scenario=math&split=test", "?request_type=report"):
             assert (await client.get(base + query, headers=AUTH)).status == 400, query
+
+    served(dispatcher, check)
+
+
+def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def samples(client: TestClient) -> list[str]:
+        page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
+        return sorted(sample["sample_id"] for sample in page["samples"])
+
+    async def check(client: TestClient) -> None:
+        response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert response.status == 201, await response.text()
+        base = "/reef/namespaces/acme/data"
+        await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario="math", base=base)
+        refusals = (
+            ({"ids": ["t1", "gone"]}, 404),
+            ({"ids": []}, 400),
+            ({"ids": [1]}, 400),
+            ({"ids": ["t1"], "x": 1}, 400),
+        )
+        for body, status in refusals:
+            assert (await client.post(f"{base}/delete", headers=AUTH, json=body)).status == status, body
+        assert await samples(client) == ["t1", "t2", "t3"]
+
+        gone = await client.post(f"{base}/delete", headers=AUTH, json={"ids": ["t1", "t2"]})
+        assert (gone.status, await gone.json()) == (200, {"owner": "acme", "deleted": 2, "synced": True})
+        assert await samples(client) == ["t3"]
+        restored = await client.post(
+            "/reef/namespaces/acme/deleted-items/restore", headers=AUTH, json={"ids": ["t1", "t2"]}
+        )
+        assert restored.status == 200, await restored.text()
+        assert await samples(client) == ["t1", "t2", "t3"]
 
     served(dispatcher, check)
 
@@ -1067,6 +1101,35 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
         assert "item 't' holds an image" in await refused.text()
         assert dispatcher.data.store.query("acme", ItemFilter()) == ()
         assert (await client.post(data, headers=AUTH, json=record_item_body("r3", "q", {}))).status == 201
+
+    served(dispatcher, check)
+
+
+def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(StubFacts, "modalities", frozenset({"text", "image"}))
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    data = "/reef/namespaces/acme/data"
+
+    def document(name: str, path: str) -> bytes:
+        image = {"type": "image", "source": {"media_type": "image/png", "path": path}}
+        steps = [
+            {"step_id": 1, "source": "user", "message": [image]},
+            {"step_id": 2, "source": "agent", "message": "a"},
+        ]
+        trajectory = {"schema_version": "ATIF-v1.4", "session_id": name, "agent": {"name": "a"}, "steps": steps}
+        return (json.dumps(trajectory) + "\n").encode()
+
+    async def check(client: TestClient) -> None:
+        inline = document("t", "data:image/png;base64,AAAA")
+        stored = await upload_trajectories(client, AUTH, lines=inline, base=data)
+        assert stored.status == 201, await stored.text()
+        for path in ("https://example.com/a.png", "a.png"):
+            refused = await upload_trajectories(client, AUTH, lines=document("u", path), base=data)
+            assert refused.status == 400
+            assert "item 'u' holds an image that cannot train" in await refused.text()
+        # A record keeps no image, because the recipes read its text only.
+        refused = await client.post(data, headers=AUTH, json=record_item_body("r1", [IMAGE_PART], {}))
+        assert refused.status == 400 and "does not train on images of records" in await refused.text()
 
     served(dispatcher, check)
 

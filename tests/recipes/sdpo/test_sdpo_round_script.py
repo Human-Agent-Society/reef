@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.operations import recipe_actions
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
@@ -116,3 +117,12 @@ def test_a_step_of_two_versions_never_trains(reef: ServedReef, tmp_path: Path) -
     assert resume is not None
     assert (resume.new_records, resume.after_sequence) == (1, last)
     assert not reef.batches
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "sdpo"
+    config = {"groups_per_step": 1, "rollouts_per_group": 2}
+    size = 2
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"step": batch, "group": 0, "rollout": place}

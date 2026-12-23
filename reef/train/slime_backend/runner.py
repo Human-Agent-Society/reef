@@ -17,7 +17,7 @@ from statistics import fmean
 from typing import Any
 
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
+from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, render_job_data
 from reef.execution.executor.base import resolve
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
@@ -255,13 +255,13 @@ class SlimeJobRunner(SlimeJobs):
         # Prepare the recorded trajectories for the actor, which computes log-probabilities with the weights
         # from the start of this job.
         if needs_rendering(data):
-            data, left_out = rendered_job_data(data, self.chat_template())
-            if left_out:
-                rollout_metrics["unrenderable_samples"] = len(left_out)
+            rendered = render_job_data(data, self.chat_template())
+            data = rendered.data
+            if rendered.left_out:
+                rollout_metrics["unrenderable_samples"] = len(rendered.left_out)
                 if not data.samples:
                     raise RuntimeError(
-                        f"none of the {len(left_out)} trajectories could render for training. "
-                        "Check the chat template, requested token IDs and length limits."
+                        f"none of the {len(rendered.left_out)} trajectories can train: {rendered.reasons()}"
                     )
         start_state = start.state_for(parameters.objective)
         prepared = prepare_slime_job(

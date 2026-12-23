@@ -1,29 +1,25 @@
-# An online ACE deployment on pi. Run it from the repository root:
+# An online ACE deployment on pi. Run it from the repository root, then run the recipe directory on the scenario ace:
 #
-#   export REEF_UPSTREAM_URL=http://127.0.0.1:8000 ACE_MODEL=qwen3-8b
+#   export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=http://127.0.0.1:8000
 #   reef serve -c recipes/ace/examples/serve.yaml
-#   reef scenario mount ace recipes/ace/examples/recipe.yaml
+#   reef recipe run ace recipes/ace/recipe --model qwen3-8b
 #
-# The last command mounts the recipe file recipe.yaml, which runs the method ace,
-# on the scenario ace.
-# The served pi agent is ACE's Generator: it reads the playbook in its rules.
-# Each reported session is one trace, and each trace starts one step. In the
-# step, the served model reflects on the session and writes new bullets, and
-# Reef publishes the new rules at once: no task runs. All state stays
-# under recipes/ace/work/.
+# The served pi agent is ACE's Generator: it reads the playbook in its rules. Each round reads the next reported
+# sessions, the served model reflects on them and writes new bullets, and the new rules serve at once: no task runs.
+# All state stays under recipes/ace/work/.
 
 reef:
   host: 127.0.0.1
   port: 8900
-  # Unset REEF_TOKEN leaves this loopback demo without authentication; set it to require a Bearer token.
-  tokens: ["${REEF_TOKEN}"]
+  # The container of each round calls Reef with a token of its round, so Reef needs a service token.
+  tokens: ["${REEF_TOKEN:?}"]
   run-dir: recipes/ace/work/stack
-  # For the recipe directory (reef recipe run ace recipes/ace/recipe) only: where Reef keeps the uploaded directories,
-  # and where the Docker container of each round reaches Reef. The rounds need a REEF_TOKEN.
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
   recipe-sources:
     module: reef.plugins.recipe_host:DirectorySources
     config:
       path: recipes/ace/work/recipe-sources
+  # The Docker container of each round reaches Reef here.
   recipe-api-url: http://host.docker.internal:8900
 
 harness:

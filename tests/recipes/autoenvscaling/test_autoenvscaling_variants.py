@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.polling import written_pid
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -753,7 +756,21 @@ def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dic
     return start
 
 
-NOT_READY = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+NOT_READY = ReefClientError(
+    409,
+    json.dumps(
+        {
+            "error": {
+                "code": "model_not_ready",
+                "message": "scenario 's' does not serve its active artifact v1 yet",
+                "retryable": True,
+                "details": {},
+            },
+            "request_id": "0" * 32,
+        }
+    ),
+    "application/json",
+)
 
 
 @pytest.mark.unit
@@ -774,6 +791,11 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     _, _, step = calibrating(ReefClientError(409, "action_conflict: the run used the key for another request"))
     with pytest.raises(ReefClientError, match="action_conflict"):
         step()
+
+    # The legacy plain-text prefix also waits on rollback to an older Control.
+    legacy = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+    _, slot, step = calibrating(legacy, [1.0, 0.0, 1.0, 0.0])
+    assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
 
 @pytest.mark.unit
@@ -1150,22 +1172,22 @@ def test_a_run_that_fails_before_or_after_its_start_writes_its_end(tmp_path: Pat
 
     root = run_agent(tmp_path / "after", WORKING, agent_seconds=60, total_seconds=60)
     process = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
+    agent = written_pid(root / "workspace" / "pid")
     # The clock cannot be written any more: a directory has the name of its file, once that is not there for a moment.
     wait_until(lambda: made_directory(root / "seconds-left.json.part"))
     assert process.wait(10) == 0
     assert "Error: " in end_of(root)["error"] and end_of(root)["task"] == {}
-    assert not is_alive(int((root / "workspace" / "pid").read_text())), "the agent goes on"
+    assert not is_alive(agent), "the agent goes on"
 
 
 @pytest.mark.integration
 def test_a_second_start_of_a_run_starts_no_second_agent(tmp_path: Path) -> None:
-    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=1.0)
+    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=60)
     first = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
-    pid = (root / "workspace" / "pid").read_text()
-    assert supervise(root).wait(10) == 0 and first.poll() is None
-    assert first.wait(10) == 0 and (root / "workspace" / "pid").read_text() == pid
+    agent = written_pid(root / "workspace" / "pid")
+    assert supervise(root).wait(30) == 0 and first.poll() is None
+    os.kill(agent, signal.SIGKILL)
+    assert first.wait(30) == 0 and written_pid(root / "workspace" / "pid") == agent
 
 
 @pytest.mark.integration

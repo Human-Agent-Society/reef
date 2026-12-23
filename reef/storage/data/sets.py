@@ -20,7 +20,12 @@ from reef.storage.data.tasks import SPLIT_NAMES
 
 
 class SetNotFoundError(MissingResourceError):
-    """A set name of a kind that the owner has no stored set for (``StoredSet``)."""
+    """A set name of a kind that the owner has no stored set for (``StoredSet``).
+
+    Its code is ``set_not_found``.
+    """
+
+    code = "set_not_found"
 
 
 #: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a

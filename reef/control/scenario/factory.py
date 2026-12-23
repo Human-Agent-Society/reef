@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -259,23 +259,6 @@ class RecipeLoader(ABC):
         return {}
 
 
-@dataclass(frozen=True)
-class FixedRecipe(RecipeLoader):
-    """Gives each scenario that mounts no recipe the recipe object ``recipe``, and loads no mounted recipe.
-
-    Values: ``recipe`` is any recipe object. Purpose: a program that runs one recipe object in process, such as an
-    embedding driver of the cookbook or a test, passes it as ``recipes`` to the ``Dispatcher``.
-    """
-
-    recipe: Recipe
-
-    def load(self, recipe: Mapping[str, Any]) -> Recipe:
-        raise ValueError("a FixedRecipe loads no mounted recipe")
-
-    def unmounted(self) -> Recipe:
-        return self.recipe
-
-
 class ScenarioFactory:
     """Register, assemble, and recover complete scenario instances.
 
@@ -448,6 +431,7 @@ class ScenarioFactory:
         scenario: Scenario | None = None
         trainers: tuple[ComponentTrainer, ...] = ()
         try:
+            self.storage.prepare_scenario(name)
             store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
@@ -508,7 +492,6 @@ class ScenarioFactory:
                     store=store,
                     reports=self.experiment_reports,
                 )
-                store = experiment_observer.store
             scenario = Scenario(
                 name=name,
                 binding=self.scenario_binding(recipe, components, request_component=requested),

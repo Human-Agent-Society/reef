@@ -16,10 +16,12 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
-from tests.support.recipe_files import SDPO_MOUNT
+from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -27,6 +29,7 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
+from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
@@ -44,7 +47,6 @@ from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_worker import RoundTrialWorker
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
@@ -88,7 +90,7 @@ from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -507,6 +509,34 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
 
 
 @pytest.mark.unit
+def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deployment = settings(tmp_path)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    workers: list[object] = []
+    monkeypatch.setattr(service_apps, "ServingWorker", lambda *args, **kwargs: workers.append((args, kwargs)))
+
+    async def run() -> None:
+        app = build_service_app("inference", deployment, environ={})
+        assert workers == []
+        async with TestClient(TestServer(app)) as client:
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            missing = await client.get("/reef/scenarios/missing/inference/status", headers=auth)
+            assert missing.status == 404
+            assert (await missing.json())["error"]["code"] == "scenario_not_found"
+            root = tmp_path / "root"
+            root.mkdir()
+            repository("math").register(Artifact.local(root), metadata={})
+            known = await client.get("/reef/scenarios/math/inference/status", headers=auth)
+            assert known.status == 200
+            assert (await known.json())["state"] == "not_serving"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("layout", "model_status", "report_status"),
     [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
@@ -668,18 +698,18 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
         # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
-        # algorithm that only Slime has. TTTD's built-in algorithm can, and so can a class that a job names.
+        # algorithm that only Slime has. The built-in tttd can, and so can a class that a job names.
         recipes = startup_recipes.DeploymentRecipes(deployment, {})
         with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
             check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
         unknown = "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are group_mean_baseline, sft"
-        with pytest.raises(RecipeConfigError, match="OpenClawRLRecipe " + unknown.format("openclawrl")):
-            check_recipe_objects(recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"}), live)
-        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdpo")):
-            check_recipe_objects(recipes.load(SDPO_MOUNT), live)
-        check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
+        with pytest.raises(RecipeConfigError, match="SlimeBuiltinRecipe " + unknown.format("openclawrl")):
+            check_recipe_objects(recipes.load({"implementation": SLIME_BUILTIN_RECIPE}), live)
+        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
+            check_recipe_objects(recipes.load(SDFT_MOUNT), live)
+        check_recipe_objects(recipes.load({"implementation": "tests.support.step_recipe:StepRecipe"}), live)
         reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
-        check_recipe_objects(recipes.load({**SDPO_MOUNT, "config": reference}), live)
+        check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
@@ -986,6 +1016,27 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
 
 
 @pytest.mark.unit
+def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.lifecycle.create_scenario("math")
+        assert data.artifacts.serving_artifacts("math") is not None
+        _import_weights(control, tmp_path)
+        factory = data.lifecycle.registry.factory
+        load = factory.load_or_create
+
+        def delete_before_load(scenario: str, start=None):
+            control.lifecycle.delete_scenario(scenario)
+            return load(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", delete_before_load)
+        assert data.artifacts.serving_artifacts("math") is None
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1005,7 +1056,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
         monkeypatch.setattr(factory, "load_or_create", failing_load)
         with pytest.raises(OSError, match="not reachable"):
-            data.artifacts.list_artifacts("math")
+            data.artifacts.serving_artifacts("math")
         assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()
@@ -1101,3 +1152,35 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_serving_inference_app_initializes_artifact_backend_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[ServiceSettings] = []
+
+    class RecordingBackend:
+        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
+            return scenario == "math" and fresh
+
+    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
+        calls.append(config)
+        return RecordingBackend()
+
+    config = settings(tmp_path)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
+    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
+    app = build_service_app("inference", config, environ={})
+    assert calls == []
+
+    lazy = service_apps.LazyRegisteredScenarios(config)
+    assert calls == []
+    assert lazy.has("math") is True
+    assert lazy.has("missing") is False
+    assert calls == [config]
+
+    async def close() -> None:
+        await app.cleanup()
+
+    asyncio.run(close())

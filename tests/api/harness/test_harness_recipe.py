@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import (
     COMPONENT,
     MODEL,
@@ -55,7 +57,7 @@ from tests.support.harness_service import (
     seed_root,
 )
 from tests.support.records import memory_records
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.strategies import resolve_task_scorer
 from tests.support.task_split import write_split_manifest
 from tests.support.trainers import recipe_trainer
@@ -70,7 +72,6 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -106,7 +107,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -617,7 +617,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
     configured, _ = from_config(evolution_config(binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "c")))
     assert "evaluation_split" not in configured.stages().jobs.config
     root = tmp_path / "tasks"
-    with closing(data_storage()) as storage, closing(storage.open("s")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("s")) as session:
         samples = sample_store(storage, "s", session)
 
         def import_task(name: str, split: str) -> StoredSample:
@@ -1238,10 +1238,11 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     # The trial never ran: the environment, not the tree, failed it.
     assert scored.score.is_failed and scored.failure is not None
     assert scored.failure.stage == "trial" and scored.failure.cause == "docker build failed"
-    # A verifier that ran and wrote nothing is the agent's loss: it scores through the scorer.
+    # A verifier that ran and wrote nothing gave no score: a 0 would judge the tree for the verifier's fault.
     wrote_nothing = TaskResult(exit_code=1, stdout="", stderr="", trajectory=(row(""),), residue=())
     scored = worker.score_result(wrote_nothing, "task one", MODELS)
-    assert scored.score == RolloutScore.scored(0.0) and scored.failure is not None and scored.failure.stage == "exit"
+    assert scored.score.is_failed and scored.failure is not None
+    assert scored.failure.stage == "verifier" and scored.failure.cause == "the verifier for 'task one' wrote no reward"
 
 
 def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:

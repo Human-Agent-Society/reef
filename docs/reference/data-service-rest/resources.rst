@@ -1,8 +1,15 @@
 Shared resources and domain transactions
 =======================================
 
-This proposal moves shared persistence behind Data Service. It does not implement
-the routes. The `domain OpenAPI document <domain-openapi.yaml>`__ defines
+This page proposes the operations that change several stored values together, such
+as scenario commits and serving publication. They move shared persistence behind
+Data Service.
+
+**Status: proposal.** The server does not implement the new operations on this
+page. Use the `running domain APIs <overview.rst>`__ for the current contracts.
+``/serving/recover`` exists there with another request body.
+
+The `domain OpenAPI document <domain-openapi.yaml>`__ defines
 the new resource operations. The `task OpenAPI document <openapi.yaml>`__
 defines queue operations, task claims, logs, and task errors.
 

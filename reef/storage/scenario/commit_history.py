@@ -20,6 +20,7 @@ from reef.protocol.base import ReefError
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver, notify_committed
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
@@ -138,6 +139,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         evaluations: EvaluationStore,
         database: Closeable | None = None,
         initial_commit_number: int = 0,
+        observers: tuple[CommitObserver, ...] = (),
     ) -> None:
         if not isinstance(scenario, str) or not scenario:
             raise ValueError("scenario must be a non-empty string")
@@ -155,6 +157,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._evaluations = evaluations
         self._commit_history = commit_history
         self._initial_commit_number = initial_commit_number
+        self.observers = observers
         self._read_history: tuple[CommitRecord, ...] = ()
         self._cached_history: tuple[CommitRecord, ...] = ()
         self._snapshots: CommitSnapshots | None = None
@@ -215,6 +218,13 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._commit_history.training_run_position()
 
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        recorded = self.append_checked_commit(expected_commit_number, commit)
+        # Outside the lock, as the commit landed: an identical retry is reported again, so observers tolerate repeats.
+        notify_committed(self.observers, recorded)
+        return recorded
+
+    def append_checked_commit(self, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        """``append_commit`` without the notification: the commit that landed, or the identical one stored before."""
         with self._locked():
             if (
                 not isinstance(expected_commit_number, int)
@@ -245,6 +255,11 @@ class CommitHistoryScenarioStore(ScenarioStore):
                 )
             self._commit_history.append(commit)
             return commit
+
+    def observe(self, observer: CommitObserver) -> None:
+        with self._lock:
+            self._ensure_open()
+            self.observers = (*self.observers, observer)
 
     def recover(self, *, checkpoint: CommitRecord | None) -> CommitRecord | None:
         with self._locked():

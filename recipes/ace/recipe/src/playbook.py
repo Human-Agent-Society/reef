@@ -5,7 +5,7 @@ bullet, and code removes bullets. No model writes the playbook again as a whole.
 playbook in one marked block: ``rules_with`` writes the block, and ``playbook_in`` reads the playbook back. So the
 playbook always is the one of the harness version that serves.
 
-The code follows Reef's built-in harness method ``ace``. A recipe directory imports no Reef code.
+A recipe directory imports no Reef code.
 """
 
 import re

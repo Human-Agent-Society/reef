@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 import pytest
+from tests.support.coordination import memory_coordination
 from tests.support.recipe_sources import tar_gz
 from tests.support.serving import serve_payload
 
@@ -20,7 +21,6 @@ from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.inference import WITHDRAWAL, ServePayload
 from reef.core.work.recipe_rounds import RoundWork
 from reef.execution.sandbox.round_trial import RoundTrial, RoundTrialError
-from reef.storage.sql.coordination.store import memory_coordination
 
 TOKEN = "service-token"
 MANIFEST = b"""\

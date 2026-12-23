@@ -4,7 +4,8 @@ The Reef route templates live in ``reef.core.http.public``.
 
 - ``app`` registers the routes of the inference HTTP app (``add_inference_routes``) and builds the replica of a
   deployment (``deployment_replica``).
-- ``service`` answers model requests from the served artifacts and reports artifact startup (``InferenceReplica``).
+- ``service`` answers model requests from the served artifacts and reports artifact startup (``InferenceReplica``),
+  with the scenarios that exist (``KnownScenarios``, ``RegisteredScenarios``).
 - ``routed`` answers routed chat completions in the inference service, beside a Semantic Router that another system
   runs.
 - ``routed_chat`` is the chat completions route of a deployment that selects external models with Semantic Router;

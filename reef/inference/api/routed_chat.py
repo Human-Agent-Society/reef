@@ -7,7 +7,7 @@ import logging
 
 from aiohttp import web
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
+from reef.core.errors import INFERENCE_ABORT_ERROR, ROUTED_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, inference_aborted
 from reef.core.http.payload import read_object
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
@@ -73,9 +73,9 @@ async def relay_routed_stream(
         if response is None:
             error = f"{type(exc).__name__}: {exc}"
             raise
-        error = "client disconnected"
+        error = ROUTED_DISCONNECT_ERROR
     except asyncio.CancelledError:
-        error = "request cancelled"
+        error = ROUTED_CANCELLED_ERROR
         raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"

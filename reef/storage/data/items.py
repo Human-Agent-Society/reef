@@ -20,15 +20,30 @@ from reef.storage.data.tasks import SPLIT_NAMES
 
 
 class ItemConflictError(ResourceConflictError):
-    """An item ID that the owner already stores with other content."""
+    """An item ID that the owner already stores with other content.
+
+    Its code is ``item_conflict``.
+    """
+
+    code = "item_conflict"
 
 
 class ItemNotFoundError(MissingResourceError):
-    """An item ID that the owner does not store."""
+    """An item ID that the owner does not store.
+
+    Its code is ``item_not_found``.
+    """
+
+    code = "item_not_found"
 
 
 class ScenarioArchivedError(ReefError):
-    """A write of record items for a generation of their scenario that is no longer current."""
+    """A write of record items for a generation of their scenario that is no longer current.
+
+    Its code is ``scenario_archived``.
+    """
+
+    code = "scenario_archived"
 
 
 @dataclass(frozen=True)

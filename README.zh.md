@@ -77,7 +77,17 @@ curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
 curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 ```
 
-你会看到两条记录：这次调用，以及通过回执关联到它的 report。该 scenario 没有挂载 recipe，所以 Reef 暂时不训练。
+你会看到两条记录：这次调用，以及通过回执关联到它的 report。它们的主要字段如下：
+
+```json
+{"scenario": "hello", "records": [
+  {"agent_record_id": "b6eaa1721368498aa363f062b38991c2", "request_type": "inference", "score": null},
+  {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "request_type": "report", "score": 1.0,
+   "references": ["b6eaa1721368498aa363f062b38991c2"]}
+]}
+```
+
+该 scenario 没有 recipe，所以 Reef 暂时不训练。
 [Quickstart](docs/getting-started/quickstart.rst) 逐步解释每一步；如需训练，请继续阅读[使用 Reef](docs/user-guide/use-reef.rst)。
 
 ## 📰 最新动态
@@ -163,25 +173,45 @@ python3 -c "import reef; print(reef.__version__)"
 ## 🔧 使用 Reef
 
 训练时，Reef 还要读取两样东西。部署文件（`serve.yaml`）设置 Reef 运行什么：GPU、训练后端和存储。recipe 设置一个
-scenario 如何学习；你在 Reef 运行时在 scenario 上启动它。recipe 可以是 scenario 挂载的 recipe 文件（`recipe.yaml`），
-也可以是 Reef 按轮次运行的 recipe 目录。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
+scenario 如何学习；你在 Reef 运行时在 scenario 上启动它。[Reef 如何工作](docs/getting-started/concepts.rst)用五分钟讲清这些概念。
 
-最小的示例是 `minimal` recipe，它是 [`recipes/minimal/`](recipes/minimal/README.md) 中的一个 recipe 目录，部署文件是
-[`examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml)。recipe 的每一轮都在一个 Docker 容器中运行。
-在两张 GPU 上，于
-[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)中启动该部署。
+recipe 是一个目录，包含 manifest、镜像和脚本。Reef 按轮次运行这个脚本，每一轮都在一个 Docker 容器中运行。最小的 recipe 是
+[`minimal`](recipes/minimal/README.md)，它在通过你的检查的运行上训练：
+
+```text
+minimal/recipe/
+  recipe.yml       the manifest: the script, its config, and what it may do
+  environment/
+    Dockerfile     the image of each round
+  src/
+    run.py         the script of each round: reads reports, trains, proposes versions
+```
+
+[recipe 目录](docs/user-guide/recipes/recipe-directory.rst)一页定义了这个格式。少数 recipe 仍使用较早的形式：由 scenario 挂载的
+[recipe 文件](docs/user-guide/recipes/recipe-file.rst)（`recipe.yaml`）。
+
+运行 `minimal` 需要两张 GPU，以及
+[Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)，并且镜像内要能
+[访问 Docker](docs/getting-started/installation.rst#run-recipe-rounds-from-the-image)。在镜像的 shell 中，用部署文件
+[`examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) 启动 Reef。
 `REEF_MINIMAL_STATE_DIR` 是它的状态、日志和 checkpoint 所在的目录：
 
 ```bash
-export REEF_TOKEN=reef-local
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+这两个参数用于 Linux：在 Linux 上，一轮的容器访问不到监听 `127.0.0.1` 的 Reef；第二个地址是 Docker 网桥的地址。这样其他机器也可能
+访问到 Reef，而 token 能打开所有路由，所以前两行生成一个随机 token，保存在只有你能读的文件中。使用 Docker Desktop 时，请去掉这两个参数。
 
 在第二个终端中，`/healthz` 有响应后，在 scenario `demo` 上运行该 recipe；该 scenario 部署并训练 `--model` 指定的模型：
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
@@ -192,22 +222,21 @@ recipe、调用模型、为每次运行发送 report，并看到新版本上线�
 
 ### 改为进化 harness
 
-如果想只用模型 API、不用 GPU 改进编码 agent 的技能和规则，请使用 harness recipe。它把 harness 保存为一个文本文件 tree。
-每一步根据该步的运行记录修改 tree 的副本，并让真实的 agent 运行任务来评估候选版本。胜出的候选成为任何客户端都能拉取的版本。
+如果想用模型 API 和 Docker、不用 GPU 改进编码 agent 的技能和规则，请使用 harness recipe。它把 harness 保存为一个文本文件 tree。
+harness recipe 根据 agent 的运行写出一个新的 tree，并且可以让真实的 agent 运行任务来为它评分。胜出的 tree 成为任何客户端都能拉取的版本。
 
-[进化 harness](docs/user-guide/evolve-your-harness.rst) 讲解 GEPA，一种内置的 harness 方法。它的示例在 AIME 题目上进化一个 pi agent
-的系统提示词，需要 pi harness 和 OpenAI API key：
+[进化 harness](docs/user-guide/evolve-your-harness.rst) 讲解其中之一：GEPA。它的示例在 AIME 题目上进化一个 pi agent
+的规则。把 `REEF_UPSTREAM_URL` 设为你的模型端点的地址，不带 `/v1`：
 
 ```bash
-cd recipes/gepa/examples/aime
-uv pip install -e .
-REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
-export OPENAI_API_KEY=...
-REEF_PI_BINARY=/path/to/pi ./run.sh
+uv pip install datasets
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
+reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 
-dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[示例的 README](recipes/gepa/examples/aime/README.md)
-说明了运行过程和输出。
+第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/rounds/README.md) 给出 Linux 上要做的改动和其余的命令：创建
+scenario、上传任务，并启动 recipe。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
 读取的位置，并把 harness 的模型调用指向 Reef（见[接入 agent](docs/user-guide/connect-an-agent.rst)）。请把 tree 写到 agent
@@ -215,41 +244,42 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 
 ## 📚 Recipes 与示例
 
-一个 scenario 用一个 **recipe** 和一个**训练算法**来学习。recipe 是 control 的部分：report 变成什么、job 何时开始、
-哪个版本上线。训练算法负责训练每个 job：Slime 或 Tinker 上的 loss，或者一种 harness 进化方法。每个算法都是其训练后端的
-内置算法，随 `reef-infra` 提供。recipe 文件用名字选择算法：权重用 `job-parameters.objective`，harness 用
-`evolution.method`。
+一个 scenario 用一个 **recipe** 来学习，训练权重时还要用一个**训练算法**。recipe 决定哪些 report 用于训练、job 何时开始、
+哪个版本上线。算法是训练每个 job 的 loss。下面的每个算法都是其训练后端的内置算法，随 `reef-infra` 提供。recipe 用名字选择算法，
+例如 `sft`。
 
-- 权重算法需要 GPU 训练栈或 Tinker，harness 方法只需要一个模型端点。
+- 权重 recipe 需要 GPU 训练栈或 Tinker。harness recipe 需要一个模型端点，不需要 GPU。recipe 目录的每一轮默认在 Docker 中运行。
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
   [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
 - 从 [Python 协议](docs/reference/python-protocols.rst)开始，无需启动服务即可试用 `reef.protocol`。
-  你可以复制 recipe 目录 [`recipes/minimal/`](recipes/minimal/) 来[编写 recipe](docs/developer-guide/write-a-recipe.rst)或
+  如需[编写 recipe](docs/developer-guide/write-a-recipe.rst)，请复制 [`recipes/minimal/`](recipes/minimal/)。你也可以
   [编写算法](docs/developer-guide/write-an-algorithm.rst)。
 
 **Recipes**
 
+每一个都是 recipe 目录。下方算法中的 `sao`、`sdft`、`sdpo` 和 `opd` 也各有一个。
+
 | Recipe | 任务类型 | recipe 决定什么 | 算法 |
 |---|---|---|---|
-| [minimal](recipes/minimal/README.md) | 所有任务类型 | 一个 recipe 目录。一轮在通过你的检查的已报告运行上训练，下一轮让新版本上线。 | `sft` |
+| [minimal](recipes/minimal/README.md) | 所有任务类型 | 一轮在通过你的检查的已报告运行上训练，下一轮让新版本上线。 | `sft` |
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | 开放式发现 | 对一个问题的已评分尝试组成一个分组网格。一个完整的网格就是一个 job。 | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | 从使用中在线学习 | 一个评判模型根据每一轮之后发生的内容为该轮打分。每个已评判的轮次就是一个样本。 | `openclawrl` |
-| [Meta-Harness](recipes/meta_harness/README.md) | 有已知答案的离线任务 | 一个用于 harness 的 recipe 目录。一个模型阅读整个搜索过程，写出一个新的 harness tree，包括代码。如果它在你的任务上的平均分更高，这个 tree 就上线。 | 无：由其脚本执行搜索 |
+| [Meta-Harness](recipes/meta_harness/README.md) | 有已知答案的离线任务 | 用于 harness。一个模型阅读整个搜索过程，写出一个新的 harness tree，包括代码。如果它在你的任务上的平均分更高，这个 tree 就上线。 | 无：由其脚本执行搜索 |
+| [GEPA](recipes/gepa/README.md) | 有已知答案的离线任务 | 用于 harness。每次迭代中，一个模型根据较早的一个 harness 在少量任务上的运行，改写它的一段文本。如果新的 harness 在你的任务上的平均分更高，它就上线。 | 无：由其脚本执行搜索 |
+| [ACE](recipes/ace/README.md) | 从使用中在线学习 | 用于 harness。每一轮把已报告会话中的经验写入 harness 规则中的经验手册（playbook）。 | 无：由其脚本执行学习 |
+| [ReasoningBank](recipes/reasoning_bank/README.md) | 从使用中在线学习 | 用于 harness。每一轮从已结束的运行中写出记忆条目，以 harness 技能的形式提供。 | 无：由其脚本执行学习 |
 
 **算法**
 
 | 算法 | 后端 | 任务类型 | 训练对象 | 示例与已测结果 |
 |---|---|---|---|---|
-| `sft` | Slime、Tinker | 所有任务类型 | 权重，在 demonstration 或导入的样例上训练 | [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) |
+| `sft` | Slime、Tinker | 所有任务类型 | 权重，在 demonstration、导入的样例或通过检查的运行上训练 | [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) |
 | `tttd` | Slime、Tinker | 开放式发现 | 权重（LoRA） | [TTT-Discover](recipes/tttd/README.md)：[圆填充与 Erdős 最小重叠](recipes/tttd/examples/tttd/README.md#formal-8x64-results)；[Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md)：[TriMul](recipes/tttd/examples/guidance_ttt/results/README.md) |
 | `sao` | Slime | 有已知答案的离线任务 | 权重 | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/)：[IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results) |
 | `sdft` | Slime | 有已知答案的离线任务 | 权重 | [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/)：[ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results) |
 | `sdpo` | Slime | 有已知答案的离线任务 | 权重 | [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/)：[SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results) |
 | `opd` | Slime | 有已知答案的离线任务 | 权重 | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/)：[AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | 从使用中在线学习 | 权重 | [OpenClaw-RL](recipes/openclawrl/README.md)：[GSM8K 与模拟学生用户](recipes/openclawrl/examples/openclawrl/README.md#results) |
-| `gepa` | Harness | 有已知答案的离线任务 | Harness 文本：规则、技能和 agent 命令 | [GEPA](recipes/gepa/README.md)：[AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
-| `ace` | Harness | 从使用中在线学习 | harness 规则中的经验手册（playbook） | [ACE](recipes/ace/README.md) |
-| `reasoning_bank` | Harness | 从使用中在线学习 | 记忆条目，以 harness 技能的形式提供 | [ReasoningBank](recipes/reasoning_bank/README.md) |
 
 任务类型：
 
@@ -268,14 +298,16 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 </picture>
 </div>
 
+图中列出了 recipe 的四个部分。在 recipe 目录中，脚本挑选 report、生成样本并启动 job；如果有 tests，它就是其中的 evaluation。
+
 ## 📖 进一步了解
 
 请先阅读 [Reef 如何工作](docs/getting-started/concepts.rst)。然后，六篇核心指南覆盖从第一次调用到生产部署：
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
-2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe 目录：它的 manifest、镜像和每轮运行的脚本；以及 recipe 类的各个类。
+2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe 目录：它的 manifest、镜像和每轮运行的脚本。
 3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT recipe 为例，讲权重 recipe 目录：它的每一轮、Reef 从示范生成的样本，以及 `sdft` 损失。
-4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 方法为例，讲 harness recipe 文件选择的各个类。
+4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA recipe 为例，讲一个 harness recipe 目录：它的各轮、搜索和评估。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。
 6. [在生产环境运行 Reef](docs/user-guide/production.rst)：PostgreSQL、自己的 GPU 或 Tinker、E2B 或 Modal 上的沙箱，以及可以替换的接口。
 

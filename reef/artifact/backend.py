@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any, Self
 
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
+    ArtifactError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactRepository,
@@ -22,6 +24,8 @@ from reef.artifact.artifact import (
 from reef.artifact.contents import StoredContents
 from reef.core.plugins import Plugin
 from reef.core.snapshot import SnapshotRef
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -338,6 +342,23 @@ class RepositoryBackendContext:
     cache_dir: Path
 
 
+class BackendBuild:
+    """One run of ``ArtifactBackend.build_backend`` for a scenario.
+
+    Values: ``ended`` is set once the run ended. ``backend`` is then the backend that it made, or None when it raised.
+    ``after_delete`` says that the run began after this process learned that the scenario was deleted. Its caller then
+    removes the local state (``ArtifactBackend.open_deleted``), and no delete takes the run away.
+
+    Purpose: the calls for the scenario that come during the run wait for ``ended`` and take ``backend``. The removal
+    of the local state that a build left is a run with no backend: a call that comes during it waits, then builds.
+    """
+
+    def __init__(self, *, after_delete: bool) -> None:
+        self.after_delete = after_delete
+        self.ended = Event()
+        self.backend: RepositoryBackend | None = None
+
+
 class ArtifactBackend(Plugin, ABC):
     """Where a deployment keeps the versions of each scenario's artifact: a deployment names its class in
     ``storage.artifact_backend``.
@@ -352,6 +373,13 @@ class ArtifactBackend(Plugin, ABC):
     process beside the store, such as a clone or a cache, implements ``persisted_local_scenarios`` and
     ``forget_local_state``, and one that keeps the files of discarded content implements ``reclaim_discarded``.
     Reef calls no close method on it.
+
+    **Locks.** ``_lock`` guards the tables of this class: ``_backends``, ``_builds``, ``_deleted`` and the remembered
+    misses. Its holder asks for no other lock of Reef and calls no store, so a caller may hold any lock. A build runs
+    without it: a build can wait, such as for the lock of a clone in which an upload runs. Calls for the same scenario
+    wait for that build, and calls for another scenario do not. So the order is: the scenario's lock of the registry,
+    then a build, then the clone's lock. ``build_backend`` must not ask for a scenario's lock, since a caller can hold
+    it while it waits for the build.
     """
 
     _REGISTRATION_MISS_TTL_SECONDS = 5.0
@@ -359,6 +387,10 @@ class ArtifactBackend(Plugin, ABC):
 
     def __init__(self) -> None:
         self._backends: dict[str, RepositoryBackend] = {}
+        #: The build that runs now for a scenario. An entry goes when its build ends, or when the scenario is deleted.
+        self._builds: dict[str, BackendBuild] = {}
+        #: The scenarios that this process knows to be deleted. A name stays: its ID is never used again.
+        self._deleted: set[str] = set()
         self._registration_misses: OrderedDict[str, float] = OrderedDict()
         self._lock = Lock()
 
@@ -371,7 +403,7 @@ class ArtifactBackend(Plugin, ABC):
     @abstractmethod
     def build_backend(self, scenario: str) -> RepositoryBackend:
         """Make the backend of ``scenario``. The first call for a scenario in this process makes it; later calls get
-        the same backend from the cache."""
+        the same backend from the cache. Builds of different scenarios can run at the same time."""
 
     @abstractmethod
     def has_archived_registration(self, scenario: str) -> bool:
@@ -384,26 +416,89 @@ class ArtifactBackend(Plugin, ABC):
         """
 
     def __call__(self, scenario: str) -> RepositoryBackend:
-        with self._lock:
-            backend = self._backends.get(scenario)
-            if backend is None:
-                backend = self.build_backend(scenario)
-                self._backends[scenario] = backend
-            self._registration_misses.pop(scenario, None)
+        """The backend of ``scenario`` in this process. Several calls at once build one backend. A build that raises
+        fails its own call, and a call that waited for it builds again. A build during which the scenario is deleted
+        gives its backend to the calls that wait for it. The class does not keep that backend, and removes the local
+        state that the build left (``remove_left_state``)."""
+        while True:
+            with self._lock:
+                backend = self._backends.get(scenario)
+                if backend is not None:
+                    self._registration_misses.pop(scenario, None)
+                    return backend
+                running = self._builds.get(scenario)
+                if running is None:
+                    build = self._builds[scenario] = BackendBuild(after_delete=scenario in self._deleted)
+                    break
+            running.ended.wait()
+            if running.backend is not None:
+                return running.backend
+        try:
+            backend = build.backend = self.build_backend(scenario)
             return backend
+        finally:
+            with self._lock:
+                # A delete took the entry away.
+                if self._builds.get(scenario) is build:
+                    self._builds.pop(scenario)
+                    if build.backend is not None:
+                        self._backends[scenario] = build.backend
+                        self._registration_misses.pop(scenario, None)
+            try:
+                self.remove_left_state(scenario)
+            finally:
+                build.ended.set()
 
-    def has_registration(self, scenario: str) -> bool:
+    def open_deleted(self, scenario: str) -> RepositoryBackend:
+        """The backend of the deleted ``scenario``, for a caller that discards its content and then calls
+        ``forget_scenario``. A build that began before does not serve this call, since it can remove its local state
+        once it ended (``remove_left_state``); the build that this call makes leaves it to the caller."""
+        with self._lock:
+            self._deleted.add(scenario)
+            self.drop_build(scenario)
+        return self(scenario)
+
+    def drop_build(self, scenario: str) -> None:
+        """Take away the entry of the running build of the deleted ``scenario``, while the caller holds ``_lock``. A
+        build that began after this process learned of the delete stays, as ``BackendBuild.after_delete`` states."""
+        build = self._builds.get(scenario)
+        if build is not None and not build.after_delete:
+            self._builds.pop(scenario)
+
+    def remove_left_state(self, scenario: str) -> None:
+        """Remove the local state that an ended build of ``scenario`` left when the scenario is deleted and this class
+        keeps nothing of it: the delete that removed the state did not wait for the build, which then made it again.
+
+        A backend or another build of the scenario belongs to a call that came later, such as that of the cleanup
+        (``open_deleted``). The state then stays for that call, which ends with ``forget_scenario``. A call that comes
+        during the removal waits for it. An error is logged: it says nothing about the build."""
+        with self._lock:
+            if scenario not in self._deleted or scenario in self._backends or scenario in self._builds:
+                return
+            removal = self._builds[scenario] = BackendBuild(after_delete=True)
+        try:
+            self.forget_local_state(scenario)
+        except (ArtifactError, OSError):
+            logger.exception("could not remove the local state of the deleted scenario %r", scenario)
+        finally:
+            with self._lock:
+                self._builds.pop(scenario)
+            removal.ended.set()
+
+    def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
         """Whether the store holds the registration of ``scenario``, which ``RepositoryBackend.register`` writes,
-        found without making the scenario's backend. A miss is remembered for a few seconds."""
+        found without making the scenario's backend. A miss is remembered for a few seconds unless ``fresh`` is
+        true."""
         now = monotonic()
         with self._lock:
             backend = self._backends.get(scenario)
-            miss_expires_at = self._registration_misses.get(scenario)
-            if miss_expires_at is not None:
-                if miss_expires_at > now:
-                    self._registration_misses.move_to_end(scenario)
-                    return False
-                self._registration_misses.pop(scenario, None)
+            if not fresh:
+                miss_expires_at = self._registration_misses.get(scenario)
+                if miss_expires_at is not None:
+                    if miss_expires_at > now:
+                        self._registration_misses.move_to_end(scenario)
+                        return False
+                    self._registration_misses.pop(scenario, None)
 
         registered = (
             backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
@@ -422,7 +517,23 @@ class ArtifactBackend(Plugin, ABC):
         """The name of each scenario whose registration the store holds. Control loads these scenarios when it
         starts."""
         with self._lock:
-            loaded = {name for name, backend in self._backends.items() if backend.metadata() is not None}
+            backends = dict(self._backends)
+        loaded: set[str] = set()
+        for name, backend in backends.items():
+            registered = False
+            failure: ArtifactError | None = None
+            try:
+                registered = backend.metadata() is not None
+            except ArtifactError as exc:
+                failure = exc
+            with self._lock:
+                if self._backends.get(name) is not backend:
+                    # The scenario was deleted during the read, whose answer or error is of no use then.
+                    continue
+            if failure is not None:
+                raise failure
+            if registered:
+                loaded.add(name)
         return tuple(sorted(loaded | set(self.persisted_registrations())))
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
@@ -430,10 +541,11 @@ class ArtifactBackend(Plugin, ABC):
 
         After this the backend answers ``has_registration`` false, ``list_registrations`` without the name, and
         ``has_archived_registration`` true, so no later create registers the ID again. Content-addressed storage
-        that the scenario shared with others stays.
+        that the scenario shared with others stays. It does not wait for a build of the scenario that runs.
         """
         with self._lock:
             self._backends.pop(scenario, None)
+            self.drop_build(scenario)
             self._registration_misses.pop(scenario, None)
         return self.archive_persisted_registration(scenario)
 
@@ -448,18 +560,26 @@ class ArtifactBackend(Plugin, ABC):
         (``has_archived_registration``): its cached backend and its local state (``forget_local_state``). A scenario
         that was not deleted keeps everything, so a caller may call it on any hint of a delete. Each service calls it
         when it learns of the delete (``DeletedScenarioCleanup``, the training workers, ``DeletedScenarioFollower``).
+
+        It does not wait for a build of the scenario that runs. Such a build removes the local state that it makes,
+        such as a clone, once it ended (``remove_left_state``). A call for the scenario that comes after this one makes
+        local state again, so a caller that opens a deleted scenario (``open_deleted``) calls this method once it
+        is done.
         """
         if not self.has_archived_registration(scenario):
             return
         with self._lock:
+            self._deleted.add(scenario)
             self._backends.pop(scenario, None)
+            self.drop_build(scenario)
         self.forget_local_state(scenario)
 
     def local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios of which this process keeps something beside the store: those with a cached backend, and
-        those of ``persisted_local_scenarios``. ``DeletedScenarioFollower`` forgets the deleted ones when it starts."""
+        """The scenarios of which this process keeps something beside the store: those with a cached backend or a build
+        that runs, and those of ``persisted_local_scenarios``. ``DeletedScenarioFollower`` forgets the deleted ones when
+        it starts."""
         with self._lock:
-            cached = set(self._backends)
+            cached = self._backends.keys() | self._builds.keys()
         return tuple(sorted(cached | set(self.persisted_local_scenarios())))
 
     def reclaim_discarded(self) -> None:

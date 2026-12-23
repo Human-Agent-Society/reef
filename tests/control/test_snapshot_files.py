@@ -10,19 +10,19 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_recipe
 from tests.support.harness_service import harness_repository, run_step
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import NeverActivate
 from reef.harness.tree.tree import TreePatch
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.job_values import ArtifactTextFiles
 

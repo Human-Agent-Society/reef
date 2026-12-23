@@ -1,6 +1,6 @@
 """What the routes of a scenario's recipe runs and of their rounds do (RFC #2370).
 
-``start_recipe_run`` and ``stop_recipe_run`` start and stop a scenario's run; ``open_round`` checks that a round
+``start_recipe_run``, ``read_recipe_run`` and ``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round
 token opens the current round, in its phase. The runs and rounds themselves are kept by
 ``reef.control.recipe.round_store``.
 """
@@ -18,14 +18,20 @@ from reef.control.recipe.round_store import (
     RecipeRun,
     RoundRecord,
     ScenarioRounds,
+    scenario_recipe_rounds,
     scenario_recipe_runs,
 )
+from reef.control.recipe.round_training import train_action_progress
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkQueue
+
+#: The rounds that the answer of one run holds: the newest ones.
+ANSWERED_ROUNDS = 20
 
 
 class RoundPermissionError(RequestStatusError):
@@ -86,6 +92,40 @@ def start_recipe_run(
             actions=manifest.permissions.actions,
             objectives=manifest.permissions.objectives,
         )
+
+
+def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run_id: str) -> dict[str, JsonValue]:
+    """The run ``run_id`` of ``scenario`` as its route answers it: the run, and in ``rounds`` its newest rounds, at
+    most ``ANSWERED_ROUNDS``, in increasing order.
+
+    A round holds its record (``RoundRecord.document``) with two more keys. ``decision`` is the round's summary with
+    the tests' metrics and reason, or None until the round is decided. ``training`` is the progress of the training
+    for whose end the next round waits (``TrainingProgress.document``), with the error of a failed job, or None when
+    the round waits for none or Reef keeps nothing of it any more. ``MissingResourceError`` for an unknown run.
+    """
+    with access.locked(scenario) as current:
+        run = scenario_recipe_runs(current).read(run_id)
+        if run is None:
+            raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
+        store = scenario_recipe_rounds(current, run_id)
+        records = store.newest(ANSWERED_ROUNDS)
+        # One read of the commits for all the rounds: a scenario may have many.
+        waits = any(record.resume is not None and record.resume.done is not None for record in records)
+        history = current.store.history() if waits else ()
+        rounds: list[JsonValue] = []
+        for record in records:
+            # Control stores the summary before it marks the round decided, and may stop between the two.
+            summary = store.summary(record.round) if record.stage == "decided" else None
+            key = None if record.resume is None else record.resume.done
+            training = None if key is None else train_action_progress(current, queue, run_id, key, history)
+            rounds.append(
+                record.document()
+                | {
+                    "decision": None if summary is None else summary.document(for_tests=True),
+                    "training": None if training is None else training.document(),
+                }
+            )
+        return run.document() | {"rounds": rounds}
 
 
 def stop_recipe_run(access: ScenarioAccess, scenario: str, run_id: str) -> RecipeRun:

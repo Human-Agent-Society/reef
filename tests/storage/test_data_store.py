@@ -65,6 +65,7 @@ from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
+from reef.storage.sql.tables import IN_LIST_SIZE
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
 ORIGIN = {"scenario": "coding", "artifact_id": "a1"}
@@ -136,6 +137,26 @@ def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store
     assert [item.item_id for item in found] == ["t3", "t1"]
     assert [item.content for item in found] == [store.read("acme", "t3").content, store.read("acme", "t1").content]
     assert store.read_many("acme", []) == ()
+
+
+def test_read_many_with_empty_ids_validates_owner_and_opens_no_transaction(store, monkeypatch):
+    transaction_calls = 0
+    real_transaction = store.transaction
+
+    def spy_transaction(*args, **kwargs):
+        nonlocal transaction_calls
+        transaction_calls += 1
+        return real_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    assert store.read_many("acme", []) == ()
+    assert store.read_many("acme", [], content=False) == ()
+    assert transaction_calls == 0
+    with pytest.raises(ValueError, match="owner"):
+        store.read_many("bad/owner", [])
+    assert transaction_calls == 0
+    assert store.read_many("acme", ["missing"]) == ()
+    assert transaction_calls == 1
 
 
 def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
@@ -1182,6 +1203,46 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     assert uses_of(store, "coding", after=last_use, kind="trajectory") == [("t1", "train", None)]
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", "week-1")]
     assert store.deleted_items.page("acme") == ()
+
+
+def test_a_delete_of_several_items_is_all_or_none_and_a_restore_brings_them_back(store):
+    kept = store.create(
+        "acme",
+        [
+            trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"}),
+            trajectory("t2", "two", trajectory_sets=["week-1"]),
+            trajectory("t3", "three"),
+        ],
+    )
+    store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
+    with pytest.raises(ItemNotFoundError, match="'gone'"):
+        store.delete_many("acme", ["t1", "gone"])
+    with pytest.raises(ItemNotFoundError):
+        store.delete_many("globex", ["t1"])
+    assert store.deleted_items.page("acme") == ()
+
+    deleted = store.delete_many("acme", ["t2", "t1", "t2"])
+    assert deleted == (replace(kept[1], inserted=False), replace(kept[0], inserted=False))
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t3"]
+    assert store.sets("acme", "trajectory_set") == ()
+    assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
+    assert [found.item.item_id for found in store.deleted_items.page("acme")] == ["t2", "t1"]
+
+    store.deleted_items.restore("acme", ["t1", "t2"])
+    assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
+    assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", None)]
+    assert sorted(uses_of(store, "review", kind="trajectory")) == [
+        ("t1", "train", "week-1"),
+        ("t2", "train", "week-1"),
+    ]
+
+
+def test_a_delete_of_more_items_than_one_statement_takes_deletes_each(store):
+    ids = [f"t{index}" for index in range(IN_LIST_SIZE + 1)]
+    store.create("acme", [trajectory(item_id) for item_id in ids])
+    assert len(store.delete_many("acme", ids)) == len(ids)
+    assert store.query("acme", ItemFilter()) == ()
+    assert len(store.deleted_items.read("acme", ids)) == len(ids)
 
 
 def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_with_a_stored_item(store):

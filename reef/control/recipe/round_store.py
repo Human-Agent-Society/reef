@@ -554,6 +554,12 @@ class ScenarioRounds:
             return None
         return RoundRecord.from_document(json.loads(document))
 
+    def newest(self, count: int) -> tuple[RoundRecord, ...]:
+        """The records of the ``count`` highest rounds, in increasing order of round; ``count`` is from 1."""
+        keys = self.store.state_document_keys(prefix=f"{self.prefix}round/")[-count:]
+        documents = (self.store.state_document(key) for key in keys)
+        return tuple(RoundRecord.from_document(json.loads(item)) for item in documents if item is not None)
+
     def open(self, round: int, attempt: int, start_artifact: str | None, serving_artifact: str | None) -> RoundRecord:
         """Open ``attempt`` of ``round`` in the ``src`` stage, and return its record.
 
@@ -657,6 +663,11 @@ class ScenarioRounds:
         """Store the summary of the decided round ``summary.round``, which later rounds read (``summaries``)."""
         key = f"{self.prefix}summary/{summary.round:09d}"
         self.store.write_state_document(key=key, document=json.dumps(summary.document(for_tests=True)))
+
+    def summary(self, round: int) -> RoundSummary | None:
+        """The summary of ``round``, or None while it is not decided."""
+        document = self.store.state_document(f"{self.prefix}summary/{round:09d}")
+        return None if document is None else RoundSummary.from_document(json.loads(document))
 
     def summaries(self) -> tuple[RoundSummary, ...]:
         """The summary of each decided round, in increasing order of round."""

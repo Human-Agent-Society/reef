@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
@@ -25,14 +27,11 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef
 from reef.data.worker import ArtifactCopy, DataWorker
 from reef.deploy.server.startup import data_jobs
 from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -70,8 +69,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
-        scenario_storage=DataScenarioStorage(storage, data),
-        record_storage=storage,
+        scenario_storage=storage,
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
@@ -105,7 +103,6 @@ async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:
 
     return await async_wait_for_value(
         read_item,
-        timeout_seconds=10.0,
         interval_seconds=0.05,
         message=f"the data service did not copy {item_id}",
     )
@@ -354,7 +351,7 @@ def test_owner_retry_finishes_the_change_once(
 
         if interrupted == "copy":
             monkeypatch.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
-        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=5)
+        wait_until(lambda: store.read("acme", item_id) is not None)
         assert dispatcher.lifecycle.registry.require("s") is not current
         assert dispatcher.lifecycle.registry.storage.read_settings("s").owner_change_step is None
         # A completed change must not enqueue another copy or replace the loaded instance.
@@ -441,7 +438,7 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
             second.lifecycle.registry.get_or_create("s")
             second.lifecycle.registry.reload("s")
             failure.undo()
-            wait_until(lambda: second.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+            wait_until(lambda: second.data.store.read("acme", item_id) is not None)
 
 
 @pytest.mark.integration
@@ -458,5 +455,5 @@ def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change
             failure.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
             with pytest.raises(OSError, match="owner unavailable"):
                 dispatcher.settings.set_scenario_owner("s", "acme")
-        wait_until(lambda: dispatcher.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+        wait_until(lambda: dispatcher.data.store.read("acme", item_id) is not None)
         assert dispatcher.lifecycle.registry.require("s") is not original

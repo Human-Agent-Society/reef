@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from typing import Literal
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import (
     DeclaredFacts,
@@ -33,7 +35,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.status import TrainingStatus
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
@@ -45,7 +46,6 @@ from reef.protocol.training.job_data import JobOutcome
 from reef.samples.base import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 pytestmark = pytest.mark.unit

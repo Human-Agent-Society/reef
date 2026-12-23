@@ -7,6 +7,8 @@ from collections.abc import Mapping
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
@@ -16,12 +18,10 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.work.inference import SERVE_KIND_CONTRACT, ServeArtifactRequest
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler
 from reef.protocol.base import JsonValue
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -95,6 +95,42 @@ def serving(tmp_path):
     inference = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=None)
     # Each test stops the worker before it closes control, which closes the coordination store.
     return control, worker, runtime, handler, inference
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["settings", "delete", "refused"])
+def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change):
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def service(role: str, runtime: StubInferenceRuntime) -> Dispatcher:
+        return assemble_dispatcher(
+            backends,
+            live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), runtime),
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+            components=frozenset({role}),
+            local_artifact_dir=tmp_path / role,
+            recipes=FixedRecipe(TestPolicyRecipe()),
+        )
+
+    control = service("control", ScalingRuntime())
+    reader = service("data", StubInferenceRuntime() if change == "refused" else ScalingRuntime())
+    try:
+        assert reader.artifacts.serving_artifacts("missing") is None
+        control.lifecycle.create_scenario("math")
+        if change == "refused":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
+        before = reader.artifacts.serving_artifacts("math")
+        assert before is not None and before[1] == {}
+        if change == "settings":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
+            assert reader.artifacts.serving_artifacts("math") == (before[0], {"temperature": 0.3})
+        elif change == "delete":
+            control.lifecycle.delete_scenario("math")
+            assert reader.artifacts.serving_artifacts("math") is None
+    finally:
+        reader.close()
+        control.close()
 
 
 @pytest.mark.unit

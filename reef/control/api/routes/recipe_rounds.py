@@ -24,7 +24,13 @@ from reef.control.api.routes.data import archive_response, query_int
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_tasks
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, start_recipe_run, stop_recipe_run
+from reef.control.operations.recipe_rounds import (
+    RoundPermissionError,
+    open_round,
+    read_recipe_run,
+    start_recipe_run,
+    stop_recipe_run,
+)
 from reef.control.recipe.round_store import StateNamespace, round_phase_of, scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
 from reef.core.http.payload import read_object
@@ -275,14 +281,10 @@ def register_recipe_round_routes(
             raise web.HTTPForbidden(text="only the service token starts, reads and stops recipe runs")
 
     def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
+        if run_id is not None:
+            return read_recipe_run(dispatcher.lifecycle.access, dispatcher.coordination.work_queue, scenario, run_id)
         with dispatcher.lifecycle.access.locked(scenario) as current:
-            runs = scenario_recipe_runs(current)
-            if run_id is None:
-                return {"runs": [run.document() for run in runs.runs()]}
-            run = runs.read(run_id)
-            if run is None:
-                raise web.HTTPNotFound(text=f"scenario {scenario!r} has no recipe run {run_id!r}")
-            return run.document()
+            return {"runs": [run.document() for run in scenario_recipe_runs(current).runs()]}
 
     async def post_start(request: web.Request) -> web.Response:
         require_service_token(request)

@@ -23,8 +23,8 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import head_of, objects_of
-from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
 from reef.artifact.artifact import Artifact
@@ -45,7 +45,7 @@ from reef.evaluation.harness.policy import ComparePolicy
 from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -119,13 +119,12 @@ def harness_dispatcher(
     A test that prepares and commits each step itself sets ``hold_local_cycles``, so no local cycle commits the
     same step a second time. ``training_manager`` decides what the scenarios in ``auto`` mode train.
     """
-    storage = data_storage(tmp_path / "agent-record")
+    storage = SQLiteScenarioStorage(tmp_path / "agent-record")
     return assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,

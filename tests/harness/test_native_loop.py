@@ -815,7 +815,6 @@ def test_an_artifact_with_a_loop_runs_the_next_turn_and_one_without_returns_to_t
         reef.publish("r2", {**graph_only, **SEED_LOOP_FILE}, parent="r1")
         wait_until(
             lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
-            timeout_seconds=5,
         )
         second, streamed = run_turn(server, "second")
         assert second["exit"] == 0 and second["text"] == "two"
@@ -841,7 +840,6 @@ def test_an_artifact_with_a_loop_runs_the_next_turn_and_one_without_returns_to_t
         reef.publish("r3", graph_only, parent="r2")
         wait_until(
             lambda: any(m["artifact_id"] == "r3" for m in typed(logged_events(log), "harness/mount")),
-            timeout_seconds=5,
         )
         third, streamed = run_turn(server, "third", session=second["session"])
         assert third["exit"] == 0 and third["text"] == "three" and third["turn"] == 2

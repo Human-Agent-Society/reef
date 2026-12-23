@@ -9,10 +9,10 @@ from the seed:
               recorded with its tokens and log-probs
     report  — every rollout against its receipt, carrying its coordinates in
               the grid and the reference's binary score
-    learn   — the recipe holds the step until the grid is complete, builds it
-              as one batch (each rollout's teacher rereads the question with a
-              successful sibling's response) and publishes the weights; the
-              loop blocks on that snapshot, so the next grid is on-policy
+    learn   — the recipe holds the step until the grid is complete, trains one
+              job on it (each rollout's teacher rereads the question with a
+              successful sibling's response) and serves the trained artifact;
+              the loop waits until it serves, so the next grid is on-policy
 
 Every ``EVAL_EVERY`` steps, and before the first, the stage evaluates avg@16 on
 the 210 test questions and appends it to ``RESULT_PATH``: that series is the
@@ -33,7 +33,7 @@ from pathlib import Path
 
 import chemistry
 
-# The grid MUST equal serve.yaml's recipe.samples: groups_per_step and rollouts_per_group.
+# The grid MUST equal the recipe's config: groups_per_step and rollouts_per_group.
 GROUPS_PER_STEP = int(os.environ.get("SDPO_GROUPS_PER_STEP", "32"))
 ROLLOUTS_PER_GROUP = int(os.environ.get("SDPO_ROLLOUTS_PER_GROUP", "8"))
 EPOCHS = int(os.environ.get("SDPO_EPOCHS", "30"))  # the reference's total_epochs ceiling
@@ -70,7 +70,7 @@ def main() -> None:
         f"scenario {chemistry.SCENARIO}",
         flush=True,
     )
-    steps_before = chemistry.wait_for_training(0, TRAIN_TIMEOUT_S)
+    serving = chemistry.wait_for_artifact(None, TRAIN_TIMEOUT_S)
 
     record: dict = {
         "task": "sciknoweval/chemistry",
@@ -105,13 +105,13 @@ def main() -> None:
                         "metadata": {"step": step, "group": group, "rollout": rollout, "teacher_context": ""},
                     },
                 )
-        trained = chemistry.wait_for_training(steps_before + step, TRAIN_TIMEOUT_S)
+        serving = chemistry.wait_for_artifact(serving, TRAIN_TIMEOUT_S)
         elapsed = time.time() - started
         training_seconds += elapsed
         record["steps"].append(
             {
                 "step": step,
-                "training_steps": trained,
+                "artifact_id": serving,
                 "train_accuracy": solved / (GROUPS_PER_STEP * ROLLOUTS_PER_GROUP),
                 "step_seconds": round(elapsed, 1),
                 "training_seconds": round(training_seconds, 1),

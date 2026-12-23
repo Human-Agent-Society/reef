@@ -5,7 +5,7 @@ Control submits a training job to Data. A training worker claims it, reports
 checkpoints and stores its result. Control reads that result from Data.
 The job moves through ``queued``, ``assigned``, ``running`` and ``finished``.
 
-This page describes the implemented ``/internal/v1/training/jobs`` API.
+**Status: implemented.** This page describes the ``/internal/v1/training/jobs`` API.
 See the `deployment instructions <overview.rst>`__ to configure the split
 services and the `runtime OpenAPI <runtime/training-jobs.yaml>`__ for the
 machine-readable contract.

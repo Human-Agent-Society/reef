@@ -255,6 +255,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def delete(self, owner: str, item_id: str) -> bool:
         return self.deleted_items.delete(owner, item_id)
 
+    def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.deleted_items.delete_many(owner, item_ids)
+
     def maintain(self) -> None:
         super().maintain()
         self.call_totals.fill_call_totals(CALL_TOTAL_FILL_SECONDS)

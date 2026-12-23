@@ -77,7 +77,8 @@ class LocalTrainingWorkers:
     Each scenario runs one cycle at a time under its cycle lock. Replaced
     instances close only after the cycle that uses them releases its lock.
 
-    Lock order: cycle locks -> registry scenario lock -> coordination lock -> training errors lock.
+    Lock order: cycle locks -> registry scenario lock -> coordination lock -> training errors lock. The coordination
+    lock also comes before the registry's state lock, which only guards its tables.
     Never wait for a cycle lock, join a worker, or close a scenario while holding the coordination lock.
     Registry reloads close the replaced instance while holding their scenario lock:
     closure therefore tries the cycle lock without waiting.
@@ -126,9 +127,14 @@ class LocalTrainingWorkers:
         return worker
 
     def start(self, scenario: str, component: str | None = None) -> None:
-        """Start threads during opening or normal operation. Only running workers process cycles."""
+        """Start threads during opening or normal operation. Only running workers process cycles.
+
+        A scenario that is not loaded gets no worker: a caller may wake an instance that a delete or an unload removes
+        at the same time. Both take the instance out of the registry first, and then its workers (``remove``). So under
+        the coordination lock, either the registry has no instance, or ``remove`` still comes and takes this worker.
+        """
         with self.lock:
-            if self.phase not in ("opening", "running"):
+            if self.phase not in ("opening", "running") or self.registry.get_optional(scenario) is None:
                 return
             key = (scenario, component)
             worker = self.workers.get(key)

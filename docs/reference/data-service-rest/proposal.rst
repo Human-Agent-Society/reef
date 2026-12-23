@@ -1,10 +1,26 @@
 Data Service REST protocol (proposed)
 =====================================
 
-This page preserves the original proposal, including generic queue paths
-that the server does not expose. See the `running domain APIs <overview.rst>`__
-for the current contracts. The `service reference <../services.rst>`__ lists
-the producers, consumers and message fields of each queue.
+This page proposes one REST boundary for all task coordination and shared
+metadata of a split deployment.
+
+**Status: proposal.** Do not call the paths on this page. Use the
+`running domain APIs <overview.rst>`__ for the current contracts. The
+`service reference <../services.rst>`__ lists the producers, consumers and
+message fields of each queue.
+
+The server runs these parts of the design, under other paths:
+
+- typed submissions, claims, leases, progress, logs, results, cancellation and
+  retries for each queue
+- idempotency keys with saved responses, and changes for each collection
+- publication of routes and completed stops in one transaction with their task
+- record append and record reads
+
+The server does not expose the ``/queues``, ``/changes``, ``/snapshots``,
+``/leases``, ``/executions`` and ``/resources`` paths. It also has no internal
+routes for scenario settings, commits, artifact publication or task-store actions.
+Split services still open the shared stores for that state.
 
 `RFC #2123 <https://github.com/Human-Agent-Society/reef/issues/2123>`__ records
 the proposed architecture and its review status. This reference specifies the

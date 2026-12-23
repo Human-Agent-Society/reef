@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 from tests.support.component_trainers import _records
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples_service import make_samples
@@ -12,14 +14,13 @@ from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.core.work.inference import ScenarioModel
 from reef.observability.base import NullExperimentTracker
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 

@@ -55,6 +55,11 @@
     "path": "/reef/namespaces/{owner}/data/metadata/lists"
   },
   {
+    "operation": "data.post_delete",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/delete"
+  },
+  {
     "operation": "data.post_start",
     "method": "POST",
     "path": "/reef/namespaces/{owner}/data/imports"
