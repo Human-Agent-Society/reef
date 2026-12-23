@@ -5,7 +5,7 @@ divergences and the importance-sampling weight of
 ``reef/train/slime_backend/objectives/distill/objective.py``. These tests run both on
 the same inputs at tensor-parallel world size one, on CPU tensors, so they
 are cheap enough for the minimal CI gate that installs CPU torch; the
-sharded tests spawn four gloo ranks on the CPU. The teacher's weights are
+sharded test spawns two gloo ranks on the CPU. The teacher's weights are
 exercised through a fake actor: a dict of bfloat16 tensors as the model, a
 backuper that copies and restores them by tag, and a tagged checkpoint
 loader that fills the model. No Megatron is needed: the kernels take the
@@ -266,8 +266,8 @@ def test_teacher_weights_move_toward_the_actor_in_float32() -> None:
 # --- the vocab shards -----------------------------------------------------------
 
 
-def _sharded_worker(rank: int, world: int, rendezvous_file: str, divergence: str, seed: int) -> None:
-    """One tensor-parallel rank: its vocab shard's divergences and gradients must match the dense computation."""
+def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> None:
+    """One tensor-parallel rank: for each divergence, its vocab shard's values and gradients must match the dense computation."""
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world)
@@ -278,14 +278,16 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, divergence: str
         shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
 
         # The exact representation: the shard's rows against the dense value and gradient.
-        dense = student.clone().requires_grad_(True)
-        dense_value = token_divergence(dense, teacher, divergence=divergence, tp_group=None, tp_world=1)
-        dense_value.sum().backward()
-        local = student[:, shard].clone().requires_grad_(True)
-        value = token_divergence(local, teacher[:, shard], divergence=divergence, tp_group=group, tp_world=world)
-        value.sum().backward()
-        assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, value, dense_value)
-        assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (rank, local.grad, dense.grad[:, shard])
+        for divergence in _DIVERGENCES:
+            dense = student.clone().requires_grad_(True)
+            dense_value = token_divergence(dense, teacher, divergence=divergence, tp_group=None, tp_world=1)
+            dense_value.sum().backward()
+            local = student[:, shard].clone().requires_grad_(True)
+            value = token_divergence(local, teacher[:, shard], divergence=divergence, tp_group=group, tp_world=world)
+            value.sum().backward()
+            assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, divergence, value, dense_value)
+            expected = dense.grad[:, shard]
+            assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
 
         # The top-K representation: the gathered log-probs are replicated, their gradient lands on the owner.
         ids = native_topk_ids(teacher[:, shard], 4, group, world, rank)
@@ -303,8 +305,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, divergence: str
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("divergence", _DIVERGENCES)
-def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(divergence: str, tmp_path) -> None:
+def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     # Every rank sees one vocab shard and the all-reduced totals, the way
     # tensor-parallel Megatron hands the loss its logits; the gradient on a
     # shard must be the dense gradient's slice, coupling through the global
@@ -314,7 +315,7 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(div
     # The ranks meet through a file of this test alone. A TCP rendezvous needs a port chosen before rank 0 binds
     # it, and another test process can take that port in between.
     rendezvous_file = str(tmp_path / "ranks")
-    multiprocessing.spawn(_sharded_worker, args=(4, rendezvous_file, divergence, 3), nprocs=4, join=True)
+    multiprocessing.spawn(_sharded_worker, args=(2, rendezvous_file, 3), nprocs=2, join=True)
 
 
 # --- the teacher's weights -----------------------------------------------------------

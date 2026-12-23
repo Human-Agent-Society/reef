@@ -30,6 +30,8 @@ from reef.train.slime_backend.objectives.openclawrl.algorithm import (
     OpenclawrlSettings,
 )
 
+pytestmark = pytest.mark.usefixtures("without_torch_compile")
+
 RESPONSE_LENGTHS = [3, 2, 4]
 #: The teacher candidates of each sample: two hints, the anchor alone, and three hints.
 CANDIDATE_COUNTS = [2, 1, 3]

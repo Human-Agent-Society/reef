@@ -64,6 +64,8 @@ from reef.train.slime_backend.objectives.sao.worker import (
     sao_advantages,
 )
 
+pytestmark = pytest.mark.usefixtures("without_torch_compile")
+
 #: The built-in name of the SAO algorithm on Slime: each job's objective, and the workers' loss family.
 SAO = "sao"
 

@@ -21,7 +21,7 @@ from reef.train.step_scheduling import StepScheduling
 #: The built-in name of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("without_torch_compile")]
 
 
 def test_openclawrl_is_a_built_in_algorithm_with_its_worker_functions() -> None:
