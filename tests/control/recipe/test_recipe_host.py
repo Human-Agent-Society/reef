@@ -127,6 +127,8 @@ def test_a_recipe_in_its_own_process_gets_no_variable_of_controls_environment() 
 
 def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch) -> None:
     monkeypatch.setenv("REEF_SECRET_FOR_THE_TEST", "do-not-pass")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/custom-ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/etc/ssl/custom-certs")
     channel = SubprocessHost().start(stages(PrintingSamples), PipelineContext("s"))
     try:
         # A line that the recipe's code printed went to stderr, so the frames still read.
@@ -139,6 +141,8 @@ def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch)
     assert not channel.alive()
     environment = SubprocessHost.child_environment()
     assert "REEF_SECRET_FOR_THE_TEST" not in environment
+    assert environment["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
+    assert environment["SSL_CERT_DIR"] == "/etc/ssl/custom-certs"
     assert set(environment) <= {*CHILD_VARIABLES, "PYTHONPATH"}
 
 

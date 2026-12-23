@@ -80,9 +80,20 @@ from reef.samples.service.making import SampleWorkers, made_set
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 
-#: The variables that the child process keeps from control's environment: what Python needs to run and its locale.
-#: No other variable, such as a credential, reaches the recipe. ``PYTHONPATH`` is control's import path.
-CHILD_VARIABLES = ("PATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "TMPDIR", "HOME")
+#: The variables that the child process keeps from control's environment: what Python needs to run, its locale,
+#: and its TLS certificate trust settings. No other variable, such as a credential, reaches the recipe.
+#: ``PYTHONPATH`` is control's import path.
+CHILD_VARIABLES = (
+    "PATH",
+    "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
 
 
 class RecipeHost(Plugin, ABC):

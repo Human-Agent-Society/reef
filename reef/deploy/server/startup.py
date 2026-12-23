@@ -247,20 +247,22 @@ def with_service_connections(
     recipe_host: RecipeHost,
     recipe_calls: RecipeCalls | None,
     recipe_sources: RecipeSources | None,
+    runs_control: bool = True,
 ) -> LiveObjects:
     """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
 
     The result holds the served endpoint of a deployment of several components (``composes_components``): this
     service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
-    ``recipe_calls`` and ``recipe_sources``. With ``data.url``, it holds the reads of the data service, with the
-    tokens of ``data_credentials``. Raise what ``data_credentials`` raises for a bad setting.
+    ``recipe_calls`` and ``recipe_sources``. When ``runs_control`` is true and ``data.url`` is set, it holds the
+    reads of the data service, with the tokens of ``data_credentials``. Raise what ``data_credentials`` raises for a
+    bad setting.
     """
     if composes_components(settings):
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
     live = replace(live, recipe_host=recipe_host, recipe_calls=recipe_calls, recipe_sources=recipe_sources)
-    if settings.data_url is not None:
+    if runs_control and settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
         live = replace(
             live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
@@ -346,6 +348,7 @@ def build_dispatcher(
             recipe_host=host,
             recipe_calls=recipe_calls,
             recipe_sources=sources,
+            runs_control=services.runs_control,
         )
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
         live = harness_components(live, settings, env, runs_training=services.runs_training)
