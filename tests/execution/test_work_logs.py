@@ -16,7 +16,7 @@ from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import ReefError
-from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -272,3 +272,181 @@ def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, ca
     assert log.retry_count == 0
     assert log.next_flush_at is None
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["first"]
+
+
+@pytest.mark.unit
+def test_capture_log_final_flush_bypasses_backoff(queue, caplog, monkeypatch):
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    clock = [200.0]
+    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
+    real_append = queue.logs.append
+    failures_remaining = 1
+
+    def flaky_append(*args, **kwargs):
+        nonlocal failures_remaining
+        if failures_remaining:
+            failures_remaining -= 1
+            raise OSError("temporary disconnect")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(queue.logs, "append", flaky_append)
+    with caplog.at_level(logging.INFO, logger="reef"), work_logs.capture_log(queue, item):
+        logger.info("final line")
+        flusher.flush()
+        assert work_logs.CURRENT_LOG.get() is not None
+        assert work_logs.CURRENT_LOG.get().retry_count == 1
+        # Do not advance clock; exiting capture_log must force the final flush.
+
+    assert flusher.held == set()
+    # flusher.flush() ran on this thread inside capture_log, so its warning also entered the attempt log.
+    messages = [line.message for line in queue.logs.read("jobs", "a", 1)]
+    assert messages[0] == "final line"
+
+
+@pytest.mark.unit
+def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_count(queue, monkeypatch):
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def blocked_fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=5)
+        raise OSError("transient")
+
+    monkeypatch.setattr(queue.logs, "append", blocked_fail)
+    log = work_logs.AttemptLog(queue, item)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("hello"))
+
+    first = threading.Thread(target=log.flush)
+    second = threading.Thread(target=lambda: log.flush(force=True))
+    first.start()
+    assert entered.wait(timeout=5)
+    second.start()
+    # Second flush must block on flush_lock rather than seeing empty pending and resetting retry_count.
+    time.sleep(0.05)
+    assert second.is_alive()
+    assert log.retry_count == work_logs.MAX_FLUSH_RETRIES
+    release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert calls == 1
+    assert flusher.held == set()
+    assert log.pending == []
+    assert log.count == 0
+
+
+@pytest.mark.unit
+def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored(queue, caplog, monkeypatch):
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    real_append = queue.logs.append
+    real_read = queue.logs.read
+
+    def strict_append(q_name, item_id, attempt, lines, *, created_sequence=None):
+        existing = {line.number: line for line in real_read(q_name, item_id, attempt, after=-1, limit=1000)}
+        if lines and lines[0].number and lines[0].number - 1 not in existing:
+            raise WorkConflictError("log batch skips a line")
+        for line in lines:
+            stored = existing.get(line.number)
+            if stored is not None and stored != line:
+                raise WorkConflictError("log number already has different content")
+        return real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    # Subcase A: line 0 dropped permanently without reaching the server; next line rewinds to 0 and succeeds.
+    fail_once = True
+
+    def fail_then_strict(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise ValueError("bad payload")
+        return strict_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", fail_then_strict)
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("dropped"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.count == 0
+    assert flusher.held == set()
+    log.add(make_log_record("kept-0"))
+    flusher.flush()
+    assert [line.number for line in real_read("jobs", "a", 1)] == [0]
+    assert [line.message for line in real_read("jobs", "a", 1)] == ["kept-0"]
+
+    # Subcase B: timed-out write actually persisted line 1 before retries exhausted; rewound line 1 conflicts,
+    # resyncs from stored_next_number() == 2, rebases to line 2, and succeeds.
+    commit_then_fail = True
+
+    def commit_then_drop(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal commit_then_fail
+        if commit_then_fail:
+            commit_then_fail = False
+            real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+            raise OSError("timed out after commit")
+        return strict_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", commit_then_drop)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("persisted-before-timeout"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.count == 1
+    log.add(make_log_record("after-recovery"))
+    flusher.flush()
+    stored = real_read("jobs", "a", 1)
+    assert [(line.number, line.message) for line in stored] == [
+        (0, "kept-0"),
+        (1, "persisted-before-timeout"),
+        (2, "after-recovery"),
+    ]
+
+
+@pytest.mark.unit
+def test_persistent_work_conflict_retries_with_backoff_then_drops(queue, caplog, monkeypatch):
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    clock = [300.0]
+    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
+    calls = 0
+
+    def always_conflict(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise WorkConflictError("log batch skips a line")
+
+    monkeypatch.setattr(queue.logs, "append", always_conflict)
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("stuck"))
+
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+        for attempt in range(work_logs.MAX_FLUSH_RETRIES):
+            delay = min(work_logs.FLUSH_RETRY_MAX_SECONDS, work_logs.FLUSH_RETRY_BASE_SECONDS * (2**attempt))
+            clock[0] += delay
+            flusher.flush()
+
+    assert calls == work_logs.MAX_FLUSH_RETRIES + 1
+    assert flusher.held == set()
+    assert log.pending == []
+    assert log.count == 0
+    assert log.retry_count == 0
+    assert log.next_flush_at is None
+    assert caplog.records[-1].levelno == logging.ERROR

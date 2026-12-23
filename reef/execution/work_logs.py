@@ -20,9 +20,10 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 
 from reef.core.work.queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine
-from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +41,14 @@ class AttemptLog:
     """The log lines of one attempt of one work item, until the queue keeps or drops them.
 
     Values: ``queue`` keeps the lines of attempt ``item.attempt_count`` of ``item``; ``pending`` holds the lines that
-    it does not keep yet, in number order; ``count`` is the number of lines so far, at most ``MAX_LOG_LINES``, plus
-    one for the line that says that the log was cut; ``retry_count`` is the number of consecutive transient flush
-    failures for the current batch (0 to ``MAX_FLUSH_RETRIES``); ``next_flush_at`` is the monotonic time in seconds
-    before which ``flush`` waits, or ``None`` when ready.
+    it does not keep yet, in number order; ``count`` is the next line number to assign, at most ``MAX_LOG_LINES + 1``
+    (where ``MAX_LOG_LINES`` is the cut line); ``retry_count`` is the number of consecutive transient flush failures
+    for the current batch (0 to ``MAX_FLUSH_RETRIES``); ``next_flush_at`` is the monotonic time in seconds before
+    which non-forced ``flush`` waits, or ``None`` when ready; ``flush_lock`` serializes uploads and retry-state
+    updates per attempt (lock order: ``flush_lock`` -> ``lock`` -> ``FLUSHER.lock``).
 
     Purpose: ``capture_log`` makes one for each attempt; ``WorkLogHandler`` adds lines, and the flusher and the end
-    of the attempt write them.
+    of the attempt write them while preserving contiguous line numbering on recovery.
     """
 
     def __init__(self, queue: WorkQueue, item: WorkItem) -> None:
@@ -57,6 +59,32 @@ class AttemptLog:
         self.retry_count = 0
         self.next_flush_at: float | None = None
         self.lock = threading.Lock()
+        self.flush_lock = threading.Lock()
+
+    def stored_next_number(self) -> int:
+        """Return the next contiguous line number after the last stored line of this attempt (0 when empty)."""
+        after = -1
+        while True:
+            page = self.queue.logs.read(
+                self.item.queue, self.item.id, self.item.attempt_count, after=after, limit=1000
+            )
+            if not page:
+                return after + 1
+            after = page[-1].number
+
+    def rebase_pending_locked(self, start: int) -> None:
+        """Renumber ``self.pending`` contiguously from ``start`` (up to ``MAX_LOG_LINES``) while holding ``lock``."""
+        if start > MAX_LOG_LINES:
+            self.pending = []
+            self.count = MAX_LOG_LINES + 1
+            return
+        rebased = [
+            replace(line, number=start + index)
+            for index, line in enumerate(self.pending)
+            if start + index <= MAX_LOG_LINES
+        ]
+        self.pending = rebased
+        self.count = start + len(rebased)
 
     def add(self, record: logging.LogRecord) -> None:
         """Keep ``record`` as the next line, or as the line that says that the log was cut, and hand the log to the
@@ -72,89 +100,154 @@ class AttemptLog:
             self.count += 1
         FLUSHER.hold(self)
 
-    def flush(self) -> None:
+    def flush(self, *, force: bool = False) -> None:
         """Write the pending lines to the queue.
 
-        Permanent failures drop the batch after logging once. Transient errors in ``queue.unavailable_errors`` retry
-        with exponential backoff up to ``MAX_FLUSH_RETRIES`` times, then drop the batch and log an error.
+        Uploads are serialized per attempt by ``flush_lock``. When ``force`` is True (such as at attempt end), backoff
+        delay is bypassed. On ``WorkConflictError``, resyncs the next stored line number once and rebases the batch if
+        it drifted; unresolved conflicts and errors in ``queue.unavailable_errors`` retry with exponential backoff up
+        to ``MAX_FLUSH_RETRIES`` times before dropping and rewinding line numbers for continuity. Other errors drop the
+        batch after logging once and rewind line numbers for continuity.
         """
-        with self.lock:
-            if self.next_flush_at is not None and time.monotonic() < self.next_flush_at:
-                if self.pending:
-                    FLUSHER.hold(self)
-                return
-            lines, self.pending = self.pending, []
-            if not lines:
-                self.retry_count = 0
-                self.next_flush_at = None
-                FLUSHER.discard(self)
-                return
-        try:
-            self.queue.logs.append(
-                self.item.queue,
-                self.item.id,
-                self.item.attempt_count,
-                lines,
-                created_sequence=self.item.created_sequence,
-            )
-        except self.queue.unavailable_errors as error:
+        with self.flush_lock:
             with self.lock:
-                if self.retry_count >= MAX_FLUSH_RETRIES:
-                    retries = self.retry_count
+                if not force and self.next_flush_at is not None and time.monotonic() < self.next_flush_at:
+                    if self.pending:
+                        FLUSHER.hold(self)
+                    return
+                lines, self.pending = self.pending, []
+                if not lines:
                     self.retry_count = 0
                     self.next_flush_at = None
-                    retry_delay_seconds: float | None = None
-                    if not self.pending:
-                        FLUSHER.discard(self)
+                    FLUSHER.discard(self)
+                    return
+            transient_error: Exception | None = None
+            permanent_error: Exception | None = None
+            try:
+                self.queue.logs.append(
+                    self.item.queue,
+                    self.item.id,
+                    self.item.attempt_count,
+                    lines,
+                    created_sequence=self.item.created_sequence,
+                )
+            except WorkConflictError as conflict:
+                try:
+                    actual_next = self.stored_next_number()
+                except self.queue.unavailable_errors as read_error:
+                    transient_error = read_error
+                except Exception as read_error:
+                    permanent_error = read_error
                 else:
-                    self.retry_count += 1
-                    retries = self.retry_count
-                    retry_delay_seconds = min(
-                        FLUSH_RETRY_MAX_SECONDS,
-                        FLUSH_RETRY_BASE_SECONDS * (2 ** (retries - 1)),
+                    if actual_next > MAX_LOG_LINES:
+                        with self.lock:
+                            self.pending = []
+                            self.count = MAX_LOG_LINES + 1
+                            self.retry_count = 0
+                            self.next_flush_at = None
+                            FLUSHER.discard(self)
+                        logger.warning(
+                            "dropped %d log lines of %s because the stored log is already full",
+                            len(lines),
+                            self.item.id,
+                        )
+                        return
+                    if actual_next == lines[0].number:
+                        transient_error = conflict
+                    else:
+                        rebased = [
+                            replace(line, number=actual_next + index)
+                            for index, line in enumerate(lines)
+                            if actual_next + index <= MAX_LOG_LINES
+                        ]
+                        with self.lock:
+                            self.rebase_pending_locked(actual_next + len(rebased))
+                        lines = rebased
+                        try:
+                            self.queue.logs.append(
+                                self.item.queue,
+                                self.item.id,
+                                self.item.attempt_count,
+                                lines,
+                                created_sequence=self.item.created_sequence,
+                            )
+                        except WorkConflictError as retry_error:
+                            transient_error = retry_error
+                        except self.queue.unavailable_errors as retry_error:
+                            transient_error = retry_error
+                        except Exception as retry_error:
+                            permanent_error = retry_error
+            except self.queue.unavailable_errors as error:
+                transient_error = error
+            except Exception as error:
+                permanent_error = error
+
+            if transient_error is not None:
+                with self.lock:
+                    if self.retry_count >= MAX_FLUSH_RETRIES:
+                        retries = self.retry_count
+                        self.retry_count = 0
+                        self.next_flush_at = None
+                        retry_delay_seconds: float | None = None
+                        self.rebase_pending_locked(lines[0].number)
+                        if self.pending:
+                            FLUSHER.hold(self)
+                        else:
+                            FLUSHER.discard(self)
+                    else:
+                        self.retry_count += 1
+                        retries = self.retry_count
+                        retry_delay_seconds = min(
+                            FLUSH_RETRY_MAX_SECONDS,
+                            FLUSH_RETRY_BASE_SECONDS * (2 ** (retries - 1)),
+                        )
+                        self.next_flush_at = time.monotonic() + retry_delay_seconds
+                        self.pending = lines + self.pending
+                        FLUSHER.hold(self)
+                if retry_delay_seconds is None:
+                    logger.error(
+                        "dropped %d log lines of %s after %d retries (%s): %s",
+                        len(lines),
+                        self.item.id,
+                        retries,
+                        type(transient_error).__name__,
+                        transient_error,
                     )
-                    self.next_flush_at = time.monotonic() + retry_delay_seconds
-                    self.pending = lines + self.pending
-                    FLUSHER.hold(self)
-            if retry_delay_seconds is None:
-                logger.error(
-                    "dropped %d log lines of %s after %d retries (%s): %s",
+                else:
+                    logger.warning(
+                        "could not keep %d log lines of %s; retrying in %.1fs (%d/%d) (%s): %s",
+                        len(lines),
+                        self.item.id,
+                        retry_delay_seconds,
+                        retries,
+                        MAX_FLUSH_RETRIES,
+                        type(transient_error).__name__,
+                        transient_error,
+                    )
+            elif permanent_error is not None:
+                with self.lock:
+                    self.retry_count = 0
+                    self.next_flush_at = None
+                    self.rebase_pending_locked(lines[0].number)
+                    if self.pending:
+                        FLUSHER.hold(self)
+                    else:
+                        FLUSHER.discard(self)
+                logger.warning(
+                    "dropped %d log lines of %s after permanent error (%s): %s",
                     len(lines),
                     self.item.id,
-                    retries,
-                    type(error).__name__,
-                    error,
+                    type(permanent_error).__name__,
+                    permanent_error,
                 )
             else:
-                logger.warning(
-                    "could not keep %d log lines of %s; retrying in %.1fs (%d/%d) (%s): %s",
-                    len(lines),
-                    self.item.id,
-                    retry_delay_seconds,
-                    retries,
-                    MAX_FLUSH_RETRIES,
-                    type(error).__name__,
-                    error,
-                )
-        except Exception as error:
-            with self.lock:
-                self.retry_count = 0
-                self.next_flush_at = None
-                if not self.pending:
-                    FLUSHER.discard(self)
-            logger.warning(
-                "dropped %d log lines of %s after permanent error (%s): %s",
-                len(lines),
-                self.item.id,
-                type(error).__name__,
-                error,
-            )
-        else:
-            with self.lock:
-                self.retry_count = 0
-                self.next_flush_at = None
-                if not self.pending:
-                    FLUSHER.discard(self)
+                with self.lock:
+                    self.retry_count = 0
+                    self.next_flush_at = None
+                    if self.pending:
+                        FLUSHER.hold(self)
+                    else:
+                        FLUSHER.discard(self)
 
 
 class Flusher:
@@ -242,7 +335,7 @@ def capture_log(queue: WorkQueue, item: WorkItem) -> Iterator[None]:
         yield
     finally:
         CURRENT_LOG.reset(token)
-        log.flush()
+        log.flush(force=True)
 
 
 __all__ = [
