@@ -1,4 +1,4 @@
-/* eslint-disable @next/next/no-img-element -- static logo files, no optimization pipeline */
+/* oxlint-disable nextjs/no-img-element -- static logo files, no optimization pipeline */
 
 type Institution = { name: string; file: string; height: number };
 

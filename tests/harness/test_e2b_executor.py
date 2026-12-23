@@ -263,6 +263,7 @@ def fake_sandbox_class(answers, sandbox=None, running=()):
     class FakeSandbox:
         create_calls: list[dict] = []
         list_queries: list = []
+        list_options: list[dict] = []
         connect_calls: list[tuple] = []
 
         @classmethod
@@ -276,6 +277,7 @@ def fake_sandbox_class(answers, sandbox=None, running=()):
         @classmethod
         def list(cls, query, **kwargs):
             cls.list_queries.append(query)
+            cls.list_options.append(kwargs)
             return SimpleNamespace(next_items=lambda: list(running))
 
         @classmethod
@@ -480,6 +482,20 @@ def test_open_uses_the_sandbox_of_its_key_when_e2b_does_not_know_the_outcome(mon
         assert fake.connect_calls[0][1]["api_key"] == "test-key"
     finally:
         session.close()
+
+
+def test_open_bounds_the_search_for_the_sandbox_of_its_key_by_the_configured_request_timeout(monkeypatch, e2b_sdk):
+    class SlowStartExecutor(E2BExecutor):
+        def sandbox_options(self):
+            return {"request_timeout": 210}
+
+    e2b = e2b_sdk.module
+    unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
+    fake = fake_sandbox_class([unknown], sandbox=MagicMock(), running=[SimpleNamespace(sandbox_id="sandbox-1")])
+    monkeypatch.setattr(e2b, "Sandbox", fake)
+    SlowStartExecutor(api_key="test-key", template="custom").open().close()
+    assert fake.list_options[0]["request_timeout"] == 210.0
+    assert fake.connect_calls[0][1]["request_timeout"] == 210.0
 
 
 def test_open_fails_when_e2b_does_not_know_the_outcome_and_no_sandbox_has_its_key(monkeypatch, e2b_sdk):
