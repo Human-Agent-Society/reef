@@ -27,8 +27,9 @@ def make_samples(owner: Scenario | Trainer, served: ServedArtifacts | None = Non
 
 
 def without_samples_worker(dispatcher: Dispatcher) -> Dispatcher:
-    """Stop the samples worker of ``dispatcher``, a dispatcher that runs control and has loaded no scenario yet, and
-    return the dispatcher: only the test makes samples (``make_samples``)."""
+    """Stop the samples worker of ``dispatcher``, a dispatcher that runs control, and return the dispatcher: from now
+    on only the test makes samples (``make_samples``). Call it before a scenario loads, or while no selection is due.
+    """
     with dispatcher.workers.lock:
         workers = [worker for worker in dispatcher.workers.workers if isinstance(worker, SamplesWorker)]
         for worker in workers:

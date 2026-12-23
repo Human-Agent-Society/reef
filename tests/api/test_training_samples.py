@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.samples_service import without_samples_worker
 from tests.support.trajectory_uploads import (
     DATA,
     HEADERS,
@@ -318,6 +319,8 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
                 AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={}) for _ in range(4)
             ]
             records = scenario.store.records
+            # The samples worker would read these records too, and so move the backlog.
+            without_samples_worker(dispatcher)
             records.append_many(inferences[:2])
             first_read, last_read = (sequence for sequence, _ in records.replay_page("s"))
             assert take_idle(queue).id == "last"
@@ -407,7 +410,7 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
 
         # A retry has its own log, and the log of the first attempt stays readable.
         queue.fail(SAMPLES_QUEUE, "task", "w", "selection stopped", retryable=False)
-        queue.retry(SAMPLES_QUEUE, "task")
+        queue.retry(SAMPLES_QUEUE, "task", now=time.time() + IDLE_SECONDS)
         assert take_idle(queue).attempt_count == 2
         queue.logs.append(SAMPLES_QUEUE, "task", 2, [WorkLogLine(0, 2.0, "INFO", "reef.test", "retry began")])
         for query, attempt, running, messages in (
