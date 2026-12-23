@@ -373,7 +373,12 @@ def test_train_route_needs_no_inference_and_retries_do_not_train_twice(tmp_path,
             }
             response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=body)
             assert response.status == 200, await response.text()
-            assert (await response.json())["request_type"] == "train"
+            answer = await response.json()
+            assert (answer["request_id"], answer["agent_record_id"], answer["request_type"]) == (
+                "request-1",
+                "request-1",
+                "train",
+            )
             assert await asyncio.to_thread(called.wait, 5)
             assert seen[0][0].text == "Prefer tests first"
             assert seen[0][1] == ()

@@ -640,6 +640,7 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_
                     # other failure. A rollout that still runs has none.
                     failed_cause = "sandbox_lost" if repeat == 99_999 else "harness_error"
                     assert row["cause"] == (failed_cause if state == "failed" else None)
+                    assert row["outcome"] == ("unscored" if state == "failed" else None)
                 if state == "running":
                     for item in taken:
                         assert item is not None
