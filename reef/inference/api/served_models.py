@@ -67,9 +67,9 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
 
     The result is None for a request without a message. It is also None for a request with ``previous_response_id``
     and no ``session_key``, because that request holds only its new input. The system text comes from ``system``,
-    ``instructions`` or the first system or developer message. Billing-header system blocks
-    (``x-anthropic-billing-header:``) are ignored so changing header values keep one bucket. The messages come from
-    ``messages`` or ``input``.
+    ``instructions`` or the first system or developer message. Billing-header blocks
+    (``x-anthropic-billing-header:``) are ignored in list-valued ``system`` only, so changing header values keep one
+    bucket while ``instructions`` stays unchanged. The messages come from ``messages`` or ``input``.
     """
     if session_key:
         head = [scenario, session_key]
@@ -88,7 +88,7 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
             return "" if found is None else message_text(found.get("content"))
 
         raw_system = payload.get("system", payload.get("instructions"))
-        if isinstance(raw_system, list):
+        if "system" in payload and isinstance(raw_system, list):
             raw_system = strip_billing_header_blocks(raw_system)
         system = message_text(raw_system) or first_text("system", "developer")
         head = [scenario, system, message_text(messages[0].get("content")), first_text("user")]

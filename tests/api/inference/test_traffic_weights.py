@@ -182,6 +182,14 @@ def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload()
             "math", {"system": kept, "messages": chat("hi")["messages"]}
         ) != conversation_bucket("math", chat("hi"))
 
+    instructions_list = [
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=1;"},
+        {"type": "text", "text": "be brief"},
+    ]
+    assert conversation_bucket("math", {"instructions": instructions_list, "input": "hi"}) != conversation_bucket(
+        "math", {"instructions": "be brief", "input": "hi"}
+    )
+
 
 @pytest.mark.unit
 def test_conversations_split_near_the_weights() -> None:
