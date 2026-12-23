@@ -3,27 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.round_scripts import TOKEN, bearer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import RoundStoreError, scenario_recipe_rounds, scenario_recipe_runs
-from reef.core.http.auth import RoundCredential, round_token_for
 
-TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
-
-
-def bearer(run_id: str, phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
-    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the run ``run_id`` of ``s``."""
-    credential = RoundCredential("s", run_id, round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 @pytest.mark.integration

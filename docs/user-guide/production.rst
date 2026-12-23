@@ -260,10 +260,14 @@ Working copies and caches can be built again. A Tinker artifact also needs its r
 Upgrade from a Reef that wrote older formats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Back up first: the data store upgrades in one transaction, and older Reef versions then refuse it. A data store or
-record schema that is newer than this version fails, and Reef changes nothing. This version reads only
-``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For older formats, use a new
-deployment directory or schema, and create the scenarios again. Reef leaves the old data.
+Back up first. The data store and each scenario database upgrade in one transaction when Reef first opens them.
+The upgrade rewrites old names in stored settings and evaluations to the current names. An older Reef then refuses
+the data store and a PostgreSQL record schema, so upgrade all services of the deployment together. A data store,
+record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. To roll
+back, restore the backup.
+
+This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
+older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.
 
 A deployment file that named the data store by its class (``module: ...PostgresDataStore`` with ``config``) fails at
 startup. Replace that mapping with ``data-store: postgres``, ``data-database-url`` (the old ``database_url``) and

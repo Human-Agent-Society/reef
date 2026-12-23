@@ -17,6 +17,7 @@ from tests.api.inference.served_artifacts import (
 )
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
 from tests.support.harness_jobs import COMPONENT, MODEL, harness_recipe
+from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
@@ -32,7 +33,6 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import WITHDRAWAL, ScheduledStop
-from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import FixedEngineClients
 from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination

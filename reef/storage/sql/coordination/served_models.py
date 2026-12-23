@@ -439,12 +439,6 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             )
         return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
 
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
-            self.checked(connection, control_lease_number)
-            if connection.execute(delete(self.tables.scheduled_stop).where(*self.stop_condition(served))).rowcount:
-                counter.next()
-
     def all_served(self) -> frozenset[ServedArtifact]:
         with self.database.read() as connection:
             rows = connection.execute(select(self.tables.served_model)).mappings().all()

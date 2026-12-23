@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.support.harness_jobs import configured_component, objects_of
+from tests.support.recipe_files import load_recipe_config
 
-from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.train.harness_backend.methods.ace.algorithm import ACE, ACESettings

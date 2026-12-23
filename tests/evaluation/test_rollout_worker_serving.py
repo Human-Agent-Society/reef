@@ -68,6 +68,7 @@ from reef.core.work.evaluation import (
     rollout_of,
     template_item_id,
 )
+from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
@@ -133,7 +134,9 @@ def test_a_trial_starts_the_prepared_images_that_its_template_item_made_for_its_
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
-    assert TaskTemplateWorker(queue, endpoints, ImageBuilder([PREPARED_ENTRY]), worker_id="t").run_once()
+    assert TaskTemplateWorker(
+        queue, endpoints, ImageBuilder((PreparedImage.from_json(PREPARED_ENTRY),)), worker_id="t"
+    ).run_once()
     template = queue.read(EVALUATIONS_QUEUE, item_id)
     # The item keeps the images with the task files that they were verified for.
     assert template.state == "finished"
@@ -174,16 +177,27 @@ def test_a_trial_starts_no_prepared_image_of_other_or_unknown_task_files(tmp_pat
 
 
 @pytest.mark.unit
-def test_a_template_item_whose_builder_gives_forged_images_fails_as_retryable(tmp_path):
+@pytest.mark.parametrize(
+    ("images", "error"),
+    [
+        # A builder written for the JSON objects that an older Reef took.
+        ([PREPARED_ENTRY], "a tuple of PreparedImage values"),
+        (
+            (PreparedImage.from_json(PREPARED_ENTRY), PreparedImage.from_json(PREPARED_ENTRY)),
+            "same directory and source image",
+        ),
+    ],
+    ids=["json-objects", "same-environment"],
+)
+def test_a_template_item_whose_builder_gives_invalid_images_fails_as_retryable(tmp_path, images, error):
     queue = memory_coordination().work_queue
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
-    forged = [{**PREPARED_ENTRY, "image": "registry.example/tasks/add:latest"}]
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
-    assert TaskTemplateWorker(queue, endpoints, ImageBuilder(forged), worker_id="t").run_once()
+    assert TaskTemplateWorker(queue, endpoints, ImageBuilder(images), worker_id="t").run_once()
     item = queue.read(EVALUATIONS_QUEUE, item_id)
-    assert item.state == "queued" and "host/repository@sha256" in str(item.error)
+    assert item.state == "queued" and error in str(item.error)
 
 
 @pytest.mark.unit

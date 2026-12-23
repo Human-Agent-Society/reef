@@ -44,15 +44,6 @@ def reference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflinePipelin
     return offline_pipeline(EXAMPLE / "serve.yaml", path)
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def comparison_sets(samples) -> set[frozenset[tuple[str, float]]]:
     """The comparison sets of ``samples``: each the replies and rewards of the samples of one group. Each reply names
     its rollout."""

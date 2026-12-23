@@ -159,15 +159,6 @@ def stream(now: float) -> list[AgentRecord]:
 
 
 @pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
-@pytest.fixture
 def transformers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The fake tokenizer for the recipe classes in this process, and for the round script's process."""
     directory = tmp_path / "packages"

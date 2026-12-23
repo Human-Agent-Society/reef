@@ -19,6 +19,7 @@ from tests.support.harness_service import (
     harness_dispatcher,
     mode_mount,
     seed_root,
+    train_request,
 )
 from tests.support.records import memory_records
 from tests.support.samples_service import make_samples
@@ -49,10 +50,6 @@ REQUIRES = [
 #: A rules patch the scorer prefers (it looks for "marker"), and one it does not.
 MARKER = TreePatch(changed_rules("marker rules\n"))
 PLAIN = TreePatch(changed_rules("plain rules\n"))
-
-
-def train_request(text: str = TEXT, session: str = "3f1c2a9d0b7e", artifact_id: str = "rel-0") -> dict:
-    return {"text": text, "session": session, "artifact_id": artifact_id}
 
 
 async def post_request(client: TestClient, body: object, scenario: str = "agents"):
@@ -231,7 +228,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
         await client.start_server()
         try:
             twilio = {"name": "twilio", "kind": "service", "extra": 1, "prompt": " Connect the Twilio account "}
-            response = await post_request(client, {**train_request(), "requires": [*REQUIRES, twilio]})
+            response = await post_request(client, {**train_request(TEXT), "requires": [*REQUIRES, twilio]})
             assert response.status == 200, await response.text()
             answer = await response.json()
             stored = scenario.training_requests.get(answer["agent_record_id"])
@@ -295,7 +292,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
                 ([{"name": "x", "kind": "env", "prompt": "p" * 201}], "prompt must be at most 200 characters"),
                 ("TWILIO_SID", "must be a list"),
             ):
-                response = await post_request(client, {**train_request(), "requires": requires})
+                response = await post_request(client, {**train_request(TEXT), "requires": requires})
                 assert response.status == 400 and message in await response.text()
             # Only the two accepted requests are stored; the first one's job submission consumed it.
             for _ in range(200):
@@ -516,7 +513,7 @@ def test_the_manifest_carries_the_addressed_artifacts_requires(tmp_path: Path) -
             headers = {"x-reef-scenario": "agents"}
             base = await (await client.get("/reef/harness", headers=headers)).json()
             assert base["requires"] == []
-            response = await post_request(client, {**train_request(), "requires": REQUIRES})
+            response = await post_request(client, {**train_request(TEXT), "requires": REQUIRES})
             assert response.status == 200, await response.text()
             (row,) = await committed(scenario, 1)
             assert row["metrics"]["selected"] is True
@@ -632,7 +629,7 @@ def test_an_activated_artifact_needs_what_it_named(tmp_path: Path) -> None:
         try:
             headers = {"x-reef-scenario": "agents"}
             base = (await (await client.get("/reef/harness", headers=headers)).json())["artifact_id"]
-            response = await post_request(client, {**train_request(), "requires": REQUIRES})
+            response = await post_request(client, {**train_request(TEXT), "requires": REQUIRES})
             assert response.status == 200, await response.text()
             await committed(scenario, 1)
             rows = (await (await client.get("/reef/harness/artifacts", headers=headers)).json())["artifacts"]
