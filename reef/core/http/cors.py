@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 from aiohttp import web
 
-from reef.core.http.errors import error_response, raised_answer
+from reef.core.http.errors import error_response, model_route, raised_answer
 from reef.core.http.origins import console_origins
 
 METHODS = frozenset({"GET", "POST", "DELETE"})
@@ -30,6 +30,8 @@ def configure_browser_access(app: web.Application, origins: Iterable[str]) -> No
         if origin is None:
             return await handler(request)
         if origin not in allowed:
+            if model_route(request):
+                raise web.HTTPForbidden(text="console origin is not allowed")
             raise raised_answer(error_response(403, "forbidden", "console origin is not allowed", retryable=False))
         if request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers:
             method = request.headers["Access-Control-Request-Method"]

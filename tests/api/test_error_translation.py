@@ -425,17 +425,46 @@ def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> 
             credential = {"Authorization": "Bearer secret"}
             for path, headers in (("/own", credential), ("/raised", credential), ("/own", {})):
                 caplog.clear()
-                with caplog.at_level(logging.INFO, logger="reef.core.http.errors"):
+                with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
                     answered = await client.get(path, headers=headers)
                 assert answered.status >= 400
                 messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
                 assert messages == [
-                    f"GET {path} answered HTTP {answered.status} (request {answered.headers['X-Request-ID']})"
+                    f"GET {path!r} answered HTTP {answered.status} (request {answered.headers['X-Request-ID']})"
                 ]
+            # Percent-encoded newlines are escaped so one refusal stays on one log line.
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+                answered = await client.get("/own%0aforged", headers=credential)
+            assert answered.status == 404
+            messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+            assert len(messages) == 1 and "\n" not in messages[0] and "\\nforged" in messages[0]
         finally:
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_missing_boto3_is_not_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from reef.artifact.sources import S3Reader
+    from reef.core.http.errors import translate_error
+
+    real_import = builtins.__import__
+
+    def block_boto3(name: str, *args, **kwargs):
+        if name == "boto3":
+            raise ImportError("no boto3")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_boto3)
+    with pytest.raises(Exception) as raised:
+        S3Reader().open("s3://bucket/prefix")
+    response = translate_error(raised.value)
+    assert response is not None and response.status == 503
+    assert json.loads(response.text or "")["error"]["retryable"] is False
 
 
 def concrete_path(template: str) -> str:

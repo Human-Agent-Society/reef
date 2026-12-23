@@ -528,11 +528,13 @@ def create_app(
             dispatcher.workers.begin_stop()
 
         app.on_shutdown.append(stop_taking_work)
-    if routing is not None:
-        app.middlewares.insert(1, routed_routes_only)
-        app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
         serve_managed_lifecycle(app, request_handling, lifecycle, writes)
+    if routing is not None:
+        # After translate_errors (and after the managed acceptance middleware), so a refused non-model path
+        # gets the JSON error body and admitted model errors stay inside the root lease.
+        app.middlewares.append(routed_routes_only)
+        app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     configure_browser_access(app, console_origins)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.

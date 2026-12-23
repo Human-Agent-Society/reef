@@ -474,6 +474,8 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path,
         async with routed_service(tmp_path, managed=True) as service:
             response = await service.client.request(method, path, headers=routing_headers(), json={"model": "auto"})
             assert response.status == 404
+            body = await response.json()
+            assert body["error"]["code"] == "not_found" and body["request_id"] == response.headers["X-Request-ID"]
             # The lifecycle stays private even with its own token; on public TCP that token opens nothing.
             control = await service.client.request(method, path, headers=CONTROL_HEADERS, json={})
             assert control.status == 401
