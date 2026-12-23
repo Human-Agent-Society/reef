@@ -230,9 +230,9 @@ variant trains only when the mean is inside the band and the rewards vary. `meas
   meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. It starts from the
   artifact that waits, and when it ends too, its own artifact waits in that place. When a person activates another
   version, the calibration starts again, and the artifact that waited is not proposed.
-- **Do not activate another version during a calibration.** A round knows the version that served when it opened, and
-  Reef runs the rollouts on the version that serves when they start. A version that a person activates between the two
-  gives a part of the rewards, and the round does not see it.
+- **You can activate another version during a calibration.** Reef names the version that the rollouts ran on. When it is
+  another one than the calibration began with, their rewards do not count, and the calibration starts again on the
+  version that serves. It keeps its time limit of 6 hours, so with many activations a variant can end as not measured.
 - **A rollout without a score is no pass rate.** It runs once more. A variant with fewer than two scores is refused as not
   measured. So is one whose calibration takes more than 6 hours. With `calibration: measure`, each of them trains, and the
   log says what was found.
@@ -385,8 +385,6 @@ difference clears zero, nor does any difference between the run with variants an
   one-reply `prompt` Designer exist only in the recipe classes.
 - The variants and the calibration of the recipe directory have run only against stand-ins of E2B, Claude Code and the
   policy.
-- A calibration can start while Reef still loads the version that a round activated. Its rollouts can then fail, and the
-  variant can count as not measured.
 - Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
 - By default each train task trains once, before its pass rate is known. The training pool review or
   `calibration: refuse` keeps tasks outside the band from training.

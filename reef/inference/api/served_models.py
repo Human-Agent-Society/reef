@@ -16,19 +16,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
-from reef.inference.startup import STARTUP_FAILED_PREFIX
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels
 
 logger = logging.getLogger(__name__)
-
-
-def startup_error(error: str | None) -> str:
-    """What a failed startup status says: the message of a runtime's ``StartupFailedError`` (RFC #1299), else a fixed
-    text, since other errors can hold paths or secrets."""
-    if error is not None and error.startswith(STARTUP_FAILED_PREFIX):
-        return error.removeprefix(STARTUP_FAILED_PREFIX)
-    return "The inference engine did not start. Check the service logs."
 
 
 class NotServedError(ReefError):
@@ -215,5 +206,4 @@ __all__ = [
     "provider_response",
     "read_object",
     "row_for_model",
-    "startup_error",
 ]

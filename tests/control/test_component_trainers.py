@@ -678,6 +678,23 @@ def declared_live(*, harness: bool) -> LiveObjects:
 
 
 @pytest.mark.unit
+def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
+    tmp_path: Path, dispatchers: _Dispatchers
+) -> None:
+    factory = _repository(tmp_path)
+    training = DeclaredFacts()
+    training.trains_scenario_models = True
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=training)
+    first, _ = dispatchers.open(recipe=Recipe(), live=live, backend_factory=factory)
+    assert _scenario(first).snapshot_queries.root_source.empty_weights
+    first.close()
+    second, _ = dispatchers.open(recipe=Recipe(), live=LiveObjects(), backend_factory=factory)
+    reopened = _scenario(second)
+    assert reopened.components.names == ()
+    assert not reopened.missing_weights()
+
+
+@pytest.mark.unit
 def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     tmp_path: Path, dispatchers: _Dispatchers
 ) -> None:
@@ -1070,6 +1087,50 @@ def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the
     assert append_commit(new, WEIGHTS) == [("i1", "r1")]
     assert training.submitted == [job]
     assert new.store.history()[-1].training_job_id == job.job_id
+
+
+@pytest.mark.unit
+def test_an_empty_weights_start_keeps_the_harness_seed(
+    tmp_path: Path, dispatchers: _Dispatchers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    weights = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
+    weights.facts.trains_scenario_models = True
+    dispatcher, _ = dispatchers.open(hold_local_cycles=True, training=weights)
+    scenario = _scenario(dispatcher)
+    status = scenario.artifact_status()
+    assert status[WEIGHTS] == {"active": None, "training_start": None}
+    harness = status[HARNESS]["active"]
+    assert harness and status[HARNESS]["training_start"] == harness
+    assert scenario.active_artifact_ids() == {HARNESS: harness}
+    assert scenario.trainer_for(HARNESS).has_training_start
+    assert not scenario.trainer_for(WEIGHTS).has_training_start
+
+    def activate(component: str) -> str:
+        tree = tmp_path / component
+        tree.mkdir()
+        (tree / f"{component}.txt").write_text("edited")
+        selected = scenario.artifact_changes.publish_import(
+            Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
+        )
+        scenario.artifact_changes.activate(selected.artifact_id, component)
+        return selected.artifact_id
+
+    updated = activate(HARNESS)
+    assert scenario.active_artifact_ids() == {HARNESS: updated}
+    empty_commit = scenario.commit_number
+    with pytest.raises(ReefError, match="select weights"):
+        dispatcher.serving.set_served(scenario.name, {updated: 100}, HARNESS)
+    scenario.set_serves(True)
+    assert not scenario.serves
+    model = activate(WEIGHTS)
+    # A failed manifest read after load cannot turn real weights back into the empty root.
+    queries = scenario.snapshot_queries
+    monkeypatch.setattr(queries, "creation_components", lambda commit_number: None)
+    assert scenario.serves
+    assert scenario.active_artifact_ids() == {HARNESS: updated, WEIGHTS: model}
+    with pytest.raises(ValueError, match="no weights to restore"):
+        scenario.artifact_changes.restore(empty_commit)
+    assert scenario.artifact_changes.restore(scenario.commit_number) == {HARNESS: updated, WEIGHTS: model}
 
 
 @pytest.mark.unit

@@ -66,7 +66,8 @@ with the served adapter.
 .. container:: errors
 
    400
-       A body that is not a JSON object or that the handler refuses, or a streaming rollout call.
+       A body that is not a JSON object, that the handler refuses or that Reef cannot convert, or a streaming rollout
+       call.
    404
        A scenario that does not exist or serves nothing.
    503
@@ -102,7 +103,8 @@ Create a response
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an OpenAI Responses body.
+As ``POST /v1/chat/completions``, with an OpenAI Responses body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
+the call for a model that answers Chat Completions.
 
 **Request:** as for chat completions.
 
@@ -118,7 +120,8 @@ Create a message
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an Anthropic Messages body.
+As ``POST /v1/chat/completions``, with an Anthropic Messages body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
+the call for a model that answers Chat Completions.
 
 **Request:** as for chat completions. ``logprobs`` and ``return_token_ids`` add ``logprobs.content``,
 ``prompt_token_ids`` and ``token_ids`` as Reef extensions, in ``message_delta`` on a stream.

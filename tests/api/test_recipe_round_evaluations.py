@@ -23,11 +23,14 @@ from tests.support.artifact_evaluations import (
     ArtifactHandler,
     ArtifactRuntime,
     JudgingLab,
+    LoadingRuntime,
     ModelCallingLab,
     created,
     evaluating_server,
+    imported_weights,
 )
-from tests.support.runtime_stubs import served_weights_live
+from tests.support.polling import wait_until
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
@@ -45,10 +48,12 @@ from reef.control.recipe.round_store import (
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
+from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
+from reef.core.work.inference import ScenarioModel
 from reef.evaluation.activation import EvaluatedActivation
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
@@ -143,8 +148,9 @@ def with_round(
     *,
     lab: TaskLab | None = None,
     runtime: ArtifactRuntime | None = None,
+    live: LiveObjects | None = None,
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime or ArtifactRuntime()))
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live or served_weights_live(runtime or ArtifactRuntime()))
     dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
@@ -194,6 +200,8 @@ def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_
             1.0,
         )
         assert sorted(task["task"] for task in read["tasks"]) == sorted(tasks.values()) and read["next"] is None
+        # The evaluated artifact is the model.
+        assert (read["model"], read["model_artifact_id"]) == (None, opened.artifact_id)
         scored = {
             "state": "scored",
             "score": 1.0,
@@ -503,6 +511,44 @@ def test_a_script_reads_no_part_of_a_key_that_the_cut_opens() -> None:
         "[redacted credential]": {"text": "[redacted credential]"},
         "[redacted credential] (3)": 1,
     }
+
+
+def test_a_script_waits_with_its_key_until_the_active_version_serves(tmp_path: Path) -> None:
+    runtime = LoadingRuntime()
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+
+    async def check(opened: Round) -> None:
+        benchmark, _ = await opened.tasks("made", "a")
+        await asyncio.to_thread(wait_for_serving, opened.dispatcher, "s")
+        fields = {**AGENT, "artifact_id": None, "model": "active", "benchmark": benchmark}
+        early = await opened.evaluate("early", **fields)
+        trained = imported_weights(opened.dispatcher, tmp_path / "trained", "w2")
+        runtime.loads.clear()
+        await asyncio.to_thread(opened.dispatcher.serving.activate, "s", trained, "weights")
+        assert "model_not_ready" in await opened.evaluate("e", status=409, **fields)
+        assert opened.rounds.filed_evaluation("src", "e") is None
+        # A key whose evaluation runs finds it, whatever serves now.
+        assert await opened.evaluate("early", **fields) == early
+        runtime.loads.set()
+        read = opened.dispatcher.coordination.served_models.read
+        await asyncio.to_thread(wait_until, lambda: read(ScenarioModel("s")).artifact_id == trained)
+        await opened.evaluate("e", **fields)
+        assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
+
+        # Each answer names the version that its evaluation runs on, whatever serves now.
+        async def model_of(key: str) -> tuple[str | None, str | None]:
+            read = await opened.call("GET", f"/evaluations/{key}", params={"limit": 1})
+            return read["model"], read["model_artifact_id"]
+
+        assert await model_of("early") == ("base", opened.artifact_id)
+        assert await model_of("e") == ("base", trained)
+        await opened.evaluate("checks", benchmark=benchmark, artifact_id=None, harness={"name": "oracle"})
+        assert await model_of("checks") == (None, None)
+
+    try:
+        with_round(tmp_path, check, live=live)
+    finally:
+        runtime.loads.set()
 
 
 def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:

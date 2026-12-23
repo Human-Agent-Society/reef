@@ -104,7 +104,14 @@ def test_the_guard_exits_with_the_status_of_a_command_that_exits(exit_code: int,
 
 def test_retire_group_after_exit_stops_a_descendant_that_outlives_the_command(tmp_path: Path) -> None:
     pid_file = tmp_path / "pid"
-    script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {STUBBORN!r}, {str(pid_file)!r}])\n"
+    # The guard ends the group 0.1 s after the command: the command stays until its descendant runs.
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+        f"subprocess.Popen([sys.executable, '-c', {STUBBORN!r}, str(pid_file)])\n"
+        "while not (pid_file.exists() and pid_file.read_text()):\n"
+        "    time.sleep(0.01)\n"
+    )
     guard, owner = start_guard(
         "--grace-seconds", "0.1", "--retire-group-after-exit", "--", sys.executable, "-c", script
     )

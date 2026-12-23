@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from reef.execution.executor.base import Executor
-from reef.inference.engines.control import EngineSettings
+from reef.inference.engines.control import EngineDescription, EngineSettings
 
 #: Engine arguments Reef derives from its own settings; ``options`` may not repeat them.
 RESERVED_OPTIONS = frozenset({"model", "host", "port", "tensor_parallel_size", "enable_sleep_mode"})
@@ -15,6 +15,10 @@ RESERVED_OPTIONS = frozenset({"model", "host", "port", "tensor_parallel_size", "
 @dataclass(frozen=True)
 class VLLMSettings(EngineSettings):
     """One model served by identical single-node vLLM engines on the reserved inference GPUs."""
+
+    engine: ClassVar[EngineDescription] = EngineDescription(
+        name="vLLM", serving_worker="reef.inference.engines.vllm.worker:VLLMWorker"
+    )
 
     model_path: str
     num_gpus: int
@@ -29,7 +33,7 @@ class VLLMSettings(EngineSettings):
     pause_mode: str = "in_place"
     request_timeout: float = 600
     startup_timeout: float = 14400
-    executor: str | type[Executor] = "reef.inference.engines.vllm.control:VLLMExecutor"
+    executor: str | type[Executor] = "reef.inference.engines.control:EngineExecutor"
     executor_options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -69,3 +73,12 @@ class VLLMSettings(EngineSettings):
     @property
     def engine_count(self) -> int:
         return self.num_gpus // self.gpus_per_engine
+
+    def engine_environment(self) -> dict[str, str]:
+        """Ray must leave device visibility alone: every engine names its own GPUs."""
+        return {
+            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+            "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
+            "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
+            **self.env_vars,
+        }

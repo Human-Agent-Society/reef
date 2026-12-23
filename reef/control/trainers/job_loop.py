@@ -96,27 +96,30 @@ class RunningJob:
 class JobLoopState:
     """The state a trainer commits: its training start, the running jobs, and the jobs that ended.
 
-    Values: ``start`` is the training start as the training component reads it, a non-empty string: the start of a job
-    that names none. A new trainer starts at ``TrainingComponent.root_start``. ``jobs`` are the running jobs in the
-    order of their submission, with distinct IDs; at most one of them continues the training start. ``finished_jobs`` is the number of jobs that ended, finished or
+    Values: ``start`` is the training start as the training component reads it, a non-empty string, or None until
+    the first selection on a scenario created without weights. Only jobs with their own start can run then.
+    ``jobs`` are the running jobs in the order of their submission, with distinct IDs. At most one of them
+    continues the training start. ``finished_jobs`` is the number of jobs that ended, finished or
     failed, a non-negative int. ``last_job`` is the outcome of the last of them, and it is ``None`` exactly when
     ``finished_jobs`` is 0.
     Purpose: ``JobLoop`` makes each next value, and the commit history stores it as ``to_dict()``; ``from_dict`` reads
     it back.
     """
 
-    start: str
+    start: str | None
     jobs: tuple[RunningJob, ...] = ()
     finished_jobs: int = 0
     last_job: JobOutcome | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.start, str) or not self.start:
-            raise ValueError("JobLoopState.start must be a non-empty string")
+        if self.start is not None and (not isinstance(self.start, str) or not self.start):
+            raise ValueError("JobLoopState.start must be a non-empty string or None")
         if not isinstance(self.jobs, tuple) or not all(isinstance(job, RunningJob) for job in self.jobs):
             raise TypeError("JobLoopState.jobs must be a tuple of RunningJob")
         if len({job.job_id for job in self.jobs}) != len(self.jobs):
             raise ValueError("JobLoopState.jobs must have distinct job IDs")
+        if self.start is None and any(job.train_from is None for job in self.jobs):
+            raise ValueError("a continuing job needs a training start")
         if sum(job.train_from is None for job in self.jobs) > 1:
             raise ValueError("at most one job of JobLoopState.jobs continues the training start")
         require_count(self.finished_jobs, "JobLoopState.finished_jobs")
@@ -287,6 +290,8 @@ class JobLoop:
         """Whether ``submit`` takes one more job now; ``continues`` is whether the job continues the training start.
         Such jobs run one at a time, since each begins where the one before ended; a cancelled one counts until its
         end is committed. So does every job of a component without ``TrainingBackendFacts.concurrent_jobs``."""
+        if continues and state.start is None:
+            return False
         if not self.component.facts.concurrent_jobs:
             return not state.jobs
         # A cancelled job that continued the start before runs until its end is committed: the next such job waits.
@@ -324,12 +329,14 @@ class JobLoop:
         request = data.request
         if request is not None and request.isolated and (train_from is None or train_from != request.train_from):
             raise ValueError("an isolated job must start from the artifact its request named")
+        start = state.start if start is None else start
+        if start is None:
+            raise ValueError("select a training artifact or specify train_from before training")
         if not self.accepts_job(state, continues=train_from is None):
             raise ValueError("the trainer runs one such job at a time")
         # A scenario starts to train, and binds the training, with its first job.
         self.bind_training()
         backend = self.component.facts.name
-        start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)
         running = RunningJob(job_id, start, train_from=train_from, isolated=request is not None and request.isolated)
         kind = data.sample_kind
