@@ -18,6 +18,7 @@ declares four things and, optionally, the checks of the agent's config files:
   model endpoint (``model_binding``).
 - ``run``: ``task``, the headless invocation (``{task}`` substituted
   per run), the variables beside the relocation ones, and optionally
+  ``container_env``, the variables that a run in a task's container adds,
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
@@ -413,6 +414,9 @@ class AdapterDescriptor:
     #: the matching set when it runs evaluation runs, so the served tree
     #: never carries a provider binding.
     model_binding: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)
+    #: Variables that only a run in a Harbor task's container gets, over ``env``. The container is the boundary there,
+    #: so an agent whose own sandbox cannot start in a container turns it off here and keeps it on the Reef host.
+    container_env: Mapping[str, str] = field(default_factory=dict)
     #: Service environment variables a run under the local executor keeps: the service's own value, else
     #: the default, where ``{home}`` is the service's home directory; an empty default leaves the variable
     #: unset. For a host tool the relocated ``HOME`` would otherwise hide, such as a docker CLI.

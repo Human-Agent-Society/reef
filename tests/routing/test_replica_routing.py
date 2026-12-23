@@ -135,6 +135,14 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
 
             other = await client.post("/v1/chat/completions", headers=routing_headers("math"), json=CHAT)
             assert other.status == 404
+
+            # A routed Scenario keeps the token, reserved-header and model checks.
+            chat = "/v1/chat/completions"
+            assert (await client.post(chat, json=CHAT)).status == 401
+            forged = await client.post(chat, headers={**routing_headers(), "x-selected-model": "teacher"}, json=CHAT)
+            assert forged.status == 400
+            unknown = await client.post(chat, headers=routing_headers(), json={**CHAT, "model": "other"})
+            assert unknown.status == 400
             assert len(router.selections) == 2
 
     asyncio.run(run())
@@ -173,24 +181,6 @@ def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeyp
 
     asyncio.run(run())
     assert stored_records(tmp_path)[0]["metadata"]["routing"]["router_config_hash"] == RUNTIME_HASH  # type: ignore[index]
-
-
-@pytest.mark.unit
-def test_a_manifest_scenario_keeps_the_routing_request_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
-            await wait_for_ready_status(client, 200)
-            assert (await client.post("/v1/chat/completions", json=CHAT)).status == 401
-            forged = await client.post(
-                "/v1/chat/completions", headers={**routing_headers(), "x-selected-model": "teacher"}, json=CHAT
-            )
-            assert forged.status == 400
-            unknown = await client.post(
-                "/v1/chat/completions", headers=routing_headers(), json={**CHAT, "model": "other"}
-            )
-            assert unknown.status == 400
-
-    asyncio.run(run())
 
 
 @pytest.mark.unit

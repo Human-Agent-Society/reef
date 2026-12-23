@@ -188,7 +188,7 @@ def test_runtime_definition_is_loaded_from_selected_dotted_factory(extension):
 
 
 def test_unknown_declared_recipe_and_runtime_fields_are_rejected(extension):
-    with pytest.raises(RecipeConfigError, match=r"reef\.typo"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.config\.typo"):
         resolve_deployment({"reef": {"recipe": "reef_config_extension:Training", "typo": 4}})
     with pytest.raises(RuntimeConfigError, match=r"unknown config fields.*typo"):
         RuntimeRegistry().build({"type": "reef_config_extension:Runtime", "typo": 1}, model_path="model")
@@ -273,6 +273,10 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
     result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "--inference.runtime.label" in result.stdout and "Lightweight label" in result.stdout
+    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
+    # Each scenario names its model, so no flag names the deployment's model.
+    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
+    assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
 
 
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):

@@ -14,7 +14,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import UploadRecipe, atif, dispatcher_for, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -25,6 +25,7 @@ from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
@@ -41,7 +42,9 @@ from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
+from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content
@@ -452,6 +455,9 @@ def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_pat
             assert both.status == 400 and "artifact_id or from model" in await both.text()
             # A scenario that names no model answers with the deployment's.
             assert (await client.post("/reef/scenarios", json={"name": "plain"})).status == 201
+            named = await client.post("/reef/scenarios", json={"name": "plain", "model": "provider/small"})
+            assert named.status == 409
+            assert "scenario 'plain' was created without a model" in (await named.json())["error"]["message"]
             assert (await (await client.get("/reef/scenarios/plain/settings")).json())["model"] is None
 
     asyncio.run(run())
@@ -596,7 +602,7 @@ def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path
             assert status["loaded_scenarios"] == 1
             refused = await client.post("/reef/scenarios", json={"name": "c"})
             assert refused.status == 409
-            assert "reef.max_scenarios" in await refused.text()
+            assert "reef.max-scenarios" in await refused.text()
         finally:
             await client.close()
 
@@ -759,6 +765,106 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
     with durable_dispatcher(tmp_path, backend) as replacement:
         replacement.lifecycle.sweeper.sweep()
         assert cleanup_items(replacement, "delivery")[-1][0] == "finished"
+
+
+def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) -> None:
+    """The namespace of the default owner already holds a trajectory of the scenario, so no other owner fits it."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            uploaded = await upload_trajectories(client, {}, "t1", scenario="s", base="/reef/namespaces/s/data")
+            assert uploaded.status == 201
+            refused = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+            assert refused.status == 400 and "it is set at creation" in await refused.text()
+            assert not dispatcher.scenarios.has("s")
+            assert dispatcher.storage.read_settings("s") == ScenarioSettings()
+            assert (await client.post("/reef/scenarios", json={"name": "s"})).status == 201
+            # The setter refuses with the same rule.
+            changed = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+            assert changed.status == 400 and "it is set at creation" in await changed.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_an_item_stored_after_the_request_began_still_holds_the_owner_of_a_new_scenario(tmp_path, monkeypatch) -> None:
+    """The creation checks the owner itself, so an upload that ends just before it counts."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    create = DispatcherLifecycle.create_scenario
+
+    def upload_then_create(lifecycle, scenario, *args, **kwargs):
+        dispatcher.storage.data_store.create(
+            "s", [NewItem("t1", atif("t1"), {"kind": "trajectory", "scenarios": {"s": "train"}})]
+        )
+        return create(lifecycle, scenario, *args, **kwargs)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(DispatcherLifecycle, "create_scenario", upload_then_create)
+                refused = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+                assert refused.status == 400 and "it is set at creation" in await refused.text()
+            assert not dispatcher.scenarios.has("s")
+            assert dispatcher.storage.read_settings("s") == ScenarioSettings()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("owner", [None, "other"])
+def test_a_creation_that_a_stop_interrupted_decides_nothing_of_the_next_one(tmp_path, monkeypatch, owner) -> None:
+    """The process stops after it stored the settings of a new scenario and before it registered the scenario."""
+    factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    first = durable_dispatcher(tmp_path, factory)
+
+    def stop(backend, root, *, metadata):
+        # A stopped process writes nothing more, so the refusal cannot take the settings back.
+        monkeypatch.setattr(first.storage, "write_settings", stopped_write)
+        raise ArtifactPublicationError("the process stops")
+
+    def stopped_write(scenario, settings):
+        raise ArtifactPublicationError("the process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryRepositoryBackend, "register", stop)
+        with pytest.raises(ArtifactPublicationError):
+            first.lifecycle.create_scenario("s", serves=False, owner="acme")
+    first.close()
+
+    with durable_dispatcher(tmp_path, factory) as value:
+        assert not value.scenarios.has("s") and value.storage.read_settings("s").owner == "acme"
+        current, created = value.lifecycle.create_scenario("s", owner=owner)
+        assert created
+        assert (value.settings.scenario_owner("s"), current.serves) == (owner or "s", True)
+
+
+def test_a_first_load_that_fails_keeps_the_scenario_and_the_repeated_request_loads_it(tmp_path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    request = {"name": "s", "owner": "acme", "serves": False}
+
+    def fail(*args, **kwargs):
+        raise ValueError("the store does not open")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(dispatcher.lifecycle.registry.factory, "recover_scenario", fail)
+                assert (await client.post("/reef/scenarios", json=request)).status == 400
+            assert dispatcher.scenarios.has("s")
+            again = await client.post("/reef/scenarios", json=request)
+            assert again.status == 200 and (await again.json())["owner"] == "acme"
+            settings = dispatcher.storage.read_settings("s")
+            assert settings.owner == "acme" and settings.serves is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 def test_public_request_decoders_preserve_receipts_and_item_names():

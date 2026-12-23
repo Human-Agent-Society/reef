@@ -1,8 +1,10 @@
 """Experiment events follow successful storage notifications, including retries."""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event, Thread, current_thread
 
 import pytest
 
@@ -267,43 +269,17 @@ def training_event(commit_number: int) -> TrainingExperimentEvent:
 
 
 @pytest.mark.unit
-def test_the_report_queue_sends_in_order_on_its_own_thread_and_goes_on_after_a_failure(monkeypatch):
-    from threading import current_thread
-
-    tracker = RecordingTracker()
-    threads: list[str] = []
-
-    def record(event):
-        threads.append(current_thread().name)
-        tracker.events.append(event)
-        if event.context.commit_number == 1:
-            raise ConnectionError("tracker unavailable")
-
-    monkeypatch.setattr(tracker, "record", record)
-    reports = ExperimentReportQueue(tracker)
-    try:
-        reports.put(training_event(1))
-        reports.put(training_event(2))
-        reports.flush()
-        assert [event.context.commit_number for event in tracker.events] == [1, 2]
-        assert threads == ["reef-experiment-reports"] * 2
-    finally:
-        reports.close()
-
-
-@pytest.mark.unit
-def test_close_sends_the_queued_events_and_a_later_event_goes_at_once(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
+def test_close_sends_the_queued_events_in_order_after_a_failure_and_a_later_event_goes_at_once(monkeypatch):
     tracker = RecordingTracker()
     entered, release = Event(), Event()
+    sent: list[tuple[int, Thread]] = []
 
     def record(event):
+        sent.append((event.context.commit_number, current_thread()))
         if event.context.commit_number == 1:
             entered.set()
             assert release.wait(10)
-        tracker.events.append(event)
+            raise ConnectionError("tracker unavailable")
 
     monkeypatch.setattr(tracker, "record", record)
     reports = ExperimentReportQueue(tracker)
@@ -313,13 +289,16 @@ def test_close_sends_the_queued_events_and_a_later_event_goes_at_once(monkeypatc
     with ThreadPoolExecutor(max_workers=1) as pool:
         closing = pool.submit(reports.close)
         try:
-            assert not closing.done()
+            with pytest.raises(TimeoutError):
+                closing.result(timeout=0.1)
         finally:
             release.set()
         closing.result(timeout=5)
-    assert [event.context.commit_number for event in tracker.events] == [1, 2]
+    assert [number for number, _ in sent] == [1, 2]
+    worker = sent[0][1]
+    assert worker is sent[1][1] is not current_thread()
     reports.put(training_event(3))
-    assert [event.context.commit_number for event in tracker.events] == [1, 2, 3]
+    assert sent[2:] == [(3, current_thread())]
 
 
 def test_training_start_ids_stay_independent_across_components_and_recovery(tmp_path):

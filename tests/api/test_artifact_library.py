@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,7 +14,7 @@ from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import wait_until
+from tests.support.polling import async_wait_for_value, wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
@@ -27,6 +27,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe.base import Recipe
+from reef.control.scenario.factory import RecipeLoader
 from reef.core.snapshot import SnapshotRef
 from reef.data.worker import ArtifactCopy, DataWorker
 from reef.deploy.server.startup import data_jobs
@@ -36,6 +37,13 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DATA = "/reef/namespaces/acme/data"
+
+
+class MountedPolicy(RecipeLoader):
+    """Loads ``TestPolicyRecipe``, which trains without a request, for each mounted recipe."""
+
+    def load(self, recipe: Mapping[str, Any]) -> Recipe:
+        return TestPolicyRecipe()
 
 
 class UriBackend(InMemoryRepositoryBackend):
@@ -54,11 +62,11 @@ def weights(directory: Path, content: bytes) -> Path:
     return directory
 
 
-def cell(tmp_path: Path, name: str) -> Dispatcher:
+def cell(tmp_path: Path, name: str, recipes: RecipeLoader | None = None) -> Dispatcher:
     """One deployment, a Cell, whose data service copies records and artifacts, as assembly builds it.
 
     Every Cell of ``tmp_path`` shares the data store under ``tmp_path / "data"``; each has its own repository and
-    records.
+    records. ``recipes`` gives each scenario its recipe; None gives every scenario a ``TestPolicyRecipe``.
     """
     root = tmp_path / name
     runtime = ImportingComponent(root / "exported")
@@ -71,7 +79,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
         local_artifact_dir=root / "staged",
         scenario_storage=storage,
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
+        recipes=FixedRecipe(TestPolicyRecipe()) if recipes is None else recipes,
     ).start()
     dispatcher.workers.add(
         DataWorker(
@@ -86,9 +94,6 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
 def client_of(dispatcher: Dispatcher, tmp_path: Path) -> TestClient:
     imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
     return TestClient(TestServer(create_app(dispatcher, artifact_imports=imports)))
-
-
-from tests.support.polling import async_wait_for_value
 
 
 async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:
@@ -284,6 +289,28 @@ def test_a_refused_start_leaves_no_scenario(tmp_path: Path) -> None:
                 assert (await (await client.get("/reef/scenarios")).json())["scenarios"] == []
             # The name is free again.
             assert (await client.post("/reef/scenarios", json={"name": "refused", "owner": "acme"})).status == 201
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_item_start_whose_recipe_cannot_get_the_training_leaves_no_scenario(tmp_path: Path) -> None:
+    dispatcher = cell(tmp_path, "cell-a", MountedPolicy())
+    recipe = {"implementation": "tests.support.policy_recipe:TestPolicyRecipe", "config": {}}
+
+    async def run() -> None:
+        async with client_of(dispatcher, tmp_path) as client:
+            item = upload_item("start", weights(tmp_path / "start", b"start"))
+            assert (await client.post(DATA, json=item)).status == 201
+            start = {"owner": "acme", "artifact_id": "start", "recipe": recipe}
+            created = await client.post("/reef/scenarios", json={"name": "math", **start})
+            assert created.status == 201 and (await created.json())["recipe"] == recipe, await created.text()
+            refused = await client.post("/reef/scenarios", json={"name": "code", **start})
+            assert refused.status == 400 and "already bound to scenario 'math'" in await refused.text()
+            assert [row["scenario"] for row in dispatcher.scenarios.list()] == ["math"]
 
     try:
         asyncio.run(run())

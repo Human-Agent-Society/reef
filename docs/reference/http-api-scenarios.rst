@@ -50,8 +50,13 @@ Creates a scenario, or returns the existing one of that name.
        The recipe that the scenario mounts, as for an `update <#post-reef-scenarios-scenario-update>`__. Only the
        service token sets it.
 
-An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``. A
-``model`` must be its own model.
+   ``recipe_run`` : object : none
+       A `recipe run <http-api-recipe-runs.rst#start-a-recipe-run>`__ to start on the scenario, ``{source, config}``:
+       the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
+       starts one.
+
+An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner``, ``recipe`` and
+``recipe_run``. A ``model`` must be its own model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -72,6 +77,9 @@ An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and 
    ``recipe`` : object or null
        The stored recipe. Only when the request holds ``recipe``.
 
+   ``recipe_run`` : object
+       The started run. Only when the request holds ``recipe_run``.
+
 The first artifacts are also the training starts. The `artifact list
 <http-api-artifacts.rst#get-reef-scenarios-scenario-artifacts>`__ shows them with ``operation`` ``creation``.
 
@@ -90,20 +98,31 @@ The first artifacts are also the training starts. The `artifact list
       {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "artifact:a1"},
        "artifact_id": "artifact:a1"}
 
-**Errors:** Reef registers no scenario, except when a ``recipe`` fails while the new scenario loads. The scenario then
-exists and mounts no recipe: correct the recipe and send it as an update.
+**Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
+scenario exists, with its start, ``owner`` and ``serves``, and mounts no recipe. Correct the cause and send the request
+again: Reef loads the scenario, applies ``recipe`` and ``recipe_run``, and answers 200. You can also delete the
+scenario, but its name is then not free again.
+
+A refused ``recipe_run`` changes nothing of an existing scenario either. Reef applies ``owner`` before ``recipe``: when
+an existing scenario does not load with the new recipe, it keeps its old recipe and has the new owner.
 
 .. container:: errors
 
    400
        An unknown key or a wrong type; ``model`` with ``artifact_id``; an item that is not an artifact or has no
-       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe``; no ``model`` when a
-       provider proxy needs one; a ``model`` that the deployment cannot train or serve; or a scenario whose recipe
-       trains in ``auto`` mode, when the backend trains one scenario and another scenario holds it.
+       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe`` or ``recipe_run``; no
+       ``model`` when a provider proxy needs one; a ``model`` that the deployment cannot train or serve; or a scenario
+       whose recipe trains in ``auto`` mode, when the backend trains one scenario and another scenario holds it.
+   403
+       ``recipe`` or ``recipe_run`` without the service token.
    404
        An unknown item.
    409
-       ``reef.max-scenarios`` reached, a deleted scenario's name, or a ``model`` other than the existing scenario's.
+       ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing scenario's, or a
+       ``recipe_run`` on a scenario that runs a recipe.
+   501
+       ``recipe_run``, when the deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
+       ``reef.recipe-host.config.sources``.
    503
        ``reef.max-loaded-scenarios`` reached with no idle scenario to unload. Try again after ``Retry-After`` seconds.
 
@@ -294,8 +313,12 @@ requests.
        The records that the recipe reads: ``inference``, ``report``.
 
    ``report_schema`` : object or null
-       The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the recipe takes; null when the
-       recipe has no report type. Reef can still refuse a valid body, for a rule between fields or for a reference.
+       The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the recipe takes: that of
+       its report type, or that of the running `recipe directory
+       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__, or ``allOf`` both; null when
+       there is none. It changes when a recipe run starts or ends, so read the contract again then. With
+       ``ReefClient.report(check=True)``, call ``contract`` for that: the client keeps the last one. It does not
+       check ``allOf``; Reef does. Reef can still refuse a valid body, for a rule between fields or for a reference.
 
    ``parameters_schema`` : object
        The JSON Schema of the job parameters, by sample kind.

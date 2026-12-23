@@ -95,16 +95,10 @@ def test_failure_on_unpaused_recovery_latches_pause_for_retry(control):
 
 def test_recovery_of_running_engines_leaves_them_running(control):
     controller, engines, events = control
-    assert controller.recover() == 0
-    assert events == ["recover_engines"]
-    assert not controller.paused and not engines.paused
-
-
-def test_recovery_returns_the_number_of_dead_engines_it_refilled(control):
-    controller, engines, _ = control
     engines.dead_engines = 2
-    assert controller.recover() == 2
-    assert controller.recover() == 0
+    assert [controller.recover(), controller.recover()] == [2, 0]
+    assert events == ["recover_engines", "recover_engines"]
+    assert not controller.paused and not engines.paused
 
 
 def test_engine_termination_preserves_pause_for_replacement(control):

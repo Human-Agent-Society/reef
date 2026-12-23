@@ -168,7 +168,10 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
     directory. An adapter whose command takes the task as text then plays
     each task in the task's own container (``task_containers``), and the
     served model's base URL there names ``agent_host``, the address at which
-    the container reaches Reef. The evaluator owns the worker pool, so the
+    the container reaches Reef. ``work_directory`` holds the runs in task
+    containers while they run, or is None for the system's temp directory.
+    Workers that do not share this host's file system use their own temp
+    directory, and runs on macOS stay under ``~/.reef/runs``. The evaluator owns the worker pool, so the
     caller must :meth:`close` it.
     """
 
@@ -191,6 +194,7 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         history: History,
         task_directories: bool,
         agent_host: str = "host.docker.internal",
+        work_directory: Path | None = None,
     ) -> None:
         if task_repeats < 1:
             raise ValueError("task_repeats must be at least 1")
@@ -216,6 +220,8 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         models.served.config_overlays(descriptor)
         #: The served binding renders into each tree, and scorers receive all of them.
         self.models = models
+        # These workers may run on another host, where a path of this host means nothing.
+        is_remote = worker_selection.settings.backend not in ("uni", "mp")
         self.worker_pool = EvaluationWorkerPool(
             worker_selection,
             worker_requirements,
@@ -229,8 +235,9 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
                     executor,
                     forbid_residue,
                     worker_selection.settings.backend != "uni",
-                    worker_selection.settings.backend not in ("uni", "mp"),
+                    is_remote,
                     self.task_containers,
+                    None if is_remote else work_directory,
                 ),
             ),
         )

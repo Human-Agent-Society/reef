@@ -6,6 +6,7 @@ only when an enabled tracker binds its first scenario.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ from threading import RLock
 from typing import Any, Literal
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.config import config_metadata, config_option
+from reef.core.config import config_metadata, config_option, folded_keys
 from reef.core.work.training import ExperimentRun
 from reef.observability.base import (
     ExperimentLogger,
@@ -65,13 +66,13 @@ class WandbSettings:
     group_prefix: str | None = config_option(
         None,
         help=(
-            "Prefix of each scenario's W&B group. The group is <group_prefix>/<scenario>; without a prefix it "
+            "Prefix of each scenario's W&B group. The group is <group-prefix>/<scenario>; without a prefix it "
             "is the scenario name."
         ),
     )
     name_prefix: str | None = config_option(
         None,
-        help="Start of each run name in place of the scenario name. A run is named <name_prefix>-segment-<N>.",
+        help="Start of each run name in place of the scenario name. A run is named <name-prefix>-segment-<N>.",
     )
     tags: tuple[str, ...] = config_option((), help="W&B tags of every run.")
     mode: WandbMode = field(
@@ -95,54 +96,41 @@ class WandbSettings:
         object.__setattr__(self, "project", _optional_string(self.project, "observability.wandb.project") or "reef")
         object.__setattr__(self, "entity", _optional_string(self.entity, "observability.wandb.entity"))
         object.__setattr__(
-            self, "group_prefix", _optional_string(self.group_prefix, "observability.wandb.group_prefix")
+            self, "group_prefix", _optional_string(self.group_prefix, "observability.wandb.group-prefix")
         )
-        object.__setattr__(self, "name_prefix", _optional_string(self.name_prefix, "observability.wandb.name_prefix"))
+        object.__setattr__(self, "name_prefix", _optional_string(self.name_prefix, "observability.wandb.name-prefix"))
         object.__setattr__(self, "tags", _tags(self.tags))
         object.__setattr__(self, "directory", _optional_string(self.directory, "observability.wandb.directory"))
-        _boolean(self.upload_checkpoints, "observability.wandb.upload_checkpoints")
+        _boolean(self.upload_checkpoints, "observability.wandb.upload-checkpoints")
 
     @classmethod
     def from_mapping(cls, value: object) -> WandbSettings:
         """Read the ``observability.wandb`` section; ``None`` is the default settings.
 
         A section without ``mode``, or with a blank one, is ``online`` when ``enabled`` and ``disabled`` otherwise.
-        ``ValueError`` when ``value`` is no mapping, names an unknown setting, or holds a value that the
-        constructor refuses.
+        A key takes hyphens or underscores. ``ValueError`` when ``value`` is no mapping, names an unknown setting or
+        one setting in both spellings, or holds a value that the constructor refuses.
         """
         if value is None:
             return cls()
-        if not isinstance(value, Mapping):
-            raise ValueError("observability.wandb must be a mapping")
-        allowed = {
-            "enabled",
-            "project",
-            "entity",
-            "group_prefix",
-            "name_prefix",
-            "tags",
-            "mode",
-            "directory",
-            "upload_checkpoints",
-        }
-        unknown = sorted(str(key) for key in value if key not in allowed)
-        if unknown:
-            raise ValueError(f"unknown observability.wandb settings: {', '.join(unknown)}")
-        enabled = value.get("enabled", False)
+        section = folded_keys(
+            value, setting="observability.wandb", known={setting.name for setting in dataclasses.fields(cls)}
+        )
+        enabled = section.get("enabled", False)
         default_mode: WandbMode = "online" if enabled else "disabled"
-        mode = value.get("mode")
+        mode = section.get("mode")
         if mode is None or (isinstance(mode, str) and not mode.strip()):
             mode = default_mode
         return cls(
             enabled=enabled,
-            project=value.get("project", "reef"),
-            entity=value.get("entity"),
-            group_prefix=value.get("group_prefix"),
-            name_prefix=value.get("name_prefix"),
-            tags=value.get("tags", ()),
+            project=section.get("project", "reef"),
+            entity=section.get("entity"),
+            group_prefix=section.get("group_prefix"),
+            name_prefix=section.get("name_prefix"),
+            tags=section.get("tags", ()),
             mode=mode,
-            directory=value.get("directory"),
-            upload_checkpoints=value.get("upload_checkpoints", False),
+            directory=section.get("directory"),
+            upload_checkpoints=section.get("upload_checkpoints", False),
         )
 
     @property

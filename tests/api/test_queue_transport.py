@@ -16,7 +16,7 @@ from aiohttp.test_utils import TestClient
 from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
-from reef.core.http.data import task_incarnation, task_response
+from reef.core.http.data import task_incarnation, task_response, utc_time
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
@@ -912,8 +912,6 @@ def test_cancel_allows_progress_but_still_validates_the_revision_and_allocation(
 
 
 def test_claims_accept_and_validate_fair_group(tmp_path):
-    from dataclasses import replace
-
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             local.append(replace(job("groupA:0"), serial_key=None), now=0)
@@ -952,10 +950,6 @@ def test_claims_accept_and_validate_fair_group(tmp_path):
 
 
 def test_fail_accepts_retry_delay_and_requeue_at_back_over_http(tmp_path):
-    from dataclasses import replace
-
-    from reef.core.http.data import utc_time
-
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             first_created = local.append(replace(job("first"), serial_key=None), now=0)
@@ -1028,8 +1022,6 @@ def test_fail_accepts_retry_delay_and_requeue_at_back_over_http(tmp_path):
 
 
 def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_back(tmp_path, monkeypatch):
-    from dataclasses import replace
-
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             small = replace(job("small"), serial_key=None)

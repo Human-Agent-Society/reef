@@ -127,7 +127,7 @@ The rounds need three things:
      - Run ``docker compose version`` in the image's shell. If it fails, install the Docker command line and its
        Compose plugin there (`Docker's instructions <https://docs.docker.com/engine/install/ubuntu/>`__).
    * - The same paths
-     - The host's Docker reads the files of a round at the path that Reef gives. So the command also mounts the
+     - The host's Docker reads the files of a round, and of the trials of an evaluation, at the path that Reef gives. So the command also mounts the
        checkout at its host path. Keep the state of a deployment below it, such as in ``$PWD/work/minimal``.
    * - The address of Reef
      - On Linux, a container does not reach a Reef that listens on ``127.0.0.1``. The `README of minimal
