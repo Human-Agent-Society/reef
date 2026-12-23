@@ -8,7 +8,13 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
+from reef.core.trajectory.rendering import (
+    RenderedTrajectory,
+    TeacherRequest,
+    render_job_data,
+    render_trajectory,
+    rendered_job_data,
+)
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -305,6 +311,10 @@ def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> N
     assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
     rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
     assert left_out == (1,) and len(rendered.samples) == 1
+    # The reason names how the reply ended, so a person can raise the token limit of the calls.
+    result = render_job_data(JobData("d", (samples[1], samples[1], *samples)), CharTemplate())
+    assert tuple(result.left_out) == (0, 1, 3) and len(result.data.samples) == 1
+    assert "finish reasons of the abnormal ends: length" in result.reasons() and result.reasons().endswith("(3)")
 
 
 def test_the_times_that_one_trajectory_trains_render_once() -> None:
