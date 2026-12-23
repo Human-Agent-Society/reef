@@ -2356,6 +2356,43 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert [use[0] for use in uses_of(store, "review")] == ["mul"]
 
 
+def test_a_patch_of_the_benchmarks_changes_only_the_uses_of_the_sets_that_a_task_joins_or_leaves(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "review", "benchmark", "lists", "eval")
+    kept = [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))]
+
+    # The task joins a second benchmark: the holder of the first keeps its use, with its sequence.
+    store.update("acme", ["add"], {"benchmarks": ["math", "lists"]})
+    assert [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))] == kept
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+    # The task leaves the first benchmark: the use of its holder ends.
+    store.update("acme", ["add"], {"benchmarks": ["lists"]})
+    assert uses_of(store, "coding") == []
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+
+def test_a_patch_of_the_benchmarks_waits_only_for_the_holders_of_the_sets_that_change(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+        store.task_collections.write("acme", TaskCollection("suite", benchmarks=("math",)))
+        store.holds.hold("acme", "coding", "benchmark", "math", "train")
+        store.holds.hold("acme", "review", "collection", "suite", "eval")
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # Another write holds the locks of the holders of the benchmark that the task stays in, one through a
+            # collection.
+            store.lock_scenarios(holder, "acme", ["coding", "review"])
+            assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=10)
+            leaves = pool.submit(store.update, "acme", ["add"], {"benchmarks": ["lists"]})
+            with pytest.raises(FutureTimeoutError):
+                leaves.result(timeout=0.5)
+        assert leaves.result(timeout=10)
+        assert uses_of(store, "coding") == [] and uses_of(store, "review") == []
+
+
 def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp_path):
     store.create(
         "acme",
