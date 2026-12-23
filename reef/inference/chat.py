@@ -200,7 +200,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
-            upstream_url, request_headers=request_headers, timeout_s=timeout_s, error_label=client.error_label
+            upstream_url,
+            request_headers=request_headers,
+            timeout_s=timeout_s,
+            error_label=client.error_label,
+            native_apis=("openai", "anthropic"),
         )
         # A handler without a model answers its serving fields; it tokenizes nothing (``_require_tokenizer``).
         self._client = client

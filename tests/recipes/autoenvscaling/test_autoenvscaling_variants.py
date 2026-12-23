@@ -39,6 +39,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
 from recipes.beta.autoenvscaling import AutoEnvScalingGenerator, ClaudeCodeDesigner, admitted_task, workspace_reply
@@ -47,6 +48,7 @@ from recipes.beta.autoenvscaling.designer import DesignerOutageError, ModelRefus
 from recipes.beta.autoenvscaling.generator import seed_tasks
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check
+from reef.control.operations import recipe_evaluations
 from reef.control.recipe.round_store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
@@ -297,7 +299,7 @@ def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., R
             if rounds.stops == before + count - 1:
                 rounds.stop_after("PUT", "/state/src/progress", count)
                 rounds.step()
-        rounds.stop_call = []
+        rounds.script_stops.waiting.clear()
         if rounds.stops == before + 2 and not has_job(rounds):
             rounds.step()
         stops += 1
@@ -319,7 +321,7 @@ def test_an_attempt_after_a_stop_repeats_no_call(start: Callable[..., Rounds]) -
     for call in ("/tasks", "/evaluations"):
         rounds.stop_after("POST", call)
         rounds.step()
-    rounds.stop_call = []
+    rounds.script_stops.waiting.clear()
     drain(rounds, lambda: has_job(rounds))
     assert rounds.output.count("stopped after") == 6
     check_one_variant(rounds, designers)
@@ -617,6 +619,44 @@ def test_an_artifact_that_waited_is_not_proposed_after_a_person_went_back(start:
 
 
 @pytest.mark.integration
+def test_a_calibration_takes_no_rewards_of_a_version_that_served_between_two_rounds(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first four rewards would refuse the variant, and the next four keep it.
+    rounds = start(GOOD_AGENT, "bcdefghi", {}, refill_tasks=9, policy=[1.0] * 4 + [1.0, 0.0, 1.0, 0.0], **CALIBRATED)
+    drain(rounds, lambda: has_job(rounds))
+    first = rounds.serving()
+    rounds.end_job({"b": (1.0, 0.0), "c": (1.0, 0.0)})
+    drain(rounds, lambda: rounds.serving() != first)
+    rounds.settle()
+    second, evaluate, keys = rounds.serving(), recipe_evaluations.evaluate, []
+
+    def activate(artifact: str) -> None:
+        rounds.dispatcher.serving.activate(SCENARIO, artifact, "weights")
+        wait_for_serving(rounds.dispatcher, SCENARIO)
+
+    def activating(dispatcher: Any, evaluations: Any, credential: Any, body: Any) -> Any:
+        is_first = "-calibration-" in body["key"] and not keys
+        if is_first:
+            # After the round opened, and before its evaluation starts.
+            activate(first)
+        stored = evaluate(dispatcher, evaluations, credential, body)
+        if "-calibration-" in body["key"]:
+            keys.append(body["key"])
+        return stored
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", activating)
+    parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
+    write_progress(rounds, {**rounds.progress(), "parents": [parent]})
+    drain(rounds, lambda: bool(keys))
+    rounds.settle()
+    activate(second)
+    drain(rounds, lambda: "variant" in rounds.progress()["results"])
+    assert "starts again: it ran on" in rounds.output and "variant_refused" not in rounds.progress()["results"]
+    assert rounds.runtime.handler.artifact_ids[-8:] == [first] * 4 + [second] * 4
+
+
+@pytest.mark.integration
 def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -641,7 +681,7 @@ def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
 
     monkeypatch.setattr(rounds, "step_loop", activate_then_step)
     rounds.step()
-    rounds.stop_call = []
+    rounds.script_stops.waiting.clear()
     rounds.step()
     assert "is not proposed: a person activated another one since" in rounds.output
     assert rounds.serving() == first
@@ -656,12 +696,16 @@ def test_a_calibration_that_measures_keeps_the_variant(start: Callable[..., Roun
 
 class AnsweringReef:
     """A Reef whose answer to each ``evaluate`` is the next one of ``answers``: a refusal, None while the evaluation
-    runs, the scores of its rollouts, or the error of one that ran none. ``keys`` holds the key of each call."""
+    runs, the scores of its rollouts, or the error of one that ran none. ``keys`` holds the key of each call.
+    ``artifacts`` holds the version of each evaluation that a call started, by key: ``serving`` at its first call, which
+    is None for a Reef that names none."""
 
     def __init__(self, *answers: ReefClientError | list[float] | str | None) -> None:
         self.answers = list(answers)
         self.keys: list[str] = []
         self.round = SimpleNamespace(serving_artifact="v1")
+        self.serving: str | None = None
+        self.artifacts: dict[str, str | None] = {}
 
     def evaluate(self, *, key: str, model: str, harness: str, rollouts_per_task: int, **_: Any) -> SimpleNamespace:
         assert (model, harness) == ("active", "terminus-2")
@@ -669,12 +713,14 @@ class AnsweringReef:
         answer = self.answers.pop(0)
         if isinstance(answer, ReefClientError):
             raise answer
+        artifact = self.artifacts.setdefault(key, self.serving)
         if answer is None:
             return SimpleNamespace(ended=False)
         if isinstance(answer, str):
-            return SimpleNamespace(ended=True, tasks=[], error=answer)
+            return SimpleNamespace(ended=True, model_artifact_id=artifact, tasks=[], error=answer)
         assert len(answer) == rollouts_per_task
-        return SimpleNamespace(ended=True, tasks=[{"rollouts": [{"score": score, "error": None} for score in answer]}])
+        rollouts = [{"score": score, "error": None} for score in answer]
+        return SimpleNamespace(ended=True, model_artifact_id=artifact, tasks=[{"rollouts": rollouts}])
 
 
 @pytest.fixture
@@ -740,6 +786,44 @@ def test_a_calibration_starts_again_when_another_version_serves(calibrating: Cal
     first, retry, started, again, extra = reef.keys
     assert started == again and len({first, retry, started, extra}) == 4
     assert first.endswith("-0") and retry == f"{first[:-1]}1" and extra == f"{started[:-1]}1"
+
+
+@pytest.mark.unit
+def test_a_calibration_starts_again_when_its_rollouts_ran_on_another_version(calibrating: Callable[..., Any]) -> None:
+    # A person activates v2 after the round opened with v1.
+    reef, slot, step = calibrating([1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 1.0, 0.0])
+    reef.serving = "v2"
+    saved = json.dumps(slot)
+    assert step() == "calibrates" and slot["after"] > time.time()
+    until = slot["calibration"]["until"]
+    assert (slot["calibration"]["artifact"], slot["calibration"]["rewards"]) == ("v2", [])
+    # The next round opens with v2, and its rollouts run there.
+    reef.round.serving_artifact = "v2"
+    assert step() == "ended" and slot["result"] == "variant" and len(set(reef.keys)) == 2
+
+    # An attempt after a stop reads the same evaluation, so it decides the same.
+    reef.answers, reef.round.serving_artifact = [[1.0, 0.0, 1.0, 0.0]], "v1"
+    slot.clear()
+    slot.update(json.loads(saved))
+    assert step() == "calibrates" and reef.keys[2] == reef.keys[0]
+    assert slot["calibration"]["artifact"] == "v2" and slot["calibration"]["until"] >= until
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_seen", [True, False], ids=("round", "answer"))
+def test_a_calibration_that_starts_again_keeps_its_end(calibrating: Callable[..., Any], is_seen: bool) -> None:
+    # Each round opens with one version, and a person activates the next one: before the round, or right after it opened.
+    reef, slot, step = calibrating(*[None if is_seen else [1.0, 0.0, 1.0, 0.0]] * 9)
+    ends = set()
+    for number in range(4):
+        reef.round.serving_artifact, reef.serving = f"v{number}", f"v{number if is_seen else number + 1}"
+        assert step() == "calibrates"
+        ends.add(slot["calibration"]["until"])
+    assert len(ends) == 1 and len(set(reef.keys)) == 4
+    slot["calibration"]["until"] = time.time()
+    reef.round.serving_artifact = reef.serving = "v9"
+    # No more rollouts start.
+    assert step() == "ended" and "did not end in time" in slot["reason"] and len(reef.keys) == 4
 
 
 @pytest.mark.unit
@@ -1088,6 +1172,7 @@ def test_a_sandbox_in_which_nothing_starts_is_an_outage_at_once(start: Callable[
     rounds = start(GOOD_AGENT)
     designers = designers_of(rounds)
     (designers.programs / "python3").write_text("#!/bin/sh\nexit 1\n")
+    designers.set(start_looks=1)
     rounds.step()
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events() == ["create", "kill"]
     assert [parent["task"] for parent in rounds.progress()["parents"]] == ["a"]

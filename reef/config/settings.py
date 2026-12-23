@@ -273,7 +273,10 @@ class ServiceSettings:
     upstream_apis: tuple[str, ...] = config_option(
         (),
         public_path=("inference", "upstream_apis"),
-        help="Supported provider API dialects as a JSON/YAML list (openai, responses, anthropic).",
+        help=(
+            "Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
+            "With openai in the list, Reef converts calls in the other dialects to it."
+        ),
     )
     inference_timeout_s: float = config_option(
         300.0, public_path=("inference", "timeout_s"), help="Inference request timeout in seconds; a positive number."

@@ -238,8 +238,10 @@ def evaluation(
     """Where the evaluation ``key`` of ``script`` stands, with a page of its tasks: the ``limit`` tasks from position
     ``after``.
 
-    ``{evaluation_id, state, error, mean_score, tasks: [{task, task_index, rollouts: [...]}], next}``. Each rollout is
-    as ``rollout_result`` gives it. ``next`` is the ``after`` of the next page, or None after the last task."""
+    ``{evaluation_id, state, error, mean_score, model, model_artifact_id, tasks: [{task, task_index, rollouts: [...]}],
+    next}``. ``model`` is the name of the served model that the evaluation calls, and ``model_artifact_id`` the artifact
+    whose weights answer it (``StoredEvaluation.model_artifact_id``); each can be None. Each rollout is as
+    ``rollout_result`` gives it. ``next`` is the ``after`` of the next page, or None after the last task."""
     stored = filed_evaluation(dispatcher, credential, script, key)
     names, per_task = stored.request.task_names, stored.request.rollouts_per_task
     page = names[after : after + limit]
@@ -257,6 +259,8 @@ def evaluation(
         "state": stored.state,
         "error": None if stored.error is None else stored.error[-MAX_ERROR_CHARACTERS:],
         "mean_score": stored.mean_score,
+        "model": stored.request.model,
+        "model_artifact_id": stored.model_artifact_id,
         "tasks": tasks,
         "next": after + limit if after + limit < len(names) else None,
     }

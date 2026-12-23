@@ -6,7 +6,7 @@ iteration, the entry's name and the number of tries, so an attempt that runs aga
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from models import SettingsError
 from reef_client import ReefClientError
@@ -80,3 +80,27 @@ def ended_evaluation(
             print(f"the evaluation {key} failed: {evaluation.error}")
         entry.update(tries=entry["tries"] + 1, started=False, first_wait=None)
     raise NoScoresError(f"{TRIES} evaluations of the tree failed")
+
+
+def evaluated_model(evaluation: Evaluation) -> dict:
+    """The model that answered ``evaluation``: ``{"artifact_id", "name"}``. ``artifact_id`` is the artifact with its
+    weights, None for a provider's model, and ``name`` the name that it was served under. An older Reef gives
+    neither."""
+    return {"artifact_id": evaluation.model_artifact_id, "name": evaluation.model}
+
+
+def check_model(found: dict, known: Iterable[dict | None]) -> None:
+    """``SettingsError`` when the model ``found`` of new scores is another one than one of ``known``, the models of the
+    scores that they join: scores of two models do not compare. None in ``known`` stands for no scores.
+
+    Two artifacts decide when both sides name one. The names decide only when neither side has an artifact, since the
+    same weights can get another name when an engine starts again."""
+    for model in known:
+        if model is None:
+            continue
+        field = "artifact_id" if model["artifact_id"] or found["artifact_id"] else "name"
+        if model[field] and found[field] and model[field] != found[field]:
+            raise SettingsError(
+                f"the scenario's model changed from {model[field]} to {found[field]}, so the new scores do not compare "
+                "with the earlier ones: start a new run"
+            )

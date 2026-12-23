@@ -7,7 +7,7 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +18,8 @@ from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.script_process import run_script
+from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT
@@ -47,30 +49,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "spade" / "recipe"
 SCENARIO = "spade"
 TOKEN = "service-token"
-#: Runs the script ``argv[1]``. The file ``argv[4]`` counts down the calls ``argv[2]`` of a round route that starts
-#: with ``argv[3]``, over the attempts of a run: the script stops with an error right after the call that brings it
-#: to 0.
-STOPPED_SCRIPT = """\
-import runpy, sys
-from pathlib import Path
-from reef_client.recipe import Reef
-
-script, method, prefix, counter = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
-send = Reef.request
-
-def request(self, called, path, body=None):
-    answer = send(self, called, path, body)
-    if called == method and path.startswith(prefix):
-        left = int(counter.read_text()) - 1
-        counter.write_text(str(left))
-        if left == 0:
-            raise SystemExit("stopped after " + path)
-    return answer
-
-Reef.request = request
-sys.path.insert(0, str(Path(script).parent))
-runpy.run_path(script, run_name="__main__")
-"""
 
 
 def reply(port: int, *, hint: bool = True, **changes: Any) -> str:
@@ -106,15 +84,20 @@ class ScoringLab(TaskLab):
     None for a sandbox that never starts; the arm is ``oracle``, ``nop`` or ``hint``. Without an entry, the oracle
     scores 1, nop 0 and the hint 1. ``rollouts`` holds the arm and the task of each rollout, and ``instructions`` the
     texts that a task's agent read after the instruction. ``agents`` holds the options of the agent of each play with the
-    hint."""
+    hint. A rollout waits while ``is_open`` is clear, as while the script of a round runs: no evaluation ends in the round
+    that starts it."""
 
     def __init__(self, scores: Mapping[tuple[str, str], Sequence[float] | None] | None = None) -> None:
         self.scores = dict(scores or {})
         self.rollouts: list[tuple[str, str]] = []
         self.instructions: dict[str, list[str]] = {}
         self.agents: list[dict[str, Any]] = []
+        self.is_open = threading.Event()
+        self.is_open.set()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        while not self.is_open.is_set():
+            await asyncio.sleep(0.01)
         name = task_name(task_path.name)
         arm = {"oracle": "oracle", "nop": "nop"}.get(str(agent.get("name")), "hint")
         turn = self.rollouts.count((arm, name))
@@ -186,9 +169,7 @@ class Rounds:
         self.lab = lab
         self.work = tmp_path
         self.environ = dict(environ)
-        #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
-        self.stop_call: list[str] = []
-        self.stops = 0
+        self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints")
         # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
         self.runtime = runtime = LoadingRuntime()
@@ -233,12 +214,16 @@ class Rounds:
         self.served.close()
         self.dispatcher.close()
 
+    @property
+    def stops(self) -> int:
+        """The attempts that stopped."""
+        return self.script_stops.count
+
     def stop_after(self, method: str, prefix: str, count: int = 1) -> None:
-        """Stop an attempt with an error, as a container that is killed does, right after the call number ``count``
-        from now on of ``method`` on a round route that starts with ``prefix``."""
-        counter = self.work / "calls-left"
-        counter.write_text(str(count))
-        self.stop_call = [method, prefix, str(counter)]
+        """Stop an attempt with an error right after the call number ``count`` from now on of ``method`` on a round route
+        that starts with ``prefix``, in place of a stop that waits."""
+        self.script_stops.waiting.clear()
+        self.script_stops.add(Stop(method, prefix, count))
 
     def step(self, *, error: str = "") -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The script
@@ -262,19 +247,20 @@ class Rounds:
             "REEF_ROUND_FILE": str(round_file),
             **self.environ,
         }
-        script = str(RECIPE / "src" / "run.py")
-        command = [sys.executable, *(["-c", STOPPED_SCRIPT] if self.stop_call else []), script, *self.stop_call]
-        finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+        script = RECIPE / "src" / "run.py"
+        self.lab.is_open.clear()
+        try:
+            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+        finally:
+            self.lab.is_open.set()
         failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(failure).to_json(), claim=item
         )
-        if "stopped after" in finished.stderr:
-            self.stops += 1
-        elif error:
+        if error:
             assert finished.returncode != 0 and error in finished.stderr, finished.stderr
         else:
-            assert finished.returncode == 0, finished.stderr
+            assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
         self.step_loop()
         return finished
 

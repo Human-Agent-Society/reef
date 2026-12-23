@@ -76,8 +76,8 @@ class CalibrationRule:
 
         ``count`` is the rollouts to run next. ``is_extra`` says that they are those near an edge of the band, and
         ``is_retry`` that they run again those without a score. ``number`` counts the evaluations, and ``waits`` the
-        looks at a model that did not serve yet. ``until`` is the time at which it ends without a result. ``error`` is the
-        first error of a rollout."""
+        looks at a model that did not serve yet. ``until`` is the time at which it ends without a result, which stays
+        when it starts again. ``error`` is the first error of a rollout."""
         return {
             "artifact": artifact,
             "rewards": [],

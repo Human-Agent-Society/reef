@@ -37,6 +37,7 @@ from reef.inference.contracts import (
     InferenceRuntime,
     InferenceStream,
     RuntimeLoadId,
+    converted_apis,
     new_runtime_load_id_incarnation,
 )
 from reef.inference.registry import RuntimeFactory, config_secret
@@ -290,6 +291,10 @@ class TinkerInferenceRuntime(InferenceRuntime):
         return self._handler
 
     @property
+    def client_apis(self) -> tuple[str, ...]:
+        return converted_apis(self._handler.native_apis)
+
+    @property
     def model_path(self) -> str:
         return self._model or ""
 
@@ -344,6 +349,10 @@ class TinkerInferenceHandler(InferenceHandler):
     def __init__(self, runtime: TinkerInferenceRuntime) -> None:
         self._runtime = runtime
         self.closing_tag_warning = ClosingTagWarning()
+
+    @property
+    def native_apis(self) -> tuple[str, ...]:
+        return ("openai",)
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Sample from the sampler that the request's ``model`` names (``address_model``)."""

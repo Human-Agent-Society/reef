@@ -12,6 +12,7 @@ evaluation that fails or goes away, a proposer that does not answer, and a tree 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -40,6 +41,7 @@ from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
@@ -387,8 +389,8 @@ class MetaHarnessRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
-        self.output = subprocess.run(
-            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+        self.output = run_script(
+            [str(self.recipe / self.manifest.src.entry)],
             env={
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -398,8 +400,6 @@ class MetaHarnessRounds:
                 "PROPOSER_KEY": KEY,
                 **(environ or {}),
             },
-            capture_output=True,
-            text=True,
             timeout=300,
         )
         if not held:
@@ -613,13 +613,12 @@ def result_of(run: MetaHarnessRounds) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("after", [1, 3, 5, 7, 9])
 def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
-    rounds, endpoint: Endpoint, tmp_path: Path, after: int
+    endpoint: Endpoint, tmp_path: Path
 ) -> None:
-    clean = rounds(iterations=4)
-    small_search(clean)
-    expected = result_of(clean)
+    with contextlib.closing(MetaHarnessRounds(tmp_path / "clean", endpoint, iterations=4)) as run:
+        small_search(run)
+        expected = result_of(run)
     assert expected["serving"] == tree(3) and [each["selected"] for each in expected["trees"]] == [
         None,
         True,
@@ -628,17 +627,17 @@ def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
     ]
     asked = endpoint.states()
     assert len(asked) == 4
-    endpoint.requests.clear()
 
     (tmp_path / "sitecustomize.py").write_text(CRASH)
     path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    run = rounds(iterations=4)
-    # The first attempt ends after one write and the second after the next one; the third one goes through.
-    lost = small_search(
-        run, lambda attempt: {"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 1000)[attempt])}
-    )
-    assert lost and result_of(run) == expected
-    assert [state["population"] for state in endpoint.states()] == [state["population"] for state in asked]
+    for after in (1, 3, 5, 7, 9):
+        endpoint.requests.clear()
+        # The first attempt ends after one write and the second after the next one; the third one goes through.
+        environs = [{"PYTHONPATH": path, "CRASH_AFTER": str(write)} for write in (after, after + 1, 1000)]
+        with contextlib.closing(MetaHarnessRounds(tmp_path / f"after-{after}", endpoint, iterations=4)) as run:
+            lost = small_search(run, environs.__getitem__)
+            assert lost and result_of(run) == expected, after
+        assert [state["population"] for state in endpoint.states()] == [state["population"] for state in asked]
 
 
 @pytest.mark.integration
@@ -747,6 +746,104 @@ def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endp
     run.passed()
     run.passed()
     assert run.members()[1]["selected"] is True and len(endpoint.prompts) == 1
+
+
+def evaluation_on(name: str | None, artifact: str | None) -> Callable[..., dict[str, Any]]:
+    """The read of an evaluation of a round, whose model is ``name`` with the weights ``artifact``."""
+    evaluation = recipe_evaluations.evaluation
+    return lambda *given, **page: {**evaluation(*given, **page), "model": name, "model_artifact_id": artifact}
+
+
+@pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, endpoint: Endpoint, monkeypatch) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert [each["model"] for each in run.members()] == [{"artifact_id": None, "name": "qwen"}] * 2
+    run.passed(proposal_reply(tree(1), tree(2)))
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on("another", None))
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    assert run.members()[2]["runs"] is None and run.serving().files == tree(1).files
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_names_no_model_ends_no_run(rounds, monkeypatch) -> None:
+    run = rounds()
+    named = recipe_evaluations.evaluation
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on(None, None))
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    assert [each["model"] for each in run.members()] == [{"artifact_id": None, "name": None}] * 2
+    # The first model that Reef names is the one that the later scores must have.
+    monkeypatch.setattr(recipe_evaluations, "evaluation", named)
+    run.passed(proposal_reply(tree(1), tree(2)))
+    run.passed()
+    assert run.members()[2]["model"]["name"] == "qwen" and run.members()[2]["selected"] is True
+
+
+@pytest.mark.integration
+def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_finds(
+    rounds, monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    evaluation, fields = recipe_evaluations.evaluation, {"model": "another", "state": "running"}
+
+    def candidate_later(dispatcher, reads, credential, script, key, **page):
+        # The head ran on the first model and the candidate on the next one, and the head ends first.
+        value = evaluation(dispatcher, reads, credential, script, key, **page)
+        return {**value, **fields} if key.startswith("i1-candidate-") else value
+
+    monkeypatch.setattr(recipe_evaluations, "evaluation", candidate_later)
+    # The attempt ends after it wrote the scores of the head, and before it wrote the index.
+    run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": "1"})
+    assert run.output.returncode == 9 and run.state()["step"]["evaluations"]["head"]["tries"] == 1
+    assert [each["runs"] is None for each in run.members()] == [False, True]
+    del fields["state"]
+    run.round()
+    assert run.members()[1]["runs"] is None
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    assert run.serving().files == SEED.files
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ["meta_harness", "gepa"])
+def test_two_scores_come_from_one_model_as_far_as_both_name_it(recipe: str) -> None:
+    script = f"""
+import json, sys
+sys.path.insert(0, {str(RECIPE.parents[1] / recipe / "recipe" / "src")!r})
+from evaluations import SettingsError, check_model
+
+def said(found, *known):
+    model, *earlier = (each and {{"artifact_id": each[0], "name": each[1]}} for each in (found, *known))
+    try:
+        check_model(model, earlier)
+    except SettingsError as exc:
+        return str(exc)
+
+print(json.dumps([
+    said(("v1", "b"), ("v1", "a")),
+    said((None, "a"), (None, "a")),
+    said(("v1", "b"), (None, "a")),
+    said((None, None), ("v1", "a")),
+    said((None, None), (None, None)),
+    said((None, "a"), None),
+    said((None, "a")),
+    said(("v2", "a"), ("v1", "a")),
+    said((None, "b"), (None, "a")),
+    # One of the earlier scores is enough, whatever the others say.
+    said(("v2", "a"), (None, None), None, ("v1", "a"), ("v2", "a")),
+]))
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    *compare, versions, names, among = json.loads(ran.stdout)
+    # An engine that starts again can serve the same weights under another name.
+    assert compare == [None] * 7
+    assert "changed from v1 to v2" in versions and "changed from a to b" in names and "changed from v1 to v2" in among
 
 
 @pytest.mark.integration
@@ -867,8 +964,15 @@ def test_a_harness_that_a_person_serves_before_the_decision_stays(rounds, endpoi
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("write", range(1, 11))
-@pytest.mark.parametrize("stage", ["proposal", "comparison", "loss"])
+@pytest.mark.parametrize(
+    ("stage", "write"),
+    # Every write of the round, and an attempt that ends as usual.
+    [
+        (stage, write)
+        for stage, writes in (("proposal", 10), ("comparison", 5), ("loss", 10))
+        for write in range(1, writes + 1)
+    ],
+)
 def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt(
     rounds, endpoint: Endpoint, tmp_path: Path, stage: str, write: int
 ) -> None:

@@ -200,6 +200,8 @@ def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_
             1.0,
         )
         assert sorted(task["task"] for task in read["tasks"]) == sorted(tasks.values()) and read["next"] is None
+        # The evaluated artifact is the model.
+        assert (read["model"], read["model_artifact_id"]) == (None, opened.artifact_id)
         scored = {
             "state": "scored",
             "score": 1.0,
@@ -532,6 +534,16 @@ def test_a_script_waits_with_its_key_until_the_active_version_serves(tmp_path: P
         await asyncio.to_thread(wait_until, lambda: read(ScenarioModel("s")).artifact_id == trained)
         await opened.evaluate("e", **fields)
         assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
+
+        # Each answer names the version that its evaluation runs on, whatever serves now.
+        async def model_of(key: str) -> tuple[str | None, str | None]:
+            read = await opened.call("GET", f"/evaluations/{key}", params={"limit": 1})
+            return read["model"], read["model_artifact_id"]
+
+        assert await model_of("early") == ("base", opened.artifact_id)
+        assert await model_of("e") == ("base", trained)
+        await opened.evaluate("checks", benchmark=benchmark, artifact_id=None, harness={"name": "oracle"})
+        assert await model_of("checks") == (None, None)
 
     try:
         with_round(tmp_path, check, live=live)
