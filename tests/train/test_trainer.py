@@ -30,7 +30,6 @@ from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -301,46 +300,16 @@ def test_pairing_processor_assembles_ordered_multi_reference_report() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "processor_type",
-    [
-        pytest.param(DistillJobData, id="sao"),
-        # openclawrl is absent: it consumes no reports, so multi-reference
-        # assembly never happens there by construction.
-        pytest.param(TTTDJobData, id="tttd"),
-    ],
-)
-def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_several_trajectories(
-    processor_type,
-) -> None:
-    metadata = {}
-    if processor_type is TTTDJobData:
-        metadata = {
-            "algorithm": "tttd",
-            "step": 0,
-            "group": 0,
-            "rollout": 0,
-            "groups_per_step": 1,
-            "rollouts_per_group": 3,
-            "comparison_set": "tttd-step-0-group-0",
-        }
-        context = PipelineContext("math", TTTDGroupedRolloutReport)
-        tttd_samples = TTTDSamples(context, TTTDSettings(groups_per_step=1, rollouts_per_group=3))
-        processor = TrainingPipeline(
-            context,
-            samples=tttd_samples,
-            jobs=TTTDJobData(context, tttd_samples, None, None),
-        )
-    else:
-        context = PipelineContext("math")
-        processor = TrainingPipeline(
-            context,
-            samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
-            jobs=DistillJobData(context, None, None),
-        )
+def test_a_pipeline_waits_for_references_before_it_rejects_a_report_of_several_trajectories() -> None:
+    context = PipelineContext("math")
+    processor = TrainingPipeline(
+        context,
+        samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
+        jobs=DistillJobData(context, None, None),
+    )
     processor.push(served_call("i1", 1))
     # i2 does not continue i1, so the report names two trajectories.
-    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0, **metadata)
+    multi_trajectory_report = report("r1", ("i1", "i2"), 1.0)
     with pytest.raises(ReportValidationError, match="unavailable"):
         processor.push(multi_trajectory_report)
     processor.push(served_call("i2", 1))

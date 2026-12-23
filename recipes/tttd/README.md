@@ -133,8 +133,7 @@ The Tinker backend has no measured results.
 
 ## Files
 
-Each file holds the part of the method that one service runs. The recipe names the built-in `tttd` algorithm,
-so the package holds no training code:
+The recipe names the built-in `tttd` algorithm, so this directory holds no training code:
 
 ```text
 tttd/
@@ -144,19 +143,11 @@ tttd/
       Dockerfile         the image of each round: Python and reef-client
     src/
       run.py             one round: propose the finished job's artifact, then train tttd on the first complete step
-  __init__.py            exports the recipe, its report and its stages
-  recipe.py              TTTDRecipe: the class of each step, and the name of the algorithm, tttd
-  report.py              control: TTTDGroupedRolloutReport, one rollout's score and its place in the grid
-  samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
-  jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
   examples/
     start_recipe.py      starts the recipe directory on an example's scenario, once
     tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
     guidance_ttt/        Guidance-TTT on four discovery tasks
 ```
-
-The recipe directory and the recipe class are two forms of the method: `recipe.py`, `report.py`, `samples.py` and
-`jobs.py` are the recipe class, for a recipe file.
 
 The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). The tests of the `tttd` algorithm are in
 [`tests/slime_backend/test_tttd_algorithm.py`](../../tests/slime_backend/test_tttd_algorithm.py) and

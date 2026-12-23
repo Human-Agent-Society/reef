@@ -33,8 +33,6 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
-from recipes.tttd import TTTDGroupedRolloutReport
-from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
@@ -103,7 +101,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "group": item.group_id,
         "reward": json_value(metadata.get("reward")),
         "training": described,
-        "recipe": {name: json_value(metadata[name]) for name in ("tttd", "task", "teacher") if name in metadata},
+        "recipe": {name: json_value(metadata[name]) for name in ("task", "teacher") if name in metadata},
     }
 
 
@@ -412,43 +410,6 @@ def ordered_steps() -> list[Step]:
     ]
 
 
-def tttd_inference(step: int, group: int, rollout: int, artifact_id: str) -> AgentRecord:
-    return replace(
-        inference(f"i-{step}-{group}-{rollout}"),
-        artifact_id=artifact_id,
-    )
-
-
-def tttd_report(step: int, group: int, rollout: int, score: float) -> AgentRecord:
-    return report(
-        f"r-{step}-{group}-{rollout}",
-        f"i-{step}-{group}-{rollout}",
-        score=score,
-        algorithm="ttt-discover",
-        comparison_set=f"tttd-step-{step}-group-{group}",
-        step=step,
-        group=group,
-        rollout=rollout,
-        groups_per_step=2,
-        rollouts_per_group=3,
-    )
-
-
-def tttd_steps() -> list[Step]:
-    steps: list[Step] = []
-    for step, mixed in ((0, True), (1, False)):
-        for group in range(2):
-            for rollout in range(3):
-                artifact_id = "v2" if mixed and (group, rollout) == (1, 1) else "v1"
-                steps += [
-                    tttd_inference(step, group, rollout, artifact_id),
-                    tttd_report(step, group, rollout, float(rollout)),
-                ]
-        if step == 1:
-            steps.insert(len(steps) - 2, RELOAD)
-    return steps
-
-
 def distill_inference(record_id: str, question: str = "What is the boiling point of water?") -> AgentRecord:
     return AgentRecord.create(
         scenario="s",
@@ -519,7 +480,6 @@ def trace_steps(mode_requests: bool) -> list[Step]:
 
 def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
-    grid = {"groups_per_step": 2, "rollouts_per_group": 3}
     distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
@@ -531,10 +491,6 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
         "keyed_groups": (
             StreamRun(ORDERED_MIX_STAGES, job_samples=3),
             ordered_steps(),
-        ),
-        "tttd": (
-            StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(samples=grid), TTTDGroupedRolloutReport),
-            tttd_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),

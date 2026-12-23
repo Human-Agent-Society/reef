@@ -24,6 +24,7 @@ from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, Stu
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
+from tests.support.step_recipe import StepReport
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
@@ -645,31 +646,25 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
 
 @dataclass(frozen=True)
 class _GridTreeRecipe(_TreeRecipe):
-    """The same tree recipe, consuming rollouts addressed into a TTT-Discover grid."""
+    """The same tree recipe, consuming rollouts addressed to a place in a step."""
 
     @property
     def report_type(self) -> type[ScoredRolloutReport]:
-        from recipes.tttd.report import TTTDGroupedRolloutReport
-
-        return TTTDGroupedRolloutReport
+        return StepReport
 
 
 @dataclass(frozen=True)
 class _GridConfigRecipe(_ConfigRecipe):
-    """The config recipe, declaring the TTT-Discover grid report."""
+    """The config recipe, declaring the report of a step's rollout."""
 
     @property
     def report_type(self) -> type[ScoredRolloutReport]:
-        from recipes.tttd.report import TTTDGroupedRolloutReport
-
-        return TTTDGroupedRolloutReport
+        return StepReport
 
 
 @pytest.mark.unit
 def test_components_with_different_report_contracts_admit_what_any_of_them_accepts(tmp_path: Path) -> None:
     """A weights recipe's grid report and a harness recipe's scored report share one scenario's ingress."""
-    from recipes.tttd.report import TTTDGroupedRolloutReport
-
     recipe = CompositeRecipe(
         components={
             "weights": _GridTreeRecipe(),
@@ -682,18 +677,11 @@ def test_components_with_different_report_contracts_admit_what_any_of_them_accep
     grid = {
         "score": 1.0,
         "references": ["i1"],
-        "metadata": {
-            "algorithm": "tttd",
-            "step": 0,
-            "group": 0,
-            "rollout": 1,
-            "groups_per_step": 1,
-            "rollouts_per_group": 4,
-        },
+        "metadata": {"step": 0, "group": 0, "rollout": 1},
     }
     assert isinstance(report_type.from_dict(plain), ScoredRolloutReport)
-    assert isinstance(report_type.from_dict(grid), TTTDGroupedRolloutReport)
-    with pytest.raises(ReportValidationError, match=r"TTTDGroupedRolloutReport.*ScoredRolloutReport"):
+    assert isinstance(report_type.from_dict(grid), StepReport)
+    with pytest.raises(ReportValidationError, match=r"StepReport.*ScoredRolloutReport"):
         report_type.from_dict({"references": ["i1"]})
     # Two components with the same contract keep it as is.
     same = CompositeRecipe(

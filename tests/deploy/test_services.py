@@ -670,7 +670,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
         # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
-        # algorithm that only Slime has. TTTD's built-in algorithm can, and so can a class that a job names.
+        # algorithm that only Slime has. The built-in tttd can, and so can a class that a job names.
         recipes = startup_recipes.DeploymentRecipes(deployment, {})
         with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
             check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
@@ -679,7 +679,7 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
             check_recipe_objects(recipes.load({"implementation": SLIME_BUILTIN_RECIPE}), live)
         with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
             check_recipe_objects(recipes.load(SDFT_MOUNT), live)
-        check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
+        check_recipe_objects(recipes.load({"implementation": "tests.support.step_recipe:StepRecipe"}), live)
         reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
         check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None

@@ -12,18 +12,23 @@ A recipe directory, such as the ``minimal`` recipe, has no recipe file: ``reef r
 A minimal file
 --------------
 
-This recipe file (``recipe.yaml``) trains Qwen3-8B with the TTT-Discover recipe of the cookbook:
+This recipe file (``recipe.yaml``) trains Qwen3-8B with the built-in ``sft`` algorithm on the scored rollouts that
+clients report:
 
 .. code:: yaml
 
    model: Qwen/Qwen3-8B  # the model that the scenario serves and trains
    recipe:
-     implementation: recipes.tttd.recipe:TTTDRecipe
-     samples:
-       groups-per-step: 1  # the grid of one step: one group of four rollouts
-       rollouts-per-group: 4
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:ScoredRolloutReport  # a report holds one rollout and its score
+     config:
+       job-parameters:
+         objective: sft
      jobs:
-       job-samples: 4  # one job is the whole grid
+       job-samples: 4  # one job is four rollouts
+   pipeline:
+     samples:
+       module: reef.plugins.samples:ScoredRolloutSamples  # each scored rollout is one sample
 
 Mount it on the scenario ``demo`` of a running Reef:
 
@@ -74,7 +79,7 @@ The model
 
    model: code-student
    recipe:
-     implementation: recipes.tttd.recipe:TTTDRecipe
+     implementation: reef.plugins.samples:WeightTrainingRecipe
 
 - On a provider, Reef sends each of the scenario's requests under this name. The deployment file keeps the
   provider's address and key, ``inference.upstream-url`` and its key.
