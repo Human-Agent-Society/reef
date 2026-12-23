@@ -6,12 +6,12 @@ Choose a recipe by the feedback you have and what you want to improve.
 - A **recipe** decides which runs become examples, when to start a job and which version to serve.
 - An **algorithm** decides how a job changes the model weights or the harness.
 
-Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
-`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. The recipes that
-say so below, and the SDFT recipe, are recipe directories instead: ``reef recipe run`` starts one on a scenario
-(`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
-A weight recipe can set ``recipe.config.job-parameters.objective``.
-A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
+Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example. A recipe has one of two forms:
+
+- `The recipe directory <recipes/recipe-directory.rst>`__: a manifest, an image and a script, which Reef runs in
+  rounds. ``reef recipe run`` starts it on a scenario. Most recipes below have this form.
+- `The recipe file <recipes/recipe-file.rst>`__: YAML that names recipe classes and an algorithm. ``reef scenario
+  mount`` mounts it on a scenario.
 
 To build your own, `write a recipe <../developer-guide/write-a-recipe.rst>`__ or
 `write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
@@ -156,8 +156,14 @@ the deployment file sets ``training.backend``. A harness method needs a ``harnes
 Use a recipe
 ------------
 
-Start a recipe directory, such as minimal, GEPA and ACE, with ``reef recipe run``, as its README says.
-For another recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
+Start a recipe directory, such as minimal, GEPA and ACE, on a scenario while Reef runs. Its README gives the model and
+the config:
+
+.. code:: bash
+
+   reef recipe run SCENARIO recipes/minimal/recipe --model MODEL
+
+For a recipe with a recipe file, copy ``recipe.yaml`` of its example, and mount it:
 
 .. code:: bash
 
@@ -179,7 +185,8 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
   ``recipe.config.evolution.method``: by its ``package.module:ClassName``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
   ``recipes.beta.reefine.recipe:ReefineRecipe``.
-- A task generator (AutoEnvScaling, continual environments, SPADE) names
+- The recipe files of the task generators (AutoEnvScaling, continual environments, SPADE), which also have a recipe
+  directory, name
   ``reef.plugins.samples:WeightTrainingRecipe`` with the generated-task classes
   (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in
   ``recipe.samples.generator``. The ``generator`` section of the deployment file starts the generator process that
