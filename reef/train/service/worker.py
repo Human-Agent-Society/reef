@@ -218,10 +218,10 @@ class TrainingJobWorker(QueueWorker):
         """Cancel the local run of ``job_id`` if no attempt can continue it. Return whether to release its resources.
 
         No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
-        other case an attempt can still adopt it, also one of a new item with the same ID, so a worker with a run
-        scope keeps the run in ``lost_runs``. The queue row stays locked through cancellation, so no attempt adopts
-        the run in between. The resources stay when the item finished and no other known run scope finished it: the
-        next job can continue on them. The caller releases the others and then clears ``releasing_runs``.
+        other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
+        ``lost_runs``. The queue row stays locked through cancellation, so no attempt adopts the run in between. The
+        resources stay when the item finished and no other known run scope finished it: the next job can continue on
+        them. The caller releases the others and then clears ``releasing_runs``.
         """
         with self.lost_runs_lock:
             if job_id not in self.lost_runs or job_id in self.releasing_runs:
@@ -236,7 +236,7 @@ class TrainingJobWorker(QueueWorker):
                 )
                 if current is None or current.final or other_scope:
                     self.component.cancel(job_id)
-                elif self.run_scope is not None:
+                else:
                     return False
             self.lost_runs.remove(job_id)
             is_abandoned = current is None or current.state == "failed" or other_scope
@@ -250,14 +250,14 @@ class TrainingJobWorker(QueueWorker):
         The component gets the job with its own start (``resolved_job``). For each checkpoint that the item does
         not hold yet, the worker first runs the admission check of the job's component on the checkpoint's
         ``artifact_path`` (``ComponentChecks.validate``). A refusal (``ValueError`` or ``ReefError``) cancels the
-        component's run and releases its retained resources. The worker stores the job's record files and fails the job
-        with the refusal's message. Earlier checkpoints stay recorded. The worker tracks each content name in metadata
-        before storing the files. Each attempt uses its own name. The worker then appends the checkpoint reference and
-        changed parts under the same lease. If it loses the lease, it discards only the content it staged. A
-        worker that stops between the store and the append leaves the name for the sweep. The worker also copies
-        the component's ``job_progress`` into the item's metadata when it changed, and it stores the job's record files
-        (``job_records``) under ``job_records_content`` when the job ends. At each poll the worker
-        reads the item. When control cancels this attempt, the component cancels its local run.
+        component's run. The worker stores the job's record files, fails the job with the refusal's message, and then
+        releases the run's resources (``fail_attempt``). Earlier checkpoints stay recorded. The worker tracks each
+        content name in metadata before storing the files. Each attempt uses its own name. The worker then appends
+        the checkpoint reference and changed parts under the same lease. If it loses the lease, it discards only the
+        content it staged. A worker that stops between the store and the append leaves the name for the sweep. The
+        worker also copies the component's ``job_progress`` into the item's metadata when it changed, and it stores
+        the job's record files (``job_records``) under ``job_records_content`` when the job ends. At each poll the
+        worker reads the item. When control cancels this attempt, the component cancels its local run.
         After takeover, the worker cancels its local run if the replacement has a distinct run scope. A worker
         that continues a job reports only the steps absent from the item. When the worker stops, the job goes back to the queue, so another
         worker continues it at once: the component keeps running it, and that worker's ``submit`` continues from
@@ -301,8 +301,6 @@ class TrainingJobWorker(QueueWorker):
                         with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
                             self.check_job_claim(item, current)
                             self.component.cancel(job.job_id)
-                        # A finished job can still hold resources. Wait for cleanup outside the queue lock.
-                        self.component.release_job_resources(job.job_id)
                         # A person reads the records of a refused job first.
                         self.store_records(item, job)
                         raise ItemFailedError(
@@ -368,12 +366,13 @@ class TrainingJobWorker(QueueWorker):
             raise
 
     def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
-        """Fail the attempt, then check its local run (``check_lost_runs``), which can outlive the worker's error.
+        """Fail the attempt, then check its local run (``check_lost_runs``), even if the queue call raises.
 
-        ``ItemFailedError`` needs no check: the local job failed, or the refusal of its checkpoint released it.
+        The local run can outlive the worker's error, and the run of a refused checkpoint can still hold resources.
         """
-        super().fail_attempt(item, error, metadata)
-        if not isinstance(error, ItemFailedError):
+        try:
+            super().fail_attempt(item, error, metadata)
+        finally:
             self.check_lost_runs(item)
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:

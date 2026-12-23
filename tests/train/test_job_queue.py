@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
@@ -856,6 +857,53 @@ def test_a_release_that_fails_runs_again_and_does_not_stop_another_job(tmp_path,
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("max_attempts", "has_run_scope", "state", "expected"),
+    [(1, True, "failed", ["j1"]), (1, False, "failed", ["j1"]), (2, True, "finished", [])],
+)
+def test_a_queue_outage_keeps_the_finished_run_until_no_attempt_can_use_it(
+    tmp_path, monkeypatch, max_attempts, has_run_scope, state, expected
+):
+    """The queue records neither the success nor the failure of the attempt, which ends when its lease expires."""
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.max_attempts[JOBS_QUEUE] = max_attempts
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = StepComponent(tmp_path / "jobs")
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        registered_backends(tmp_path / "artifacts"),
+        checks=ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.02,
+    )
+    if not has_run_scope:
+        worker.run_scope = None
+    released: list[str] = []
+    monkeypatch.setattr(component, "release_job_resources", released.append)
+    try:
+        with monkeypatch.context() as outage:
+            for operation in ("finish", "fail", "locked_item"):
+                outage.setattr(queue, operation, Mock(side_effect=OSError(f"no answer to {operation}")))
+            # The check of the run fails too, and does not replace the error of the queue.
+            with pytest.raises(OSError, match="no answer to fail"):
+                worker.run_once()
+        # The attempt still holds the item, so the worker keeps the run.
+        worker.check_lost_runs()
+        assert queue.read(JOBS_QUEUE, "j1").state == "running" and not released
+
+        assert queue.maintenance.requeue_expired(now=time.time() + 60)
+        assert worker.run_once() == (state == "finished")
+        assert queue.read(JOBS_QUEUE, "j1").state == state
+        worker.check_lost_runs()
+        assert released == expected and not worker.lost_runs
+        assert component.status("j1").state == "finished"
+    finally:
+        worker.stop()
+
+
+@pytest.mark.unit
 def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monkeypatch):
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
@@ -895,11 +943,15 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
 
 
 @pytest.mark.unit
-def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fails_the_job(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failed_release_count", [0, 1])
+def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fails_the_job(
+    tmp_path, monkeypatch, failed_release_count
+):
     """The training service runs the scenario's check on the checkpoint's own directory, so no other process
     fetches a checkpoint to check it. A refused checkpoint is not stored, and its job fails for good with the
     check's message; the job's earlier checkpoint stays recorded, and so do the job's record files. The component
-    releases the cancelled job while the worker holds no lock of the queue."""
+    releases the cancelled job while the worker holds no lock. A release that fails changes neither the job's error
+    nor its records, and a later check runs it again."""
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
     queue.append(
@@ -921,7 +973,9 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
     released: list[tuple[str, str | None, bool]] = []
 
     def release_job_resources(job_id: str) -> None:
-        released.append((job_id, component.status(job_id).error, bool(locked)))
+        released.append((job_id, component.status(job_id).error, bool(locked) or worker.lost_runs_lock.locked()))
+        if len(released) <= failed_release_count:
+            raise OSError("the driver did not stop")
 
     monkeypatch.setattr(component, "release_job_resources", release_job_resources)
     assert worker.run_once()
@@ -939,6 +993,9 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
         )
     records = backends("s").contents.materialize(job_records_content("j1"))
     assert (records / "weights.txt").read_text() == "step 1"
+    # The next check releases the run only if the first release failed.
+    assert not worker.run_once()
+    assert released == [("j1", "cancelled", False)] * (failed_release_count + 1) and not worker.lost_runs
     component.release.set()
     worker.stop()
 
