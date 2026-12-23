@@ -107,31 +107,35 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("files", "start", "message"),
-    [
-        ({"recipe.yml": b"schema: reef.recipe/1\nname: demo\n"}, {}, "src is a mapping"),
-        ({"README.md": b"no manifest"}, {}, "has no recipe.yml"),
-        (None, {"implementation": "recipe"}, "takes source and config"),
-        (None, {"config": []}, "config of a recipe run is an object"),
-        (None, {"source": "not-a-digest"}, "SHA-256"),
-        ({"recipe.yml": b"schema: reef.recipe/1\nname: [\napi_key: sk-secret\n"}, {}, "not valid YAML at line"),
-        ({"recipe.yml": b"config: " + b"[" * 5000 + b"]" * 5000 + b"\n"}, {}, "nested too deeply"),
-    ],
-)
-def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path, files, start, message) -> None:
+def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
-    source = directory_source() if files is None else tar_gz(files)
-    digest = source_digest(source)
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
-            assert (await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)).status == 200
-            refused = await client.post(RUNS, headers=AUTH, json={"source": digest, **start})
-            assert refused.status == 400
-            text = await refused.text()
-            assert message in text and "sk-secret" not in text
+            for files, start, message in (
+                ({"recipe.yml": b"schema: reef.recipe/1\nname: demo\n"}, {}, "src is a mapping"),
+                ({"README.md": b"no manifest"}, {}, "has no recipe.yml"),
+                (None, {"implementation": "recipe"}, "takes source and config"),
+                (None, {"config": []}, "config of a recipe run is an object"),
+                (None, {"source": "not-a-digest"}, "SHA-256"),
+                (
+                    {"recipe.yml": b"schema: reef.recipe/1\nname: [\napi_key: sk-secret\n"},
+                    {},
+                    "not valid YAML at line",
+                ),
+                ({"recipe.yml": b"config: " + b"[" * 1000 + b"]" * 1000 + b"\n"}, {}, "nested too deeply"),
+            ):
+                source = directory_source() if files is None else tar_gz(files)
+                digest = source_digest(source)
+                stored = await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)
+                assert stored.status == 200, message
+                refused = await client.post(RUNS, headers=AUTH, json={"source": digest, **start})
+                text = await refused.text()
+                assert refused.status == 400 and message in text, (message, text)
+                assert "sk-secret" not in text
+            # No refused start left a run.
+            assert await (await client.get(RUNS, headers=AUTH)).json() == {"runs": []}
 
     asyncio.run(run())
 

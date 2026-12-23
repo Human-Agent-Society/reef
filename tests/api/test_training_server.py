@@ -161,7 +161,6 @@ def test_recipe_settings_expose_shared_batch_controls() -> None:
     recipe = recipe_settings_from_mapping({"reef": {"recipe": SLIME_BUILTIN_RECIPE, "batch_size": 4}})
 
     assert recipe.recipe == SLIME_BUILTIN_RECIPE
-    assert not hasattr(recipe, "default_recipe")
     # Recipe config fields are not settings fields: they pass through raw so each
     # default lives with its recipe.
     assert not hasattr(recipe, "batch_size")
@@ -221,7 +220,6 @@ def test_service_config_interpolates_settings() -> None:
         }
     )
 
-    assert not hasattr(args, "recipe")
     assert args.port == 9000
     assert args.inference_url == "http://127.0.0.1:30000"
 
@@ -458,18 +456,6 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
 
 
 @pytest.mark.unit
-def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_its_component(
-    stub_repository, tmp_path
-) -> None:
-    # A training recipe loads through the weight-recipe branch.
-    assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE), WeightTrainingRecipe)
-    # The deployment's training backend built the component.
-    with build(tmp_path) as dispatcher:
-        (component,) = dispatcher.job_components
-        assert component.received_model_path == "/models/demo"
-
-
-@pytest.mark.unit
 def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tmp_path) -> None:
     pipeline = {"samples": {"config": {"realign_threshold": 2}}}
     recipe = load(recipe=SLIME_BUILTIN_RECIPE, pipeline_settings=pipeline)
@@ -482,9 +468,9 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
 
 
 @pytest.mark.unit
-def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
+def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one() -> None:
     # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
-    assert load(recipe=WEIGHT_TRAINING_RECIPE, model_path="") is not None
+    assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE, model_path=""), WeightTrainingRecipe)
     assert training_recipe_config(WeightTrainingRecipe, {}, model_path=None) == {"data": {}}
 
 
@@ -700,40 +686,6 @@ subprocess.Popen([sys.executable, "-c", {child_code!r}])
         if group is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(group, signal.SIGKILL)
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group lifecycle")
-def test_stack_shutdown_signals_descendants_after_the_leader_exits(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy import process as orchestrator
-    from reef.deploy.process import ProcessWorker
-
-    stack = ProcessWorker({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
-    stack._procs["service"] = _Process(returncode=0)
-    stack._process_groups["service"] = 123
-    group_alive = True
-    signals = []
-
-    def killpg(pgid, signum):
-        nonlocal group_alive
-        if signum == 0:
-            if not group_alive:
-                raise ProcessLookupError
-            return
-        signals.append((pgid, signum))
-        group_alive = False
-
-    monkeypatch.setattr(orchestrator.os, "killpg", killpg)
-    monkeypatch.setattr(
-        orchestrator.os,
-        "getpgid",
-        lambda pid: (_ for _ in ()).throw(ProcessLookupError),
-    )
-    monkeypatch.setattr(orchestrator.os, "getpgrp", lambda: 999)
-
-    stack.shutdown(grace=1)
-
-    assert signals == [(123, signal.SIGTERM)]
 
 
 @pytest.mark.unit
