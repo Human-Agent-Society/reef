@@ -63,13 +63,28 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     return TestClient(TestServer(app))
 
 
-def test_scheme_is_case_insensitive() -> None:
+def test_bearer_tokens_check_the_credential_and_leave_health_public() -> None:
     async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            for scheme in ("Bearer", "bearer", "BEARER", "BeArEr"):
-                resp = await client.get("/protected", headers={"Authorization": f"{scheme} secret"})
-                assert resp.status == 200, scheme
+        async with _make_client(["secret", "older-token"]) as client:
+            for authorization, status in (
+                ("Bearer secret", 200),
+                ("bearer secret", 200),
+                ("BEARER secret", 200),
+                ("BeArEr secret", 200),
+                ("BEARER older-token", 200),
+                ("Bearer SECRET", 401),
+                ("Bearer nope", 401),
+                ("Basic secret", 401),
+                ("BearerSecret secret", 401),
+                ("Bearer", 401),
+                ("Bearer ", 401),
+                ("", 401),
+                (None, 401),
+            ):
+                headers = {} if authorization is None else {"Authorization": authorization}
+                response = await client.get("/protected", headers=headers)
+                assert response.status == status, authorization
+            assert (await client.get("/healthz")).status == 200
 
     asyncio.run(run())
 
@@ -121,61 +136,6 @@ def test_an_evaluation_token_opens_the_evaluation_routes_alone() -> None:
             ):
                 resp = await client.request(method, path, headers={"Authorization": "Bearer rollout"})
                 assert resp.status == 401, (method, path)
-
-    asyncio.run(run())
-
-
-def test_credential_stays_case_sensitive() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/protected", headers={"Authorization": "Bearer SECRET"})
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_malformed_or_wrong_scheme_is_rejected() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            for header in ("", "Bearer", "Bearer ", "Basic secret", "BearerSecret secret"):
-                resp = await client.get("/protected", headers={"Authorization": header})
-                assert resp.status == 401, header
-            resp = await client.get("/protected")
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_wrong_token_is_rejected() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/protected", headers={"Authorization": "Bearer nope"})
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_multiple_accepted_tokens_all_match_any_case() -> None:
-    async def run() -> None:
-        client = _make_client(["one", "two"])
-        async with client:
-            first = await client.get("/protected", headers={"Authorization": "bearer one"})
-            second = await client.get("/protected", headers={"Authorization": "BEARER two"})
-            assert first.status == 200
-            assert second.status == 200
-
-    asyncio.run(run())
-
-
-def test_healthz_reachable_without_credentials() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/healthz")
-            assert resp.status == 200
 
     asyncio.run(run())
 
