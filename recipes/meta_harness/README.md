@@ -26,19 +26,28 @@ Upload the Harbor tasks as a benchmark
 ([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
 `PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
 
-Then name the proposer in a copy of the directory. `recipe.yml` lists the hosts that a round may reach. Docker does not
-enforce the list, so also check the `model_url` of the run, which gets the key and the search:
+The proposer is a model outside Reef that speaks Chat Completions (`api: openai`, the default). Give it a name under
+`inference.models` in the deployment file:
 
-```bash
-cp -R recipes/meta_harness/recipe my-search
-# In my-search/recipe.yml: egress: [api.example.com] and secrets: [PROPOSER_API_KEY]
-reef recipe run my-agent my-search --config '{"benchmark": "my-tasks", "model_url": "https://api.example.com",
-  "model": "big-model", "model_api_key_env": "PROPOSER_API_KEY"}'
+```yaml
+inference:
+  models:
+    proposer:
+      url: https://api.example.com   # without /v1
+      model: big-model
+      api-key-env: PROPOSER_API_KEY
+      timeout-s: 1800
 ```
 
-`reef serve` needs `PROPOSER_API_KEY` in its environment. `reef recipe status my-agent` shows the run, and its reason
-when it ended; `reef recipe stop my-agent RUN_ID` stops it. On Linux, start Reef with the two flags and the random
-token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
+`reef serve` needs `PROPOSER_API_KEY` in its environment. Reef adds the address and the key to each call. The rounds of
+every scenario of the deployment can call the model. Then start the search with the name:
+
+```bash
+reef recipe run my-agent recipes/meta_harness/recipe --config '{"benchmark": "my-tasks", "model": "proposer"}'
+```
+
+`reef recipe status my-agent` shows the run, and its reason when it ended; `reef recipe stop my-agent RUN_ID` stops it.
+On Linux, start Reef with the two flags and the random token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
 
 The search starts from the harness that serves. To start from another one, import and serve it first.
 
@@ -82,16 +91,13 @@ key by key:
 | `max_runs` | integer | 16 | The most runs that a prompt shows |
 | `run_chars` | integer | 4000 | The most characters of each run in a prompt |
 | `instruction` | string | empty | What you ask of the search, which each prompt shows |
-| `model_url` | string | required | The address of the proposer, without `/v1`. The served model never proposes |
-| `model` | string | required | The name of the proposer |
-| `model_api` | string | `openai` | The API of the proposer: `openai`, `responses` or `anthropic` |
-| `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_`: such a variable is Reef's, for example the token of the round |
-| `model_timeout_s` | number | 1800 | The seconds that one proposal may take, at most 3000 |
+| `model` | string | required | The proposer, a name of `inference.models` in the deployment file. The served model, `active`, never proposes |
+| `model_timeout_s` | number | 1800 | The seconds that one proposal may take, at most 3000. The `timeout-s` of the model's entry also ends a call |
 
 An `http` address of the proposer sends the key and the search unencrypted: use one only in a network that you trust.
 
 Deployment file ([the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, the harness that the
-search evolves, and `reef.recipe-sources` and `reef.recipe-api-url`.
+search evolves, `inference.models` with the proposer, and `reef.recipe-sources` and `reef.recipe-api-url`.
 
 ## Results
 
@@ -127,8 +133,8 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
   serve. It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
-- A proposer that refuses the request ends the run with the reason: a wrong key, address or model name, a redirect, or a
-  prompt that it does not take. For a prompt that is too long, lower `max_runs` or `run_chars`, and start a new run.
+- A proposer that refuses the request ends the run with the reason: a wrong key or model name, or a prompt that it
+  does not take. For a prompt that is too long, lower `max_runs` or `run_chars`, and start a new run.
 - While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
   no try. After 12 rounds in a row, the run ends with the reason.
 - The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
@@ -159,7 +165,7 @@ for the upgrade, fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.mode`, `components`, `max_files`, `max_runs`, `run_chars` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and `url`, `model`, `api`, `api_key_env` and `timeout_s` of its `harness.models` entry | `model_url`, `model`, `model_api`, `model_api_key_env` and `model_timeout_s` (at most 3000) |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, and `model_timeout_s` (at most 3000) |
    | `evolution.evaluation.tasks`, `scorer` | `benchmark`: Harbor tasks with their own verifiers |
    | `evolution.evaluation.repeats` | `rollouts_per_task` |
    | `evolution.evaluation.policy: compare` with `statistic: mean` | no setting: the script always compares means |

@@ -33,8 +33,9 @@ RUN_CONFIGS = [
     for directory in RECIPE_DIRECTORIES
     for path in sorted((directory.parent / "examples").rglob("config*.json"))
 ]
-#: The keys of a recipe directory that calls one model.
-MODEL_KEYS = {"model", "model_url", "model_api", "model_api_key_env", "model_timeout_s"}
+#: The config keys that hold the address, the key or the API of a model. ``inference.models`` of the deployment file
+#: holds them for every recipe.
+MODEL_ADDRESS_KEYS = {"model_url", "model_api", "model_api_key_env", "models", "served_api"}
 
 
 def recipe_classes() -> list[type[Recipe]]:
@@ -107,13 +108,16 @@ def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
 
 
 @pytest.mark.unit
-def test_a_recipe_that_calls_one_model_has_the_shared_model_keys() -> None:
+def test_a_recipe_names_each_model_that_it_calls() -> None:
     callers = 0
     for directory in RECIPE_DIRECTORIES:
-        config = read_recipe_manifest(directory).config
-        if "model" in config:
+        manifest = read_recipe_manifest(directory)
+        config = manifest.config
+        names = [key for key in config if key in ("model", "judge_model", "extract_model")]
+        if names:
             callers += 1
-            assert set(config) >= MODEL_KEYS, directory
-            assert "models" not in config, f"{directory}: models is for a recipe that calls several models"
-            assert config["model"] in ("active", ""), f"{directory}: active is the model that the scenario serves"
-    assert callers == 4
+            assert "model_timeout_s" in config, directory
+            assert not MODEL_ADDRESS_KEYS & set(config) and not manifest.src.secrets, directory
+            for key in names:
+                assert config[key] in ("active", ""), f"{directory}: active is the model that the scenario serves"
+    assert callers == 5

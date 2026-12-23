@@ -256,17 +256,10 @@ with another key. No `${ENV_VAR}` reference expands in it. A variant pairs `serv
 `config-<name>.json`, such as TTT-Discover's `serve-tinker.yaml` and `config-tinker.json`.
 
 Declare each key that a script reads in `config` of `recipe.yml`, with an empty value when it has no default.
-A recipe that calls one model uses the keys `model`, `model_url`, `model_api`, `model_api_key_env` and
-`model_timeout_s`. The name `active` is the model that the scenario serves.
-
-A recipe that calls several models uses `models`, an object of models by name. Its script reads these keys of each
-model, all written with underscores:
-
-- `url`: the address without `/v1`. Required.
-- `model`: the model's name there. Required.
-- `api`: `openai` (the default), `responses` or `anthropic`.
-- `api_key_env`: the name of the variable that holds the key. List the same name in `src.secrets`.
-- `timeout_s`: the seconds of one call, 600 by default.
+A recipe that calls one model uses the keys `model` and `model_timeout_s`. A recipe that calls several models has one
+such key for each, such as `judge_model` and `extract_model`. The value is `active`, the model that the scenario serves,
+or a name of `inference.models` in the deployment file. A recipe has no key for the address, the key or the API of a
+model: Reef holds them. The script calls `$REEF_MODELS_URL/<name>/v1/chat/completions` with the round token.
 
 ## `recipe.yaml`
 
