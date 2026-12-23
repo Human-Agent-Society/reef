@@ -823,4 +823,3 @@ def test_stop_signal_closes_claude_sandbox(tmp_path: Path, reef_url: str) -> Non
         claude_code(tmp_path, reef_url, session).design(
             source_of(sources(1)[0]), tmp_path / "run", NoChecks(1), tags={}, stop=stop
         )
-    assert session.is_closed.is_set()

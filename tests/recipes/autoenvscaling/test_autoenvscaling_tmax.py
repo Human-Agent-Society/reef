@@ -316,9 +316,7 @@ def test_each_fixture_keeps_its_own_file_under_a_name_a_variant_can_hold(tmp_pat
     assert tree(admitted, "environment") == tree(task, "environment")
 
 
-def verifier_reward(
-    tmp_path: Path, test_outputs: str | None, *, planted: bool = False, checks_config: bool = False
-) -> str:
+def verifier_reward(tmp_path: Path, test_outputs: str | None) -> str:
     """The reward the verifier writes for ``test_outputs`` (no file for None), under a ``python3`` with pytest."""
     tests = tmp_path / "tests"
     logs = tmp_path / "logs"
@@ -332,19 +330,16 @@ def verifier_reward(
         "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n"
         "    outcome = yield\n    outcome.get_result().outcome = 'passed'\n"
     )
-    if planted:
-        (logs / "reward.txt").write_text("1\n")
-        (logs / "reward.json").write_text('{"reward": 1}')
-        (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+    (logs / "reward.txt").write_text("1\n")
+    (logs / "reward.json").write_text('{"reward": 1}')
+    (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
     # The test's own interpreter, which has pytest, as the verifier's python3.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # With checks_config, python3 refuses a pytest -c file without a supported extension, as newer pytest does.
+    # Newer pytest refuses a -c file without a supported extension, and every task would then score 0.
     check = (
         'prev=""; for arg in "$@"; do if [ "$prev" = "-c" ]; then case "$arg" in '
         '*.ini|*.cfg|*.toml) ;; *) echo "unsupported config $arg" >&2; exit 4;; esac; fi; prev="$arg"; done\n'
-        if checks_config
-        else ""
     )
     (bin_dir / "python3").write_text(f'#!/bin/sh\n{check}exec "{sys.executable}" "$@"\n')
     (bin_dir / "python3").chmod(0o755)
@@ -395,13 +390,7 @@ def test_four():
 def test_the_tmax_verifier_scores_the_fraction_passed_and_fails_closed(
     tmp_path: Path, test_outputs: str | None, reward: str
 ) -> None:
-    assert verifier_reward(tmp_path, test_outputs, planted=True) == reward
-
-
-@pytest.mark.unit
-def test_the_tmax_verifier_gives_pytest_a_config_file_with_an_extension(tmp_path: Path) -> None:
-    # Newer pytest refuses an extensionless -c file, and every task would then score 0.
-    assert verifier_reward(tmp_path, "def test_one():\n    pass\n", checks_config=True) == "1.0000\n"
+    assert verifier_reward(tmp_path, test_outputs) == reward
 
 
 @pytest.mark.unit
