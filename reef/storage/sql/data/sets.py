@@ -206,11 +206,13 @@ class ItemSets(ScenarioHolds):
                     )
                 )
 
-    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
+    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """The IDs of the task items of each benchmark of ``benchmarks`` that ``owner`` stores, in the order of
+        their sequences (``DataStore.benchmark_item_ids``). One query reads the items of all the benchmarks."""
         check_owner(owner)
-        found: dict[str, set[str]] = {benchmark: set() for benchmark in benchmarks}
+        found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
         if not found:
-            return found
+            return {}
         items, members = self.database.items_table, self.database.item_sets_table
         statement = (
             select(members.c.name, items.c.item_id)
@@ -221,11 +223,12 @@ class ItemSets(ScenarioHolds):
                 members.c.name.in_(found),
                 items.c.kind == "task",
             )
+            .order_by(members.c.sequence)
         )
         with self.database.transaction(read_only=True) as connection:
             for benchmark, item_id in connection.execute(statement):
-                found[benchmark].add(item_id)
-        return found
+                found[benchmark].append(item_id)
+        return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""

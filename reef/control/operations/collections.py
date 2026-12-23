@@ -12,7 +12,7 @@ scenario, and the holds of a set by the scenarios of its owner. No aiohttp types
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from reef.control.data_access import DataAccess
@@ -42,21 +42,14 @@ def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterat
         after = page[-1].sequence
 
 
-def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
-    """The item IDs of the tasks of each benchmark of ``benchmarks`` that ``owner`` stores, in the order stored."""
-    return {
-        benchmark: tuple(item.item_id for item in benchmark_task_items(store, owner, benchmark))
-        for benchmark in benchmarks
-    }
-
-
 def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
-    """The collection ``name`` of ``owner``, and the tasks of each of its benchmarks (``collection_benchmarks``,
-    ``benchmark_tasks``); ``CollectionNotFoundError`` for an unknown name."""
+    """The collection ``name`` of ``owner``, and the item IDs of the tasks of each of its benchmarks
+    (``collection_benchmarks``) in the order stored; ``CollectionNotFoundError`` for an unknown name. One query
+    reads the tasks of all the benchmarks (``DataStore.benchmark_item_ids``)."""
     stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-    return stored[name], benchmark_tasks(store, owner, collection_benchmarks(stored, name))
+    return stored[name], store.benchmark_item_ids(owner, collection_benchmarks(stored, name))
 
 
 def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -72,6 +65,24 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         raise ValueError("the path gives the name of a collection, not the body")
     collection = TaskCollection.from_json({**body, "name": name})
     store = data.require_store()
+    existing = {other.name: other for other in store.task_collections.read_all(owner)}
+    changed = {**existing, name: collection}
+    # Validate missing child collections and cycles before checking the scenarios that hold this collection.
+    after_benchmarks = set(collection_benchmarks(changed, name))
+    before_benchmarks = set(collection_benchmarks(existing, name)) if name in existing else set()
+    if after_benchmarks - before_benchmarks:
+        affected = set(containing_collections(changed, name))
+        holders = store.holds.holders(owner, "collection", sorted(affected))
+        train_uses = {
+            scenario: [Use(False, True)]
+            for scenario in holders
+            if any(
+                hold.kind == "collection" and hold.name in affected and hold.split == "train"
+                for hold in store.holds.of_scenario(owner, scenario)
+            )
+        }
+        if train_uses:
+            check_uses(data, owner, train_uses)
     store.task_collections.write(owner, collection)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
     scenarios = store.holds.holders(owner, "collection", containing_collections(stored, name))
@@ -231,7 +242,11 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     held = store.holds.hold(owner, scenario, "collection", name, split)
     # The benchmark holds are read after the hold. ``task_count`` comes from the hold, which counted the tasks
     # under the lock that kept the collection from changing.
-    _, tasks = collection_tasks(store, owner, name)
+    # A concurrent release and delete can remove the collection after the hold commits; still sync the scenario.
+    try:
+        _, tasks = collection_tasks(store, owner, name)
+    except CollectionNotFoundError:
+        tasks = {}
     holds = [
         ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids), via=name)
         for benchmark, item_ids in tasks.items()
@@ -250,7 +265,6 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 __all__ = [
     "add_to_scenario",
     "benchmark_task_items",
-    "benchmark_tasks",
     "collection_tasks",
     "delete_collection",
     "hold_set",
