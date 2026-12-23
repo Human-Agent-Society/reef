@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import fields
 from pathlib import Path
 
@@ -182,19 +183,19 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    ("name", "value", "setting"),
     [
-        ("port", "secret-invalid-integer"),
-        ("port", "1.5"),
-        ("port", True),
-        ("inference_timeout_s", "nan"),
-        ("allow_implicit_scenario_creation", "maybe"),
-        ("tokens", [123]),
-        ("inference_handler_config", [1]),
+        ("port", "secret-invalid-integer", "reef.port"),
+        ("port", "1.5", "reef.port"),
+        ("port", True, "reef.port"),
+        ("inference_timeout_s", "nan", "inference.timeout-s"),
+        ("allow_implicit_scenario_creation", "maybe", "reef.allow-implicit-scenario-creation"),
+        ("tokens", [123], "reef.tokens"),
+        ("inference_handler_config", [1], "inference.handler-config"),
     ],
 )
-def test_invalid_public_values_report_the_field_without_echoing_values(name, value):
-    with pytest.raises(ValueError, match=name) as caught:
+def test_invalid_public_values_report_the_field_without_echoing_values(name, value, setting):
+    with pytest.raises(ValueError, match=re.escape(setting)) as caught:
         service_config_from_mapping({"reef": {name: value}})
     assert "secret-invalid-integer" not in str(caught.value)
 
@@ -300,7 +301,7 @@ def test_scenario_limits_and_idle_unload_are_reef_settings():
 @pytest.mark.parametrize(
     ("values", "message"),
     [
-        ({"scenario_idle_unload_s": 0}, "scenario_idle_unload_s must be positive"),
+        ({"scenario_idle_unload_s": 0}, "scenario-idle-unload-s must be positive"),
         ({"max_loaded_scenarios": 0}, "max_loaded_scenarios must be positive"),
         ({"max_scenarios": -1}, "max_scenarios must be positive"),
         (
@@ -319,7 +320,7 @@ def test_invalid_scenario_admission_settings_are_refused(values, message):
 
 
 def test_a_routing_manifest_is_none_or_a_non_empty_path() -> None:
-    with pytest.raises(ValueError, match="routing_manifest must be a non-empty path"):
+    with pytest.raises(ValueError, match="routing-manifest must be a non-empty path"):
         ServiceSettings(routing_manifest="")
     # The public reader takes a blank value, such as an unset environment reference, as not supplied.
     assert service_config_from_mapping({"reef": {"routing_manifest": " "}}).routing_manifest is None

@@ -263,6 +263,78 @@ def test_a_flag_that_names_the_deployments_model_is_refused(tmp_path, flag):
         orchestrator.resolve_deployment_config(raw, {flag: "org/model"}, tmp_path / "config.yaml")
 
 
+@pytest.mark.parametrize(
+    ("flag", "replacement"),
+    [
+        ("reef.token", "set reef.tokens to a list of bearer tokens"),
+        ("harness.executor", "set sandbox.harness-runs.provider"),
+        # A flag below a section that moved is refused as well.
+        ("harness.sandbox.egress-hosts", "set sandbox.harness-runs, beside its provider"),
+        ("harness.agent.sandbox", "set sandbox.harness-agent.provider"),
+        ("generator.environment", "set sandbox.tasks.provider"),
+    ],
+)
+def test_a_flag_of_a_setting_that_moved_names_the_new_setting_as_the_file_does(tmp_path, flag, replacement):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
+    with pytest.raises(DeployConfigError, match=rf"^--{re.escape(flag)} moved: {re.escape(replacement)}"):
+        orchestrator.resolve_deployment_config(raw, {flag: "x"}, tmp_path / "config.yaml")
+
+
+@pytest.mark.parametrize("flag", ["recipe.jobs.job-samples", "recipe.samples.window", "pipeline.jobs.module"])
+def test_a_recipe_flag_is_refused_with_the_name_as_typed(tmp_path, flag):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
+    with pytest.raises(DeployConfigError, match=rf"^--{re.escape(flag)} sets a recipe"):
+        orchestrator.resolve_deployment_config(raw, {flag: "8"}, tmp_path / "config.yaml")
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        # Conversion of one value, null, and a check of ServiceSettings: each names the public setting.
+        ("storage.work_max_attempts", "x", "storage.work-max-attempts must be a valid int"),
+        ("storage.work-max-attempts", "null", "storage.work-max-attempts must be a valid int"),
+        ("storage.work-max-attempts", "0", "storage.work-max-attempts must be at least 1"),
+        (
+            "storage.agent-record-retention-max-bytes",
+            "0",
+            "storage.agent-record-retention-max-bytes must be a positive integer",
+        ),
+        ("storage.artifact-backend", "plain", "storage.artifact-backend must be git_lfs"),
+        ("storage.record-database-url", "x", "storage.record-database-url and storage.record-database-schema require"),
+        ("evaluation.max-sandboxes", "0", "evaluation.max-sandboxes must be a positive integer"),
+        ("reef.recipe-api-url", "x", "reef.recipe-api-url must be an absolute http or https URL"),
+        ("reef.console-origins", "[x]", "reef.console-origins must contain exact"),
+        ("reef.routing-deployment", "{sr-cpus: 0}", "reef.routing-deployment.sr-cpus must be finite and positive"),
+    ],
+)
+@pytest.mark.parametrize("port", [0, 8900])
+def test_a_refused_value_is_named_by_its_public_setting_and_the_file(tmp_path, port, flag, value, message):
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump({"reef": {"port": port}, "inference": {"upstream-url": "http://localhost:8000"}}))
+    with pytest.raises(DeployConfigError) as refused:
+        orchestrator.load_deployment(str(path), {flag: value})
+    # Port 0 names a refused address alone, not the value of another setting.
+    assert str(refused.value).startswith(f"config {path.resolve()}: ") and message in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        (
+            {"harness": {"models": {"t": {"url": "http://u", "model": "m", "api-key-name": "K"}}}},
+            "harness.models.t does not take api-key-name; it takes api, api-key, api-key-env, ",
+        ),
+        ({"harness": {"model-metadata": {"m": {"context-window": 1}}}}, "model metadata requires context-window and"),
+        ({"observability": {"wandb": {"group": "g"}}}, "observability.wandb does not take group; it takes "),
+        ({"observability": {"tracing": {"url": "u"}}}, "observability.tracing does not take url; it takes "),
+    ],
+)
+def test_a_key_that_no_component_reads_stops_the_load_before_any_process_starts(tmp_path, section, message):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}, **section}
+    with pytest.raises(DeployConfigError, match=re.escape(message)):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+
+
 def mounted(recipe):
     """The settings of the recipe object ``recipe`` that a scenario mounts."""
     return mounted_recipe_settings(recipe)
@@ -515,7 +587,7 @@ def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_onc
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"max_sandboxes": sandboxes}})
 
     if not valid:
-        with pytest.raises(ValueError, match=r"evaluation\.max_sandboxes"):
+        with pytest.raises(ValueError, match=r"evaluation\.max-sandboxes"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).evaluation_max_sandboxes == sandboxes
@@ -526,7 +598,7 @@ def test_the_inference_section_sets_the_most_provider_connections_of_a_service(l
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "inference": {"connection_limit": limit}})
 
     if not valid:
-        with pytest.raises(ValueError, match=r"inference\.connection_limit"):
+        with pytest.raises(ValueError, match=r"inference\.connection-limit"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).inference_connection_limit == limit
@@ -538,7 +610,7 @@ def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollo
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
 
     if not valid:
-        with pytest.raises(ValueError, match=r"evaluation\.on_stop must be one of requeue, finish"):
+        with pytest.raises(ValueError, match=r"evaluation\.on-stop must be one of requeue, finish"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).evaluation_on_stop == (on_stop or "requeue")
@@ -548,8 +620,8 @@ def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollo
     ("evaluation", "error"),
     [
         ({"on_stop": "finish", "finish_timeout_s": 600}, None),
-        ({"on_stop": "finish", "finish_timeout_s": 0}, r"evaluation\.finish_timeout_s is a number of seconds"),
-        ({"finish_timeout_s": 600}, r"evaluation\.finish_timeout_s needs evaluation\.on_stop: finish"),
+        ({"on_stop": "finish", "finish_timeout_s": 0}, r"evaluation\.finish-timeout-s is a number of seconds"),
+        ({"finish_timeout_s": 600}, r"evaluation\.finish-timeout-s needs evaluation\.on-stop: finish"),
     ],
 )
 def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_rollouts(evaluation, error) -> None:
@@ -572,7 +644,7 @@ def test_the_data_section_sets_the_largest_task_archive_body(archive_bytes, vali
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "data": {"max-task-archive-bytes": archive_bytes}})
 
     if not valid:
-        with pytest.raises(ValueError, match=r"data\.max_task_archive_bytes"):
+        with pytest.raises(ValueError, match=r"data\.max-task-archive-bytes"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).max_task_archive_bytes == archive_bytes
@@ -585,7 +657,7 @@ def test_the_training_section_sets_the_jobs_that_one_process_runs_at_once(jobs, 
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"max_jobs": jobs}})
 
     if not valid:
-        with pytest.raises(ValueError, match=r"training\.max_jobs"):
+        with pytest.raises(ValueError, match=r"training\.max-jobs"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).training_max_jobs == jobs
@@ -608,7 +680,7 @@ def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
 
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"trial_observer": "json:loads"}})
     with pytest.raises(
-        ValueError, match=r"evaluation\.trial_observer .* must name a class that inherits TrialObserver"
+        ValueError, match=r"evaluation\.trial-observer .* must name a class that inherits TrialObserver"
     ):
         service_config_from_mapping(resolved)
 
@@ -625,7 +697,7 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"task_template_builder": "json:loads"}})
     with pytest.raises(
         ValueError,
-        match=r"evaluation\.task_template_builder .* must name a class that inherits TaskTemplateBuilder",
+        match=r"evaluation\.task-template-builder .* must name a class that inherits TaskTemplateBuilder",
     ):
         service_config_from_mapping(resolved)
 
@@ -634,7 +706,7 @@ def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
     default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_pin_task_files is False
     assert dataclasses.replace(default, evaluation_pin_task_files=True).evaluation_pin_task_files is True
-    with pytest.raises(ValueError, match=r"evaluation\.pin_task_files must be true or false"):
+    with pytest.raises(ValueError, match=r"evaluation\.pin-task-files must be true or false"):
         dataclasses.replace(default, evaluation_pin_task_files="false")
 
 
@@ -644,9 +716,9 @@ def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": True}})
     assert service_config_from_mapping(resolved).evaluation_require_prepared_templates is True
     resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": "sometimes"}})
-    with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates"):
+    with pytest.raises(ValueError, match=r"evaluation\.require-prepared-templates"):
         service_config_from_mapping(resolved)
-    with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates must be true or false"):
+    with pytest.raises(ValueError, match=r"evaluation\.require-prepared-templates must be true or false"):
         dataclasses.replace(default, evaluation_require_prepared_templates="yes")
 
 

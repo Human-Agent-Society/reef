@@ -143,7 +143,7 @@ def add_replica_routing(
     deployment), or a missing router token or provider credential.
     """
     if settings.routing_manifest is None:
-        raise ValueError("replica routing requires reef.routing_manifest")
+        raise ValueError("replica routing requires reef.routing-manifest")
     environment = os.environ if environ is None else environ
     if not settings.tokens:
         raise ValueError("routing requires a service token")

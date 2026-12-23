@@ -25,19 +25,17 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
-    MODEL_SETTING_REPLACEMENT,
     RECIPE_SECTIONS,
-    REMOVED_MODEL_SETTINGS,
     component_config_arguments,
     normalize_component_config,
     normalize_component_layout,
+    reject_former_settings,
     reject_null_settings,
     translate_layout,
-    translate_override_key,
     translate_references,
 )
 from reef.config.loading import interpolate_environment, load_config, recipe_source_root
-from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.config.parsing import check_component_sections, normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import config_value, interpolate_config
@@ -122,35 +120,34 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
     It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
-    configuration, an unknown override, or an override of a recipe section.
+    configuration, a value that ``ServiceSettings`` refuses, an unknown override, or an override of a recipe
+    section.
     """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
-    overrides = {translate_override_key(key): value for key, value in (overrides or {}).items()}
-    removed = {".".join(path) for path in REMOVED_MODEL_SETTINGS}
+    overrides = overrides or {}
+    reject_former_settings({}, overrides)
     for key in overrides:
-        if key.replace("-", "_") in removed:
-            raise DeployConfigError(f"--{key} was removed: {MODEL_SETTING_REPLACEMENT}")
         if key.partition(".")[0] in RECIPE_SECTIONS:
             raise DeployConfigError(
                 f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
                 "with reef scenario mount (docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
             )
-    selected, source_root = _component_selection(config, overrides or {}, resolved_config_path)
+    selected, source_root = _component_selection(config, overrides, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
     try:
         arguments = component_config_arguments(selected)
         config = normalize_component_layout(config, arguments)
         options = (*service_config_arguments(), *arguments)
-        for key in overrides or {}:
+        for key in overrides:
             if (
                 override_argument(key, options) is None
                 and native_override(key) is None
                 and object_override_path(key, options) is None
             ):
                 raise DeployConfigError(f"unknown configuration flag --{key}")
-        config = _apply_overrides(config, overrides or {}, arguments=arguments)
+        config = _apply_overrides(config, overrides, arguments=arguments)
         config = translate_references(config, arguments)
         recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
         if recipe_reference is not None:
@@ -167,6 +164,8 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         normalized_config = normalize_component_config(normalize_service_config(config), arguments)
         if training:
             apply_configured_model(normalized_config)
+        # Check the values together here, so that every caller names the file for a value that the server refuses.
+        check_component_sections(service_config_from_mapping(normalized_config))
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -344,7 +343,6 @@ def _run_orchestrator(
     config_path: str | None, overrides: dict[str, str] | None = None, *, print_config: bool = False
 ) -> int:
     loaded = load_deployment(config_path, overrides)
-    log_status(loaded.source)
     report = startup_report(
         loaded.given,
         loaded.resolved,
@@ -360,6 +358,7 @@ def _run_orchestrator(
         if loaded.listener is not None:
             loaded.listener.close()
         return 0
+    log_status(loaded.source)
     for line in report:
         log_status(line)
     config, processes, source_root = loaded.resolved, loaded.processes, loaded.source_root

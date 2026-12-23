@@ -1084,7 +1084,7 @@ def test_the_open_budget_covers_each_provider_check_and_preview_with_the_childs_
 
 
 def test_routing_requires_a_deployment_identity(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="deployment_id"):
+    with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentController(
             RoutingDeploymentSettings(),
             ServiceSettings().routed_service(),

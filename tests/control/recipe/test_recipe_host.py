@@ -193,7 +193,7 @@ def test_the_deployment_names_its_recipe_host() -> None:
     ):
         with pytest.raises(PluginConfigError, match=message):
             recipe_host(setting)
-    with pytest.raises(PluginConfigError, match=r"reef\.recipe_host"):
+    with pytest.raises(PluginConfigError, match=r"reef\.recipe-host"):
         ServiceSettings(recipe_host="elsewhere")
 
 

@@ -40,6 +40,11 @@ def training_deployment_for(name: str | None) -> TrainingDeployment:
     return deployment_class()
 
 
+def recipe_config_name(key: str) -> str:
+    """The name in a recipe file of ``key``, a recipe's own key of the resolved ``reef`` section."""
+    return f"recipe.config.{key.replace('_', '-')}"
+
+
 def training_recipe_config(
     recipe_type: type[WeightTrainingRecipe], settings: Mapping[str, Any], *, model_path: str | None
 ) -> dict[str, Any]:
@@ -63,9 +68,9 @@ def training_recipe_config(
         else:
             unknown.append(key)
     if unknown:
-        known = ", ".join(f"reef.{name}" for name in sorted(field_names))
+        known = ", ".join(recipe_config_name(name) for name in sorted(field_names))
         raise RecipeConfigError(
-            f"{recipe_type.__name__} does not consume {', '.join(f'reef.{key}' for key in sorted(unknown))}; "
+            f"{recipe_type.__name__} does not consume {', '.join(recipe_config_name(key) for key in sorted(unknown))}; "
             f"the recipe would silently run with its defaults instead. "
             f"Settings {recipe_type.__name__} consumes: {known}. "
             f"A new setting is declared with config_field() on the recipe dataclass "

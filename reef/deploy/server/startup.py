@@ -22,7 +22,7 @@ from aiohttp import web
 
 from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
-from reef.config.settings import ServiceSettings
+from reef.config.settings import ServiceSettings, setting_name
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
@@ -114,7 +114,7 @@ def build_segment_store(settings: ServiceSettings) -> SegmentStore | None:
         return None
     if settings.segment_backend == "local":
         return LocalSegmentStore(directory)
-    reference = SegmentStore.reference(settings.segment_backend, setting="storage.segment_backend")
+    reference = SegmentStore.reference(settings.segment_backend, setting=setting_name("segment_backend"))
     return SegmentStore.referenced_class(reference).from_config(reference.config, directory=directory)
 
 
@@ -143,7 +143,7 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
         if choice == "postgres":
             return PostgresDataStore(
                 require_non_empty(
-                    settings.data_database_url or settings.record_database_url, "storage.data_database_url"
+                    settings.data_database_url or settings.record_database_url, setting_name("data_database_url")
                 ),
                 task_files,
                 schema=settings.data_database_schema,
@@ -177,7 +177,7 @@ def data_credentials(settings: ServiceSettings, environ: Mapping[str, str]) -> D
     the deployment's first service token (``StaticDataServiceCredentials``)."""
     if settings.data_credentials is None:
         return StaticDataServiceCredentials(settings.tokens[0] if settings.tokens else None)
-    reference = DataServiceCredentials.reference(settings.data_credentials, setting="data.credentials")
+    reference = DataServiceCredentials.reference(settings.data_credentials, setting=setting_name("data_credentials"))
     return DataServiceCredentials.referenced_class(reference).from_config(reference.config, environ=environ)
 
 
@@ -186,7 +186,7 @@ def build_task_files(settings: ServiceSettings) -> TaskFileStore:
     task_file_directory = Path(settings.task_file_dir)
     if settings.task_file_backend == "local":
         return LocalTaskFileStore(task_file_directory)
-    reference = TaskFileStore.reference(settings.task_file_backend, setting="storage.task_file_backend")
+    reference = TaskFileStore.reference(settings.task_file_backend, setting=setting_name("task_file_backend"))
     return TaskFileStore.referenced_class(reference).from_config(reference.config, directory=task_file_directory)
 
 
@@ -208,7 +208,7 @@ def open_scenario_storage(
         data = build_data_store(settings, task_files)
         if settings.record_backend == "postgres":
             storage: ScenarioStorage = PostgresScenarioStorage(
-                require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                require_non_empty(settings.record_database_url, setting_name("record_database_url")),
                 record_directory,
                 schema=settings.record_database_schema,
                 task_files=task_files,
@@ -240,7 +240,7 @@ def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
         if settings.artifact_backend == "git_lfs"
         else settings.artifact_backend
     )
-    reference = ArtifactBackend.reference(artifact_backend, setting="storage.artifact_backend")
+    reference = ArtifactBackend.reference(artifact_backend, setting=setting_name("artifact_backend"))
     factory_class = ArtifactBackend.referenced_class(reference)
     context = RepositoryBackendContext(
         work_dir=Path(settings.artifact_work_dir), cache_dir=Path(settings.artifact_cache_dir)
@@ -248,7 +248,7 @@ def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
     try:
         backend_factory = factory_class.from_config(reference.config, context=context)
     except Exception as error:
-        error.add_note(f"while building storage.artifact_backend {factory_class.__name__}")
+        error.add_note(f"while building {setting_name('artifact_backend')} {factory_class.__name__}")
         raise
     return backend_factory
 
@@ -336,7 +336,7 @@ def build_dispatcher(
     # (``reef.recipe_sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
     # leaves nothing to close.
     host = recipe_host(settings.recipe_host)
-    sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
+    sources = recipe_sources(settings.recipe_sources, setting_name("recipe_sources"))
     if sources is None and isinstance(host, ProcessHost):
         sources = host.sources
     services = ServiceSet.of(components)
@@ -390,12 +390,14 @@ def build_dispatcher(
         scenario_admission = (
             ScenarioLimits(max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios)
             if settings.scenario_admission is None
-            else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
+            else ScenarioAdmission.from_setting(
+                settings.scenario_admission, setting=setting_name("scenario_admission")
+            )
         )
         training_manager = (
             None
             if settings.training_manager is None
-            else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
+            else TrainingManager.from_setting(settings.training_manager, setting=setting_name("training_manager"))
         )
         dispatcher = assemble_dispatcher(
             backend_factory,
@@ -470,7 +472,7 @@ def add_server_workers(
                     None
                     if settings.evaluation_trial_observer is None
                     else TrialObserver.from_setting(
-                        settings.evaluation_trial_observer, setting="evaluation.trial_observer"
+                        settings.evaluation_trial_observer, setting=setting_name("evaluation_trial_observer")
                     )
                 ),
                 agent_host=settings.evaluation_agent_host,
@@ -488,7 +490,8 @@ def add_server_workers(
                     DockerfileTemplateBuilder()
                     if settings.evaluation_task_template_builder is None
                     else TaskTemplateBuilder.from_setting(
-                        settings.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                        settings.evaluation_task_template_builder,
+                        setting=setting_name("evaluation_task_template_builder"),
                     )
                 ),
                 worker_id=instance_id("evaluation-templates"),
@@ -555,12 +558,12 @@ def build_app(
     if settings.routing_manifest is not None:
         if lifecycle is None or not lifecycle.selection_token or not lifecycle.control_socket:
             raise ValueError(
-                "reef.routing_manifest runs only as a managed routing deployment started by reef serve, which "
+                f"{setting_name('routing_manifest')} runs only as a managed routing deployment started by reef serve, which "
                 "supplies the Semantic Router selection credential and control socket"
             )
         policy = settings.routing_deployment
         if settings.port == policy.sr_management_port:
-            raise ValueError("reef.port must differ from routing sr_management_port")
+            raise ValueError("reef.port must differ from reef.routing-deployment.sr-management-port")
         routing = RoutingAdapter.from_manifest(
             settings.routing_manifest,
             router_config_hash=lifecycle.router_config_hash or None,

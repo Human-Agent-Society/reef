@@ -425,10 +425,11 @@ def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
     """A recipe-shaped reef.* key no config field consumes must fail the recipe's load loudly: the alternative is a
     scenario silently running on recipe defaults. A stage setting such as batch_size belongs under its pipeline
     key, not under reef.*."""
-    with pytest.raises(RecipeConfigError, match=rf"SlimeBuiltinRecipe does not consume reef\.{key}") as excinfo:
+    with pytest.raises(RecipeConfigError, match="SlimeBuiltinRecipe does not consume") as excinfo:
         load(recipe=SLIME_BUILTIN_RECIPE, recipe_config={key: 4})
-    # The error lists what the recipe would consume.
-    assert "reef.training_mode" in str(excinfo.value)
+    # The error names the key as a recipe file spells it, and lists what the recipe would consume.
+    assert f"does not consume recipe.config.{key.replace('_', '-')};" in str(excinfo.value)
+    assert "recipe.config.training-mode" in str(excinfo.value)
 
 
 @pytest.mark.unit

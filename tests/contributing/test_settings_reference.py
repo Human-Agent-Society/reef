@@ -56,10 +56,10 @@ def test_a_row_gives_the_key_the_type_the_default_and_the_help(reference: Module
 
 
 @pytest.mark.unit
-def test_a_table_can_omit_a_field_and_keep_underscores(reference: ModuleType) -> None:
-    table = reference.Table("example", ExampleSettings, omitted={"name": "the service sets it"}, underscores=True)
+def test_a_table_can_omit_a_field(reference: ModuleType) -> None:
+    table = reference.Table("example", ExampleSettings, omitted={"name": "the service sets it"})
     keys = [line.split("``")[1] for line in reference.table_rows(table) if line.startswith("   ``")]
-    assert keys == ["example.retry_seconds", "example.workers"]
+    assert keys == ["example.retry-seconds", "example.workers"]
 
 
 @pytest.mark.unit

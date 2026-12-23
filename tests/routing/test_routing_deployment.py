@@ -588,7 +588,7 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
     assert settings.require_identity() == "test-routing"
     assert settings.restart_backoff_seconds == (0.1, 0.2)
     assert (settings.sr_management_port, settings.preview_max_concurrency) == (19000, 64)
-    with pytest.raises(ValueError, match="deployment_id"):
+    with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentSettings().require_identity()
 
 

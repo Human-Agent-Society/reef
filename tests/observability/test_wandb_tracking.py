@@ -361,11 +361,15 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert config.tags == ("baseline", "cpu")
     assert config.active is True
 
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take api_key;"):
         WandbSettings.from_mapping({"enabled": True, "api_key": "must-not-be-accepted"})
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings: group, name"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take group, name;"):
         WandbSettings.from_mapping({"group": "legacy", "name": "legacy"})
     assert WandbSettings.from_mapping({"enabled": True, "mode": " "}).mode == "online"
+    hyphens = WandbSettings.from_mapping({"group-prefix": "g", "name-prefix": "n", "upload-checkpoints": True})
+    assert (hyphens.group_prefix, hyphens.name_prefix, hyphens.upload_checkpoints) == ("g", "n", True)
+    with pytest.raises(ValueError, match=r"observability\.wandb names name-prefix twice, in both spellings"):
+        WandbSettings.from_mapping({"name-prefix": "a", "name_prefix": "a"})
     with pytest.raises(ValueError, match="tags must be a list of strings"):
         WandbSettings.from_mapping({"tags": "baseline"})
     # The constructor checks the same conditions as the section reader.

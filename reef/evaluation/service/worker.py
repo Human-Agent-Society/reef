@@ -158,23 +158,23 @@ def prepared_task_images(template: WorkItem | None, task_digest: str | None) -> 
     return result.prepared_images
 
 
-def check_finish_timeout(on_stop: str, finish_timeout_s: object, *, prefix: str = "") -> None:
+def check_finish_timeout(
+    on_stop: str, finish_timeout_s: object, *, timeout_name: str = "finish_timeout_s", on_stop_name: str = "on_stop"
+) -> None:
     """Raise ``ValueError`` unless ``finish_timeout_s`` is None, or ``on_stop`` is ``finish`` and ``finish_timeout_s``
     is an int or float, not a bool, above 0 and at most ``threading.TIMEOUT_MAX``: the longest wait of the timer that
-    ends it. ``prefix`` starts the name of each setting in the message, such as ``evaluation.``."""
+    ends it. ``timeout_name`` and ``on_stop_name`` name the two settings in the message."""
     if finish_timeout_s is None:
         return
     if on_stop != "finish":
-        raise ValueError(f"{prefix}finish_timeout_s needs {prefix}on_stop: finish")
+        raise ValueError(f"{timeout_name} needs {on_stop_name}: finish")
     if (
         isinstance(finish_timeout_s, bool)
         or not isinstance(finish_timeout_s, (int, float))
         # A comparison, not math.isfinite: it refuses NaN and infinity, and does not overflow on a large int.
         or not 0 < finish_timeout_s <= threading.TIMEOUT_MAX
     ):
-        raise ValueError(
-            f"{prefix}finish_timeout_s is a number of seconds above 0 and at most {threading.TIMEOUT_MAX:.0f}"
-        )
+        raise ValueError(f"{timeout_name} is a number of seconds above 0 and at most {threading.TIMEOUT_MAX:.0f}")
 
 
 Result = TypeVar("Result")

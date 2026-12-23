@@ -105,7 +105,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if self._workspace.client.git("ls-remote", "origin", *other.patterns):
             raise ArtifactSourceError(
                 f"artifact repository {self._workspace.repository} keeps its refs under {other.moving} and {other.fixed}; "
-                "configure the storage.artifact_backend refs that match it"
+                "configure the storage.artifact-backend refs that match it"
             )
 
     @classmethod

@@ -1604,11 +1604,11 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
 @pytest.mark.parametrize(
     ("data_store", "reason"),
     [
-        ("unknown", "storage.data_store must be sqlite or postgres"),
+        ("unknown", "storage.data-store must be sqlite or postgres"),
         # Reef keeps the items in its own storage: no class takes its place.
-        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data_store must be sqlite or postgres"),
-        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data_store must be sqlite or postgres"),
-        ("postgres", "needs storage.data_database_url, or record_backend: postgres"),
+        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data-store must be sqlite or postgres"),
+        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data-store must be sqlite or postgres"),
+        ("postgres", "needs storage.data-database-url, or storage.record-backend: postgres"),
     ],
 )
 def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
@@ -1619,12 +1619,12 @@ def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
 @pytest.mark.parametrize(
     ("storage", "reason"),
     [
-        ({"data_database_url": "postgresql:///data"}, "require storage.data_store: postgres"),
-        ({"data_database_schema": "other"}, "require storage.data_store: postgres"),
-        ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data_database_url must be a PostgreSQL"),
+        ({"data_database_url": "postgresql:///data"}, "require storage.data-store: postgres"),
+        ({"data_database_schema": "other"}, "require storage.data-store: postgres"),
+        ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data-database-url must be a PostgreSQL"),
         (
             {"data_store": "postgres", "data_database_url": "postgresql:///data", "data_database_schema": "bad;sql"},
-            "data_database_schema must be a lowercase SQL identifier",
+            "data-database-schema must be a lowercase SQL identifier",
         ),
     ],
 )

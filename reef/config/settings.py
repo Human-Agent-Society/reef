@@ -33,7 +33,6 @@ from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TT
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
-from reef.storage.scenario.records import RecordRetention
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.train.manager import TrainingManager
 
@@ -78,7 +77,7 @@ class ServiceSettings:
             "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
             "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
             "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
-            "model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it."
+            "model that its scenario serves at this URL too (default: reef.recipe-api-url). Other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -265,16 +264,19 @@ class ServiceSettings:
         "openai",
         public_path=("inference", "upstream_api"),
         help=(
-            "Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or "
-            "anthropic (Anthropic Messages)."
+            "The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI "
+            "Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, set that list alone, or name "
+            "an entry of it here."
         ),
     )
-    #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
+    #: All provider API dialects served by the upstream endpoint, in preference order. ``upstream_api``
+    #: is one of them: the first, unless the deployment names another (``reef.config.parsing``).
     upstream_apis: tuple[str, ...] = config_option(
         (),
         public_path=("inference", "upstream_apis"),
         help=(
-            "Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
+            "The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). The first one "
+            "is the API in which Reef calls the provider itself, unless inference.upstream-api names another. "
             "With openai in the list, Reef converts calls in the other dialects to it."
         ),
     )
@@ -634,7 +636,7 @@ class ServiceSettings:
         help=(
             "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
             "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
-            "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
+            "uses the sources of reef.recipe-host, if it sets them, else the deployment keeps none."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
@@ -789,18 +791,20 @@ class ServiceSettings:
     execution_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
+        checked_task_environment(self.task_sandbox_provider, setting_name("task_sandbox_provider"))
         for sandbox, name in (
-            (self.harness_run_sandbox, "harness_runs"),
-            (self.harness_agent_sandbox, "harness_agent"),
+            (self.harness_run_sandbox, "harness_run_sandbox"),
+            (self.harness_agent_sandbox, "harness_agent_sandbox"),
         ):
             if sandbox is not None and not isinstance(sandbox, Mapping):
-                raise ValueError(f"sandbox.{name} must be an object")
+                raise ValueError(f"{setting_name(name)} must be an object")
         if self.routing_manifest is not None and (
             not isinstance(self.routing_manifest, str) or not self.routing_manifest
         ):
-            raise ValueError("reef.routing_manifest must be a non-empty path")
-        RecordRetention(max_bytes=self.agent_record_retention_max_bytes)
+            raise ValueError(f"{setting_name('routing_manifest')} must be a non-empty path")
+        retained_bytes = self.agent_record_retention_max_bytes
+        if isinstance(retained_bytes, bool) or not isinstance(retained_bytes, int) or retained_bytes < 1:
+            raise ValueError(f"{setting_name('agent_record_retention_max_bytes')} must be a positive integer")
         if not isinstance(self.execution_config, Mapping):
             raise ValueError("ServiceSettings.execution_config must be a mapping")
         unknown_execution_keys = set(self.execution_config) - {"execution", "executors"}
@@ -813,119 +817,130 @@ class ServiceSettings:
         if connection_limit is not None and (
             isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
         ):
-            raise ValueError("inference.connection_limit must be a positive integer")
+            raise ValueError(f"{setting_name('inference_connection_limit')} must be a positive integer")
         if self.scenario_idle_unload_s is not None and self.scenario_idle_unload_s <= 0:
-            raise ValueError("reef.scenario_idle_unload_s must be positive")
+            raise ValueError(f"{setting_name('scenario_idle_unload_s')} must be positive")
         adapters = self.inference_max_loaded_adapters
         if isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0:
-            raise ValueError("inference.max-loaded-adapters must be a positive int")
+            raise ValueError(f"{setting_name('inference_max_loaded_adapters')} must be a positive int")
         if not isinstance(self.inference_prefix_sharing, bool):
-            raise ValueError("inference.prefix-sharing must be true or false")
+            raise ValueError(f"{setting_name('inference_prefix_sharing')} must be true or false")
         if self.inference_serving is not None and (
             not isinstance(self.inference_serving, str) or not self.inference_serving.strip()
         ):
-            raise ValueError("inference.serving must be a non-empty string")
+            raise ValueError(f"{setting_name('inference_serving')} must be a non-empty string")
         if not isinstance(self.inference_serving_config, Mapping):
-            raise ValueError("inference.serving-config must be an object")
+            raise ValueError(f"{setting_name('inference_serving_config')} must be an object")
         # The built-in admission checks its own limits.
         ScenarioLimits(max_loaded_scenarios=self.max_loaded_scenarios, max_scenarios=self.max_scenarios)
         if self.scenario_admission is not None:
             if self.max_loaded_scenarios is not None or self.max_scenarios is not None:
                 raise ValueError(
-                    "reef.max_loaded_scenarios and reef.max_scenarios configure the built-in admission; "
-                    "a reef.scenario_admission plugin reads its own config"
+                    f"{setting_name('max_loaded_scenarios')} and {setting_name('max_scenarios')} configure the built-in admission; "
+                    f"a {setting_name('scenario_admission')} plugin reads its own config"
                 )
-            ScenarioAdmission.reference(self.scenario_admission, setting="reef.scenario_admission")
+            ScenarioAdmission.reference(self.scenario_admission, setting=setting_name("scenario_admission"))
         if self.artifact_backend != "git_lfs":
             if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
-                raise ValueError("storage.artifact_backend must be git_lfs or 'package.module:ClassName'")
-            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact_backend")
+                raise ValueError(f"{setting_name('artifact_backend')} must be git_lfs or 'package.module:ClassName'")
+            ArtifactBackend.reference(self.artifact_backend, setting=setting_name("artifact_backend"))
             if self.artifact_repository != ".reef/artifacts.git":
                 raise ValueError(
-                    "storage.artifact_repository requires storage.artifact_backend: git_lfs; "
+                    f"{setting_name('artifact_repository')} requires {setting_name('artifact_backend')}: git_lfs; "
                     "a plugin backend reads its own config"
                 )
         for reader in self.artifact_sources:
-            ArtifactSourceReader.reference(reader, setting="storage.artifact_sources")
+            ArtifactSourceReader.reference(reader, setting=setting_name("artifact_sources"))
         if self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("storage.record_backend must be sqlite or postgres")
+            raise ValueError(f"{setting_name('record_backend')} must be sqlite or postgres")
         if self.training_manager is not None:
-            TrainingManager.reference(self.training_manager, setting="training.manager")
+            TrainingManager.reference(self.training_manager, setting=setting_name("training_manager"))
         max_jobs = self.training_max_jobs
         if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 1:
-            raise ValueError("training.max_jobs must be a positive integer")
+            raise ValueError(f"{setting_name('training_max_jobs')} must be a positive integer")
         sandboxes = self.evaluation_max_sandboxes
         if isinstance(sandboxes, bool) or not isinstance(sandboxes, int) or sandboxes < 1:
-            raise ValueError("evaluation.max_sandboxes must be a positive integer")
+            raise ValueError(f"{setting_name('evaluation_max_sandboxes')} must be a positive integer")
         if self.evaluation_on_stop not in ON_STOP_CHOICES:
-            raise ValueError(f"evaluation.on_stop must be one of {', '.join(ON_STOP_CHOICES)}")
-        check_finish_timeout(self.evaluation_on_stop, self.evaluation_finish_timeout_s, prefix="evaluation.")
+            raise ValueError(f"{setting_name('evaluation_on_stop')} must be one of {', '.join(ON_STOP_CHOICES)}")
+        check_finish_timeout(
+            self.evaluation_on_stop,
+            self.evaluation_finish_timeout_s,
+            timeout_name=setting_name("evaluation_finish_timeout_s"),
+            on_stop_name=setting_name("evaluation_on_stop"),
+        )
         if self.evaluation_trial_observer is not None:
-            TrialObserver.reference(self.evaluation_trial_observer, setting="evaluation.trial_observer")
+            TrialObserver.reference(self.evaluation_trial_observer, setting=setting_name("evaluation_trial_observer"))
         if not isinstance(self.evaluation_require_prepared_templates, bool):
-            raise ValueError("evaluation.require_prepared_templates must be true or false")
+            raise ValueError(f"{setting_name('evaluation_require_prepared_templates')} must be true or false")
         if not isinstance(self.evaluation_pin_task_files, bool):
-            raise ValueError("evaluation.pin_task_files must be true or false")
+            raise ValueError(f"{setting_name('evaluation_pin_task_files')} must be true or false")
         if self.evaluation_task_template_builder is not None:
             TaskTemplateBuilder.referenced_class(
                 TaskTemplateBuilder.reference(
-                    self.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                    self.evaluation_task_template_builder, setting=setting_name("evaluation_task_template_builder")
                 )
             )
         if isinstance(self.work_max_attempts, bool) or not isinstance(self.work_max_attempts, int):
-            raise ValueError("storage.work_max_attempts must be an integer")
+            raise ValueError(f"{setting_name('work_max_attempts')} must be an integer")
         if self.work_max_attempts < 1:
-            raise ValueError("storage.work_max_attempts must be at least 1")
+            raise ValueError(f"{setting_name('work_max_attempts')} must be at least 1")
         if not math.isfinite(self.work_retention_s) or self.work_retention_s <= 0:
-            raise ValueError("storage.work_retention_s must be a positive number of seconds")
+            raise ValueError(f"{setting_name('work_retention_s')} must be a positive number of seconds")
         if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
-            raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
+            raise ValueError(f"{setting_name('job_directory_ttl_s')} must be a positive number of seconds")
         if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
-            raise ValueError("storage.job_data_writers must be an integer")
+            raise ValueError(f"{setting_name('job_data_writers')} must be an integer")
         if self.job_data_writers < 1:
-            raise ValueError("storage.job_data_writers must be at least 1")
+            raise ValueError(f"{setting_name('job_data_writers')} must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.coordination_backend must be sqlite or postgres")
+            raise ValueError(f"{setting_name('coordination_backend')} must be sqlite or postgres")
         if self.data_store not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.data_store must be sqlite or postgres")
+            raise ValueError(f"{setting_name('data_store')} must be sqlite or postgres")
         data_store = self.data_store or self.record_backend
         if data_store == "postgres":
             if self.data_database_url is None and self.record_backend != "postgres":
                 raise ValueError(
-                    "storage.data_store: postgres needs storage.data_database_url, or record_backend: postgres"
+                    f"{setting_name('data_store')}: postgres needs {setting_name('data_database_url')}, or {setting_name('record_backend')}: postgres"
                 )
             if self.data_database_url is not None:
-                postgres_url(self.data_database_url, setting="data_database_url")
-            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
+                postgres_url(self.data_database_url, setting=setting_name("data_database_url"))
+            validate_postgres_schema(self.data_database_schema, setting=setting_name("data_database_schema"))
         elif self.data_database_url is not None or self.data_database_schema != "reef_data":
-            raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
+            raise ValueError(
+                f"{setting_name('data_database_url')} and {setting_name('data_database_schema')} require {setting_name('data_store')}: postgres"
+            )
         if self.segment_backend not in (None, "local"):
             if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
-                raise ValueError("storage.segment_backend must be local or 'package.module:ClassName'")
-            SegmentStore.reference(self.segment_backend, setting="storage.segment_backend")
+                raise ValueError(f"{setting_name('segment_backend')} must be local or 'package.module:ClassName'")
+            SegmentStore.reference(self.segment_backend, setting=setting_name("segment_backend"))
         if self.task_file_backend != "local":
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
-                raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
-            TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+                raise ValueError(f"{setting_name('task_file_backend')} must be local or 'package.module:ClassName'")
+            TaskFileStore.reference(self.task_file_backend, setting=setting_name("task_file_backend"))
         if self.data_credentials is not None:
             if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
-                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
-            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
+                raise ValueError(
+                    f"{setting_name('data_credentials')} must be 'package.module:ClassName' or a module with its config"
+                )
+            DataServiceCredentials.reference(self.data_credentials, setting=setting_name("data_credentials"))
         if self.recipe_host is not None:
-            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
+            RecipeHost.reference(self.recipe_host, setting=setting_name("recipe_host"), builtins=RECIPE_HOSTS)
         if self.recipe_sources is not None:
-            RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
+            RecipeSources.reference(
+                self.recipe_sources, setting=setting_name("recipe_sources"), builtins=RECIPE_SOURCES
+            )
         if self.recipe_api_url is not None and (
             urlsplit(self.recipe_api_url).scheme not in ("http", "https") or not urlsplit(self.recipe_api_url).hostname
         ):
-            raise ValueError("reef.recipe_api_url must be an absolute http or https URL")
+            raise ValueError(f"{setting_name('recipe_api_url')} must be an absolute http or https URL")
         if not isinstance(self.recipe_harbor, str) or not self.recipe_harbor.strip():
-            raise ValueError("reef.recipe_harbor must name the Harbor program")
+            raise ValueError(f"{setting_name('recipe_harbor')} must name the Harbor program")
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
-            raise ValueError("data.url must be a non-empty URL")
+            raise ValueError(f"{setting_name('data_url')} must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
-            raise ValueError("data.max_task_archive_bytes must be a positive integer")
+            raise ValueError(f"{setting_name('max_task_archive_bytes')} must be a positive integer")
         if (self.task_import_manifest is None) != (self.task_import_tasks_root is None):
             raise ValueError("task-import needs both manifest and tasks-root")
         if self.task_import_manifest == "" or self.task_import_tasks_root == "":
@@ -933,14 +948,14 @@ class ServiceSettings:
         if "postgres" in (self.record_backend, self.coordination_backend):
             if not isinstance(self.record_database_url, str) or not self.record_database_url:
                 raise ValueError(
-                    "storage.record_database_url is required for a postgres record or coordination backend"
+                    f"{setting_name('record_database_url')} is required for a postgres record or coordination backend"
                 )
-            postgres_url(self.record_database_url)
-            validate_postgres_schema(self.record_database_schema)
+            postgres_url(self.record_database_url, setting=setting_name("record_database_url"))
+            validate_postgres_schema(self.record_database_schema, setting=setting_name("record_database_schema"))
         elif self.record_database_url is not None or self.record_database_schema != "reef_records":
             raise ValueError(
-                "record_database_url and record_database_schema require storage.record_backend or "
-                "storage.coordination_backend: postgres"
+                f"{setting_name('record_database_url')} and {setting_name('record_database_schema')} require {setting_name('record_backend')} or "
+                f"{setting_name('coordination_backend')}: postgres"
             )
 
     def routed_service(self) -> RoutedServiceSettings:
@@ -987,3 +1002,9 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             public_path=("reef", "routing_deployment"),
         ),
     )
+
+
+def setting_name(field_name: str) -> str:
+    """The public name of the setting that the field ``field_name`` of ``ServiceSettings`` declares, such as
+    ``storage.work-max-attempts``, for a message. Raise ``KeyError`` for a field that declares no setting."""
+    return {argument.name: argument.public_name for argument in service_config_arguments()}[field_name]

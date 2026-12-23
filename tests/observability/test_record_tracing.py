@@ -36,19 +36,27 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() -> None:
     assert TracingSettings.from_mapping(None) == TracingSettings()
     assert TracingSettings.from_mapping({}).enabled is False
-    with pytest.raises(ValueError, match=r"unknown observability\.tracing settings: exporter"):
+    with pytest.raises(ValueError, match=r"observability\.tracing does not take exporter; it takes"):
         TracingSettings.from_mapping({"enabled": True, "exporter": "jaeger"})
     with pytest.raises(ValueError, match="headers must map header names to strings"):
         TracingSettings.from_mapping({"headers": {"Authorization": 1}})
     with pytest.raises(ValueError, match="endpoint must be a non-empty string"):
         TracingSettings.from_mapping({"endpoint": " "})
-    with pytest.raises(ValueError, match="must be a mapping"):
+    with pytest.raises(ValueError, match="must be an object"):
         TracingSettings.from_mapping("http://localhost:4318")
     with pytest.raises(ValueError, match=r"set observability\.tracing\.authorization"):
         TracingSettings.from_mapping({"headers": {"authorization": "Basic abc"}})
     # The constructor checks the same conditions as the section reader.
-    with pytest.raises(ValueError, match="service_name must be a non-empty string"):
+    with pytest.raises(ValueError, match="service-name must be a non-empty string"):
         TracingSettings(service_name=" ")
+
+
+@pytest.mark.unit
+def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
+    config = TracingSettings.from_mapping({"service-name": "reef-prod", "headers": {"x-team": "ml", "x_team": "a"}})
+    assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
+    with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
+        TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
 
 @pytest.mark.unit

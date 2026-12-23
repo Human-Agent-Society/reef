@@ -228,8 +228,12 @@ def test_agent_settings_choose_the_adapter_and_the_isolation(monkeypatch, tmp_pa
         agent_settings({}, {"provider": "seatbelt"}, {}, state_dir=state_dir)
     with pytest.raises(ValueError, match="options only with a cloud provider"):
         agent_settings({}, {"provider": "host", "e2b_template": "mine"}, {}, state_dir=state_dir)
-    with pytest.raises(ValueError, match="positive number"):
+    with pytest.raises(ValueError, match=r"harness\.agent\.timeout-s must be a positive number"):
         agent_settings({"timeout_s": 0}, none, {}, state_dir=state_dir)
+    hyphens = agent_settings({"timeout-s": 60}, none, {}, state_dir=state_dir)
+    assert hyphens is not None and hyphens.timeout_s == 60.0
+    with pytest.raises(ValueError, match=r"harness\.agent names timeout-s twice"):
+        agent_settings({"timeout-s": 60, "timeout_s": 60}, none, {}, state_dir=state_dir)
     # E2B: the key from the options, else the environment; none at all is refused at startup.
     with pytest.raises(ValueError, match=r"provider is e2b, but .*E2B_API_KEY"):
         agent_settings({}, {"provider": "e2b"}, {}, state_dir=state_dir)

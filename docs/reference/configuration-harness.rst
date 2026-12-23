@@ -26,7 +26,7 @@ This deployment file (``serve.yaml``) declares a harness on the Pi adapter, in f
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
    harness:
      adapter: pi
-     state_dir: work/harness
+     state-dir: work/harness
 
 A recipe directory also needs ``reef.recipe-sources`` and ``reef.recipe-api-url``. For a complete file, see the
 `deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
@@ -51,7 +51,7 @@ The keys
      - string
      - Unset
      - The harness binary. Unset installs the adapter's pinned one.
-   * - ``harness.state_dir``
+   * - ``harness.state-dir``
      - string
      - ``.reef/harness``
      - The directory of each scenario's history and job records. A relative path starts at the working directory of the
@@ -60,7 +60,7 @@ The keys
      - object
      - ``{}``
      - The models that a method calls besides the served model (`The models`_).
-   * - ``harness.model_metadata``
+   * - ``harness.model-metadata``
      - object
      - ``{}``
      - The context window of models, for adapters that need it (`The models`_).
@@ -87,8 +87,8 @@ sandboxes of this page.
 The models
 ----------
 
-Each entry of ``harness.models`` has a name of your choice, except ``served``, which is the served model. Its keys take
-underscores:
+Each entry of ``harness.models`` has a name of your choice, except ``served``, which is the served model. Reef refuses
+any other key than these:
 
 .. list-table::
    :header-rows: 1
@@ -110,14 +110,18 @@ underscores:
      - string
      - ``openai``
      - The API of the provider: ``openai``, ``responses`` or ``anthropic``.
-   * - ``timeout_s``
+   * - ``timeout-s``
      - number
      - ``600``
      - The time limit of a call in seconds.
-   * - ``api_key_env``
+   * - ``api-key-env``
      - string
      - Unset
-     - The environment variable that holds the key. Use it in place of ``api_key``, which puts the key in the file.
+     - The environment variable that holds the key. Use it in place of ``api-key``, which puts the key in the file.
+   * - ``metadata``
+     - object
+     - Unset
+     - The model's ``context-window`` and ``reasoning``, as in ``harness.model-metadata``.
 
 .. code:: yaml
 
@@ -126,13 +130,13 @@ underscores:
        reflection:
          url: https://api.openai.com
          model: gpt-5
-         api_key_env: REFLECTION_API_KEY
-     model_metadata:
+         api-key-env: REFLECTION_API_KEY
+     model-metadata:
        gpt-5:
-         context_window: 400000
+         context-window: 400000
          reasoning: true
 
-``harness.model_metadata`` maps an exact model name to ``context_window`` (a positive token count) and ``reasoning`` (a
+``harness.model-metadata`` maps an exact model name to ``context-window`` (a positive token count) and ``reasoning`` (a
 boolean). Each entry needs both. Only an adapter that writes model metadata, such as ``codex``, uses them. Without an
 entry, such an adapter reads the provider's ``/models``.
 
@@ -140,7 +144,7 @@ The coding agent
 ----------------
 
 Set ``harness.agent`` for a method that runs a coding agent. Without it, a job whose method needs an agent fails its
-check. Its keys take underscores:
+check. Its keys:
 
 .. list-table::
    :header-rows: 1
@@ -159,7 +163,7 @@ check. Its keys take underscores:
      - Unset
      - The agent's binary. Unset runs ``harness.binary`` when the agent and the harness have the same adapter, and
        else the adapter's pinned binary, which Reef installs.
-   * - ``timeout_s``
+   * - ``timeout-s``
      - number
      - ``1800``
      - The time limit of the agent in seconds.

@@ -7,11 +7,11 @@ from urllib.parse import urlsplit
 def console_origins(values: Iterable[str]) -> tuple[str, ...]:
     """Validate exact HTTP(S) origins; wildcards and URL paths are not origins."""
     if isinstance(values, str):
-        raise ValueError("reef.console_origins must be a list of origins")
+        raise ValueError("reef.console-origins must be a list of origins")
     origins: list[str] = []
     for value in values:
         if not isinstance(value, str):
-            raise ValueError("reef.console_origins must contain only origins")
+            raise ValueError("reef.console-origins must contain only origins")
         parsed = urlsplit(value)
         if (
             parsed.scheme not in ("http", "https")
@@ -25,7 +25,7 @@ def console_origins(values: Iterable[str]) -> tuple[str, ...]:
             or any(character.isspace() for character in value)
             or value != f"{parsed.scheme}://{parsed.netloc}"
         ):
-            raise ValueError("reef.console_origins must contain exact HTTP(S) origins without paths or wildcards")
+            raise ValueError("reef.console-origins must contain exact HTTP(S) origins without paths or wildcards")
         # Force validation of an explicitly supplied port.
         _ = parsed.port
         origins.append(value)

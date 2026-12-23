@@ -296,7 +296,7 @@ def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
     finally:
         dispatcher.close()
     assert len(list((tmp_path / "records" / "segments").glob("*/*.jsonl"))) == 1
-    with pytest.raises(ValueError, match="segment_backend"):
+    with pytest.raises(ValueError, match="segment-backend"):
         ServiceSettings(segment_backend="unknown")
 
 

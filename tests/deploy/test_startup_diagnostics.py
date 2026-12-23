@@ -167,7 +167,16 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     assert "  reef.ready-timeout = 30  (default)" in lines
     assert "  inference.timeout-s = 300.0  (default)" in lines
     assert "file-secret" not in output.out + output.err
+    # The report on stdout names the source; the log on stderr does not repeat it.
+    assert "config: " not in output.err
     assert not (tmp_path / ".reef").exists()
+
+
+def test_the_report_shows_the_values_that_derive_from_other_settings(tmp_path):
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-apis": ["responses"], "timeout-s": 20}}
+    lines = _report(raw, None, tmp_path / "serve.yaml")
+    assert "  inference.upstream-api = responses  (automatic)" in lines
+    assert "  inference.retry-timeout-s = 20.0  (automatic)" in lines
 
 
 def test_print_config_for_a_provider_needs_no_training_imports(tmp_path):

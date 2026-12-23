@@ -303,7 +303,7 @@ def test_managed_object_config_prepares_controller_and_private_child(
     ("invalid", "message"),
     [
         ({"gateway_port": 8899}, "unknown config fields: gateway_port"),
-        ({"restart_policy": "always"}, "restart_policy must be fail_stop or bounded"),
+        ({"restart_policy": "always"}, "restart-policy must be fail_stop or bounded"),
     ],
 )
 def test_invalid_routing_settings_stop_before_any_process_starts(

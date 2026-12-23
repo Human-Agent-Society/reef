@@ -17,7 +17,6 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
@@ -145,13 +144,13 @@ def test_service_config_rejects_settings_no_config_field_consumes() -> None:
         training_recipe_config(ConfiguredRecipe, {"group_size": 2, "batch_size": 1}, model_path="/models/demo")
 
     message = str(excinfo.value)
-    assert "ConfiguredRecipe does not consume reef.group_size" in message
+    assert "ConfiguredRecipe does not consume recipe.config.group-size" in message
     # The error lists what the recipe does consume.
     for known in (
-        "reef.batch_size",
-        "reef.temperature",
-        "reef.strict",
-        "reef.label",
+        "recipe.config.batch-size",
+        "recipe.config.temperature",
+        "recipe.config.strict",
+        "recipe.config.label",
     ):
         assert known in message
 
@@ -177,8 +176,8 @@ def test_data_section_rejects_keys_no_config_field_consumes() -> None:
 @pytest.mark.parametrize(
     ("settings", "match"),
     [
-        ({"batch_size": "eight"}, r"reef\.batch_size must be a valid int"),
-        ({"batch_size": 2.5}, r"reef\.batch_size must be a valid int"),
+        ({"batch_size": "eight"}, r"reef\.batch-size must be a valid int"),
+        ({"batch_size": 2.5}, r"reef\.batch-size must be a valid int"),
         ({"temperature": "warm"}, r"reef\.temperature must be a valid float"),
         ({"strict": "maybe"}, r"reef\.strict must be a valid bool"),
         ({"label": 3}, r"reef\.label must be a string"),
@@ -257,8 +256,6 @@ def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_refuses_thei
         pipeline_section({"record2sample": {}, "sample2job": {}})
     resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"samples": {}}})
     assert resolved["pipeline"] == {"samples": {}, "jobs": {"config": {"job-samples": 4}}}
-    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.sample2job.config.job_samples"
-    assert translate_override_key("pipeline.samples.config.window") == "pipeline.samples.config.window"
 
 
 @pytest.mark.unit

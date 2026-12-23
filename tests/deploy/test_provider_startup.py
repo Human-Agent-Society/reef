@@ -301,6 +301,24 @@ def test_provider_upstream_apis_config_validation_and_runtime_assembly():
         assemble_provider_processes(invalid)
 
 
+@pytest.mark.parametrize(
+    ("inference", "api", "apis"),
+    [
+        ({}, "openai", ("openai",)),
+        ({"upstream-apis": ["responses"]}, "responses", ("responses",)),
+        ({"upstream-apis": ["anthropic", "openai"]}, "anthropic", ("anthropic", "openai")),
+        ({"upstream-apis": ["anthropic", "openai"], "upstream-api": "openai"}, "openai", ("openai", "anthropic")),
+    ],
+)
+def test_the_first_upstream_api_is_the_primary_one_unless_the_file_names_it(tmp_path, inference, api, apis):
+    from reef.deploy.server.startup_recipes import upstream_runtime
+
+    raw = {"inference": {"upstream-url": "http://localhost:8000", **inference}}
+    resolved, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    runtime = upstream_runtime(service_config_from_mapping(resolved))
+    assert runtime is not None and (runtime.api, runtime.apis) == (api, apis)
+
+
 def provider_config(**reef):
     return {"reef": {"upstream_url": "http://localhost:8000", **reef}}
 

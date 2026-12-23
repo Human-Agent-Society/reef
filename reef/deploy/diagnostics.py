@@ -12,7 +12,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from reef.config.layout import component_config_arguments, public_name, translate_layout
+from reef.config.layout import component_config_arguments, translate_layout
+from reef.config.parsing import parse_service_arguments
 from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.deploy.cli import _apply_overrides
@@ -106,6 +107,7 @@ def startup_report(
     supplied_source = "file" if from_file else "environment"
     # Layout translation seeds the record-only recipe and a loopback bind.
     seeds = translate_layout({})
+    service_values, _ = parse_service_arguments(resolved)
     overridden = _leaf_paths(_apply_overrides({}, dict(overrides), arguments=arguments))
     lines = ["resolved settings:"]
     for argument in arguments:
@@ -121,6 +123,10 @@ def startup_report(
             environ=environ,
         )
         if source is None:
+            effective = service_values.get(argument.name, argument.default)
+            if value is _MISSING and effective != argument.default:
+                # A default that derives from another setting, such as the retry timeout.
+                value = effective
             if value is _MISSING or value == argument.default or value == seed:
                 if not include_defaults and argument.path not in _ALWAYS_REPORTED:
                     continue
@@ -130,5 +136,5 @@ def startup_report(
                 source = "automatic"
         elif value is _MISSING:
             value = environ[argument.env] if source.startswith("environment ") and argument.env else supplied_value
-        lines.append(f"  {public_name(argument)} = {_render(mask_secrets(value, argument.name))}  ({source})")
+        lines.append(f"  {argument.public_name} = {_render(mask_secrets(value, argument.name))}  ({source})")
     return lines

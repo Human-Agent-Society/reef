@@ -978,7 +978,7 @@ def test_routing_runs_only_as_a_managed_deployment(tmp_path: Path) -> None:
     managed = LifecycleSettings(
         "deployment", "generation", "control", "s", selection_token=SELECTION_TOKEN, control_socket="/tmp/reef.sock"
     )
-    with pytest.raises(ValueError, match="sr_management_port"):
+    with pytest.raises(ValueError, match="sr-management-port"):
         build_app(
             ServiceSettings(routing_manifest=str(path), tokens=("service",), port=50053),
             environ={},

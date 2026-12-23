@@ -213,7 +213,7 @@ class DockerComposeRuntime(ContainerRuntime):
                 if time.monotonic() - started >= timeout_seconds:
                     raise ContainerCommandError(
                         f"the Semantic Router image build did not finish within {timeout_seconds} seconds "
-                        f"(reef.routing_deployment.image_build_timeout_seconds); see {build_log}"
+                        f"(reef.routing-deployment.image-build-timeout-seconds); see {build_log}"
                     )
                 raise ContainerCommandError(
                     f"the Semantic Router image build failed with status {command.process.returncode}; see {build_log}"

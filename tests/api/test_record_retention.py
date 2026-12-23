@@ -57,7 +57,7 @@ def test_service_config_defaults_to_twenty_gib_and_accepts_overrides():
     settings = service_config_from_mapping({"reef": section})
     assert settings.agent_record_retention_max_bytes == 1024
     assert "agent_record_retention_max_bytes" not in recipe_owned_config(section)
-    with pytest.raises(ValueError, match="retention_max_bytes"):
+    with pytest.raises(ValueError, match="retention-max-bytes"):
         service_config_from_mapping({"reef": {"agent_record_retention_max_bytes": 0}})
 
 

@@ -188,7 +188,7 @@ def test_runtime_definition_is_loaded_from_selected_dotted_factory(extension):
 
 
 def test_unknown_declared_recipe_and_runtime_fields_are_rejected(extension):
-    with pytest.raises(RecipeConfigError, match=r"reef\.typo"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.config\.typo"):
         resolve_deployment({"reef": {"recipe": "reef_config_extension:Training", "typo": 4}})
     with pytest.raises(RuntimeConfigError, match=r"unknown config fields.*typo"):
         RuntimeRegistry().build({"type": "reef_config_extension:Runtime", "typo": 1}, model_path="model")
