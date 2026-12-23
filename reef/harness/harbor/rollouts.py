@@ -41,7 +41,6 @@ from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
-from reef.execution.scheduler import AsyncRolloutScheduler
 from reef.harness.capture import CaptureObserver, CaptureProxy
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
@@ -220,6 +219,13 @@ def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def missing_reward_error(rewards: Mapping[str, object]) -> str | None:
+    """The error when ``rewards`` has entries without Harbor's primary ``reward`` entry, else None."""
+    if rewards and primary_reward(rewards) is None:
+        return f"the verifier wrote {', '.join(sorted(rewards))} and no reward entry"
+    return None
 
 
 def task_identity(task_path: Path) -> dict[str, str]:
@@ -415,16 +421,12 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
 
         async def run_all() -> list[TaskRollout]:
-            scheduler = AsyncRolloutScheduler(max_sandboxes=self.concurrency, max_model_calls=self.concurrency)
-            try:
-                return await self.run_rollouts_async(requests, scheduler)
-            finally:
-                await scheduler.close()
+            return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
 
         return asyncio.run(run_all())
 
     async def run_rollouts_async(
-        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore | AsyncRolloutScheduler
+        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
     ) -> list[TaskRollout]:
         """``run_rollouts`` in a running event loop: each rollout holds one of ``slots`` while it runs.
 
@@ -460,19 +462,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         ]
-        # An external semaphore is the caller's concurrency bound; size the local cap so it never throttles below it.
-        external_limit = max(self.concurrency, len(task_paths) + len(build_task_paths))
-        scheduler = (
-            slots
-            if isinstance(slots, AsyncRolloutScheduler)
-            else AsyncRolloutScheduler(
-                max_sandboxes=external_limit,
-                max_model_calls=external_limit,
-                sandbox_semaphore=slots,
-            )
-        )
         builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, scheduler))
+            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
             for task_path in build_task_paths
         }
 
@@ -492,10 +483,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     trial_uri=None,
                 )
 
-            async def execute_rollout() -> TaskRollout:
+            async with slots:
                 return await self.run_async(task_path)
-
-            return await scheduler.run_sandbox(execute_rollout)
 
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
@@ -520,7 +509,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return False
         return self.task_images is None or not self.task_images.has_images(task_path)
 
-    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore | AsyncRolloutScheduler) -> str:
+    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
         The build gets the environment config of the task's rollouts (``trial_environment``).
@@ -528,13 +517,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         error = ""
         environment = self.trial_environment(task_path)
         for _ in range(2):
-            if isinstance(slots, AsyncRolloutScheduler):
-                error = await slots.run_sandbox(
-                    lambda: self.lab.build_environment(task_path, overrides={"environment": environment})
-                )
-            else:
-                async with slots:
-                    error = await self.lab.build_environment(task_path, overrides={"environment": environment})
+            async with slots:
+                error = await self.lab.build_environment(task_path, overrides={"environment": environment})
             if not error:
                 break
         return error
@@ -605,8 +589,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if exited:
                 error = f"the agent made no model call: {exited}"
         reward = rollout_reward(row.rewards)
-        if row.rewards and primary_reward(row.rewards) is None and not error:
-            error = f"the verifier wrote {', '.join(sorted(row.rewards))} and no reward entry"
+        missing_reward = missing_reward_error(row.rewards)
+        if missing_reward is not None and not error:
+            error = missing_reward
         if reward is None and self.verifier_timeout_reward is not None and verifier_timed_out(row.trial_uri):
             reward = self.verifier_timeout_reward
         report_ids: tuple[str, ...] = ()

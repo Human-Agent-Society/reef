@@ -17,12 +17,13 @@ from unittest.mock import patch
 
 import pytest
 from tests.support.chat_templates import CharTemplate
+from tests.support.component_trainers import advance_job
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
 from tests.support.polling import became_true
 from tests.support.records import report
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
@@ -472,7 +473,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
             samples=sample_store(storage, "math", session).for_trainer(""),
         )
 
-    first_storage = data_storage(tmp_path / "records")
+    first_storage = SQLiteScenarioStorage(tmp_path / "records")
     first_session = first_storage.open("math")
     for item in (
         _sao_inference("i1"),
@@ -486,7 +487,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     consumed: set[str] = set()
     # Submission, the checkpoint decision and the job's end are one commit each.
     for step in range(1, 4):
-        result = first.jobs.advance_job()
+        result = advance_job(first.jobs)
         assert result is not None
         prepared = first.jobs.prepare_commit(result)
         first_session.append_commit(
@@ -509,14 +510,14 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     first_session.close()
     first_storage.close()
 
-    second_storage = data_storage(tmp_path / "records")
+    second_storage = SQLiteScenarioStorage(tmp_path / "records")
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)
         second.data.restore_consumed_records(frozenset(consumed))
         make_samples(second)
         assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert second.jobs.advance_job() is not None
+        assert advance_job(second.jobs) is not None
         assert [source_record_id(job.data.read().samples[0]) for job in component.submitted] == [
             "i1",
             "i2",

@@ -26,7 +26,6 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -45,8 +44,7 @@ def record_dispatchers(tmp_path):
             dispatcher = assemble_dispatcher(
                 factory,
                 live=LiveObjects(data_store=data),
-                scenario_storage=DataScenarioStorage(storage, data),
-                record_storage=storage,
+                scenario_storage=storage,
                 coordination=memory_coordination(),
                 components=frozenset({component}),
             ).start()

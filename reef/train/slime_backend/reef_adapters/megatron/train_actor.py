@@ -27,7 +27,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG, TeacherWeights
+from reef.train.slime_backend.objectives.distill.teacher import TeacherWeights
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
@@ -275,7 +275,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         super().load_other_checkpoint(model_tag, path)
-        if model_tag in ("ref", TEACHER_TAG) and megatron_lora_enabled(self.args):
+        if model_tag == "ref" and megatron_lora_enabled(self.args):
             zero_megatron_lora_adapters(self.model)
             self.weights_backuper.backup(model_tag)
 

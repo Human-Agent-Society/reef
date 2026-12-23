@@ -12,6 +12,7 @@ import pytest
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
+from tests.support.serving import publish_loaded
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -162,7 +163,8 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
     try:
         dispatcher.lifecycle.registry.get_or_create("math")
         after_last_use = time.monotonic()
-        assert dispatcher.lifecycle.publisher is not None and dispatcher.lifecycle.publisher.run_once()
+        assert dispatcher.lifecycle.publisher is not None and dispatcher.lifecycle.publisher.held
+        publish_loaded(dispatcher.lifecycle.publisher)
         # The idle unload reads this. The publisher runs each second, so its read must not count as a use.
         assert dispatcher.lifecycle.registry.unused_since(after_last_use) == ("math",)
     finally:

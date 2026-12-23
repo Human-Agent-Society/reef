@@ -53,6 +53,8 @@ from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemGroup, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
+from reef.storage.data.metadata import ListChange
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -186,68 +188,31 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def query(
         self,
         owner: str,
+        item_filter: ItemFilter,
         *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        group: tuple[str, str | None] | None = None,
-        benchmark: str | None = None,
-        trajectory_set: str | None = None,
-        id_prefix: str | None = None,
         before: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_reads.query(
-            owner,
-            kind=kind,
-            scenario=scenario,
-            origin=origin,
-            request_type=request_type,
-            after=after,
-            limit=limit,
-            content=content,
-            group=group,
-            benchmark=benchmark,
-            trajectory_set=trajectory_set,
-            id_prefix=id_prefix,
-            before=before,
-        )
+        return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
 
-    def count(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-        after: int = 0,
-    ) -> int:
-        return self.item_reads.count(
-            owner, kind=kind, scenario=scenario, origin=origin, request_type=request_type, after=after
-        )
+    def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
+        return self.item_reads.count(owner, item_filter, after=after)
 
-    def last_sequence(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-    ) -> int:
-        return self.item_reads.last_sequence(
-            owner, kind=kind, scenario=scenario, origin=origin, request_type=request_type
-        )
+    def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
+        return self.item_reads.last_sequence(owner, item_filter)
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
+
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.update_lists(owner, item_ids, changes)
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         return self.item_writes.join_set(owner, kind, name, item_ids)

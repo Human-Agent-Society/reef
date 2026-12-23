@@ -1160,7 +1160,9 @@ def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stac
     )
     status = stack.run("sft", step=0, batch=JobData("too-long", (sample,)))
     assert status.state == "failed"
-    assert "none of the 1 trajectories could render" in status.error
+    assert "none of the 1 trajectories can train: the rendered trajectory is longer than its max_tokens, 1 (1)" in (
+        status.error
+    )
     assert not status.checkpoints and not stack.group.train_calls
 
 

@@ -56,7 +56,9 @@ from reef.storage.data.item_kinds import (
 )
 from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
+from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
 #: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
@@ -173,7 +175,7 @@ def run_session_calls(
     run = {"id": run_id, "session": session}
     found: list[StoredItem] = []
     after = 0
-    while page := data.query(owner, kind="record", id_prefix=prefix, after=after, content=False):
+    while page := data.query(owner, ItemFilter(kind="record", id_prefix=prefix), after=after, content=False):
         # A session name can hold ``:``, so the IDs of the session ``s1:child`` also start with those of ``s1``.
         found.extend(
             item for item in page if record_source(item.metadata) == source and item.metadata["origin"]["run"] == run
@@ -303,9 +305,8 @@ def evaluation_trajectory_items(
     """The trajectory items that the verifiers of evaluation ``evaluation_id`` of ``scenario`` wrote, in sequence
     order, a page at a time (``evaluation_trajectory_item``)."""
     after = 0
-    while page := data.query(
-        owner, kind="trajectory", group=("evaluation_id", evaluation_id), after=after, content=content
-    ):
+    trajectories = ItemFilter(kind="trajectory", group=("evaluation_id", evaluation_id))
+    while page := data.query(owner, trajectories, after=after, content=content):
         yield from (item for item in page if item.item_id.startswith(f"{scenario}/") and "evaluation" in item.metadata)
         after = page[-1].sequence
 
@@ -324,17 +325,14 @@ def evaluation_call_items(
     A rollout, given by task index and repeat, limits the IDs to its prefix.
     """
     id_prefix = None if rollout is None else f"{scenario}/{evaluation_rollout_id_prefix(evaluation_id, *rollout)}"
+    # For a single rollout, only use the ID range. The kind and group could select a much larger index range.
+    calls = (
+        ItemFilter(kind="record", origin=scenario, group=("evaluation_id", evaluation_id))
+        if id_prefix is None
+        else ItemFilter(id_prefix=id_prefix)
+    )
     after = 0
-    while page := data.query(
-        owner,
-        # For a single rollout, only use the ID range. The kind and group could select a much larger index range.
-        kind="record" if id_prefix is None else None,
-        origin=scenario if id_prefix is None else None,
-        group=("evaluation_id", evaluation_id) if id_prefix is None else None,
-        after=after,
-        content=content,
-        id_prefix=id_prefix,
-    ):
+    while page := data.query(owner, calls, after=after, content=content):
         yield from (
             item
             for item in page
@@ -460,16 +458,20 @@ class ItemRecordStore(RecordStore):
     records that it stored. An append sequence is the item's sequence. A
     read of another scenario gives nothing.
 
-    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again.
+    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again. ``observers`` is a tuple of
+    record observers: each append gives them the records that it inserted for the first time (``notify_accepted``).
 
     Purpose: ``SQLiteScenarioStorage`` and ``PostgresScenarioStorage`` give one to each session.
     """
 
-    def __init__(self, data: DataStore, owner: str, scenario: str, generation: str) -> None:
+    def __init__(
+        self, data: DataStore, owner: str, scenario: str, generation: str, observers: tuple[RecordObserver, ...] = ()
+    ) -> None:
         self.data = data
         self.owner = owner
         self.scenario = scenario
         self.generation = generation
+        self.observers = observers
 
     def record(self, item: StoredItem) -> AgentRecord:
         """The record of the record item ``item`` that this scenario made: the record that ``record_item`` stored,
@@ -499,6 +501,16 @@ class ItemRecordStore(RecordStore):
             return None
         return item
 
+    def records_filter(self, request_type: RequestType | None) -> ItemFilter:
+        """The record items that the scenario made and uses, only those of ``request_type`` when it is given: the
+        items of ``page``, ``count``, ``has_records`` and ``last_sequence``."""
+        return ItemFilter(
+            kind="record",
+            scenario=self.scenario,
+            origin=self.scenario,
+            request_type=None if request_type is None else request_type.value,
+        )
+
     def page(
         self, scenario: str, after_sequence: int, limit: int, request_type: RequestType | None = None
     ) -> tuple[StoredItem, ...]:
@@ -506,13 +518,7 @@ class ItemRecordStore(RecordStore):
         if scenario != self.scenario:
             return ()
         return self.data.query(
-            self.owner,
-            kind="record",
-            scenario=scenario,
-            origin=scenario,
-            request_type=None if request_type is None else request_type.value,
-            after=after_sequence,
-            limit=min(limit, MAX_QUERY_LIMIT),
+            self.owner, self.records_filter(request_type), after=after_sequence, limit=min(limit, MAX_QUERY_LIMIT)
         )
 
     def append(self, item: AgentRecord) -> AgentRecord:
@@ -549,6 +555,7 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
+        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:
@@ -597,35 +604,21 @@ class ItemRecordStore(RecordStore):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         if scenario != self.scenario:
             return 0
-        return self.data.count(
-            self.owner,
-            kind="record",
-            scenario=scenario,
-            origin=scenario,
-            request_type=None if request_type is None else request_type.value,
-            after=after_sequence,
-        )
+        return self.data.count(self.owner, self.records_filter(request_type), after=after_sequence)
 
     def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
         if scenario != self.scenario:
             return False
         return bool(
             self.data.query(
-                self.owner,
-                kind="record",
-                scenario=scenario,
-                origin=scenario,
-                request_type=None if request_type is None else request_type.value,
-                after=after_sequence,
-                limit=1,
-                content=False,
+                self.owner, self.records_filter(request_type), after=after_sequence, limit=1, content=False
             )
         )
 
     def last_sequence(self, scenario: str) -> int:
         if scenario != self.scenario:
             return 0
-        return self.data.last_sequence(self.owner, kind="record", scenario=scenario, origin=scenario)
+        return self.data.last_sequence(self.owner, self.records_filter(None))
 
     def read_for_audit(self, scenario: str, agent_record_id: str) -> StoredRecord | None:
         stored = self.stored(scenario, agent_record_id)

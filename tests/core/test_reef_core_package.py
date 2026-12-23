@@ -4,6 +4,8 @@ import ast
 import builtins
 import importlib.util
 import inspect
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,3 +79,25 @@ def test_every_configuration_error_is_a_config_error_and_a_value_error() -> None
     assert issubclass(ConfigError, ReefError) and issubclass(ConfigError, ValueError)
     for error_type in (DeployConfigError, RuntimeConfigError, RecipeConfigError, PluginConfigError):
         assert issubclass(error_type, ConfigError)
+
+
+@pytest.mark.unit
+def test_wire_imports_only_stdlib_and_protocol() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-E",
+            "-S",
+            "-c",
+            "import sys, reef.core.http.wire as wire; "
+            "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
+            "assert loaded <= {'reef.core', 'reef.core.http', 'reef.core.http.wire', "
+            "'reef.protocol', 'reef.protocol.base', 'reef.protocol.records'}, loaded; "
+            "assert wire.SCENARIO_HEADER == 'x-reef-scenario'",
+        ],
+        cwd=Path(reef.__file__).resolve().parents[1],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )

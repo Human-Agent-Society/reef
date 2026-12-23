@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -361,3 +362,16 @@ def test_close_mid_job_leaves_it_to_resume_and_refuses_new_jobs(tmp_path, make_c
     wait_ended(restarted, "a")
     assert restarted.resumed_from == {"a": 1}
     assert restarted.status("a").state == "finished"
+
+
+@pytest.mark.unit
+def test_a_backend_that_trains_on_text_refuses_a_job_with_images(tmp_path, make_component):
+    component = make_component(tmp_path)
+    job = training_job("a")
+    with_images = replace(job, data=replace(job.data, holds_images=True))
+    with pytest.raises(ValueError, match="hold images, and the gated backend trains on text"):
+        component.submit(with_images)
+    assert not component.job_directory("a").exists()
+    component.facts.trains_images = True
+    component.submit(with_images)
+    assert component.job_directory("a").exists()

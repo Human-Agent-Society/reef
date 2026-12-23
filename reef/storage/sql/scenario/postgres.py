@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock
 
-from sqlalchemy import Column, Float, ForeignKey, Integer, MetaData, String, Table, Text, create_engine, func, select
+from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
@@ -27,11 +27,14 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.item_storage import ItemScenarioStorage
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
-from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
+from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
@@ -44,18 +47,14 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
+from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
+from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable, batches
 
 #: The most parameters that one PostgreSQL statement takes.
 MAX_PARAMETERS = 65535
-
-#: The version of the record schema that this adapter writes and reads.
-POSTGRES_SCHEMA_VERSION = 24
-#: The one earlier version that the adapter upgrades when it opens the schema: version 24 stores the samples config
-#: of a scenario only under ``samples_config`` (``move_older_samples_config``). It opens no other version.
-UPGRADED_POSTGRES_SCHEMA_VERSION = 23
 
 
 class PostgresRecordDatabase:
@@ -79,7 +78,6 @@ class PostgresRecordDatabase:
             Column("name", Text, nullable=False),
             Column("archived_at", Float(53)),
         )
-        version = Table("schema_version", metadata, Column("version", Integer, primary_key=True))
         self.settings_table = Table(
             "scenario_setting",
             metadata,
@@ -111,18 +109,14 @@ class PostgresRecordDatabase:
                 )
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
-                version.create(connection, checkfirst=True)
-                versions: list[int] = list(connection.execute(select(version.c.version)).scalars().all())
-                if versions and versions not in ([POSTGRES_SCHEMA_VERSION], [UPGRADED_POSTGRES_SCHEMA_VERSION]):
-                    raise ReefError("unsupported PostgreSQL record schema version")
-                metadata.create_all(connection)
-                if not versions:
-                    connection.execute(version.insert().values(version=POSTGRES_SCHEMA_VERSION))
-                elif versions == [UPGRADED_POSTGRES_SCHEMA_VERSION]:
-                    move_older_samples_config(connection, self.settings_table)
-                    connection.execute(version.update().values(version=POSTGRES_SCHEMA_VERSION))
-                # Each open runs the move of the recipe references, which finds no row after the first (no new version).
-                move_older_recipes(connection, self.settings_table)
+                upgrade_schema(
+                    connection,
+                    metadata,
+                    SCENARIO_SCHEMA_STEPS,
+                    version_table=SCENARIO_VERSION_TABLE,
+                    first_table=self._stores.name,
+                    first_version=SCENARIO_FIRST_VERSION,
+                )
         except BaseException:
             self._engine.dispose()
             raise
@@ -322,7 +316,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
                     self._database.close()
 
 
-class PostgresScenarioStorage(ScenarioStorage):
+class PostgresScenarioStorage(ItemScenarioStorage):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
 
@@ -343,6 +337,8 @@ class PostgresScenarioStorage(ScenarioStorage):
         schema: str = "reef_records",
         task_files: TaskFileStore | None = None,
         data: DataStore | None = None,
+        observers: tuple[CommitObserver, ...] = (),
+        task_import: TaskImport | None = None,
     ) -> None:
         self._directory = Path(directory)
         self._directory.mkdir(parents=True, exist_ok=True)
@@ -355,8 +351,10 @@ class PostgresScenarioStorage(ScenarioStorage):
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
         try:
-            self.data = (
-                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data
+            super().__init__(
+                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data,
+                observers,
+                task_import,
             )
         except BaseException:
             self._database.close()
@@ -387,7 +385,8 @@ class PostgresScenarioStorage(ScenarioStorage):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
                 owner = database.read_settings().owner or scenario
-                records = ItemRecordStore(self.data, owner, scenario, self.data.scenario_generation(owner, scenario))
+                generation = self.data.scenario_generation(owner, scenario)
+                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
                 return CommitHistoryScenarioStore(
                     scenario,
                     records,
@@ -396,6 +395,7 @@ class PostgresScenarioStorage(ScenarioStorage):
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,
+                    observers=self.observers,
                 )
             except BaseException:
                 database.close()
@@ -441,4 +441,7 @@ class PostgresScenarioStorage(ScenarioStorage):
                         # The data store shares the task file store, so it closes first.
                         self.data.close()
                 finally:
-                    self.task_files.close()
+                    try:
+                        self.task_files.close()
+                    finally:
+                        self.close_observers()

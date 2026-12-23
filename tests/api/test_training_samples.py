@@ -227,15 +227,24 @@ def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, b
                     await asyncio.sleep(0.01)
             names = [sample.trajectory["session_id"] for sample in recipe.batches[0].samples]
             assert names == ["t1", "t2", "t3", "t1", "t2", "t1", "t2"]
+            # A fraction above 1 trains a share of the set one time more.
+            half = {**train_body("r2"), "sets": [{"name": "short", "repeat": 1.5}]}
+            assert (await client.post("/reef/train", headers=train, json=half)).status == 200
+            async with asyncio.timeout(20):
+                while len(recipe.batches) < 2:
+                    await asyncio.sleep(0.01)
+            names = [sample.trajectory["session_id"] for sample in recipe.batches[1].samples]
+            assert names[:2] == ["t1", "t2"]
+            assert len(names) == 3
             async with asyncio.timeout(20):
                 while True:
                     listing = await (await client.get("/reef/scenarios/s/samples", headers=AUTH)).json()
                     counts = {sample["sample_id"]: sample["train_counts"] for sample in listing["samples"]}
-                    if counts["t1"]:
+                    if counts["t1"] == {"": 2}:
                         break
                     await asyncio.sleep(0.01)
             # One job counts once, however often it trains the trajectory.
-            assert counts == {"t1": {"": 1}, "t2": {"": 1}, "t3": {"": 1}}
+            assert counts == {"t1": {"": 2}, "t2": {"": 2}, "t3": {"": 1}}
             requests = await (await client.get("/reef/scenarios/s/requests", headers=AUTH)).json()
             assert requests["requests"][0]["sources"] == [
                 {"kind": "set", "name": "short", "repeat": 3, "count": 2},

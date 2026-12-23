@@ -31,7 +31,6 @@ from reef.data.worker import ArtifactCopy, DataWorker
 from reef.deploy.server.startup import data_jobs
 from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -70,8 +69,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
-        scenario_storage=DataScenarioStorage(storage, data),
-        record_storage=storage,
+        scenario_storage=storage,
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()

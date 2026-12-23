@@ -6,12 +6,15 @@ import asyncio
 import logging
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import (
@@ -21,9 +24,10 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
-from tests.support.serving import Engines, take_inference_owner
+from tests.support.serving import Engines, publish_loaded, take_inference_owner
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -53,7 +57,6 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
-from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,
@@ -208,6 +211,60 @@ def test_cached_activation_is_reused_only_while_the_runtime_still_has_its_route(
     result = worker.run_item(item, threading.Event())
     assert runtime.entered.is_set() is lost_binding
     assert result["active"]["artifact_id"] == item.payload["artifact_id"]
+
+
+class HeldOpens(TestArtifactBackend):
+    """Builds in-memory backends. The open of the scenario ``held`` waits for ``release`` at ``step``: "build" while
+    the factory builds its backend, "fetch" while the backend reads the current snapshot. ``started`` is set once it
+    waits. ``fetches`` counts the reads of the current snapshot by scenario."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__()
+        self.step = step
+        self.started, self.release = threading.Event(), threading.Event()
+        self.fetches: Counter[str] = Counter()
+
+    def wait_at(self, step: str, scenario: str) -> None:
+        if (step, scenario) == (self.step, "held"):
+            self.started.set()
+            assert self.release.wait(60)
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        self.wait_at("build", scenario)
+        factory = self
+
+        class Backend(InMemoryRepositoryBackend):
+            def current(self) -> SnapshotRef:
+                factory.fetches[scenario] += 1
+                factory.wait_at("fetch", scenario)
+                return SnapshotRef("root", None)
+
+        return Backend(scenario)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("step", ["build", "fetch"])
+def test_the_open_of_one_scenarios_repository_holds_up_no_other_scenario(startup, step):
+    worker = startup[1]
+    worker.backends = backends = HeldOpens(step)
+    with ThreadPoolExecutor(3) as pool:
+        waiting = [pool.submit(worker.repository, "held")]
+        try:
+            assert backends.started.wait(60)
+            # A second slot asks for the scenario that opens.
+            waiting.append(pool.submit(worker.repository, "held"))
+            other = pool.submit(worker.repository, "other").result(60)
+            assert pool.submit(worker.repository, "other").result(60) is other
+            assert not any(call.done() for call in waiting)
+        finally:
+            backends.release.set()
+        opened = [call.result(60) for call in waiting]
+    # Both slots have the one repository that the worker keeps, after one read of the snapshot.
+    assert opened == [worker.repository("held")] * 2 and other is not opened[0]
+    assert backends.fetches == {"held": 1, "other": 1}
+    # The factory dropped the backend of a deleted scenario, so the worker opens the new one.
+    backends.archive_registration("other")
+    assert worker.repository("other") is not other and worker.repository("held") is opened[0]
 
 
 @pytest.mark.unit
@@ -1138,7 +1195,7 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
     assert (stopped.state, stopped.error) == ("failed", REPLACED)
     # A control round compares the payloads without the redeploy number, so it keeps the redeploy request.
-    control.lifecycle.publisher.run_once()
+    publish_loaded(control.lifecycle.publisher)
     assert control.coordination.serving_requests.current_request("math").id == redeploy.id
     runtime.release.set()
     assert worker.run_once()
@@ -1359,10 +1416,12 @@ def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason)
     rollout = rollout_item_id("eval", 0, 0)
     scenario = "code" if reason == "other-scenario" else "math"
     if reason != "missing":
-        now = 1 if reason == "expired" else time.time()
-        queue.append(NewWork(EVALUATIONS_QUEUE, rollout, scenario, EVALUATION_ROLLOUT_KIND, {}), now=now)
-        queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND], now=now)
-        queue.start(EVALUATIONS_QUEUE, rollout, "evaluation", now=now)
+        queue.append(NewWork(EVALUATIONS_QUEUE, rollout, scenario, EVALUATION_ROLLOUT_KIND, {}))
+        queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND])
+        queue.start(EVALUATIONS_QUEUE, rollout, "evaluation")
+    if reason == "expired":
+        # The lease ends only now: control returns an expired item at any moment, also between a take and a start.
+        assert queue.extend_lease(EVALUATIONS_QUEUE, rollout, "evaluation", now=1).lease_expires_at < time.time()
 
     read_items = queue.read_items
     reads = 0
@@ -1478,7 +1537,7 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     assert withdrawn.state == "finished" and not withdrawn.payload
 
     control.serving.redeploy("math")
-    control.lifecycle.publisher.run_once()
+    publish_loaded(control.lifecycle.publisher)
     assert control.coordination.serving_requests.current_request("math").id == withdrawn.id
     # The worker has no serving work, and the runtime activated only the first start.
     assert not worker.run_once()
@@ -1526,7 +1585,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
     try:
         routes = restarted.coordination.served_models
         assert not restarted.lifecycle.registry.get_or_create("math").serves
-        restarted.lifecycle.publisher.run_once()
+        publish_loaded(restarted.lifecycle.publisher)
         assert not restarted_worker.run_once()
         restarted.serving.redeploy("math")
         assert not restarted_worker.run_once()
@@ -1538,7 +1597,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
         assert restarted_worker.run_once()
         assert restarted_runtime.stops == [served] and restarted_runtime.activated == []
         assert routes.due_stops(time.time()) == ()
-        restarted.lifecycle.publisher.run_once()
+        publish_loaded(restarted.lifecycle.publisher)
         assert not restarted_worker.run_once()
         assert restarted.coordination.serving_requests.current_request("math").id == withdrawn.id
         assert routes.read_scenario("math") == {}

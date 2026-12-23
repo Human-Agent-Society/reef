@@ -585,6 +585,8 @@ def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
     dispatcher.lifecycle.delete_scenario("agent")
     monkeypatch.setattr(old.trainer_for(HARNESS), "fail_pending_request", lambda error: True)
     dispatcher.lifecycle.local_workers.fail_request(old, RuntimeError("rollout failed"), HARNESS)
+    # A record selection that read the instance before the delete wakes its workers after it, without the lock.
+    dispatcher.lifecycle.local_workers.wake(old)
     with dispatcher.lifecycle.local_workers.lock:
         assert dispatcher.lifecycle.local_workers.workers == {}
 

@@ -35,7 +35,6 @@ from reef.deploy.server.startup import data_jobs
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -170,8 +169,7 @@ def dispatcher_for(
     dispatcher = assemble_dispatcher(
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
-        scenario_storage=DataScenarioStorage(storage, data),
-        record_storage=storage,
+        scenario_storage=storage,
         coordination=coordination,
         recipes=FixedRecipe(recipe),
     ).start()

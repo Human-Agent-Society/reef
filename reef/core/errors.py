@@ -208,6 +208,15 @@ CONTEXT_LENGTH_EXCEEDED = f"{CONTEXT_LENGTH_EXCEEDED_CODE}: the prompt exceeds t
 #: Delivery diagnostic retained by older records that stripped the abort finish reason.
 #: Stored records keep this text and ``inference_aborted`` compares it exactly. Do not change it.
 INFERENCE_ABORT_ERROR = "upstream engine aborted the generation"
+#: The delivery errors of a stream that the client ended. Stored records keep these texts and
+#: ``unfinished_reason`` compares them exactly. Do not change them.
+CLIENT_DISCONNECT_ERROR = "the client disconnected"
+STREAM_CANCELLED_ERROR = "the stream was cancelled"
+ROUTED_DISCONNECT_ERROR = "client disconnected"
+ROUTED_CANCELLED_ERROR = "request cancelled"
+CLIENT_CUT_ERRORS = frozenset(
+    {CLIENT_DISCONNECT_ERROR, STREAM_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, ROUTED_CANCELLED_ERROR}
+)
 
 
 def inference_aborted(response: Mapping[str, object]) -> bool:
@@ -243,7 +252,7 @@ def inference_aborted(response: Mapping[str, object]) -> bool:
 def inference_incomplete(response: Mapping[str, object]) -> bool:
     """Whether a response explicitly reports an abort or incomplete stream delivery.
 
-    Diagnostic records remain readable but cannot become training samples. Older buffered records without
+    Such a reply trains nothing (``unfinished_reason``). Older buffered records without
     delivery metadata retain their existing eligibility; a provider's own ``complete`` field is not a receipt.
     """
     delivery = response.get("stream_delivery")
@@ -252,3 +261,19 @@ def inference_incomplete(response: Mapping[str, object]) -> bool:
         or (isinstance(delivery, Mapping) and delivery.get("complete") is False)
         or (response.get("stream") is True and response.get("complete") is False)
     )
+
+
+def unfinished_reason(response: Mapping[str, object]) -> str | None:
+    """Why a recorded reply did not reach its end, as a finish reason; None for a reply that is not incomplete
+    (``inference_incomplete``).
+
+    It is ``abort`` for an engine abort, ``cancelled`` for a stream that the client ended, as when a user interrupts
+    an agent, and ``error`` for any other stream that ended early.
+    """
+    if not inference_incomplete(response):
+        return None
+    if inference_aborted(response):
+        return "abort"
+    delivery = response.get("stream_delivery")
+    error = delivery.get("error") if isinstance(delivery, Mapping) else response.get("error")
+    return "cancelled" if error in CLIENT_CUT_ERRORS else "error"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tests.support.component_trainers import HARNESS, WEIGHTS, two_trainer_live, two_trainer_recipe
 from tests.support.runtime_stubs import StubTrainingComponent
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -46,7 +46,7 @@ def without_jobs(specs: TrainerSpec | ComponentTrainerSpecs) -> ComponentTrainer
 
 
 def test_each_composite_component_opens_its_own_task_stores_and_shares_the_sample_store() -> None:
-    with closing(data_storage()) as storage, closing(storage.open("math")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("math")) as session:
         samples = sample_store(storage, "math", session)
         trainers = build_trainers(
             # The trainers only read records here: they submit no job.

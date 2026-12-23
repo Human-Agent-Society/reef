@@ -461,7 +461,9 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert committed is not None
     assert committed["experiment/provider"] == "test"
     assert committed["experiment/run_id"] == "run-math"
-    # One event per commit: the job's submission, its checkpoint and its end.
+    # One event per commit: the job's submission, its checkpoint and its end. A thread sends the events after the
+    # commits, so the end event can come after the job status.
+    assert became_true(lambda: len(tracker.events) >= 3, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
     assert [event.metrics["training_job"]["event"] for event in tracker.events] == [
         "submitted",
         "checkpoint",

@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.polling import written_pid
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -54,6 +57,7 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.samples.generator.client import WrittenTask
+from reef.storage.data.queries import ItemFilter
 
 SRC = RECIPE / "src"
 #: The agent that writes one task, sees its check pass, and ends.
@@ -178,7 +182,7 @@ def task_of(rounds: Rounds, item: str) -> dict[str, bytes]:
 
 def registered(rounds: Rounds) -> list[str]:
     """The items of the variants that the run stored."""
-    items = rounds.store.query(SCENARIO, kind="task", content=False)
+    items = rounds.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     return [item.item_id for item in items if "-variant-" in item.item_id]
 
 
@@ -1149,22 +1153,22 @@ def test_a_run_that_fails_before_or_after_its_start_writes_its_end(tmp_path: Pat
 
     root = run_agent(tmp_path / "after", WORKING, agent_seconds=60, total_seconds=60)
     process = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
+    agent = written_pid(root / "workspace" / "pid")
     # The clock cannot be written any more: a directory has the name of its file, once that is not there for a moment.
     wait_until(lambda: made_directory(root / "seconds-left.json.part"))
     assert process.wait(10) == 0
     assert "Error: " in end_of(root)["error"] and end_of(root)["task"] == {}
-    assert not is_alive(int((root / "workspace" / "pid").read_text())), "the agent goes on"
+    assert not is_alive(agent), "the agent goes on"
 
 
 @pytest.mark.integration
 def test_a_second_start_of_a_run_starts_no_second_agent(tmp_path: Path) -> None:
-    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=1.0)
+    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=60)
     first = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
-    pid = (root / "workspace" / "pid").read_text()
-    assert supervise(root).wait(10) == 0 and first.poll() is None
-    assert first.wait(10) == 0 and (root / "workspace" / "pid").read_text() == pid
+    agent = written_pid(root / "workspace" / "pid")
+    assert supervise(root).wait(30) == 0 and first.poll() is None
+    os.kill(agent, signal.SIGKILL)
+    assert first.wait(30) == 0 and written_pid(root / "workspace" / "pid") == agent
 
 
 @pytest.mark.integration

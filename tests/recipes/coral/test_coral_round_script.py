@@ -24,15 +24,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "coral" / "recipe"
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def trained(samples) -> list[tuple[str | None, float | None, list[str], str]]:
     """What a job trains, in its order: the group, the reward, the calls and the last reply of each of ``samples``."""
     return [

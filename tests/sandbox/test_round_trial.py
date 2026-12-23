@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -16,7 +17,7 @@ from harbor.models.verifier.result import VerifierResult
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
-from reef.execution.sandbox.harbor_cli import failure_output
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
@@ -213,6 +214,18 @@ def test_a_failed_harbor_run_names_the_end_of_both_streams():
     assert failure_output("Unknown option 'task_directory'.\n", "") == "stdout: Unknown option 'task_directory'."
     assert failure_output("table", " docker daemon is not running\n") == "docker daemon is not running | stdout: table"
     assert failure_output("", "x" * 600) == "x" * 500
+
+
+@pytest.mark.unit
+def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
+    """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
+    program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
+    run = subprocess.run(
+        [sys.executable, "-c", program], env=harbor_environment(), capture_output=True, text=True, check=False
+    )
+    assert run.returncode == 1
+    text = failure_output(run.stdout, run.stderr)
+    assert text.endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in text
 
 
 @pytest.mark.unit

@@ -234,8 +234,8 @@ its paired mean beats the served tree's by more than ``min_margin``
 
 With no complete pair, the policy rejects the child. With ``min-scored-share``, it also rejects the child when
 the complete pairs are less than that share of all pairs. A run that completes without an answer scores 0; it is not a
-failed run. A rejected child still gets its validation scores in the archive in step 1 of the next job, so it can
-still be a parent. Control commits a kept tree as a new version. With the default activation rule it serves, and a
+failed run. A run whose verifier writes no finite reward is a failed run, and it does not score 0. A rejected child
+still gets its validation scores in the archive in step 1 of the next job, so it can still be a parent. Control commits a kept tree as a new version. With the default activation rule it serves, and a
 client pulls it with ``GET /reef/harness``. See `The evaluation <../developer-guide/write-a-recipe.rst#the-evaluation>`__
 for the general step.
 

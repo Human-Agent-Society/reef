@@ -58,7 +58,7 @@ class TttdAlgorithm(SlimeAlgorithm):
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """Every job trains. Each rollout's advantage comes from the rewards of its whole comparison set.
 
-        The metrics hold the advantages, the beta of each comparison set, and ``constant_groups_retained``.
+        The metrics are those of ``comparison_set_advantages``. ``ValueError``: no comparison set has three rollouts.
         The state counts the jobs (``steps``).
         """
         advantages, metrics = comparison_set_advantages(data)

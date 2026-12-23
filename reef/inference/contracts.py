@@ -141,6 +141,16 @@ class InferenceOwnerLostError(RuntimeContractError, InternalError, RuntimeError)
     """
 
 
+class EngineAnswerError(ReefError, ValueError):
+    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
+
+    Values: the message names the field that the answer lacks or that has the wrong form.
+    Purpose: a ``NativeGenerateClient.parse`` or ``anthropic_response`` raises it for data that the engine supplied;
+    the handler turns it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in
+    that code, not an answer of the engine, and keeps its own meaning.
+    """
+
+
 #: The prefix of every name that ``full_weight_name`` makes; a name without it is an ordinary model name.
 FULL_WEIGHT_NAME_PREFIX = "reef-weights-"
 
@@ -323,7 +333,7 @@ EngineState = Literal["warm", "starting", "idle"]
 #: The session key of the model call that runs in this context, or None. All calls of one conversation have the same
 #: key, and calls of other conversations have other keys. A handler can send the calls of one key to the same engine
 #: replica, so that each turn reuses the prefix cache of the turns before it. An evaluation's ``ArtifactEndpoint`` sets
-#: it to its rollout. A service can set it from the ``x-reef-session-key`` header of a request.
+#: it to its rollout. The inference service sets it from the ``x-reef-session-key`` header of a request.
 REQUEST_SESSION_KEY: ContextVar[str | None] = ContextVar("REQUEST_SESSION_KEY", default=None)
 
 

@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.core.work.images import PreparedImageJson
+from reef.core.work.images import PreparedImage
 
 
 class TaskTemplateBuilder(ConfiguredPlugin, ABC):
@@ -26,8 +26,9 @@ class TaskTemplateBuilder(ConfiguredPlugin, ABC):
     task's item in the data of the owner; the task's Harbor directory on this process; and the stored files digest of
     that directory, or None when it is unknown. For a pinned task the directory is the admitted version, and the
     digest is its digest. It returns when the templates that a trial of the task starts from are ready: None, or the
-    image records that it verified for the owner and the digest. A builder that finds templates by owner must raise
-    for an owner that it cannot use, None too, and never choose another owner.
+    ``PreparedImage`` values that it verified for the owner and the digest, as a tuple in which no two have the same
+    ``directory`` and ``source_image``. A builder that finds templates by owner must raise for an owner that it cannot
+    use, None too, and never choose another owner.
 
     It raises ``TimeoutError`` when it found no free builder in the task's build time limit: the worker then calls it
     again, within its wait limit. Any other error fails the attempt of the template item, and the item is tried
@@ -46,7 +47,7 @@ class TaskTemplateBuilder(ConfiguredPlugin, ABC):
         task_directory: Path,
         *,
         task_digest: str | None,
-    ) -> list[PreparedImageJson] | None: ...
+    ) -> tuple[PreparedImage, ...] | None: ...
 
 
 class DockerfileTemplateBuilder(TaskTemplateBuilder):
@@ -62,7 +63,7 @@ class DockerfileTemplateBuilder(TaskTemplateBuilder):
         task_directory: Path,
         *,
         task_digest: str | None,
-    ) -> list[PreparedImageJson] | None:
+    ) -> tuple[PreparedImage, ...] | None:
         # The e2b extra is optional, and only an evaluation on e2b needs it.
         from reef.execution.sandbox.e2b.trial import build_task_template
 

@@ -8,7 +8,6 @@ into the scripts' environment from the ``${VARIABLE}`` values of ``task.toml``.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -21,7 +20,7 @@ from reef.core.recipe_rounds.round_result import read_round_check
 from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_VARIABLE, RoundTask
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
-from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_command, harbor_environment
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.protocol.base import ReefError
 
@@ -109,7 +108,7 @@ def run_round_trial(
     )
     scope = CURRENT_PROCESS_SCOPE.get() or ProcessScope()
     child_environment = (
-        dict(os.environ) | secrets | {SRC_TOKEN_VARIABLE: tokens.src, TESTS_TOKEN_VARIABLE: tokens.tests}
+        harbor_environment() | secrets | {SRC_TOKEN_VARIABLE: tokens.src, TESTS_TOKEN_VARIABLE: tokens.tests}
     )
     try:
         run = scope.run(

@@ -19,13 +19,12 @@ from reef_client import ReefClient
 from tests.support.harness_jobs import with_harness_component
 from tests.support.harness_methods import QueueChat
 from tests.support.harness_service import harness_repository
-from tests.support.samples import data_storage
+from tests.support.recipe_files import load_recipe_config
 from tests.support.samples_service import make_samples
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.deploy.server.startup_recipes import DeploymentRecipes
@@ -33,6 +32,7 @@ from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
 from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.methods.ace.algorithm import ACE, ACESettings
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
@@ -141,13 +141,12 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
         deployment=HarnessDeploymentSettings(state_dir=str(tmp_path / "harness")),
         models={"reflection": chat},
     )
-    storage = data_storage(tmp_path / "agent-record")
+    storage = SQLiteScenarioStorage(tmp_path / "agent-record")
     dispatcher = assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         coordination=memory_coordination(),
         recipes=DeploymentRecipes(ServiceSettings(), {}),
     ).start()

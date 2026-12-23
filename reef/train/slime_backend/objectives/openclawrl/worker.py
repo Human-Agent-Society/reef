@@ -82,10 +82,10 @@ def openclawrl_actor_init(actor: Any) -> None:
             "openclawrl resumed from a Megatron checkpoint, so the current weights are not the "
             "frozen base; reloading the base as the teacher needs --hf-checkpoint"
         )
-    # slime's tagged loader: load ``base`` into the model, back it up under
-    # the tag and leave it active. The actor backup init took still holds the
+    # Load ``base`` into the model without the adapters that the job trained,
+    # back it up under the tag and leave it active. The actor backup init took still holds the
     # trained weights, so switching back restores them.
-    actor.load_other_checkpoint("openclaw_teacher", base)
+    actor.load_frozen_checkpoint("openclaw_teacher", base)
     actor._switch_model("actor")
     if same_weights(actor.weights_backuper, "openclaw_teacher", "actor"):
         logger.warning(

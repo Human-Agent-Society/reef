@@ -8,6 +8,7 @@ scenario.
 training component (``drive_job``); ``backend_step`` drives one step of a
 backend alone, through the phases the job runs. ``catalog`` is the
 scenario's catalog rows, without the commits that only follow a job.
+``train_request`` is the body of a ``/reef/train`` request.
 """
 
 from __future__ import annotations
@@ -21,8 +22,8 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tests.support.component_trainers import advance_job
 from tests.support.harness_jobs import head_of, objects_of
-from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
 from reef.artifact.artifact import Artifact
@@ -44,6 +45,7 @@ from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -98,6 +100,11 @@ def mode_mount(training_mode: str) -> dict[str, Any]:
     }
 
 
+def train_request(text: str, *, session: str = "3f1c2a9d0b7e", artifact_id: str = "rel-0") -> dict[str, str]:
+    """The body of a ``/reef/train`` request: the request ``text`` of ``session`` about the artifact ``artifact_id``."""
+    return {"text": text, "session": session, "artifact_id": artifact_id}
+
+
 def harness_dispatcher(
     tmp_path: Path,
     recipe: Recipe,
@@ -112,13 +119,12 @@ def harness_dispatcher(
     A test that prepares and commits each step itself sets ``hold_local_cycles``, so no local cycle commits the
     same step a second time. ``training_manager`` decides what the scenarios in ``auto`` mode train.
     """
-    storage = data_storage(tmp_path / "agent-record")
+    storage = SQLiteScenarioStorage(tmp_path / "agent-record")
     return assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,
@@ -213,7 +219,7 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.jobs.advance_job()
+        result = advance_job(trainer.jobs)
         if result is None:
             if not submitted:
                 return None

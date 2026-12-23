@@ -97,6 +97,20 @@ Read a recipe run
 **Response:** 200 with the run. ``state`` is ``running``, ``finished`` (a script finished the run), ``stopped`` (a
 person stopped it) or ``failed``; ``reason`` explains an ended run. An unknown run returns 404.
 
+``rounds`` holds the newest 20 rounds of the run, the oldest first. Each has:
+
+- ``round``, ``attempt``, ``stage`` and ``candidates``: where the newest attempt of the round stands.
+- ``start_artifact`` and ``serving_artifact``: the artifacts that were active when that attempt opened.
+- ``resume``: the condition that a script set for the next round, or null.
+- ``finish_reason``: the reason with which a script finished the run, or null.
+- ``decision``: null until the round is decided; then its ``outcome`` (``served``, ``kept`` or ``failed``),
+  ``served_artifact``, ``reason``, ``metrics`` and ``feedback``.
+- ``training``: the training for whose end the next round waits, with its ``state``, ``job_id``, ``artifact_id``,
+  ``metrics`` and ``error``, or null. A training that failed does not fail the run: the next round opens, and the
+  script decides what follows. So read ``error`` here when a run makes no new version.
+
+``reef recipe status SCENARIO RUN_ID`` prints this answer.
+
 Stop a recipe run
 -----------------
 

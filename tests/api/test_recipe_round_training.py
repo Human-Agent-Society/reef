@@ -7,26 +7,26 @@ import asyncio
 import io
 import json
 import tarfile
-import time
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.round_scripts import TOKEN, bearer
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
+from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_training import TrainingProgress
-from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 
-TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/s/data"
 HOLDS = "/reef/namespaces/s/scenarios/s/benchmarks"
@@ -50,11 +50,6 @@ class HeldComponent(StubTrainingComponent):
         assert all(isinstance(sample, TaskSample) for sample in samples)
         self.tasks.append([sample.metadata["task"]["name"] for sample in samples])
         self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-
-def bearer(run_id: str, phase: str) -> dict[str, str]:
-    credential = RoundCredential("s", run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 async def upload_tasks(client: TestClient, root: Path, benchmarks: list[str], *names: str) -> None:
@@ -153,6 +148,28 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
             # The tests script reads the same answers.
             assert await training_in_state(client, tests, "tasks-0", "finished") == finished
             assert await training_in_state(client, tests, "tasks-1", "failed") == failed
+
+            # A person reads in the run why the training failed for which the next round waits.
+            assert (await client.post(f"{ROUND}/resume", headers=tests, json={"done": "tasks-1"})).status == 200
+            run_path = f"/reef/scenarios/s/recipe-runs/{started.run_id}"
+            (waiting,) = (await (await client.get(run_path, headers=AUTH)).json())["rounds"]
+            assert (waiting["round"], waiting["stage"], waiting["decision"]) == (0, "tests", None)
+            assert waiting["training"] == failed
+            # The answer holds the newest rounds alone, each with its own decision.
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                rounds = scenario_recipe_rounds(scenario, started.run_id)
+                for number in range(ANSWERED_ROUNDS + 1):
+                    if number:
+                        rounds.open(number, 1, None, None)
+                    rounds.write_summary(RoundSummary(number, "kept", reason=f"round {number}"))
+                    if number < ANSWERED_ROUNDS:
+                        rounds.advance(rounds.current(), "decided")
+            answered = (await (await client.get(run_path, headers=AUTH)).json())["rounds"]
+            assert [item["round"] for item in answered] == list(range(1, ANSWERED_ROUNDS + 1))
+            assert answered[-2]["decision"]["reason"] == "round 19"
+            # Control stored the summary of the newest round, and did not mark the round decided yet.
+            assert (answered[-1]["stage"], answered[-1]["decision"]) == ("src", None)
+            assert all(item["training"] is None for item in answered)
 
     try:
         asyncio.run(run())

@@ -266,7 +266,8 @@ class ServingWorker(QueueWorker):
         self.endpoints_served_during_retirement: set[tuple[str, str]] = set()
         # Engines can read selected files after startup. Keep local views alive until this worker stops.
         self.repositories: dict[str, Repository] = {}
-        self.repositories_lock = threading.Lock()
+        # One lock for each scenario, which its open holds while it fetches from the artifact store.
+        self.repository_locks: dict[str, threading.Lock] = {}
 
     def begin_stop(self) -> None:
         """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
@@ -626,8 +627,9 @@ class ServingWorker(QueueWorker):
         return ServeResult(models)
 
     def repository(self, scenario: str) -> Repository:
-        """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it."""
-        with self.repositories_lock:
+        """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it: calls for
+        one scenario wait for the call that opens it, and no call waits for another scenario."""
+        with self.repository_locks.setdefault(scenario, threading.Lock()):
             backend = self.backends(scenario)
             repository = self.repositories.get(scenario)
             if repository is None or repository.backend is not backend:

@@ -11,7 +11,12 @@ from dataclasses import replace
 from typing import cast
 
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
-from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES, TRIAL_EXCEPTION_CAUSES
+from reef.core.evaluation.scores import (
+    OTHER_FAILURE_CAUSE,
+    ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
+    RolloutOutcome,
+)
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
@@ -29,6 +34,7 @@ from reef.core.work.evaluation import (
 from reef.core.work.queue import NewWork, WorkItem
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 #: The error of an evaluation whose rollouts are no longer in the queue, so they never end.
@@ -72,27 +78,38 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
 
     A rollout that finished with a failed score has the cause of the error that ended its trial
     (``TRIAL_EXCEPTION_CAUSES``). A rollout whose item failed has the cause that the change that failed its last
-    attempt recorded (``FAILURE_CAUSE_METADATA``). Each other one has ``OTHER_FAILURE_CAUSE``: a result of an older
-    Reef, a last attempt that failed with no record, such as one whose lease expired, a name outside the list, and a
-    rollout that Control ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end
-    does not change the attempt, so a record of an attempt that its worker failed and the queue let run again still
-    names it. A caller does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did
-    not fail.
+    attempt recorded (``FAILURE_CAUSE_METADATA``). A rollout whose last attempt has no record and whose lease expired
+    (``LEASE_EXPIRED_ERROR``) has ``worker_lost``: its worker stopped holding it. The queue writes no cause, so this
+    reader is the one place that reads it from the error text. Each other one has ``OTHER_FAILURE_CAUSE``: a result
+    of an older Reef, a last attempt that failed with no record, a name outside the list, and a rollout that Control
+    ended because the queue lost a rollout of its evaluation (``ROLLOUTS_LOST_ERROR``). That end does not change the
+    attempt, so a record of an attempt that its worker failed and the queue let run again still names it. A caller
+    does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did not fail.
     """
     if item.state == "finished":
         result = rollout_result(item)
         if not result.score.is_failed:
             return None
         return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
-    record = item.metadata.get(FAILURE_CAUSE_METADATA)
-    if (
-        item.error == ROLLOUTS_LOST_ERROR
-        or not isinstance(record, dict)
-        or record.get("attempt") != item.attempt_count
-    ):
+    if item.error == ROLLOUTS_LOST_ERROR:
         return OTHER_FAILURE_CAUSE
+    record = item.metadata.get(FAILURE_CAUSE_METADATA)
+    if not isinstance(record, dict) or record.get("attempt") != item.attempt_count:
+        return "worker_lost" if item.error == LEASE_EXPIRED_ERROR else OTHER_FAILURE_CAUSE
     cause = record.get("cause")
     return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE
+
+
+def rollout_outcome(item: WorkItem) -> RolloutOutcome:
+    """How ``item``, a final rollout that does not wait for a retry (``rollout_ended``), ended: ``cancelled`` when a
+    cancel or a stop ended it (``rollout_cancelled``), ``scored`` when it has a score, and else ``unscored``, with
+    its cause (``rollout_failure_cause``)."""
+    if rollout_cancelled(item):
+        return RolloutOutcome("cancelled")
+    cause = rollout_failure_cause(item)
+    if cause is None:
+        return RolloutOutcome("scored")
+    return RolloutOutcome("unscored", cause)
 
 
 def rollout_timed_out(item: WorkItem) -> bool:
@@ -207,7 +224,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         part = sum(0 < score < 1 for score in numbers)
         cancelled = sum(rollout_cancelled(item) for item in rollouts)
         total = task_count * request.rollouts_per_task
-        causes = [cause for cause in map(rollout_failure_cause, ended) if cause is not None]
+        causes = [outcome.cause for outcome in map(rollout_outcome, ended) if outcome.cause is not None]
         return {
             "score_levels": {
                 "full": full,
@@ -315,6 +332,7 @@ __all__ = [
     "rollout_ended",
     "rollout_failed",
     "rollout_failure_cause",
+    "rollout_outcome",
     "rollout_parked",
     "rollout_result",
     "rollout_timed_out",

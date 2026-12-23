@@ -39,6 +39,11 @@ repos:
         entry: python .github/scripts/check_antipatterns.py
         language: system
         pass_filenames: false
+      - id: unused-code-policy
+        name: Refuse Reef code that only tests use
+        entry: python .github/scripts/check_unused_code.py
+        language: system
+        pass_filenames: false
       - id: readme-i18n
         name: Check README translation pairing
         entry: python .github/scripts/check_readme_i18n.py

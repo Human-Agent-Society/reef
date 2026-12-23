@@ -1,13 +1,17 @@
-"""``ScenarioReads``: a process outside the control service reads the owner and the evaluations of a scenario."""
+"""``ScenarioReads``: standalone and in-process reads of scenarios, owners, and evaluations."""
 
 from __future__ import annotations
 
+import hashlib
+import os
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from reef.assembly import ScenarioReads, ServiceSettings, open_coordination
+from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
+from reef.control.scenario.registration import ModelStart
 from reef.plugins.data_store import evaluation_call_item
 from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
 from reef.plugins.work_queue import (
@@ -17,17 +21,24 @@ from reef.plugins.work_queue import (
     EvaluationCallSummary,
     EvaluationRollout,
 )
+from reef.storage.data.queries import ItemFilter
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.testing.samples import scenario_samples
 from reef.testing.scenarios import scenario_session
 
+MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 
-def settings(tmp_path: Path) -> ServiceSettings:
-    return ServiceSettings(
-        agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
-        artifact_work_dir=str(tmp_path / "work"),
-        artifact_cache_dir=str(tmp_path / "cache"),
-    )
+
+def settings(tmp_path: Path, **overrides: object) -> ServiceSettings:
+    values: dict[str, object] = {
+        "agent_record_dir": str(tmp_path / "records"),
+        "artifact_work_dir": str(tmp_path / "work"),
+        "artifact_cache_dir": str(tmp_path / "cache"),
+    }
+    if "artifact_backend" not in overrides:
+        values["artifact_repository"] = str(tmp_path / "artifacts.git")
+    values.update(overrides)
+    return ServiceSettings(**values)
 
 
 @pytest.mark.unit
@@ -61,7 +72,7 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
             assert reader.status_json("math", [stored])[0]["progress"]["total"] == 1
             assert reader.summaries_json("math")[0]["progress"]["total"] == 1
         # The data store keeps the items of the owner; the scenario has none yet.
-        assert list(reads.data.query("acme", kind="record", scenario="math")) == []
+        assert list(reads.data.query("acme", ItemFilter(kind="record", scenario="math"))) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
     finally:
         reads.close()
@@ -119,3 +130,113 @@ def test_status_does_not_mix_progress_from_two_ends_of_an_evaluation(tmp_path: P
         reader = EvaluationReads(reads, coordination.work_queue, reads.data)
         assert reader.status_json("math", [first])[0]["progress"] is None
         assert reader.status_json("math", [second])[0]["progress"]["total"] == 1
+
+
+@pytest.mark.integration
+def test_open_lists_registered_scenarios_lazily_without_touching_missing_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    git_lfs = fake_bin / "git-lfs"
+    git_lfs.write_text("#!/bin/sh\nexit 0\n")
+    git_lfs.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+
+    uninitialized = settings(tmp_path / "empty")
+    missing_db = Path(uninitialized.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    with closing(ScenarioReads.open(uninitialized)) as reads:
+        assert reads.owns_stores is True
+        assert reads.backend_factory is None
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ()
+        assert reads.backend_factory is not None
+        assert not Path(uninitialized.artifact_repository).exists()
+        assert not missing_db.exists()
+
+    registered = settings(tmp_path / "registered")
+    subprocess.run(["git", "init", "--bare", registered.artifact_repository], check=True, capture_output=True)
+    dispatcher = build_dispatcher(registered, environ={})
+    try:
+        dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
+    finally:
+        dispatcher.close()
+
+    registered_missing_db = Path(registered.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    with closing(ScenarioReads.open(registered)) as reads:
+        assert reads.backend_factory is None
+        assert reads.has_scenario("math") is True
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ("math",)
+        assert not registered_missing_db.exists()
+
+
+@pytest.mark.unit
+def test_from_dispatcher_borrows_stores_and_reads_scenarios(tmp_path: Path) -> None:
+    deployment = settings(tmp_path, artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "memory"}})
+    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
+    missing_db = Path(deployment.agent_record_dir) / f"{hashlib.sha256(b'missing').hexdigest()}.sqlite3"
+    dispatcher = build_dispatcher(deployment, environ={})
+    try:
+        dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
+        dispatcher.settings.set_scenario_owner("math", "acme")
+        reads = ScenarioReads.from_dispatcher(dispatcher)
+        assert reads.owns_stores is False
+        assert reads.has_scenario("math") is True
+        assert reads.has_scenario("missing") is False
+        assert reads.list_scenarios() == ("math",)
+        assert not missing_db.exists()
+        assert reads.scenario_owner("math") == "acme"
+        with reads.evaluation_store("math") as store:
+            store.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        stored = reads.evaluation("math", "e1")
+        assert stored is not None and stored.request.artifact_id == "artifact-1"
+        assert reads.evaluation("math", "missing") is None
+        reads.close()
+        # Closing borrowed reads must leave the live dispatcher and its stores open.
+        assert not dispatcher.lifecycle.local_workers.closed.is_set()
+        assert dispatcher.scenarios.has("math") is True
+        assert dispatcher.storage.read_settings("math").owner == "acme"
+        assert dispatcher.evaluation_reads.get("math", "e1") is not None
+        assert list(dispatcher.data.require_store().query("acme", ItemFilter(kind="record", scenario="math"))) == []
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_plain_scenario_reads_requires_open_or_from_dispatcher_to_list(tmp_path: Path) -> None:
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    with closing(ScenarioReads(storage, storage.data)) as reads:
+        assert reads.owns_stores is True
+        with pytest.raises(RuntimeError, match="open\\(settings\\) or from_dispatcher\\(dispatcher\\)"):
+            reads.has_scenario("math")
+        with pytest.raises(RuntimeError, match="open\\(settings\\) or from_dispatcher\\(dispatcher\\)"):
+            reads.list_scenarios()
+
+
+@pytest.mark.unit
+def test_scenario_reads_rejects_mismatched_registry_and_non_bool_ownership(tmp_path: Path) -> None:
+    first = build_dispatcher(
+        settings(tmp_path / "first", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "first"}}),
+        environ={},
+    )
+    second = build_dispatcher(
+        settings(tmp_path / "second", artifact_backend={"module": MEMORY_BACKEND, "config": {"label": "second"}}),
+        environ={},
+    )
+    try:
+        with pytest.raises(ValueError, match="same scenario registry"):
+            ScenarioReads(
+                first.storage,
+                first.data.require_store(),
+                owns_stores=False,
+                directory=first.scenarios,
+                dispatcher_settings=second.settings,
+            )
+        with pytest.raises(TypeError, match="owns_stores must be a boolean"):
+            ScenarioReads(first.storage, first.data.require_store(), owns_stores="no")  # type: ignore[arg-type]
+    finally:
+        first.close()
+        second.close()

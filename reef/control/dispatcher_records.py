@@ -10,13 +10,13 @@ from reef.control import ingest
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.trajectory.atif import has_image_content
 from reef.core.work.queue import WorkItem
 from reef.core.work.training_requests import RequestCancel
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleKind
+from reef.protocol.training.images import has_image_content
 from reef.storage.scenario.records import RecordAccess
-from reef.storage.scenario.samples import ListedSample, StoredSample
+from reef.storage.scenario.samples import ListedSample
 from reef.train.service.job_queue import cancel_request_jobs
 
 
@@ -170,12 +170,6 @@ class DispatcherRecords:
             if inserted:
                 self.process_accepted_records(current)
             return stored
-
-    def stored_samples(self, scenario: str, *, after_sequence: int, limit: int) -> tuple[StoredSample, ...]:
-        """The scenario's stored samples after ``after_sequence``, at most ``limit``, in arrival order."""
-        with self.work.access.locked(scenario) as current:
-            samples = self.registry.storage.sample_store(scenario, current.store)
-            return () if samples is None else samples.page(after_sequence=after_sequence, limit=limit)
 
     def listed_samples(
         self, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
