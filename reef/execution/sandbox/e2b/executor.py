@@ -182,6 +182,10 @@ class E2BExecutor(RemoteExecutor):
 
     ``api_key`` is the E2B key; ``template`` is the sandbox's image by alias. With ``npm_package`` a missing
     alias is built first.
+
+    A deployment on another E2B-compatible service can subclass it and override three methods, which :meth:`open`
+    calls in this order: :meth:`sandbox_options` for the extra arguments of ``Sandbox.create``, :meth:`check_sandbox`
+    to refuse a new sandbox, and :meth:`new_session` for the session of the sandbox.
     """
 
     provider: ClassVar[str] = "e2b"
@@ -275,6 +279,15 @@ class E2BExecutor(RemoteExecutor):
         Raise :class:`ProgramLaunchError` to refuse the sandbox; :meth:`open` kills it.
         """
 
+    def new_session(self, sandbox: Any) -> E2BSession:
+        """Return the session of ``sandbox``, a sandbox that :meth:`check_sandbox` accepted.
+
+        :meth:`open` calls it once for each sandbox, then forwards the ports to the session, and closes the session
+        when the forwarding fails. Override it to return a subclass of :class:`E2BSession`, such as one that reads
+        files or reaches ports in another way. The default is ``E2BSession(sandbox, env=self.env)``.
+        """
+        return E2BSession(sandbox, env=self.env)
+
     def open(self) -> E2BSession:
         if not self.template:
             raise ProgramLaunchError("an E2B sandbox needs a template")
@@ -327,7 +340,7 @@ class E2BExecutor(RemoteExecutor):
             except Exception:
                 logger.exception("failed to kill refused E2B sandbox")
             raise
-        session = E2BSession(sandbox, env=self.env)
+        session = self.new_session(sandbox)
         try:
             for index, port in enumerate(self.forward_ports):
                 session.forward(port, TUNNEL_PORT_BASE + index)
