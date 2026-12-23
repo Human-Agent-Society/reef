@@ -136,11 +136,12 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), all or none.
 evaluation. A list in the patch replaces the whole list. To add or remove single values of a list, use
 `Add and remove list values`_.
 
-Each scenario whose uses of the items change syncs: a scenario that an item gets, loses or moves to another split,
-and a scenario that holds a set that an item joins or leaves. Other scenarios do not sync, so a change that changes
-no use syncs nothing. ``"wait"`` is optional and true by default. With ``"wait": true``, the response waits up to 30
-seconds for the syncs, and ``synced`` is true when all of them ended. With ``"wait": false``, the response returns
-at once, ``synced`` is false when a sync is still pending, and the pending syncs run later.
+Each scenario named in ``patch["scenarios"]``, each scenario whose use of an item changes, and each scenario that
+holds a set named in ``patch`` or that an item joins or leaves syncs. Changes to other metadata, such as ``tags``,
+sync nothing. To change one set of a list without syncing holders of the other sets, use `Add and remove list values`_.
+``"wait"`` is optional and true by default. With ``"wait": true``, the response waits up to 30 seconds for the syncs,
+and ``synced`` is true when all of them ended. With ``"wait": false``, the response returns at once, ``synced`` is
+false when a sync is still pending, and the pending syncs run later.
 
 **Response:** 200 with ``{owner, items, synced}``, without content.
 

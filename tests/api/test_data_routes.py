@@ -467,32 +467,103 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
             assert (await response.json())["synced"] is True
             return sorted(requested)
 
-        # t1 joins day-2: only its holder syncs, not the holder of day-1, whose use stays. The same patch again, or
-        # the same change of a list that is no set, syncs nothing.
-        both = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
-        assert await syncs_of("metadata", both) == ["review"]
-        assert await syncs_of("metadata", both) == []
+        # A patch that touches no scenario or set, and a list change of a list that is no set, sync nothing.
+        assert await syncs_of("metadata", {"ids": ["t1"], "patch": {"tags": ["new"]}}) == []
         tagged = {"ids": ["t1"], "lists": {"tags": {"add": ["new"]}}}
         assert await syncs_of("metadata/lists", tagged) == []
         assert await syncs_of("metadata/lists", tagged) == []
-        # A list change of a set syncs the holders of the sets that it names, also when it changes no item.
-        assert await syncs_of("metadata/lists", {**joined, "lists": {"trajectory_sets": {"add": ["day-2"]}}}) == [
-            "review"
-        ]
-        # A new entry in scenarios syncs its scenario, and the same entry again syncs nothing.
+        # A list change of a set syncs only the holders of the sets that it names, also when it changes no item.
+        add_day_2 = {**joined, "lists": {"trajectory_sets": {"add": ["day-2"]}}}
+        assert await syncs_of("metadata/lists", add_day_2) == ["review"]
+        assert await syncs_of("metadata/lists", add_day_2) == ["review"]
+        # A patch naming scenarios syncs those scenarios, not unrelated holders of the item, also on repeat.
         assigned = {"ids": ["t1"], "patch": {"scenarios": {"math": "train"}}}
         assert await syncs_of("metadata", assigned) == ["math"]
-        assert await syncs_of("metadata", assigned) == []
+        assert await syncs_of("metadata", assigned) == ["math"]
+        # A merge patch naming sets syncs the holders of the named sets.
+        both = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
+        assert await syncs_of("metadata", both) == ["math", "review"]
 
         # Without a wait, the response returns before the sync ends, and the sync is still requested.
         requested.clear()
-        left = {"ids": ["t1"], "patch": {"trajectory_sets": ["day-2"]}, "wait": False}
-        response = await client.post(f"{base}/metadata", headers=AUTH, json=left)
+        unassigned = {"ids": ["t1"], "patch": {"scenarios": {"math": None}}, "wait": False}
+        response = await client.post(f"{base}/metadata", headers=AUTH, json=unassigned)
+        assert response.status == 200, await response.text()
+        assert (await response.json())["synced"] is False
+        assert requested == ["math"]
+        requested.clear()
+        left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}, "wait": False}
+        response = await client.post(f"{base}/metadata/lists", headers=AUTH, json=left)
         assert response.status == 200, await response.text()
         assert (await response.json())["synced"] is False
         assert requested == ["math"]
         for route, body in (("metadata", {**both, "wait": "no"}), ("metadata/lists", {**tagged, "wait": None})):
             assert (await client.post(f"{base}/{route}", headers=AUTH, json=body)).status == 400, body
+
+    served(dispatcher, check)
+
+
+def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    read_items, request_sync = data_operations.touched_items, data_operations.request_data_sync
+    requested: list[str] = []
+    fail_once: list[bool] = []
+
+    def recorded_request(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:
+        if fail_once:
+            fail_once.pop()
+            raise RuntimeError("queue unavailable")
+        requested.append(scenario)
+        return request_sync(queue, owner, scenario)
+
+    def read_with_stale_assignment(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
+        # Pretend the pre-read still saw math/train and day-1 after another writer removed them.
+        return [
+            replace(
+                item,
+                metadata={
+                    **item.metadata,
+                    "scenarios": {**item.metadata.get("scenarios", {}), "math": "train"},
+                    "trajectory_sets": ["day-1"],
+                },
+            )
+            for item in read_items(store, owner, ids)
+        ]
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        holds = "/reef/namespaces/acme/scenarios/{}/trajectory-sets/{}"
+        for scenario, held in (("math", "day-1"), ("review", "day-2")):
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": scenario, "owner": "acme"})
+            assert (await client.put(holds.format(scenario, held), headers=AUTH, json={})).status == 200
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        monkeypatch.setattr(data_operations, "request_data_sync", recorded_request)
+
+        # Concurrent removal between pre-read and write: restoring math/train and day-1 still syncs math.
+        monkeypatch.setattr(data_operations, "touched_items", read_with_stale_assignment)
+        for patch in ({"scenarios": {"math": "train"}}, {"trajectory_sets": ["day-1"]}):
+            requested.clear()
+            response = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is True
+            assert requested == ["math"]
+
+        # Failed sync enqueue after store.update commits: retrying the same request still syncs.
+        monkeypatch.setattr(data_operations, "touched_items", read_items)
+        for patch, target in (
+            ({"scenarios": {"review": "train"}}, "review"),
+            ({"trajectory_sets": ["day-2"]}, "review"),
+        ):
+            fail_once.append(True)
+            requested.clear()
+            first = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert first.status == 500
+            retry = await client.post(f"{base}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": patch})
+            assert retry.status == 200, await retry.text()
+            assert (await retry.json())["synced"] is True
+            assert requested == [target]
 
     served(dispatcher, check)
 

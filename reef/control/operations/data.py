@@ -575,9 +575,10 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     """Apply ``{"ids": [...], "patch": {...}, "wait": bool}``, one JSON merge patch on each item's metadata; return
     the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
 
-    The scenarios that the patch adds to an item, or moves to another split, are checked first. Only the scenarios
-    whose uses the write changes sync (``changed_use_scenarios``). Raise ``ItemNotFoundError`` for an unknown ID and
-    ``ValueError`` for another body or for a patch that ``patched_metadata`` refuses.
+    The scenarios that the patch adds to an item, or moves to another split, are checked first. Each scenario named in
+    ``patch["scenarios"]``, each scenario whose use of an item changes, and each scenario that holds a set named in
+    ``patch`` or that an item joins or leaves syncs (``changed_use_scenarios``). Raise ``ItemNotFoundError`` for an
+    unknown ID and ``ValueError`` for another body or for a patch that ``patched_metadata`` refuses.
     """
     check_owner(owner)
     ids, patch, wait = body.get("ids"), body.get("patch"), body.get("wait", True)
@@ -602,8 +603,22 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
             if item.scenarios.get(scenario) != split:
                 uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
+    # Named scenarios and sets always count as changed, so a concurrent removal between the read above and the write,
+    # or a retry after a failed sync enqueue, still syncs them (matching update_item_lists).
+    scenarios_patch = patch.get("scenarios")
+    named_scenarios = (
+        {scenario for scenario in scenarios_patch if isinstance(scenario, str)}
+        if isinstance(scenarios_patch, Mapping)
+        else set()
+    )
+    named_sets = {
+        set_kind: {name for name in values if isinstance(name, str)}
+        for set_kind, key in SET_KEYS.items()
+        if isinstance(values := patch.get(key), list)
+    }
     updated = store.update(owner, ids, patch)
-    synced = sync_touched(data, owner, changed_use_scenarios(store, owner, current, updated), wait=wait)
+    touched = changed_use_scenarios(store, owner, current, updated, named_sets, named_scenarios)
+    synced = sync_touched(data, owner, touched, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
 
 
@@ -655,17 +670,19 @@ def changed_use_scenarios(
     before: Sequence[StoredItem],
     after: Sequence[StoredItem],
     named: Mapping[str, Iterable[str]] | None = None,
+    named_scenarios: Iterable[str] = (),
 ) -> set[str]:
     """The scenarios whose uses a metadata change of items of ``owner`` changes, from each item in ``before``, read
     before the write, and the same item in ``after``, as the write returns it. ``after`` holds each item of
-    ``before``. ``named`` maps a set kind (a key of ``SET_KEYS``) to more sets that count as changed.
+    ``before``. ``named`` maps a set kind (a key of ``SET_KEYS``) to more sets that count as changed, and
+    ``named_scenarios`` holds more scenarios that always sync.
 
-    A scenario is in the result when an item gets or loses its entry in ``scenarios``, or moves to another split,
-    when it holds a set that an item joins or leaves (``held_sets``), and when it holds a set of ``named``. A
-    scenario that only keeps its uses of the items is not in the result.
+    A scenario is in the result when it is in ``named_scenarios``, when an item gets or loses its entry in
+    ``scenarios``, or moves to another split, when it holds a set that an item joins or leaves (``held_sets``), and
+    when it holds a set of ``named``. A scenario that only keeps its uses of the items is not in the result.
     """
     written = {item.item_id: item for item in after}
-    scenarios: set[str] = set()
+    scenarios: set[str] = set(named_scenarios)
     sets: dict[str, set[str]] = {set_kind: set(names) for set_kind, names in (named or {}).items()}
     for item in before:
         new = written[item.item_id]
