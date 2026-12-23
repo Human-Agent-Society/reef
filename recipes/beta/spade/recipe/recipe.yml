@@ -16,7 +16,7 @@ src:
   # The variable that model_api_key_env names, for a Designer outside Reef.
   secrets: []
 config:
-  # What the tasks are about; every Designer call carries it. Required.
+  # Required. What the tasks are about; every Designer call carries it.
   description: ""
   # The generations of the run (at least 1), and the Designer's proposals of each one (1 to 64), which cycle through
   # the skills.

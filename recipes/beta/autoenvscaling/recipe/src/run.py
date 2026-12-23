@@ -61,7 +61,7 @@ ERROR_CHARACTERS = 500
 reef = Reef.from_env()
 config = reef.config
 number = reef.round.round
-seeds_name = str(config["seeds"])
+seeds_name = str(config["seeds"] or "")
 count = int(config["count"])
 job_tasks = int(config["job_tasks"])
 min_job_tasks = int(config["min_job_tasks"])
@@ -78,7 +78,9 @@ rule = ReviewRule(
 )
 calibration = CalibrationRule.of(config, band)
 if not seeds_name:
-    raise SystemExit("config needs seeds: the benchmark of the seed tasks, which the scenario holds in train")
+    # A person must correct the config: no attempt can pass, so the run ends with the reason.
+    reef.finish("config needs seeds: the benchmark of the seed tasks, which the scenario holds in train")
+    raise SystemExit(0)
 if not 1 <= count <= 1000 or not 1 <= min_job_tasks <= job_tasks <= 1000 or refill_tasks < 1:
     raise SystemExit(
         "count, min_job_tasks and job_tasks are 1 to 1000, in order for a job, and refill_tasks at least 1"

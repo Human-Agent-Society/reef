@@ -169,7 +169,8 @@ sessions, use [AutoEnvScaling](../autoenvscaling/README.md).
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it). When a required key
+is empty, the run ends in its first round, and its `reason` names the key:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

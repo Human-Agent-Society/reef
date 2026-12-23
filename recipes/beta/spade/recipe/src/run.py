@@ -82,7 +82,7 @@ started_at = time.monotonic()
 reef = Reef.from_env()
 config = reef.config
 number = reef.round.round
-description = str(config["description"])
+description = str(config["description"] or "")
 generations = int(config["generations"])
 count = int(config["count"])
 skills = config["skills"]
@@ -93,7 +93,9 @@ hint_agent_options = config["hint_agent_options"]
 eval_fraction = float(config["eval_fraction"])
 job_tasks = int(config["job_tasks"])
 if not description.strip():
-    raise SystemExit("config needs a description: what the tasks are about")
+    # A person must correct the config: no attempt can pass, so the run ends with the reason.
+    reef.finish("config needs a description: what the tasks are about")
+    raise SystemExit(0)
 if not isinstance(skills, list) or not all(
     isinstance(skill, str) and SKILL_PATTERN.fullmatch(skill) for skill in skills
 ):

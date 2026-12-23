@@ -2,25 +2,51 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.polling import wait_until
 from tests.support.records import inference, report
 from tests.support.round_scripts import (
     REPLY,
     ServedReef,
     accept_reports,
     current_resume,
+    finish_reason,
     recipe_with_small_sets,
     registered_trajectories,
     run_round,
     set_plan_sizes,
 )
-from tests.support.stale_samples import StaleSampleTests
+from tests.support.running_rounds import RunningRounds
+from tests.support.serving import wait_for_serving
+from tests.support.stale_samples import StaleSampleTests, trained_calls
 
-from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_runs
+from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 
 DEMONSTRATION = {"teacher_context": "Answer: 4"}
+#: The metadata of reports without a demonstration.
+UNDEMONSTRATED = [None, {}, {"teacher_context": ""}, {"teacher_context": " \n"}, {"teacher_context": ["not", "text"]}]
+
+
+def accept(reef: ServedReef, name: str, metadata: dict | None) -> None:
+    """One call ``i-<name>`` and its report ``r-<name>`` with ``metadata``."""
+    records = reef.dispatcher.records
+    messages = [{"role": "user", "content": f"Question {name}?"}]
+    records.accept_record(inference(f"i-{name}", scenario="s", messages=messages, response=REPLY))
+    records.accept_record(
+        report(f"r-{name}", f"i-{name}", scenario="s", **({} if metadata is None else {"metadata": metadata}))
+    )
+
+
+def last_sequence(reef: ServedReef) -> int:
+    return reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
+
+
+def script_state(reef: ServedReef, run_id: str, key: str) -> object:
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).read_state("state", key)
 
 
 def running_run(reef: ServedReef) -> str:
@@ -129,13 +155,100 @@ def test_the_demonstration_ends_the_teacher_s_request_and_the_student_s_last_cal
 @pytest.mark.integration
 def test_a_report_that_cannot_train_is_left_out_of_the_job(reef: ServedReef, tmp_path: Path) -> None:
     accept_reports(reef.dispatcher, 2, metadata=DEMONSTRATION)
-    records = reef.dispatcher.records
-    records.accept_record(report("r-list", "i0", scenario="s", metadata={"teacher_context": ["not", "text"]}))
-    records.accept_record(report("r-two-calls", "i0", "i1", scenario="s", metadata=DEMONSTRATION))
-    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 4})
+    reef.dispatcher.records.accept_record(report("r-two-calls", "i0", "i1", scenario="s", metadata=DEMONSTRATION))
+    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 3})
 
     assert set_plan_sizes(reef, run_id, "round-0-reports", 1) == [2]
     assert len(reef.wait_for_job().samples) == 2
+
+
+@pytest.mark.integration
+def test_a_report_without_a_demonstration_takes_no_place_and_the_set_s_title_counts_it(
+    reef: ServedReef, tmp_path: Path
+) -> None:
+    for number, metadata in enumerate(UNDEMONSTRATED):
+        accept(reef, f"bad{number}", metadata)
+        accept(reef, f"good{number}", DEMONSTRATION)
+    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 5})
+
+    # The job is full: it holds each report with a demonstration, and no other one.
+    assert trained_calls(reef.wait_for_job()) == [f"i-good{number}" for number in range(5)]
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        plan = scenario_recipe_rounds(current, run_id).set_plan("round-0-reports-0")
+    assert plan is not None and plan.title == (
+        "round-0-reports-0; reports left out: 5 without a demonstration in metadata.teacher_context, the first r-bad0"
+    )
+
+
+@pytest.mark.integration
+def test_a_round_waits_past_the_reports_without_a_demonstration_and_reads_them_once(
+    reef: ServedReef, tmp_path: Path
+) -> None:
+    accept(reef, "bad0", None)
+    accept(reef, "bad1", {})
+    passed = last_sequence(reef)
+    accept(reef, "good0", DEMONSTRATION)
+    accept(reef, "bad2", {})
+    last = last_sequence(reef)
+    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 2})
+
+    # One report is missing, and the next round starts after the reports that no job can take.
+    resume = current_resume(reef, run_id)
+    assert resume is not None and (resume.new_records, resume.after_sequence) == (1, last)
+    assert script_state(reef, run_id, "through") == passed
+    assert script_state(reef, run_id, "passed") == [2, "r-bad0"]
+    assert finish_reason(reef, run_id) is None and not reef.batches
+
+
+@pytest.mark.integration
+def test_a_run_whose_reports_all_lack_a_demonstration_ends_with_the_reason(reef: ServedReef, tmp_path: Path) -> None:
+    for number in range(2):
+        accept(reef, f"bad{number}", {})
+    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 2})
+
+    reason = finish_reason(reef, run_id)
+    assert reason is not None and "nothing trains" in reason
+    assert "2 without a demonstration in metadata.teacher_context, the first r-bad0" in reason
+    assert not reef.batches
+
+    # The person sends reports with a demonstration and starts the recipe again: the old reports do not block it.
+    for number in range(2):
+        accept(reef, f"good{number}", DEMONSTRATION)
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        runs = scenario_recipe_runs(current)
+        ended = runs.running()
+        assert ended is not None
+        runs.end(ended, "finished", reason)
+    assert finish_reason(reef, run_round(tmp_path, reef, "sdft", {"job_samples": 2})) is None
+    assert trained_calls(reef.wait_for_job()) == ["i-good0", "i-good1"]
+
+
+@pytest.mark.integration
+def test_a_run_counts_the_reports_that_its_rounds_passed_and_goes_on_after_its_first_job(
+    reef: ServedReef, tmp_path: Path
+) -> None:
+    reef.dispatcher.lifecycle.create_scenario("s")
+    wait_for_serving(reef.dispatcher, "s")
+    scenario = reef.dispatcher.lifecycle.registry.require("s")
+
+    def send(name: str, metadata: dict) -> None:
+        version = scenario.serving_artifact_id()
+        called = inference(f"i-{name}", scenario="s", response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id=version))
+        reef.dispatcher.records.accept_record(report(f"r-{name}", f"i-{name}", scenario="s", metadata=metadata))
+
+    first = scenario.serving_artifact_id()
+    send("good0", DEMONSTRATION)
+    with RunningRounds(tmp_path, reef, "sdft", {"job_samples": 1}):
+        wait_until(lambda: scenario.serving_artifact_id() != first, timeout_seconds=60)
+        second = scenario.serving_artifact_id()
+        # A job's number of reports without a demonstration came, and a job trained before: the run goes on.
+        for number in range(3):
+            send(f"bad{number}", {})
+        send("good1", DEMONSTRATION)
+        wait_until(lambda: scenario.serving_artifact_id() != second, timeout_seconds=60)
+
+    assert [trained_calls(job) for job in reef.batches] == [["i-good0"], ["i-good1"]]
 
 
 @pytest.mark.integration

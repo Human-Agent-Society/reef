@@ -62,7 +62,7 @@ max_artifact_lag = int(config.get("max_artifact_lag", 0))
 session_ttl_s = float(config.get("session_ttl_s", 900.0))
 max_open_sessions = int(config.get("max_open_sessions", 4096))
 judge_budget_s = float(config.get("judge_budget_s", 1800.0))
-prm_url = str(config.get("prm_url", "")).strip()
+prm_url = str(config.get("prm_url") or "").strip()
 prm_tokenizer_path = str(config.get("prm_tokenizer_path", "")).strip()
 prm_m = int(config.get("prm_m", 3))
 prm_temperature = float(config.get("prm_temperature", 0.6))
@@ -90,7 +90,11 @@ if not (
         "judge_budget_s and prm_timeout_s above 0; max_artifact_lag and prm_temperature from 0; "
         f"prm_max_hint_candidates from 1 to {MAX_TEACHERS}"
     )
-if prm_url and not prm_tokenizer_path:
+if not prm_url:
+    # Without the PRM, no turn is judged, so nothing would train. A person must correct the config: no attempt can pass.
+    reef.finish("config needs prm_url, the URL of the PRM's SGLang server: without it, nothing trains")
+    raise SystemExit(0)
+if not prm_tokenizer_path:
     raise SystemExit("prm_url needs prm_tokenizer_path, the PRM's tokenizer")
 
 
@@ -313,22 +317,19 @@ if started is not None and started != plan["ended"]:
     raise SystemExit(0)
 versions = plan["versions"]
 
-prm = None
-tokenizer = None
-if prm_url:
-    try:
-        tokenizer = load_tokenizer(prm_tokenizer_path)
-    except Exception as exc:  # The tokenizer is the deployment's: name it, and stop the round.
-        raise SystemExit(f"the PRM tokenizer {prm_tokenizer_path!r} does not load: {exc!r}") from exc
-    prm = PRMClient(
-        prm_url.rstrip("/") + "/generate",
-        tokenizer,
-        m=prm_m,
-        temperature=prm_temperature,
-        max_tokens=prm_max_tokens,
-        timeout_s=prm_timeout_s,
-        max_hint_candidates=prm_max_hint_candidates,
-    )
+try:
+    tokenizer = load_tokenizer(prm_tokenizer_path)
+except Exception as exc:  # The tokenizer is the deployment's: name it, and stop the round.
+    raise SystemExit(f"the PRM tokenizer {prm_tokenizer_path!r} does not load: {exc!r}") from exc
+prm = PRMClient(
+    prm_url.rstrip("/") + "/generate",
+    tokenizer,
+    m=prm_m,
+    temperature=prm_temperature,
+    max_tokens=prm_max_tokens,
+    timeout_s=prm_timeout_s,
+    max_hint_candidates=prm_max_hint_candidates,
+)
 
 deadline = time.monotonic() + judge_budget_s
 cursor = int(progress.get("cursor", 0))
@@ -389,11 +390,11 @@ while True:
             # A turn of a version that no longer serves never trains: it is not judged.
             links.count("stale")
             judgments[turn_id] = None
-        elif kept is not None or prm is None:
+        elif kept is not None:
             judgments[turn_id] = kept
         else:
             to_judge.append((turn, next_call))
-    if prm is not None and to_judge:
+    if to_judge:
         with ThreadPoolExecutor(max_workers=prm_concurrency) as workers:
             made = workers.map(lambda pair: judge_turn(prm, tokenizer, *pair), to_judge)
             judgments.update(zip((turn["agent_record_id"] for turn, _ in to_judge), made, strict=True))

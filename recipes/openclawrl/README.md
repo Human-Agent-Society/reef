@@ -113,7 +113,7 @@ The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml):
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `prm_url` | string | empty | The SGLang server of the PRM. Without it, rounds link turns and nothing trains. |
+| `prm_url` | string | required | The SGLang server of the PRM. Without it, the run ends in its first round, and its `reason` says so. |
 | `prm_tokenizer_path` | string | `/opt/prm-tokenizer` | The PRM's tokenizer. The image saves the one of Qwen3-4B-Thinking-2507 here. For another PRM, change `PRM_TOKENIZER` in `recipe/environment/Dockerfile`. |
 | `prm_m` | integer | `3` | The votes on the score of each turn, and as many on its hints. |
 | `prm_temperature` | number | `0.6` | The sampling temperature of each vote. |

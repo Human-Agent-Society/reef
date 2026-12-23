@@ -15,7 +15,7 @@ src:
   egress: []
   secrets: []
 config:
-  # The benchmark of the seed tasks. The scenario holds it in the split train.
+  # Required. The benchmark of the seed tasks. The scenario holds it in the split train.
   seeds: ""
   # The tasks of one batch, seeds in the order of their names and variants, and the most sandboxes of one check.
   count: 8

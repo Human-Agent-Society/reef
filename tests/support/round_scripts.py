@@ -186,6 +186,12 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
     return [dict(item.content) for item in items]
 
 
+def finish_reason(reef: ServedReef, run_id: str) -> str | None:
+    """The reason with which the round of the run ``run_id`` that is open now finished the run, or None."""
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().finish_reason
+
+
 def current_resume(reef: ServedReef, run_id: str):
     """When the round of the run ``run_id`` that is open now asked to open the next round."""
     with reef.dispatcher.lifecycle.access.locked("s") as current:

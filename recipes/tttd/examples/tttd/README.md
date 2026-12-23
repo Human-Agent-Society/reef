@@ -59,13 +59,13 @@ packing tasks need a longer context (`32768`) on the same GPUs, so they get a sm
 
 The run trains one step. For more, set the same number in two places: `training.config.steps` in `serve.yaml`, which the
 harness reads, and `num-rollout` under `job_parameters.options` in `config.json`. A run keeps the config that it started
-with, so change `config.json` before the first start, or use a new state directory.
+with, so change `config.json` before the first start, or use a new state directory. The harness stops before its first
+model call when the two numbers differ.
 
 The step grid has one source: `groups_per_step` and `rollouts_per_group` in `config.json`.
-`harness/harbor_agent.py` reads them as `GROUPS_PER_STEP` and `ROLLOUTS_PER_GROUP`, so the harness sends exactly
-the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
+`harness/config.py` reads them, so the harness sends exactly the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
 `rollout-batch-size` must equal the groups, `n-samples-per-prompt` the rollouts per group, and `global-batch-size`
-their product.
+their product. The harness stops before its first model call when `global-batch-size` is another number.
 
 A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
 that a short completion is not spent in the reasoning channel before it writes a program. Give the training
@@ -101,7 +101,8 @@ Desktop knows. On Linux, set `reef.host` to `0.0.0.0` and `reef.recipe-api-url` 
 container reaches, such as `http://172.17.0.1:8900`, and use a random token.
 
 Raise `rollouts_per_group` before you read the update. Tinker's `batch-size` is the rollouts in one
-optimizer step. It must not be more than the rollouts of the grid; equal to the grid, it trains one step per grid.
+optimizer step. It must not be more than the rollouts of the grid, which the harness checks at its start; equal to the
+grid, it trains one step per grid.
 
 ### Restart and resume
 
@@ -170,6 +171,8 @@ harness = ReefTTTDiscoverHarness(
     scenario="my-single-discovery-problem",
     artifact_id="artifact:example",  # optional artifact already served by the scenario
     model="reef",
+    groups_per_step=8,  # the grid of the recipe's run
+    rollouts_per_group=64,
 )
 best = harness.run(steps=50)
 ```
@@ -396,6 +399,7 @@ harness/              agent harness (PUCT search + Reef adapter)
   sandbox.py             isolated subprocess execution for generated programs
   agent.py              ReefTTTDiscoverHarness rollout/report adapter
   run_controller.py     training barrier + paired PUCT resume state
+  config.py             reads the grid and the steps, and checks that serve.yaml and config.json agree
   harbor_agent.py       Harbor BaseAgent (imports harbor package)
 serve.yaml            Reef + Ray + Slime/Megatron + SGLang stack config
 config.json           the step grid and Slime's job options, with which run.sh runs ../../recipe

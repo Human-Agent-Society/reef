@@ -294,7 +294,8 @@ live traffic, use [continual environments](../continual_envs/README.md).
 
 ### Recipe directory
 
-The keys of `config` in [`recipe.yml`](recipe/recipe.yml), into which `reef recipe run --config` merges:
+The keys of `config` in [`recipe.yml`](recipe/recipe.yml), into which `reef recipe run --config` merges. When a required
+key is empty, the run ends in its first round, and its `reason` names the key:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

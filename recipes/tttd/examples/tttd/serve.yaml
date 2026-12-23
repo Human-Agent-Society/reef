@@ -39,7 +39,7 @@ training:
   timeout-s: 7200
   config:
     num_gpus: 2
-    # The step count and completion limit that harness/harbor_agent.py reads. Keep steps equal to num-rollout
+    # The step count and completion limit that harness/config.py reads. It checks that steps equals num-rollout
     # in config.json.
     steps: 1
     max_new_tokens: 26000

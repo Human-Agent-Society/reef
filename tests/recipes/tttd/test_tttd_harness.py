@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import inspect
+import json
 import math
 import re
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from recipes.tttd.examples.guidance_ttt.harness.agent import ReefGuidanceTTTHarness
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
+from recipes.tttd.examples.tttd.harness.config import RunConfig
 from recipes.tttd.examples.tttd.harness.sandbox import execute_program
 from recipes.tttd.examples.tttd.harness.search import (
     Candidate,
@@ -22,6 +27,60 @@ from recipes.tttd.examples.tttd.harness.search import (
     build_prompt,
     extract_solution,
 )
+
+
+EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("harness", [ReefTTTDiscoverHarness, ReefGuidanceTTTHarness])
+def test_a_reef_harness_has_no_grid_of_its_own(harness):
+    parameters = inspect.signature(harness).parameters
+    for name in ("groups_per_step", "rollouts_per_group"):
+        assert parameters[name].default is inspect.Parameter.empty
+
+
+@pytest.mark.unit
+def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
+    slime, tinker = RunConfig.load(EXAMPLE / "serve.yaml"), RunConfig.load(EXAMPLE / "serve-tinker.yaml")
+    assert (slime.groups_per_step, slime.rollouts_per_group, slime.steps) == (8, 64, 1)
+    assert (tinker.groups_per_step, tinker.rollouts_per_group, tinker.steps) == (2, 3, 1)
+    assert slime.max_new_tokens == tinker.max_new_tokens == 26000 and slime.enable_thinking
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stack", "stack_values", "recipe_values", "error"),
+    [
+        (
+            "serve",
+            {},
+            {"rollouts_per_group": 32},
+            "global-batch-size 512 of config.json must equal groups_per_step 8 x rollouts_per_group 32 = 256",
+        ),
+        (
+            "serve",
+            {"steps": 5},
+            {},
+            "num-rollout 1 of config.json must equal training.config.steps 5 of serve.yaml",
+        ),
+        (
+            "serve-tinker",
+            {},
+            {"groups_per_step": 1},
+            "batch-size 6 of serve-tinker.yaml must be at most groups_per_step 1 x rollouts_per_group 3 = 3",
+        ),
+    ],
+)
+def test_the_run_config_refuses_files_that_disagree(tmp_path, stack, stack_values, recipe_values, error):
+    settings = yaml.safe_load((EXAMPLE / f"{stack}.yaml").read_text())
+    settings["training"]["config"].update(stack_values)
+    (tmp_path / f"{stack}.yaml").write_text(yaml.safe_dump(settings))
+    config_name = f"{stack.replace('serve', 'config')}.json"
+    recipe = json.loads((EXAMPLE / config_name).read_text())
+    (tmp_path / config_name).write_text(json.dumps({**recipe, **recipe_values}))
+    with pytest.raises(ValueError, match=re.escape(error)):
+        RunConfig.load(tmp_path / f"{stack}.yaml")
 
 
 def test_puct_records_top_children_and_backpropagates_visits():

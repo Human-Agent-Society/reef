@@ -882,6 +882,20 @@ def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("config", "missing"), [({"service_url": ""}, "service_url"), ({"spec": None, "generator": ""}, "spec, generator")]
+)
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    service = NamedTasks(("one",))
+    rounds = start(service, **config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
+
+
+@pytest.mark.integration
 def test_the_token_of_the_round_does_not_go_to_the_generation_service(start: Callable[..., Rounds]) -> None:
     service = NamedTasks(("one",))
     with pytest.raises(AssertionError, match="a name that starts with REEF_ is Reef's"):

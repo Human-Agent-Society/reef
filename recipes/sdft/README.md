@@ -71,15 +71,19 @@ The client sends one report for each model call, to `POST /reef/report` or with 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `references` | list of one string | yes | The receipt of the call whose answer trains. |
-| `metadata.teacher_context` | string | yes | The demonstration, which only the teacher reads. |
+| `metadata.teacher_context` | string, not blank | yes | The demonstration, which only the teacher reads. |
 | `score` | number | no | Reef keeps it with the sample. It does not enter the loss. |
 
 A report trains nothing in these cases:
 
-- `teacher_context` is no string. Without `teacher_context`, the report trains with an empty demonstration, so always
-  send it.
+- It has no demonstration: `teacher_context` is missing, blank, or no string. Such a report takes no place in a job. The
+  title of the job's trajectory set gives the number of these reports and the ID of the first one.
 - It does not reference exactly one call.
 - The call has no reply, or the token limit cut its reply.
+
+When no report of a run has a demonstration, the run ends after `job_samples` of them, before its first job. Its
+`reason`, which `reef recipe status` prints, says so. Send reports with the demonstration first, and then start the
+recipe again. A run that trained a job before does not end: it waits for reports with a demonstration.
 
 [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 
@@ -90,15 +94,15 @@ Each round of `recipe/src/run.py` does one of these:
 1. When the round before started a training job, and the job finished, it proposes the job's artifact and starts no job.
    The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
    the serving one, and reads on.
-2. Else it takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
-   stale when a version older than the serving one answered its call (`max_artifact_lag`). Then it:
+2. Else it takes the next `job_samples` reports since the last job, oldest first, without those that have no
+   demonstration and without the stale ones: a report is stale when a version older than the serving one answered its call (`max_artifact_lag`). Then it:
    - writes a teacher request for each report: the student's request with the demonstration block;
    - registers the reports with these requests as a trajectory set, in which each report is one sample, the model's own
      answer;
    - trains the built-in `sdft` algorithm on the set. The next round opens when the job ends.
 
 Without enough reports, the round starts no job. The next round opens when as many new reports came as are missing. It
-then reads all reports since the last job again.
+then reads the reports since the last job again, from the first one that has a demonstration.
 
 A round that fails runs again, up to three attempts, and repeats the same calls with the same keys. When a job fails,
 its reports do not train again: the next round reads the reports after them.

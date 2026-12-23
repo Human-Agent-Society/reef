@@ -67,7 +67,9 @@ poll_seconds = float(config["poll_seconds"])
 source_tag = tuple(str(config["source_tag"]).split("=", 1))
 missing = [name for name in ("service_url", "spec", "generator") if not config.get(name)]
 if missing:
-    raise SystemExit(f"config needs {', '.join(missing)}: the generation service, its spec and its generator")
+    # A person must correct the config: no attempt can pass, so the run ends with the reason.
+    reef.finish(f"config needs {', '.join(missing)}: the generation service, its spec and its generator")
+    raise SystemExit(0)
 if not str(config["service_url"]).startswith(("http://", "https://")):
     raise SystemExit("service_url is an http or https URL")
 if str(config["token_env"]).startswith("REEF_"):

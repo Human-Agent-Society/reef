@@ -184,6 +184,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `hint_concurrency` | integer | 2 | The most of these rollouts at once |
 | `hint_agent_options` | object | `{}` | The options of that agent ([what the regret compares](#what-the-regret-compares)) |
 
+When a required key is empty, the run ends in its first round, and its `reason` names the key.
+
 The recipe file: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 

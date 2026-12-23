@@ -14,8 +14,8 @@ src:
   egress: []
   secrets: []
 config:
-  # The benchmark that every tree runs on, of at most 1000 tasks. The scenario must use it for training only: the script
-  # reads its tasks and what the runs left, and Reef keeps held-out tasks from it.
+  # Required. The benchmark that every tree runs on, of at most 1000 tasks. The scenario must use it for training only:
+  # the script reads its tasks and what the runs left, and Reef keeps held-out tasks from it.
   benchmark: ""
   # The rollouts of each task, at most 64. One tree runs at most 10000 rollouts.
   rollouts_per_task: 1
@@ -32,10 +32,11 @@ config:
   run_chars: 4000
   # What you ask of the search, in your own words. The proposer reads it in each iteration.
   instruction: ""
-  # The proposer: its address without /v1, its name, and the variable of its key (src.secrets). The model that the
-  # scenario serves never proposes its own harness.
+  # Required. The address of the proposer, without /v1. The model that the scenario serves never proposes its own harness.
   model_url: ""
+  # Required. The name of the proposer.
   model: ""
+  # The variable of the proposer's key (src.secrets).
   model_api_key_env: ""
   # The API of the proposer: openai (Chat Completions), responses or anthropic (Messages).
   model_api: openai
