@@ -94,9 +94,6 @@ def report(index: int) -> AgentRecord:
 
 
 def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
-    initial = tmp_path / "initial"
-    initial.mkdir(exist_ok=True)
-    (initial / "model.txt").write_text("w0")
     runtime = ImportingComponent(tmp_path / "exported", job_defaults=job_defaults)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     value = assemble_dispatcher(
