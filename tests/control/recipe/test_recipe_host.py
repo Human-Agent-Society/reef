@@ -170,6 +170,15 @@ def test_subprocess_host_forwards_tls_trust_only_with_data_service_reads(monkeyp
     assert captured == [False, True]
 
 
+def test_a_recipe_in_its_own_process_takes_the_plain_http_hosts_of_the_deployment() -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    credentials = StaticDataServiceCredentials("token")
+    reads = DataServiceReads("http://cell-data.reef.svc", credentials, http_hosts=frozenset({"cell-data.reef.svc"}))
+    channel = SubprocessHost().start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    channel.close()
+
+
 def test_a_config_that_the_recipe_refuses_stops_its_start() -> None:
     with pytest.raises(RecipeFailedError, match="PluginConfigError"):
         SubprocessHost().start(stages(NoSamples, {"unknown": 1}), PipelineContext("s"))
