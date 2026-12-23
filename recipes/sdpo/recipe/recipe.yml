@@ -31,6 +31,7 @@ config:
   environment_feedback_only_without_solution: true
   # An attempt whose version is more than max_artifact_lag versions older than the serving one does not train, and
   # its step then does not either: 0 trains only the steps that the serving version answered.
+  # The versions that a round of this run found serving count.
   max_artifact_lag: 0
   # The parameters of each training job, which the training backend checks. Without algorithm_options, the sdpo
   # algorithm's defaults apply: an EMA teacher of the student, the Jensen-Shannon divergence over the student's top

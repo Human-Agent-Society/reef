@@ -63,6 +63,7 @@ The manifest
      max_teacher_tokens: 2048
      # A report whose version is more than max_artifact_lag versions older than the serving one does not train: 0 trains
      # only what the serving version answered.
+     # The versions that a round of this run found serving count.
      max_artifact_lag: 0
      # The parameters of each training job, which the training backend checks. SDFT's own loss: KL(teacher || student)
      # over the whole vocabulary. A deployment adds its backend's options, such as Slime's (examples/quickstart).
@@ -76,6 +77,7 @@ The manifest
 - ``job_samples``: the reports of one job.
 - ``max_teacher_tokens``: the longest teacher sequence that trains. The script puts it in each teacher request.
 - ``max_artifact_lag``: how many versions older than the serving one the version that answered a report's call may be.
+  The versions that a round of this run found serving count, not one that served only between two rounds.
 - ``job_parameters``: the parameters of each training job. ``algorithm_options`` holds the options of the ``sdft``
   algorithm (`The algorithm: the self-teacher and the KL loss`_). A deployment adds Slime's ``options`` with
   ``--config`` (`Run it`_).
@@ -113,14 +115,14 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
 
 ``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
 and the state keeps a cursor, ``through``, the last report that a job took. The state also keeps the versions that
-served. A report is stale when none of the last ``max_artifact_lag + 1`` of them answered its call: an older model's
+the rounds found serving. A report is stale when none of the last ``max_artifact_lag + 1`` of them answered its call: an older model's
 answer does not show what the served model does now:
 
 .. code:: python
 
    def served_versions() -> list[str]:
-       """The versions that served, oldest first, the serving one last: at most ``max_artifact_lag + 1`` of them. Empty
-       while the runtime has none: no sample is stale then."""
+       """The versions that the rounds of this run found serving, oldest first, the serving one last: at most
+       ``max_artifact_lag + 1`` of them. Empty while the runtime has none: no sample is stale then."""
        versions = list(reef.state.get("versions", []))
        serving = reef.round.serving_artifact
        if serving is not None and (not versions or versions[-1] != serving):

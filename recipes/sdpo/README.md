@@ -111,7 +111,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   `global-batch-size` is groups times rollouts: one step, one optimizer step. The grid holds at most 1000 attempts.
 - `max_teacher_prompt_tokens` and `max_teacher_tokens`: the teacher's windows, as below.
 - `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
-  version samples a whole step at any bound.
+  version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
+  served only between two rounds.
 - `success_reward_threshold`: the score of a correct attempt (0.5). `allow_own_success_as_demonstration`,
   `remove_thinking_from_demonstration`, `include_environment_feedback` and
   `environment_feedback_only_without_solution` choose the demonstration and the environment feedback, as

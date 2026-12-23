@@ -19,6 +19,7 @@ config:
   max_teacher_tokens: 0
   # A report whose version is more than max_artifact_lag versions older than the serving one does not train: 0 trains
   # only what the serving version answered.
+  # The versions that a round of this run found serving count.
   max_artifact_lag: 0
   # The parameters of each training job, which the training backend checks. Without algorithm_options, the opd
   # algorithm's defaults apply: a separate, frozen teacher and the reverse KL at the tokens that the student sampled.

@@ -20,6 +20,7 @@ config:
   max_teacher_tokens: 2048
   # A report whose version is more than max_artifact_lag versions older than the serving one does not train: 0 trains
   # only what the serving version answered.
+  # The versions that a round of this run found serving count.
   max_artifact_lag: 0
   # The parameters of each training job, which the training backend checks. SDFT's own loss: KL(teacher || student)
   # over the whole vocabulary. A deployment adds its backend's options, such as Slime's (examples/quickstart).

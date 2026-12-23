@@ -116,8 +116,8 @@ def attempt_of(report_id: str) -> dict | None:
 
 
 def served_versions() -> list[str]:
-    """The versions that served, oldest first, the serving one last: at most ``max_artifact_lag + 1`` of them. Empty
-    while the runtime has none: no sample is stale then."""
+    """The versions that the rounds of this run found serving, oldest first, the serving one last: at most
+    ``max_artifact_lag + 1`` of them. Empty while the runtime has none: no sample is stale then."""
     versions = list(reef.state.get("versions", []))
     serving = reef.round.serving_artifact
     if serving is not None and (not versions or versions[-1] != serving):

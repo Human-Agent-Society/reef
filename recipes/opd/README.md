@@ -107,7 +107,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   records.
 - `max_teacher_tokens`: the longest student sequence that trains (0, no limit).
 - `max_artifact_lag`: how many versions older than the serving one the version that answered a report's call may be
-  (0). A staler report does not train, and does not count for `job_samples`.
+  (0). A staler report does not train, and does not count for `job_samples`. The versions that a round of this run
+  found serving count, not one that served only between two rounds.
 - `job_parameters`: the parameters of each job. `options` holds Slime's training hyperparameters, and
   `algorithm_options` the options of the `opd` algorithm, as below. Without `algorithm_options`, the algorithm's
   defaults apply.

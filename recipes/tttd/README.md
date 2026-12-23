@@ -106,7 +106,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   least three rollouts per group. The grid holds at most 1000 rollouts. A reply that was cut at its token limit does
   not train. A group that keeps fewer than three rollouts gets the advantage 0, and a job without a larger group fails.
 - `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
-  version samples a whole step at any bound.
+  version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
+  served only between two rounds.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
   `lr` and `kl-coef`: set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
   `n-samples-per-prompt` to the rollouts per group.

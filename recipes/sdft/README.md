@@ -102,7 +102,8 @@ Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` c
   one optimizer step. The quickstart's client sends the next reports after the new artifact serves, so each job
   trains the responses of the weights that it starts from.
 - `max_artifact_lag`: how many versions older than the serving one the version that answered a report's call may be
-  (0). A staler report does not train, and does not count for `job_samples`.
+  (0). A staler report does not train, and does not count for `job_samples`. The versions that a round of this run
+  found serving count, not one that served only between two rounds.
 - `max_teacher_tokens`: the longest teacher sequence (the request, the demonstration and the response) that trains
   (2048); 0 is no limit. Set it to the trainer's `seq-length` or less.
 - `job_parameters`: the parameters of each training job, which the training backend checks. A key of `--config`

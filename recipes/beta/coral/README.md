@@ -224,6 +224,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
 - `max_artifact_lag`: how many versions older than the serving one the version that ran a group may be (0). CORAL's
   agents work on while a job trains: with 0, a group with an attempt of an older version does not train.
+  The versions that a round of this run found serving count, not one that served only between two rounds.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
   `lr` and `kl-coef`. Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
   `rollout-batch-size` to the groups of one job, `job_samples` divided by `group_size`.

@@ -25,6 +25,9 @@ from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
 
+#: The longest run of one round's script.
+SCRIPT_TIMEOUT_SECONDS = 120
+
 
 class RunningRounds:
     """The rounds of a run of the recipe ``recipe`` of ``recipes/`` with ``config``, on the scenario ``s`` of ``reef``.
@@ -65,9 +68,11 @@ class RunningRounds:
 
     def __exit__(self, *_: object) -> None:
         self.stopping.set()
-        self.thread.join(60)
+        self.thread.join(SCRIPT_TIMEOUT_SECONDS + 10)
         if self.error is not None:
             raise self.error
+        if self.thread.is_alive():
+            raise RuntimeError("the rounds did not stop")
 
     def run_rounds(self) -> None:
         queue = self.reef.dispatcher.coordination.work_queue
@@ -97,6 +102,8 @@ class RunningRounds:
             "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
             "REEF_ROUND_FILE": str(self.round_file),
         }
-        finished = run_script([str(self.directory / self.manifest.src.entry)], env=environ, timeout=120)
+        finished = run_script(
+            [str(self.directory / self.manifest.src.entry)], env=environ, timeout=SCRIPT_TIMEOUT_SECONDS
+        )
         if finished.returncode != 0:
             raise RuntimeError(f"round {work.round} failed: {finished.stderr}")
