@@ -351,10 +351,11 @@ class GitWorkspace:
 
     def checkout(self, version: str) -> None:
         """Fetch the remote revision or ref ``version`` and leave a clean, detached work tree at that commit."""
-        self.fetch_version(version)
+        # ``FETCH_HEAD`` can name another commit: a commit that the clone holds is not fetched again.
+        commit = self.fetch_version(version)
         # Force skips the LFS clean filter on discarded work tree files, which would rewrite old objects into the clone.
-        self.client.git("checkout", "--force", "--detach", "FETCH_HEAD")
-        self.client.git("reset", "--hard", "FETCH_HEAD")
+        self.client.git("checkout", "--force", "--detach", commit)
+        self.client.git("reset", "--hard", commit)
         self.client.git("clean", "-fdx")
 
     def orphan_checkout(self) -> None:

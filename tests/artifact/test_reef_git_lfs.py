@@ -401,6 +401,25 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
 
 
 @pytest.mark.integration
+def test_a_tree_with_symlinks_is_committed_on_its_parent_after_an_older_snapshot_was_read(
+    tmp_path: Path, fake_git_lfs: None
+) -> None:
+    remote = tmp_path / "artifacts.git"
+    writer = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    root = writer.register(root_tree(tmp_path / "root"), metadata={})
+    head = writer.publish(root_tree(tmp_path / "head", {"rules.md": "newer"}), expected_parent=root)
+    other = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work-2", cache_dir=tmp_path / "cache-2")
+    for snapshot in (head, root):
+        other.snapshot_metadata(snapshot)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (tmp_path / "rules.md").write_text("newest")
+    (linked / "rules.md").symlink_to(tmp_path / "rules.md")
+    published = other.publish(Artifact.local(linked), expected_parent=head)
+    assert run_git("--git-dir", str(remote), "rev-parse", f"{published.revision}^") == head.revision
+
+
+@pytest.mark.integration
 def test_a_snapshot_is_fetched_once_for_each_clone(tmp_path: Path, fake_git_lfs: None) -> None:
     remote, work, cache = tmp_path / "artifacts.git", tmp_path / "work", tmp_path / "cache"
     writer = GitLFSRepositoryBackend("scenario", remote, work_dir=tmp_path / "writer", cache_dir=cache)
