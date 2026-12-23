@@ -7,7 +7,9 @@ import logging
 import socket
 import sys
 import threading
+import urllib.error
 from collections.abc import Sequence
+from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -519,6 +521,30 @@ def test_training_wait_deadline_is_not_a_builtin_timeout(training: ServedTrainin
         progress.wait_for_step(after=before, expected_rollout_id=11)
 
     assert not isinstance(raised.value, TimeoutError)
+
+
+def test_a_read_after_the_sampling_is_asked_again_while_reef_fails(monkeypatch) -> None:
+    answers: list[object] = [TimeoutError(), 503, urllib.error.URLError("reset"), {"artifact_id": "a"}]
+
+    def get_json(self: StatusTrainingProgress, path: str) -> object:
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(path, answer, "refused", Message(), None)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(StatusTrainingProgress, "get_json", get_json)
+    progress = StatusTrainingProgress("http://127.0.0.1:1", SCENARIO, timeout_s=30, poll_interval_s=0)
+    assert progress.sampled_artifacts(["r"]) == {"a"} and not answers
+    # A refusal is final, and so is the progress's timeout.
+    answers.append(404)
+    with pytest.raises(urllib.error.HTTPError):
+        progress.sampled_artifacts(["r"])
+    progress.timeout_s = 0
+    answers.append(503)
+    with pytest.raises(urllib.error.HTTPError):
+        progress.sampled_artifacts(["r"])
 
 
 def test_status_progress_reads_each_page_of_the_commits(monkeypatch) -> None:

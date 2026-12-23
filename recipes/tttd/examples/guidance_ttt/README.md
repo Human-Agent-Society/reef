@@ -64,7 +64,9 @@ serving engines.
 ### Change the run
 
 - **Grid.** The grid is `groups_per_step` and `rollouts_per_group` in `config.json`. `run.sh` runs the recipe with that
-  file, and the harness reads the grid there. Use at least three rollouts per group.
+  file, and the harness reads the grid there. Use at least three rollouts per group. Under
+  `job_parameters.options`, set `rollout-batch-size` to the groups, `n-samples-per-prompt` to the rollouts per group,
+  and `global-batch-size` to their product: `run.sh` stops when the product differs.
 - **Paper budget.** Set the grid to 8 by 16. Under `job_parameters.options` in `config.json`, set
   `rollout-batch-size` to 8, `n-samples-per-prompt` to 16, `global-batch-size` to 128 and `num-rollout` to 30. The
   harness reads the step count from `num-rollout`.

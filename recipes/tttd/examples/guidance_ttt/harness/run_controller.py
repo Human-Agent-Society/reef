@@ -18,6 +18,7 @@ import json
 import math
 import shutil
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -214,7 +215,7 @@ class StatusTrainingProgress(TrainingProgress):
     def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
         records = f"/reef/scenarios/{urllib.parse.quote(self.scenario, safe='')}/records"
         return {
-            self.get_json(f"{records}/{urllib.parse.quote(record_id, safe='')}").get("artifact_id")
+            self.wait_for_json(f"{records}/{urllib.parse.quote(record_id, safe='')}").get("artifact_id")
             for record_id in agent_record_ids
         }
 
@@ -233,7 +234,7 @@ class StatusTrainingProgress(TrainingProgress):
         commits: list[dict[str, Any]] = []
         after_commit_number: int | None = commit_number
         while after_commit_number is not None:
-            page = self.get_json(
+            page = self.wait_for_json(
                 f"{path}?{urllib.parse.urlencode({'after_commit_number': after_commit_number, 'limit': 100})}"
             )
             entries = page.get("commits")
@@ -242,6 +243,21 @@ class StatusTrainingProgress(TrainingProgress):
             commits.extend(dict(entry) for entry in entries)
             after_commit_number = page.get("next_after_commit_number")
         return commits
+
+    def wait_for_json(self, path: str) -> Mapping[str, Any]:
+        """``get_json``, asked again until the progress's timeout while Reef does not answer, or answers an error of
+        its own (5xx). A step that sampled its rollouts must not end on such a failure: its job may train already."""
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            try:
+                return self.get_json(path)
+            except urllib.error.HTTPError as error:
+                if error.code < 500 or time.monotonic() >= deadline:
+                    raise
+            except (TimeoutError, urllib.error.URLError):
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(self.poll_interval_s)
 
     def get_json(self, path: str) -> Mapping[str, Any]:
         request = urllib.request.Request(self.service_url + path)
