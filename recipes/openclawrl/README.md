@@ -9,6 +9,7 @@ checks each attempt. The recipe is a recipe directory, `recipe/`, which the exam
   student's reactions.
 - **You need:**
   - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
     with Slime, for Reef, which runs on the host. The other models run in the same image, tagged for the example:
     `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
   - A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.
@@ -32,9 +33,9 @@ The result of each session is in `~/reef-run/lab/trials/gsm8k-sNNN__*/verifier/f
 ### Run it on your own deployment
 
 The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories
-(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md)). A round's container must
-reach the PRM: add its host to `src.egress` in `recipe/recipe.yml`, and give its URL in the config. Then start the
-recipe on a scenario:
+(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md#run-the-example), which also
+gives the address and the random token for Linux). A round's container must reach the PRM: add its host to `src.egress`
+in `recipe/recipe.yml`, and give its URL in the config. Then start the recipe on a scenario:
 
 ```bash
 reef recipe run openclawrl-hw recipes/openclawrl/recipe --model ~/models/Qwen3-4B-Thinking-2507 \

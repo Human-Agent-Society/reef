@@ -257,8 +257,10 @@ already-consumed answer on a later submission.
 
 A ``training_job:{component}`` carries ``backend``, ``start``, ``data`` and
 ``parameters``, plus explicit nullable ``request``, ``component``,
-``previous_job_id``, ``train_from_artifact_id`` and ``model``. A job of a request with
-samples also has ``sources``, the request's sources with their counts. ``start`` remains
+``previous_job_id``, ``train_from_artifact_id`` and ``model``. A job also has
+``sources``, the request's sources with their counts, when the stored request has them. An
+automatic job, and a job of an older request with ``samples`` but no ``sources``, omits the
+field. ``start`` remains
 the existing backend-native or ``SnapshotStart.to_text()`` string. ``data``
 contains the five required fields ``data_id``, ``uri``, ``key``, ``sample_count``
 and ``kind``. It points to stored job data; it does not embed a dataset.

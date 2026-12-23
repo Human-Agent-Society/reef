@@ -570,7 +570,8 @@ The default trains every job without advantages.
        def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
            rewards = tuple(trajectory_reward(sample) for sample in trajectories(data))
            jobs = state.get("jobs", 0) + 1
-           return TrainingSignal("train" if any(rewards) else "skip", {"jobs": jobs}, advantages=rewards)
+           action = "train" if any(reward > 0 for reward in rewards) else "skip"
+           return TrainingSignal(action, {"jobs": jobs}, advantages=rewards)
 
 
    def run(reward: float) -> TrajectorySample:
@@ -743,6 +744,8 @@ text in ``untrusted_text`` before a model reads it. Keep credentials out of the 
                return  # The tree is unchanged, so Reef skips the job.
            rules = job.workspace.harness / "rules.md"
            text = rules.read_text(encoding="utf-8") if rules.is_file() else ""
+           if text and not text.endswith("\n"):
+               text += "\n"
            rules.write_text(text + "Check the result before you answer.\n", encoding="utf-8")
            job.workspace.write_output(summary=f"Added a lesson from {len(failed)} failed runs.")
 

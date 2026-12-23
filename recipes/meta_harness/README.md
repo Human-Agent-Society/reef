@@ -37,8 +37,8 @@ reef recipe run my-agent my-search --config '{"benchmark": "my-tasks", "model_ur
 ```
 
 `reef serve` needs `PROPOSER_API_KEY` in its environment. `reef recipe status my-agent` shows the run, and its reason
-when it ended; `reef recipe stop my-agent RUN_ID` stops it. On Linux, set `reef.recipe-api-url` to an address of the host
-that a container reaches ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+when it ended; `reef recipe stop my-agent RUN_ID` stops it. On Linux, start Reef with the two flags and the random
+token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
 
 The search starts from the harness that serves. To start from another one, import and serve it first.
 

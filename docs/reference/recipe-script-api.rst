@@ -13,14 +13,19 @@ method below calls one of them.
    from reef_client.recipe import Reef
 
    reef = Reef.from_env()
+   number = reef.round.round
    reports = [row for row in reef.records(request_type="report") if row["score"] == 1.0]
-   runs = reef.register_set(reports, key="runs-0")
-   reef.train(key="job-0", sets=[runs], objective="sft")
-   training = reef.wait("job-0")
-   reef.propose(training.artifact_id)
+   runs = reef.register_set(reports, key=f"runs-{number}")
+   reef.train(key=f"job-{number}", sets=[runs], objective="sft")
+   training = reef.wait(f"job-{number}")
+   if training.state == "finished" and training.artifact_id:
+       reef.propose(training.artifact_id)
 
-These lines are a whole round: pick the runs that passed, train on them, and propose the result. Install the package
-in the recipe's image with ``pip install "reef-client>=0.18"``. It has no dependencies.
+These lines are a whole round: pick the runs that passed, train on them, and propose the result. The number of the round
+is in each key, so the next round trains again. The `script of the minimal recipe
+<../../recipes/minimal/recipe/src/run.py>`__ also waits for runs, and trains on each run once.
+
+Install the package in the recipe's image with ``pip install "reef-client>=0.18"``. It has no dependencies.
 
 .. list-table::
    :header-rows: 1
@@ -57,6 +62,9 @@ Each method that starts or writes something takes a ``key``: 1 to 128 letters, d
 with a letter or a digit. The key names the action for the whole run. The same key with the same arguments returns the
 first result and does nothing twice, so an attempt that runs again is safe. The same key with other arguments raises
 ``ReefClientError`` 409 ``action_conflict``. Put the round's number in the key to act again in the next round.
+
+An attempt that runs again must send the same arguments. New records can arrive between two attempts, so keep the chosen
+records in `state`_ before you use them.
 
 Errors
 ~~~~~~
@@ -576,7 +584,9 @@ Start a training job. It returns at once, and the job goes on when the round end
        `Job parameters <configuration-training.rst>`__ of the training backend.
 
    ``train_from`` : ``str | None`` : the training start
-       The artifact to start from. The training start is the newest trained artifact, also when it does not serve.
+       The artifact to start from. The training start is the newest trained artifact, also when it does not serve, until
+       a person sets another one with `train-from
+       <http-api-training.rst#post-reef-scenarios-scenario-train-from>`__.
 
    ``text`` : ``str | None`` : the run and the key
        A note on the training request that people see.
@@ -665,7 +675,8 @@ Wait until a training job ended.
    ``poll_s`` : ``float`` : ``5.0``
        The seconds between two reads.
 
-**Returns:** a `Training`_ that is ``finished`` or ``failed``. A failed job raises nothing: check ``artifact_id``.
+**Returns:** a `Training`_ that is ``finished`` or ``failed``. A failed job raises nothing, so check ``state``
+first: a failed job can have the ``artifact_id`` of an earlier checkpoint. A finished job without a checkpoint has None.
 
 .. code:: python
 
@@ -758,9 +769,13 @@ Run an artifact on tasks. It returns at once, and never changes what serves.
 
 **Returns:** an `Evaluation`_.
 
+Here ``arithmetic`` is a benchmark whose tasks the scenario trains on:
+
 .. code:: python
 
-   evaluation = reef.evaluate(key="eval-3", artifact_id="artifact:new", harness="terminus-2")
+   evaluation = reef.evaluate(
+       key="eval-3", artifact_id="artifact:new", harness="terminus-2", benchmark="arithmetic"
+   )
    print(evaluation.state)
 
 .. code:: text
@@ -775,6 +790,8 @@ Run an artifact on tasks. It returns at once, and never changes what serves.
      - When
    * - ``ValueError``
      - ``harness_kwargs`` without ``harness``
+   * - 400
+     - ``src`` gave no ``benchmark``, or gave a ``collection``
    * - 404
      - ``src`` may not read a task of the benchmark
    * - 409 ``model_not_ready``
@@ -1300,7 +1317,9 @@ What `round`_ gives.
        The number of the attempt, from 1.
 
    ``start_artifact`` : ``str | None``
-       The training start when the attempt opened: the newest trained artifact, also when it does not serve.
+       The training start when the attempt opened: the newest trained artifact, also when it does not serve, or the one
+       that a person set with `train-from
+       <http-api-training.rst#post-reef-scenarios-scenario-train-from>`__.
 
    ``serving_artifact`` : ``str | None``
        The artifact that serves.
@@ -1394,7 +1413,8 @@ What `train`_, `training`_ and `wait`_ give.
        The job, once there is one.
 
    ``artifact_id`` : ``str | None``
-       The newest checkpoint. Once ``finished``, the artifact to propose, or None when the job saved none.
+       The newest checkpoint, also of a ``failed`` job. Once ``finished``, the artifact to propose, or None when the job
+       saved none.
 
    ``error`` : ``str | None``
        Why it failed.

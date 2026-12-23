@@ -356,7 +356,9 @@ Use the variables, not the paths:
    * - ``round``, ``attempt``
      - The number of the round, from 0, and of its attempt, from 1
    * - ``start_artifact``, ``serving_artifact``
-     - The training start, which is the newest trained artifact, and the one that serves. Null when there is none
+     - The training start, from which the next job trains, and the artifact that serves. The training start is the
+       newest trained artifact, until a person sets another one with `train-from
+       <../operate.rst#train-from-an-artifact>`__. Null when there is none
    * - ``config``
      - ``config`` of the manifest with the changes of ``--config``
    * - ``budget``

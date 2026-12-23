@@ -34,6 +34,7 @@ How a request selects its artifact
   that names no artifact goes to one of 100 buckets, and the weights share out the buckets. The bucket comes from
   ``x-reef-session-key``. Without it, it comes from the system text, the first message and the first user message.
 
+  - A conversation stays in its bucket. A changed weight can give the bucket to another artifact.
   - The active artifact answers when Reef cannot identify the conversation: a request without a message, or with
     ``previous_response_id`` and no session key. It also answers when the selected artifact has no route yet.
   - Rollout calls and requests that name an artifact skip the split.
@@ -65,7 +66,8 @@ Answers an OpenAI Chat Completions request and stores its record.
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -176,7 +178,8 @@ Answers an OpenAI Responses request and stores its record. Reef `converts
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -247,7 +250,8 @@ Answers an Anthropic Messages request and stores its record. Reef `converts
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -376,7 +380,8 @@ The same call as ``/v1/{route}``, for a client that cannot send ``x-reef-scenari
        ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -1006,7 +1011,9 @@ A routed request
        scenario, which pins that target.
 
 Reef changes only ``model`` in the body, and every attempt keeps the target. The answer is 200 with the target's body
-and ``x-reef-agent-record-id``; it has no ``x-reef-artifact-id``.
+and the header ``x-reef-agent-record-id``. A stream has the receipt as ``reef.agent_record_id`` in a chunk before
+``data: [DONE]``, and not in the header, as for `an unrouted call <#create-a-chat-completion>`__. Neither has
+``x-reef-artifact-id``.
 
 Each attempt stores an inference record. Report on the receipt of the attempt that succeeded. The record's
 ``payload.metadata.routing`` holds:

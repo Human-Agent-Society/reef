@@ -7,14 +7,15 @@ image runs a whole Reef deployment. Build the image and open a shell in it, from
 docker build -f docker/Dockerfile.reef -t reef .
 docker run --gpus all --network host --ipc host --shm-size 32g -it --name reef-gpu \
   -v ~/models:/root/models \
-  -v "$PWD":/workspace/Reef \
-  -v "$PWD":"$PWD" -w "$PWD" \
-  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$PWD":/workspace/Reef -w /workspace/Reef \
   reef bash
 ```
 
 [Install Reef](https://reefinfra.ai/docs/getting-started/installation/#build-the-gpu-image-for-weight-training)
-explains each flag and how to check the build. The Docker socket gives this shell full control of the host's Docker.
+explains each flag and how to check the build. To run a recipe directory, start the shell with the command of [Run
+recipe rounds from the
+image](https://reefinfra.ai/docs/getting-started/installation/#run-recipe-rounds-from-the-image) instead: it also mounts
+the host's Docker socket.
 
 ```text
 docker/
@@ -63,9 +64,9 @@ with `reef recipe run` or `reef scenario mount`. `reef serve` starts each proces
 on are ready. [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/) trains a model from start to finish.
 
 The rounds of a recipe directory and the Harbor tasks run in containers of their own, by default on Docker, so the shell
-in the image must reach a Docker daemon. The socket and the second mount of the checkout in the `docker run` command
-above are for them. [Run recipe rounds from the
-image](https://reefinfra.ai/docs/getting-started/installation/#run-recipe-rounds-from-the-image) gives the other steps.
+in the image must reach a Docker daemon. [Run recipe rounds from the
+image](https://reefinfra.ai/docs/getting-started/installation/#run-recipe-rounds-from-the-image) gives the command and
+the other steps. Its Docker socket gives the container full control of the host's Docker.
 
 ### Stop, and what stays
 

@@ -11,18 +11,19 @@ Python in place of these routes: `Round script API <recipe-script-api.rst>`__.
 A first call
 ------------
 
-With `a running Reef <../getting-started/quickstart.rst>`__, this call creates a scenario:
+With `a running Reef <../getting-started/quickstart.rst>`__, this call creates a scenario that serves a model of the
+provider:
 
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900
    curl -sS -X POST "$REEF_URL/reef/scenarios" \
      -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"name": "hello-reef"}'
+     -d '{"name": "hello-reef", "model": "gpt-4o-mini"}'
 
 .. code:: json
 
-   {"scenario": "hello-reef", "owner": "hello-reef", "components": {"weights": "artifact:a1"},
+   {"scenario": "hello-reef", "owner": "hello-reef", "components": {"records": "artifact:a1"},
     "artifact_id": "artifact:a1"}
 
 - **Base URL.** The default is ``http://127.0.0.1:8900``, which the examples use. ``reef.port`` changes the port.
@@ -37,8 +38,9 @@ Authentication
 
 Send ``Authorization: Bearer <token>``. A client that cannot send this header sends the token in ``x-api-key``.
 ``reef.tokens`` sets the accepted **service tokens** (`Server settings <configuration-settings.rst#server>`__); without
-one, authentication is off. A service token opens every route: put a gateway in front of Reef for permissions of
-single users.
+one, authentication is off. A service token opens every route except the `round routes
+<http-api-recipe-runs.rst#the-round-routes>`__, which take a round token. Put a gateway in front of Reef for permissions
+of single users.
 
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A missing or wrong token returns 401 ``invalid service
 token``, and so does a credential on a route that it does not open. Reef never reads a token from a query.
@@ -82,8 +84,9 @@ Request headers:
        harness routes need it (else 400).
 
    ``x-reef-session-key`` : string
-       Your ID of a conversation. It keeps the conversation on one artifact of a `traffic split
-       <http-api-inference.rst#how-a-request-selects-its-artifact>`__.
+       Your ID of a conversation. It keeps the conversation in one bucket of a `traffic split
+       <http-api-inference.rst#how-a-request-selects-its-artifact>`__. The artifact of the bucket can change: with the
+       weights, or while the artifact has no route and the active one answers.
 
    ``x-reef-tag-<name>`` : string
        A tag of the inference record, stored in ``metadata.tags``. A recipe can read it. ``x-reef-tag-artifact_id``
@@ -172,9 +175,9 @@ These statuses mean the same on every route. The code is the one of the table wh
      - A missing or wrong credential, or one that does not open the route.
      - Check the token.
    * - 403 ``forbidden``
-     - An origin that ``reef.console-origins`` does not list, or a round token whose round is over or that does not
-       allow the call.
-     - Use an allowed origin or the service token.
+     - An origin that ``reef.console-origins`` does not list, a round route without a round token, or a round token
+       whose round is over or that does not allow the call.
+     - Use an allowed origin. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
    * - 404 ``not_found``
      - An unknown scenario, artifact, item, evaluation or route.
      - Check the ID.
@@ -213,7 +216,8 @@ Pagination
 ----------
 
 A list returns a page and a cursor. Send the cursor back in the query parameter that the route names, such as
-``after``; it is null on the last page. Pages can change between reads.
+``after``. A null cursor ends the list. Some routes also give a cursor with a full last page: the page after it is then
+empty. Pages can change between reads.
 
 Browser consoles
 ----------------

@@ -17,19 +17,31 @@ says.
 
 ## Run the example
 
-Start Reef with one of the two deployment files:
+Make a random token once, and start Reef. For Tinker, use `examples/tinker/serve.yaml`. The two flags are for Linux:
+with Docker Desktop, leave them out.
 
 ```bash
-export REEF_TOKEN=reef-local
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url`. The deployment
+file has `http://host.docker.internal:8900`, a name that Docker Desktop gives the host and Docker on Linux does not. On
+Linux, a container also does not reach a Reef that listens on `127.0.0.1`. So the flags make Reef listen on every
+address of the host, and give the rounds the usual address of Docker's bridge.
+
+Other machines may then reach Reef, and the token opens every route. So keep the token secret, and never use one from
+an example, such as `reef-local`. The first line keeps it in a file that only you can read, and each terminal reads it
+there.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario, `demo`, and
 run the client. On Slime:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
 python recipes/minimal/examples/client.py
@@ -49,12 +61,6 @@ reef recipe status demo
 reef recipe stop demo RUN_ID
 ```
 
-Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url` of
-`serve.yaml`: `http://host.docker.internal:8900`. Docker Desktop gives the host this name. On Linux, Docker does not
-give it by default: bind Reef to an address that the container reaches, such as `reef.host: 0.0.0.0` (Reef then
-needs a token), and set `reef.recipe-api-url` to an address of the host that the container reaches, such as the
-address of Docker's bridge, `http://172.17.0.1:8900`.
-
 ## What it trains
 
 The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
@@ -70,7 +76,7 @@ The client sends one report for each run, to `POST /reef/report` or with `ReefCl
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `references` | list of strings | yes | The receipt of the last model call of the run. Reef finds the earlier calls of the run from it. |
-| `score` | number | yes | The result of your check. The run trains when it is `min_score` or more. A report without a score does not train. |
+| `score` | number | yes | The result of your check. The run trains when it is `min_score` or more. A report without a score counts as 0, so it trains only when `min_score` is 0 or less. |
 
 [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 

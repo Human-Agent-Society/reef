@@ -83,7 +83,7 @@ The first artifacts are also the training starts. The `artifact list
 
       curl -sS -X POST http://127.0.0.1:8900/reef/scenarios \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -d '{"name": "hello-reef"}'
+        -d '{"name": "hello-reef", "model": "Qwen/Qwen2.5-1.5B-Instruct"}'
 
    .. code:: json
 

@@ -30,24 +30,28 @@ A wheel-only installation does not hold this checkout's `recipes/tttd`: copy the
 Set `TINKER_API_KEY` through your shell or secret manager, never in `serve.yaml`. Then:
 
 ```bash
-export REEF_TOKEN=reef-local
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
-python -m reef serve -c tutorials/tinker/serve.yaml
+python -m reef serve -c tutorials/tinker/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+The two flags are for Linux: with Docker Desktop, leave them out. The containers reach Reef at `reef.recipe-api-url`.
+In `serve.yaml` it is `http://host.docker.internal:8900`, a name that only Docker Desktop knows;
+`http://172.17.0.1:8900` is the usual address of Docker's bridge on Linux. With `--reef.host 0.0.0.0`, other machines
+may reach Reef, and the token opens every route. So the first line makes a random token, in a file that only you can
+read.
 
 Before `/healthz` answers, Reef creates the first Tinker checkpoint and downloads the tokenizer, so `serve.yaml` sets
 `reef.ready-timeout` to 600 seconds. Reef does not download the model: it sends the name to Tinker.
 
-**On Linux**, first change two keys in a copy of `serve.yaml`. The containers reach Reef at `reef.recipe-api-url`,
-`http://host.docker.internal:8900`, a name that only Docker Desktop knows. Set `reef.host` to `0.0.0.0`, and
-`reef.recipe-api-url` to an address of the host that a container reaches, such as `http://172.17.0.1:8900`. Use a random
-`REEF_TOKEN`.
-
 ## 3. Run the smoke
 
-When `/healthz` answers, in another terminal with the same virtual environment and `REEF_TOKEN`:
+When `/healthz` answers, in another terminal with the same virtual environment:
 
 ```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
 python tutorials/tinker/smoke.py
 ```
 
@@ -60,8 +64,9 @@ The smoke prints one line `rollout N:` for each completion. It worked when the l
 
 ## When a step fails
 
-- **The smoke raises an error or times out.** `reef recipe status SCENARIO` shows the rounds, with the scenario
-  `tinker-smoke-...`. The service log has the errors of Tinker.
+- **The smoke raises an error or times out.** `reef recipe status SCENARIO` lists the runs of the scenario,
+  `tinker-smoke-...`. Take the `run_id` from there: `reef recipe status SCENARIO RUN_ID` shows the newest rounds. The
+  service log has the errors of Tinker.
 - **You run the smoke a second time.** The service trains one scenario. Use a fresh service and state directory for each
   run. Keep the old state directory to inspect or resume its version. The random name keeps old reports out of a new run,
   but does not let two scenarios train at once.

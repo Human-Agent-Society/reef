@@ -45,9 +45,9 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-Docker Desktop gives the host this name, and Docker on Linux does not. There, set `reef.host` and `reef.recipe-api-url`
-to addresses that a container reaches, as [Minimal](../../minimal/README.md#run-the-example) explains, and keep
-`reef.tokens`.
+Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags of the start command below
+replace `reef.host` and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal`
+explains them). Keep `reef.tokens`.
 
 Copy the recipe directory and the config of the example:
 
@@ -60,19 +60,21 @@ In `my-continual-envs/recipe.yml`, add the host of the Platform to `src.egress`,
 downloads when it redirects to one. In `config.json`, set `service_url`, `spec` and `generator`. An `http` URL sends the
 access token and the sessions unencrypted: use one only in a network that you trust.
 
-Start Reef with `my-serve.yaml`, your copy of the deployment file:
+Start Reef with `my-serve.yaml`, your copy of the deployment file. With the two flags, other machines may reach Reef, so
+the first line makes a random token, in a file that only you can read. With Docker Desktop, leave out the flags:
 
 ```bash
-export REEF_TOKEN=reef-local GENERATION_ACCESS_TOKEN=rft_...
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token) GENERATION_ACCESS_TOKEN=rft_...
 export REEF_CONTINUAL_ENVS_STATE_DIR="$PWD/work/continual-envs" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-reef serve -c my-serve.yaml
+reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
 In a second terminal, start the recipe directory on the scenario of the traffic, and then
 [send the traffic](#the-traffic):
 
 ```bash
-export REEF_TOKEN=reef-local REEF_CONTINUAL_ENVS_MODEL_PATH=/models/Qwen3.5-9B
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_CONTINUAL_ENVS_MODEL_PATH=/models/Qwen3.5-9B
 reef recipe run traffic my-continual-envs --model "$REEF_CONTINUAL_ENVS_MODEL_PATH" --config @config.json
 ```
 
