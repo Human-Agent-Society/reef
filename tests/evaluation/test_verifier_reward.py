@@ -68,6 +68,8 @@ def test_a_record_that_cannot_be_scored_is_an_error(result: TaskResult, message:
         (task_run(verifier({}, failed=True)), "wrote no reward$"),
         (task_run(verifier({}, failed=True), exit_code=1), "wrote no reward$"),
         (task_run({"type": "verifier", "task": TASK, "failed": False}), "wrote no reward$"),
+        (task_run(verifier({"reward": None})), "wrote no reward$"),
+        (task_run(verifier({"accuracy": None})), "wrote no reward$"),
         (task_run(verifier({"reward": float("nan")})), "must be a finite number, not nan"),
         (task_run(verifier({"reward": float("inf")})), "must be a finite number, not inf"),
         (task_run(verifier({"reward": True})), "must be a finite number"),
