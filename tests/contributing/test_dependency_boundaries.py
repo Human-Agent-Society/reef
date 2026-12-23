@@ -1153,17 +1153,6 @@ LIVE_OBJECT_TYPES = frozenset(
     }
 )
 
-#: ``(file, class, member)`` of each field or method of a recipe package's class whose annotation names one of
-#: ``LIVE_OBJECT_TYPES`` on purpose, with the reason.
-KEPT_LIVE_OBJECT_ANNOTATIONS: dict[tuple[str, str, str], str] = {
-    ("recipes/gepa/examples/aime/run.py", "RunService", "binding"): (
-        "not a recipe class: the example's own service, which owns a dispatcher; the endpoint that a run reaches it by"
-    ),
-    ("recipes/gepa/examples/aime/run.py", "RunService", "records"): (
-        "not a recipe class: the example's own service, which owns a dispatcher; the records of its scenario"
-    ),
-}
-
 #: The methods that held, swapped or asked a live object on a recipe before RFC #1390 gave the live objects to
 #: ``reef.control.scenario.live_objects.LiveObjects``, and the three methods that a recipe may only define as a pure
 #: function of its configuration. The deployment declares the components (``scenario_components``), so no recipe
@@ -1197,7 +1186,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
     # A recipe is configuration (RFC #1390): the process holds the runtime, the training components, the stores and
     # the served endpoint in ``reef.control.scenario.live_objects.LiveObjects``. No class of the recipe packages has a field
     # annotation or a method return annotation that names a live object type, and none defines a method that held
-    # or asked one, apart from the kept ones.
+    # or asked one, apart from the kept methods.
     def live_names(annotation: ast.expr | None) -> set[str]:
         names: set[str] = set()
         if annotation is None:
@@ -1227,7 +1216,7 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
                         annotated.add((relative, node.name, item.name))
                     if item.name in LIVE_OBJECT_METHODS:
                         methods.add((relative, node.name, item.name))
-    assert annotated == set(KEPT_LIVE_OBJECT_ANNOTATIONS)
+    assert not annotated
     assert methods == set(KEPT_LIVE_OBJECT_METHODS)
 
 

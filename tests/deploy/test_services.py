@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
@@ -44,7 +46,6 @@ from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_worker import RoundTrialWorker
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
@@ -88,7 +89,7 @@ from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent

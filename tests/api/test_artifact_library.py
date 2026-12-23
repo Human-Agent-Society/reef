@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
@@ -25,13 +27,11 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef
 from reef.data.worker import ArtifactCopy, DataWorker
 from reef.deploy.server.startup import data_jobs
 from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

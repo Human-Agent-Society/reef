@@ -68,7 +68,7 @@ The features: samples, training, evaluation, serving and agents.
   - `slime_backend/`: validates Slime jobs and runs each job in its own driver process.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
-  - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA and Reefine).
+  - `harness_backend/`: evolves a harness, with the built-in method that makes each new tree (Reefine).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
   - `service/`: runs rollouts, renders harness trees and builds sandbox templates.

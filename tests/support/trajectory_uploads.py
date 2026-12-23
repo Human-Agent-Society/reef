@@ -11,6 +11,8 @@ from typing import Any
 
 from aiohttp import ClientResponse
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.runtime_stubs import (
     RecordedJob,
     RecordingComponent,
@@ -28,14 +30,12 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.data.worker import DataWorker
 from reef.deploy.server.startup import data_jobs
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import Jobs

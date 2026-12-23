@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
@@ -23,14 +25,12 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.records import AgentRecord
 from reef.samples.service.worker import SamplesWorker
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit

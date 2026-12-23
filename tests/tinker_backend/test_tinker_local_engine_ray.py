@@ -32,12 +32,12 @@ from pathlib import Path
 
 import pytest
 from tests.support.config_helpers import connect_training_objects
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.stub_engine import adapter_weights_id
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError

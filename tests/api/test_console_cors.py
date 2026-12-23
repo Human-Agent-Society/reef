@@ -5,13 +5,13 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.cors import configure_browser_access
 from reef.deploy.server import startup as assembly
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ORIGIN = "https://api.reefinfra.ai"

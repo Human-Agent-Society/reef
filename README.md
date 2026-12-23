@@ -206,22 +206,22 @@ start Reef, run the recipe, call the model, report on each run, and see a new ve
 To improve a coding agent's skills and rules with a model API and no GPU, use a harness recipe. It keeps the harness as
 a tree of text files.
 
-Each step edits a copy of the tree from the step's runs, and runs the real agent on tasks to evaluate the candidate. A
-candidate that wins becomes a version that any client can pull.
+A recipe directory writes a new tree from the agent's runs, and can run the real agent on tasks to score it. A tree that
+wins becomes a version that any client can pull.
 
-[Evolve a harness](docs/user-guide/evolve-your-harness.rst) explains GEPA, a built-in harness method. Its example evolves
-the system prompt of a pi agent on AIME problems, and needs the pi harness and an OpenAI API key:
+[Evolve a harness](docs/user-guide/evolve-your-harness.rst) explains GEPA, one of these recipe directories. Its example
+evolves the rules of a pi agent on AIME problems, and needs Docker and a model endpoint:
 
 ```bash
-cd recipes/gepa/examples/aime
-uv pip install -e .
-REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
-export OPENAI_API_KEY=...
-REEF_PI_BINARY=/path/to/pi ./run.sh
+uv pip install datasets
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEPA_MODEL=...
+reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 
-The dry run checks the pi version and the pinned AIME splits, and makes no model calls. The
-[example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
+The second command downloads the problems and writes them as tasks. The
+[example's README](recipes/gepa/examples/aime/rounds/README.md) gives the other commands: upload the tasks, and start the
+recipe directory.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
 client writes them where the agent reads them, and points the harness's model calls at Reef ([Connect an
@@ -253,6 +253,7 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | Open-ended discovery | The scored attempts at one problem form a grid of groups. One complete grid is one job. | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | Online learning from usage | A judge model scores each turn from what follows it. Each judged turn is one sample. | `openclawrl` |
 | [Meta-Harness](recipes/meta_harness/README.md) | Offline tasks with a known answer | A recipe directory for a harness. A model reads the whole search and writes one new harness tree, code included. The tree serves when its mean score on your tasks is higher. | None: its script runs the search |
+| [GEPA](recipes/gepa/README.md) | Offline tasks with a known answer | A recipe directory for a harness. In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on your tasks is higher. | None: its script runs the search |
 | [ACE](recipes/ace/README.md) | Online learning from usage | A recipe directory for a harness. Each round writes lessons from reported sessions into a playbook in the harness rules. | None: its script learns |
 | [ReasoningBank](recipes/reasoning_bank/README.md) | Online learning from usage | A recipe directory for a harness. Each round writes memory items from finished runs, served as harness skills. | None: its script learns |
 
@@ -267,7 +268,6 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 | `sdpo` | Slime | Offline tasks with a known answer | Weights | [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/): [SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results) |
 | `opd` | Slime | Offline tasks with a known answer | Weights | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/): [AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | Online learning from usage | Weights | [OpenClaw-RL](recipes/openclawrl/README.md): [GSM8K with a simulated student user](recipes/openclawrl/examples/openclawrl/README.md#results) |
-| `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands | [GEPA](recipes/gepa/README.md): [AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
 
 The task types:
 
@@ -295,7 +295,7 @@ production:
 1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
 2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe directory: its manifest, its image and the script of its rounds; and the classes of a recipe class.
 3. [Evolve a model](docs/user-guide/evolve-your-model.rst): a weight recipe directory, with the SDFT recipe: its rounds, the samples that Reef makes of a demonstration, and the `sdft` loss.
-4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the classes that a harness recipe file names, with the GEPA method.
+4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): a harness recipe directory, with the GEPA recipe: its rounds, its search and its evaluations.
 5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
 6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
 

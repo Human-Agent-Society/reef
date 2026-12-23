@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
@@ -48,7 +49,6 @@ from reef.storage.scenario.data_service import (
     ServiceTaskReads,
     StaticDataServiceCredentials,
 )
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

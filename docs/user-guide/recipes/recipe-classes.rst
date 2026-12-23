@@ -296,9 +296,9 @@ Harness algorithm
 - ``job_samples`` is the number of runs that one job of the method reads, or None for any number. The harness recipe
   gives it to a ``TraceJobData`` job stage, and refuses a ``recipe.jobs.job-samples`` or ``recipe.jobs.buffer-size``
   of another size.
-- Reef's built-in methods are ``gepa`` and ``reefine``
+- Reef's built-in method is ``reefine``
   (`reef/train/harness_backend/methods/ <../../../reef/train/harness_backend/methods/__init__.py>`__). A recipe names
-  one by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
+  it by its name in ``evolution.method``, and any other method by its ``package.module:ClassName``.
 - Write only files that a part of the adapter takes: ``workspace.host()["parts"]`` lists them.
 - An unchanged tree skips the job. An exception fails the job, and Reef keeps none of its changes.
 - Take the models and the coding agent from ``job.services``. Wrap trace text in ``untrusted_text``. Keep

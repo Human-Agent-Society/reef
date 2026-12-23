@@ -8,18 +8,18 @@ from threading import Lock, Thread
 
 import pytest
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live, two_trainer_recipe
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_activations import EvaluationActivations
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import training
 from reef.control.workers.store_changes import ScenarioWork
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.control.trainers.trainer_data import TrainerData
@@ -32,7 +33,6 @@ from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit

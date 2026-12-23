@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 from aiohttp import web
-
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.api.request_handling import RequestHandling
@@ -28,7 +29,6 @@ from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS
 from reef.inference.contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REPOSITORY = Path(__file__).parents[2]

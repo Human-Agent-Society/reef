@@ -3,6 +3,8 @@
 import copy
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.git_lfs import fake_git_lfs
 from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import checkpoint_result, report_once
@@ -11,10 +13,8 @@ from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPubl
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.harness.tree.tree import TreePatch
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 __all__ = ["fake_git_lfs"]

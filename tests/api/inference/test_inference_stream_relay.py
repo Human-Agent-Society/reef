@@ -22,8 +22,9 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
-
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+
 from reef.artifact.artifact import Artifact
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
@@ -34,7 +35,6 @@ from reef.inference.api.streaming import frame_for_codex
 from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
 from reef.protocol.records import RequestType
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 #: One OpenRouter web search item, in the shape the OpenRouter SDK documents:

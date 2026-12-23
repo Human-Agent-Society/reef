@@ -50,7 +50,7 @@ the algorithm needs, such as a samples class, goes into core with a name that sa
 Give the `README.md` of every recipe and of every algorithm's examples these headings, in this order. Keep each
 section to a few lines, and link to the docs and docstrings instead of repeating them.
 [`minimal/README.md`](minimal/README.md) and [`sdft/README.md`](sdft/README.md) follow the template for a recipe,
-and [`gepa/README.md`](gepa/README.md) for an algorithm.
+and [`sdpo/README.md`](sdpo/README.md) for an algorithm.
 
 ```markdown
 # <Recipe or algorithm name>

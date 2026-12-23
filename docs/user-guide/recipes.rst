@@ -47,6 +47,11 @@ Recipes
        one new harness tree, code included. The tree serves when its mean score on a benchmark is higher.
      - None: its script runs the search
      - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+   * - `GEPA <../../recipes/gepa/README.md>`__
+     - A recipe directory for a harness. In each iteration, a model rewrites one text of an earlier harness from its
+       runs on a few tasks. The new harness serves when its mean score on a benchmark is higher.
+     - None: its script runs the search
+     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `ACE <../../recipes/ace/README.md>`__
      - A recipe directory for a harness. Each round learns from reported sessions, with or without a score, and writes
        short lessons into a playbook in the harness rules.
@@ -138,11 +143,6 @@ Algorithms
      - Weights
      - Slime's own rollouts on a prompt dataset, or on generated tasks
      - `Task jobs on Slime <../reference/configuration-training.rst#task-jobs-on-slime>`__
-   * - ``gepa``
-     - Harness
-     - Harness text: rules, skills and agent commands
-     - Fixed tasks with a scorer
-     - `GEPA <../../recipes/gepa/README.md>`__
    * - ``reefine`` (beta)
      - Harness
      - Harness tree
@@ -155,7 +155,7 @@ the deployment file sets ``training.backend``. A harness method needs a ``harnes
 Use a recipe
 ------------
 
-Start a recipe directory, such as minimal, ACE and Meta-Harness, with ``reef recipe run``, as its README says.
+Start a recipe directory, such as minimal, GEPA and ACE, with ``reef recipe run``, as its README says.
 For another recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
 
 .. code:: bash
@@ -175,8 +175,8 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
   skill stream, and the OPD, SDPO and SAO examples do.
-- A harness method names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
-  ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
+- A harness method of your own names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
+  ``recipe.config.evolution.method``: by its ``package.module:ClassName``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
   ``recipes.beta.reefine.recipe:ReefineRecipe``.
 - A task generator (AutoEnvScaling, continual environments, SPADE) names

@@ -2,8 +2,6 @@
 
 Each subpackage is one method, a ``HarnessAlgorithm`` with the code and the prompts that only it uses:
 
-- ``gepa``: GEPA, reflective prompt evolution (arXiv:2507.19457). Pareto parent selection and reflective rewrites
-  of one text file.
 - ``reefine``: Reefine (beta). A person's requests answered with changes to a coding harness.
 
 A recipe's ``evolution.method`` names a method by its built-in name (``BUILTIN_METHODS``), or names any other
@@ -22,7 +20,6 @@ from reef.train.harness_backend.contract import HarnessAlgorithm
 #: The built-in methods by name, as references.
 BUILTIN_METHODS: Mapping[str, str] = MappingProxyType(
     {
-        "gepa": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
         "reefine": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     }
 )
