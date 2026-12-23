@@ -14,6 +14,7 @@ from tests.support.trajectory_uploads import (
     UploadRecipe,
     atif,
     dispatcher_for,
+    served,
     trajectory_lines,
     upload_trajectories,
 )
@@ -97,19 +98,15 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
 def test_a_scenario_uses_a_trajectory_only_through_a_recipe_that_accepts_uploaded_trajectories(tmp_path):
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(batch_stage=RecordOnlyJobData))
 
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await create_scenario(client)
-            response = await upload_trajectories(client, AUTH, "trajectory-1")
-            assert response.status == 400
-            assert "does not accept uploaded trajectories" in await response.text()
-            assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
-            assert sample_ids(dispatcher) == []
+    async def check(client: TestClient) -> None:
+        await create_scenario(client)
+        response = await upload_trajectories(client, AUTH, "trajectory-1")
+        assert response.status == 400
+        assert "does not accept uploaded trajectories" in await response.text()
+        assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
+        assert sample_ids(dispatcher) == []
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)
 
 
 def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
@@ -118,60 +115,52 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
     def line(**fields) -> bytes:
         return json.dumps({**atif("t"), **fields}).encode() + b"\n"
 
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            response = await upload_trajectories(client, {}, "t")
-            assert response.status == 401
-            for lines in (
-                b"",
-                b"not json\n",
-                b"[1]\n",
-                line(session_id=""),
-                line(steps=[]),
-                line(schema_version="v1"),
-                line() + line(),
-                trajectory_lines(*(f"t{index}" for index in range(1001))),
-            ):
-                response = await upload_trajectories(client, AUTH, lines=lines)
-                assert response.status == 400, (lines[:80], await response.text())
-            for metadata in ({"kind": "task"}, {"kind": "trajectory", "scenarios": {"s": "eval"}}):
-                response = await client.post(
-                    f"{DATA}/trajectories",
-                    headers={**AUTH, "Content-Type": "application/x-ndjson"},
-                    params={"metadata": json.dumps(metadata)},
-                    data=trajectory_lines("t"),
-                )
-                assert response.status == 400, (metadata, await response.text())
-            # Trajectories come as JSON Lines alone: not as a JSON body, and not with another content type.
-            body = {"items": [{"id": "t", "content": atif("t"), "metadata": {"kind": "trajectory"}}]}
-            refused = await client.post(DATA, headers=AUTH, json=body)
-            assert refused.status == 400 and "JSON Lines" in await refused.text()
-            wrong = await client.post(f"{DATA}/trajectories", headers=AUTH, json=atif("t"))
-            assert wrong.status == 415
-            assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
+    async def check(client: TestClient) -> None:
+        response = await upload_trajectories(client, {}, "t")
+        assert response.status == 401
+        for lines in (
+            b"",
+            b"not json\n",
+            b"[1]\n",
+            line(session_id=""),
+            line(steps=[]),
+            line(schema_version="v1"),
+            line() + line(),
+            trajectory_lines(*(f"t{index}" for index in range(1001))),
+        ):
+            response = await upload_trajectories(client, AUTH, lines=lines)
+            assert response.status == 400, (lines[:80], await response.text())
+        for metadata in ({"kind": "task"}, {"kind": "trajectory", "scenarios": {"s": "eval"}}):
+            response = await client.post(
+                f"{DATA}/trajectories",
+                headers={**AUTH, "Content-Type": "application/x-ndjson"},
+                params={"metadata": json.dumps(metadata)},
+                data=trajectory_lines("t"),
+            )
+            assert response.status == 400, (metadata, await response.text())
+        # Trajectories come as JSON Lines alone: not as a JSON body, and not with another content type.
+        body = {"items": [{"id": "t", "content": atif("t"), "metadata": {"kind": "trajectory"}}]}
+        refused = await client.post(DATA, headers=AUTH, json=body)
+        assert refused.status == 400 and "JSON Lines" in await refused.text()
+        wrong = await client.post(f"{DATA}/trajectories", headers=AUTH, json=atif("t"))
+        assert wrong.status == 415
+        assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)
 
 
 def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_samples(tmp_path):
     recipe = UploadRecipe(task_stage=RenderingSamples)
     dispatcher = dispatcher_for(tmp_path, recipe)
 
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await create_scenario(client)
-            # The write does not render the trajectories: the pipeline skips "bad" when it reads it.
-            response = await upload_trajectories(client, AUTH, "t1", "bad", "t2")
-            assert response.status == 201, await response.text()
-            await wait_for_batches(recipe, 1)
+    async def check(client: TestClient) -> None:
+        await create_scenario(client)
+        # The write does not render the trajectories: the pipeline skips "bad" when it reads it.
+        response = await upload_trajectories(client, AUTH, "t1", "bad", "t2")
+        assert response.status == 201, await response.text()
+        await wait_for_batches(recipe, 1)
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)
     (batch,) = recipe.batches
     assert [sample.trajectory["session_id"] for sample in batch.samples] == ["t1", "t2"]
     training = {"tokens": [1, 2], "loss_mask": [1], "rollout_log_probs": []}
@@ -181,34 +170,30 @@ def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_sam
 def test_an_item_that_leaves_a_scenario_leaves_its_samples_and_the_item_stays(tmp_path):
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            # Items that name no scenario, or a scenario that does not exist yet, wait in the data store.
-            response = await upload_trajectories(client, AUTH, "t1", "t2", scenario=None)
-            assert response.status == 201
-            await create_scenario(client)
-            assert sample_ids(dispatcher) == []
-            response = await client.post(
-                f"{DATA}/metadata", headers=AUTH, json={"ids": ["t1", "t2"], "patch": {"scenarios": {"s": "train"}}}
-            )
-            assert response.status == 200, await response.text()
-            assert sample_ids(dispatcher) == ["t1", "t2"]
-            response = await client.post(
-                f"{DATA}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": {"scenarios": {"s": None}}}
-            )
-            assert response.status == 200
-            assert sample_ids(dispatcher) == ["t2"]
-            response = await client.delete(f"{DATA}/t2", headers=AUTH)
-            assert response.status == 200
-            assert sample_ids(dispatcher) == []
-            # The scenario's artifacts are in the data store too, as artifact items.
-            response = await client.get(f"{DATA}?kind=trajectory", headers=AUTH)
-            assert [item["id"] for item in (await response.json())["items"]] == ["t1"]
-            response = await client.get(f"{DATA}/t1", headers=AUTH)
-            assert (await response.json())["content"] == atif("t1")
-            assert (await client.get(f"{DATA}/t2", headers=AUTH)).status == 404
+    async def check(client: TestClient) -> None:
+        # Items that name no scenario, or a scenario that does not exist yet, wait in the data store.
+        response = await upload_trajectories(client, AUTH, "t1", "t2", scenario=None)
+        assert response.status == 201
+        await create_scenario(client)
+        assert sample_ids(dispatcher) == []
+        response = await client.post(
+            f"{DATA}/metadata", headers=AUTH, json={"ids": ["t1", "t2"], "patch": {"scenarios": {"s": "train"}}}
+        )
+        assert response.status == 200, await response.text()
+        assert sample_ids(dispatcher) == ["t1", "t2"]
+        response = await client.post(
+            f"{DATA}/metadata", headers=AUTH, json={"ids": ["t1"], "patch": {"scenarios": {"s": None}}}
+        )
+        assert response.status == 200
+        assert sample_ids(dispatcher) == ["t2"]
+        response = await client.delete(f"{DATA}/t2", headers=AUTH)
+        assert response.status == 200
+        assert sample_ids(dispatcher) == []
+        # The scenario's artifacts are in the data store too, as artifact items.
+        response = await client.get(f"{DATA}?kind=trajectory", headers=AUTH)
+        assert [item["id"] for item in (await response.json())["items"]] == ["t1"]
+        response = await client.get(f"{DATA}/t1", headers=AUTH)
+        assert (await response.json())["content"] == atif("t1")
+        assert (await client.get(f"{DATA}/t2", headers=AUTH)).status == 404
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)

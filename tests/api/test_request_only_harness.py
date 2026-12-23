@@ -6,11 +6,10 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
 from tests.support.runtime_stubs import RecordingComponent
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_trajectories
 
-from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import request_component
 from reef.control.scenario.live_objects import LiveObjects
@@ -104,18 +103,14 @@ def test_a_scenario_whose_default_tree_the_adapter_refuses_is_not_created(tmp_pa
     component.facts = HarnessFacts(get_adapter("python"))
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=LiveObjects(harness=component))
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            for _ in range(2):
-                # Refused before it is registered: the same request is refused again, not found to exist.
-                response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
-                assert response.status == 400
-                assert "the default root cannot start it" in await response.text()
+    async def check(client: TestClient) -> None:
+        for _ in range(2):
+            # Refused before it is registered: the same request is refused again, not found to exist.
+            response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
+            assert response.status == 400
+            assert "the default root cannot start it" in await response.text()
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)
 
 
 @pytest.mark.integration
@@ -125,39 +120,35 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
     assert request_component(Recipe(), live, ScenarioSettings()) == "harness"
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            assert (await upload_trajectories(client, AUTH, "t1", "t2")).status == 201
-            current = dispatcher.lifecycle.registry.get_or_create("s")
-            store = dispatcher.storage.sample_store("s", current.store)
-            store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
-            headers = {**AUTH, "x-reef-scenario": "s"}
-            body = {"text": "evolve", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
-            response = await client.post(
-                "/reef/train", headers=headers, json={**body, "parameters": {"objective": METHOD}}
-            )
-            assert response.status == 200, await response.text()
-            # A request with no samples gives its method too: the job reads the request beside no traces.
-            plain = {
-                "text": "evolve the rules",
-                "session": "",
-                "artifact_id": "",
-                "parameters": {"objective": "reefine"},
-            }
-            response = await client.post("/reef/train", headers=headers, json=plain)
-            assert response.status == 200, await response.text()
-            async with asyncio.timeout(20):
-                while len(component.jobs) < 2:
-                    await asyncio.sleep(0.02)
-            first, second = component.jobs
-            assert (first.component, first.parameters["objective"]) == ("harness", METHOD)
-            assert [sample.trajectory["session_id"] for sample in first.data.read().samples] == ["t1"]
-            assert second.parameters["objective"] == "reefine" and second.parameters["request"] is not None
-            settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()
-            assert settings["training_mode"] == "manual" and settings["recipe"] is None
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+        assert (await upload_trajectories(client, AUTH, "t1", "t2")).status == 201
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        store = dispatcher.storage.sample_store("s", current.store)
+        store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
+        headers = {**AUTH, "x-reef-scenario": "s"}
+        body = {"text": "evolve", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
+        response = await client.post(
+            "/reef/train", headers=headers, json={**body, "parameters": {"objective": METHOD}}
+        )
+        assert response.status == 200, await response.text()
+        # A request with no samples gives its method too: the job reads the request beside no traces.
+        plain = {
+            "text": "evolve the rules",
+            "session": "",
+            "artifact_id": "",
+            "parameters": {"objective": "reefine"},
+        }
+        response = await client.post("/reef/train", headers=headers, json=plain)
+        assert response.status == 200, await response.text()
+        async with asyncio.timeout(20):
+            while len(component.jobs) < 2:
+                await asyncio.sleep(0.02)
+        first, second = component.jobs
+        assert (first.component, first.parameters["objective"]) == ("harness", METHOD)
+        assert [sample.trajectory["session_id"] for sample in first.data.read().samples] == ["t1"]
+        assert second.parameters["objective"] == "reefine" and second.parameters["request"] is not None
+        settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()
+        assert settings["training_mode"] == "manual" and settings["recipe"] is None
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    served(dispatcher, check)
