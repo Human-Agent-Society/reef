@@ -81,7 +81,7 @@ def verifier_reward(task: str, result: TaskResult) -> float:
         raise ValueError(f"the verifier record names {row.get('task')!r}, not {task!r}")
     rewards = row.get("rewards")
     reward = primary_reward(rewards) if isinstance(rewards, Mapping) else row.get("reward")
-    if reward is None and isinstance(rewards, Mapping) and rewards:
+    if isinstance(rewards, Mapping) and len(rewards) > 1 and "reward" not in rewards:
         raise ValueError(f"the verifier for {task!r} wrote {sorted(rewards)} and no 'reward' entry")
     if row.get("failed") or reward is None:
         detail = f": {row['error']}" if row.get("error") else ""

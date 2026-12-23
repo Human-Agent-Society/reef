@@ -1,4 +1,4 @@
-/* eslint-disable @next/next/no-img-element -- GitHub avatars are remote, unoptimized images */
+/* oxlint-disable nextjs/no-img-element -- GitHub avatars are remote, unoptimized images */
 import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowRight, GitMerge, Star } from "lucide-react";
@@ -42,7 +42,8 @@ const recipeGroups = [
 
 export default function Home() {
   const stats = getRepoStats();
-  const now = stats.fetchedAt ? new Date(stats.fetchedAt) : new Date();
+  // Measure ages from the snapshot time; relativeDay uses the current time when there is none.
+  const fetchedAt = stats.fetchedAt ? new Date(stats.fetchedAt) : undefined;
   const commits = stats.commitsByDay.reduce((sum, day) => sum + day.count, 0);
   const ticker = tickerItems(stats.version, stats.versionDate, siteConfig.repository);
   const heroStats = [
@@ -119,7 +120,7 @@ export default function Home() {
                     <a href={pull.url} target="_blank" rel="noreferrer">
                       <img src={`${pull.avatar}&s=64`} alt="" width={28} height={28} loading="lazy" />
                       <span className="pull-title">{humanizePullTitle(pull.title)}</span>
-                      <span className="pull-meta">#{pull.number} · {pull.author} · {relativeDay(pull.mergedAt, now)}</span>
+                      <span className="pull-meta">#{pull.number} · {pull.author} · {relativeDay(pull.mergedAt, fetchedAt)}</span>
                     </a>
                   </li>
                 ))}
