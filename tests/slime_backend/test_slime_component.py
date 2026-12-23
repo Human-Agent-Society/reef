@@ -929,6 +929,76 @@ def test_a_resumed_job_that_records_a_saved_rollout_changes_the_kept_self_teache
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("failing", [None, "save", "record"])
+def test_an_opsd_job_trains_a_rollout_only_after_the_last_one_is_saved_and_recorded(
+    tmp_path, stacks, monkeypatch, failing
+) -> None:
+    stack = stacks(tmp_path, loss_family="opsd")
+    calls = {
+        "train": (stack.group, "async_train"),
+        "save": (stack.group, "save_model"),
+        "record": (stack.component, "save_checkpoint"),
+    }
+    made: list[str] = []
+
+    def watched(name, call):
+        def run_call(*arguments, **options):
+            made.append(name)
+            if name == failing:
+                raise RuntimeError(f"{name} failed")
+            return call(*arguments, **options)
+
+        return run_call
+
+    for name, (owner, attribute) in calls.items():
+        monkeypatch.setattr(owner, attribute, watched(name, getattr(owner, attribute)))
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0, 1.0, 1.0))),
+            {**parameters("opsd"), "save_interval": 2},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+
+    # The interval counts optimizer steps. The three steps are two rollouts, and each one has a checkpoint.
+    step_sizes = [call["external_step_sizes"] for call in stack.processor.calls]
+    if failing is None:
+        assert status.state == "finished", status.error
+        assert made == ["train", "save", "record", "train", "save", "record"]
+        assert step_sizes == [[1, 1], [1]]
+        assert [checkpoint.step for checkpoint in status.checkpoints] == [2, 3]
+    else:
+        assert status.state == "failed" and f"{failing} failed" in status.error
+        assert made == ["train", "save", "record"][: 2 if failing == "save" else 3]
+        assert step_sizes == [[1, 1]] and status.checkpoints == ()
+
+
+@pytest.mark.unit
+def test_opsd_has_no_job_whose_rollouts_can_stay_unsaved(tmp_path, stacks) -> None:
+    # Only Slime's own loop trains a rollout after one without a checkpoint. It runs dataset jobs and task jobs.
+    stack = stacks(tmp_path, loss_family="opsd", rollout_group=SimpleNamespace(close=lambda: None))
+    (tmp_path / "task").mkdir()
+    for data, own_loop in (
+        (JobData("dataset"), {"dataset": {"path": "/data/a.jsonl"}}),
+        (JobData("tasks", (TaskSample(tmp_path / "task"),)), {"harbor": {}}),
+    ):
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(data),
+            {**parameters("opsd"), **own_loop, "save_interval": 2},
+            scenario="s",
+        )
+        with pytest.raises(ValueError, match="needs the 'slime' loss family"):
+            stack.component.check_job(job)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "progress",
     ["before_save", "after_save", "after_start", "recorded", "foreign_owner", "wrong_rollout", "unsafe_start"],

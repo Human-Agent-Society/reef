@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import signal
@@ -2365,3 +2366,97 @@ def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_relea
     finally:
         set_handler(signal.SIGTERM, previous)
     assert exited.value.code == RELEASE_FAILED_EXIT_STATUS and sent == [moment]
+
+
+@pytest.mark.unit
+# The exit status of the handler that Ray installs while the runner starts. None: ``driver.main`` keeps its own.
+@pytest.mark.parametrize("ray_status", [None, signal.SIGTERM, 1])
+@pytest.mark.parametrize(
+    ("ending", "status"),
+    [
+        ("end of input", 0),
+        ("failed job", 1),
+        ("signal during the job", signal.SIGTERM),
+        ("failed start", 1),
+        ("signal during the start", signal.SIGTERM),
+        ("failed release of a failed start", RELEASE_FAILED_EXIT_STATUS),
+        ("signal before the runner is assigned", RELEASE_FAILED_EXIT_STATUS),
+    ],
+)
+def test_a_signal_at_any_line_claims_no_release_that_did_not_run(tmp_path, monkeypatch, ending, status, ray_status):
+    events: list[str] = []
+
+    class EndingRunner(Runner):
+        def run(self, job, directory):
+            if ending == "failed job":
+                raise RuntimeError("the workers died")
+            if ending == "signal during the job":
+                signal.raise_signal(signal.SIGTERM)
+            return {}
+
+        def close(self):
+            events.append("release")
+
+    def start(settings, job, directory, *, serving):
+        events.append("start")
+        if ray_status is not None:
+            signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(ray_status))
+        if ending == "failed release of a failed start":
+            raise slime_runner.WorkerReleaseError("the workers did not end")
+        if ending in ("failed start", "signal during the start"):
+            # As start_slime_runner does before it raises the error or the SystemExit of a signal.
+            events.append("release")
+            if ending == "failed start":
+                raise RuntimeError("the workers did not start")
+            signal.raise_signal(signal.SIGTERM)
+        return EndingRunner(settings, {})
+
+    class InterruptedReturn:
+        """``start`` with a signal after it returned, so the error does not come from ``start`` and no one has the
+        runner."""
+
+        __code__ = start.__code__
+
+        def __call__(self, *arguments, **options):
+            start(*arguments, **options)
+            signal.raise_signal(signal.SIGTERM)
+
+    def send_at_line(frame, event, argument):
+        """Send SIGTERM before the line number ``line`` of those that ``driver.main`` runs after the start."""
+        if frame.f_code is not driver.main.__code__:
+            return None
+        if event == "line" and "start" in events:
+            events.append("line")
+            if events.count("line") == line:
+                events.append("signal")
+                signal.raise_signal(signal.SIGTERM)
+        return send_at_line
+
+    is_lost = ending == "signal before the runner is assigned"
+    monkeypatch.setattr(driver, "start_slime_runner", InterruptedReturn() if is_lost else start)
+    directory = job_directory(tmp_path, batch_for(0), False)
+    handler, trace = signal.getsignal(signal.SIGTERM), sys.gettrace()
+    try:
+        for line in itertools.count(1):
+            events.clear()
+            monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+            sys.settrace(send_at_line)
+            try:
+                driver.main([str(directory)])
+                exited = 0
+            except SystemExit as exc:
+                exited = exc.code
+            except RuntimeError:
+                # The exit status of Python after an error.
+                exited = 1
+            finally:
+                sys.settrace(trace)
+            assert "release" in events or exited == RELEASE_FAILED_EXIT_STATUS, f"line {line} exits with {exited}"
+            if "signal" not in events:
+                # The driver ended before this line, so no signal changed its status.
+                break
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+    if ending == "signal during the start" and ray_status is not None:
+        status = ray_status
+    assert line > 5 and exited == status
