@@ -71,7 +71,7 @@ class ServiceSettings:
             "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
             "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
             "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
-            "model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it."
+            "model that its scenario serves at this URL too (default: reef.recipe-api-url). Other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -258,8 +258,9 @@ class ServiceSettings:
         "openai",
         public_path=("inference", "upstream_api"),
         help=(
-            "Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or "
-            "anthropic (Anthropic Messages)."
+            "The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI "
+            "Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, it is an entry of that list: "
+            "by default openai when the list has it, else the first entry."
         ),
     )
     #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
@@ -267,7 +268,7 @@ class ServiceSettings:
         (),
         public_path=("inference", "upstream_apis"),
         help=(
-            "Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
+            "The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
             "With openai in the list, Reef converts calls in the other dialects to it."
         ),
     )
@@ -596,7 +597,8 @@ class ServiceSettings:
         help=(
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
-            "in the control process. The reads send the first token of reef.tokens."
+            "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
+            "unless its host is loopback."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
@@ -627,7 +629,7 @@ class ServiceSettings:
         help=(
             "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
             "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
-            "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
+            "uses the sources of reef.recipe-host, if it sets them, else the deployment keeps none."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
@@ -636,7 +638,7 @@ class ServiceSettings:
         public_path=("reef", "recipe_api_url"),
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
-            "sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. "
+            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
             "Unset fails every round of a recipe run with an error that names this setting."
         ),
     )
@@ -766,7 +768,7 @@ class ServiceSettings:
     harness_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
-            ("The harness section as a JSON/YAML object on the command line; its keys are listed below."),
+            ("The harness section as a JSON or YAML object on the command line."),
             path=("harness",),
         ),
     )
@@ -1101,3 +1103,9 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             public_path=("reef", "routing_deployment"),
         ),
     )
+
+
+def setting_name(field_name: str) -> str:
+    """The public name of the setting that the field ``field_name`` of ``ServiceSettings`` declares, such as
+    ``storage.work-max-attempts``, for a message. Raise ``KeyError`` for a field that declares no setting."""
+    return {argument.name: argument.public_name for argument in service_config_arguments()}[field_name]

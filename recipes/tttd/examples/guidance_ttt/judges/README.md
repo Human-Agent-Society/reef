@@ -6,8 +6,9 @@ task and checks it.
 Run these commands from `recipes/tttd/examples/guidance_ttt/`. Start one judge per port:
 
 - Set `GUIDANCE_JUDGE_URL` for the host harness.
-- Set `GUIDANCE_JUDGE_CONTAINER_URL` for Harbor's Docker container. For the three new tasks, it defaults to
-  `http://host.docker.internal:8082`. The judge must listen on an interface that this host gateway reaches.
+- Set `GUIDANCE_JUDGE_CONTAINER_URL` for Harbor's Docker container. It defaults to `http://host.docker.internal:8081`
+  for `polyomino_packing`, and to `http://host.docker.internal:8082` for the other tasks. The judge must listen on an
+  interface that this host gateway reaches.
 
 Run candidate evaluators on dedicated workers without model-provider credentials. The Lasso adapter uses a fresh
 network-disabled Docker container for each candidate. AHC gives the execution limits to ALE-Bench. TriMul uses a
@@ -40,9 +41,7 @@ The upstream SimpleTES checkout is pinned to
 `47d3413da1d85dc24341219d47452d2601e56a57`.
 Its evaluator owns the 17 cases, float64 requirement, `1e-6` objective tolerance,
 and inverse geometric-mean timing score. The candidate is a Python wrapper
-with `CPP_CODE`, not a standalone C++ file.
-
-The adapter imposes a 600-second
+with `CPP_CODE`, not a standalone C++ file. The adapter imposes a 600-second
 wall-clock limit, four CPU cores, and 16 GiB of memory per candidate.
 
 Hardware and thread settings affect timing. These defaults do not guarantee

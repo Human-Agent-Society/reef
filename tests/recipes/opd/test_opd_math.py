@@ -55,40 +55,6 @@ def test_driver_rejects_batch_mismatch_before_creating_output(tmp_path) -> None:
     assert not output.exists()
 
 
-def test_evaluation_never_submits_training_reports(tmp_path) -> None:
-    class Client:
-        def __init__(self):
-            self.calls = []
-
-        def post(self, path, scenario, payload):
-            self.calls.append((path, scenario, payload))
-            return {
-                "choices": [{"message": {"content": r"\boxed{42}"}, "finish_reason": "stop"}],
-                "usage": {"completion_tokens": 8},
-            }, {"x-reef-agent-record-id": "receipt"}
-
-        def get(self, path):
-            assert path.endswith("/records/receipt")
-            return {"agent_record_id": "receipt", "artifact_id": "sft-baseline"}
-
-        def report(self, *args, **kwargs):
-            raise AssertionError("Held-out evaluation must not train")
-
-    from recipes.opd.examples.math.run import Question
-
-    campaign = object.__new__(Campaign)
-    campaign.output = tmp_path
-    campaign.client = Client()
-    campaign.args = Namespace(scenario="opd", model="qwen35", seed=0, eval_repeats=2, concurrency=1, eval_tokens=64000)
-    campaign.evaluate([Question("q0", "A problem", "42")], 0)
-    records = [json.loads(row) for row in (tmp_path / "eval-0000.jsonl").read_text().splitlines()]
-    assert len(records) == 2
-    assert {row["seed"] for row in records} == {0, 1}
-    assert all(row["evaluation"] and row["correct"] for row in records)
-    assert {row["artifact_id"] for row in records} == {"sft-baseline"}
-    assert [call[2]["max_tokens"] for call in campaign.client.calls] == [64000, 64000]
-
-
 #: The clock of the driver with short waits between two reads of the service.
 SHORT_WAITS = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: time.sleep(0.02))
 

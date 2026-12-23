@@ -101,7 +101,7 @@ class RecordingControlTarget(
     def scenario_reloaded(self, instance: Scenario) -> None:
         return
 
-    def scenario_committed(self, instance: Scenario, *, publish: bool = True) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
         return
 
     def close_replaced(self, instance: Scenario) -> None:

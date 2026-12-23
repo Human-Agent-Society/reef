@@ -29,6 +29,10 @@ able to reach each other on loopback. The native server also binds the host's ot
 addresses, because each round of the recipe runs in a Docker container and calls it at
 `OPD_RECIPE_API_URL`. Docker's bridge has the address `172.17.0.1` by default.
 
+When the GPU environment is the Reef image, give it
+[access to the host's Docker](../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image) and the
+mount `-v /work:/work`: the host's Docker reads the files of each round below `OPD_RUN_DIR` at the same path.
+
 From the repository root, prepare the model directories, four DeepMath prompts,
 and a fresh directory for the native run. Set `OPD_MODEL_PATH`, `OPD_RUN_DIR` and
 `REEF_TOKEN` to the same values in both shells.

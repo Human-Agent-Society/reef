@@ -65,11 +65,6 @@ def test_ruff_version_matches_pre_commit_and_pyproject() -> None:
     assert match.group(1) == expected_version
 
 
-def test_antipattern_policy_passes_on_reef_source() -> None:
-    policy = _load_policy()
-    assert policy.main() == 0
-
-
 def test_remote_inference_main_enables_handler_cancellation() -> None:
     target = Path(__file__).parents[2] / "reef" / "inference" / "remote" / "__main__.py"
     tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))

@@ -20,6 +20,7 @@ class ImportanceSamplingLoss(TinkerAlgorithm):
     """The trajectory advantage on every response token the loss mask selects."""
 
     name = "importance_sampling"
+    loss_fn = "importance_sampling"
 
     def check_kl_coef(self, kl_coef: float) -> None:
         if kl_coef:

@@ -80,11 +80,37 @@ def test_untrusted_origins_cannot_execute_even_simple_requests():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Origin" not in response.headers
+                body = await response.json()
+                assert body["error"]["code"] == "forbidden" and body["request_id"] == response.headers["X-Request-ID"]
             assert calls == []
             # Existing SDKs have no Origin and retain their prior behavior.
             response = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
             assert response.status == 200
             assert "Access-Control-Allow-Origin" not in response.headers
+
+    asyncio.run(run())
+
+
+def test_untrusted_origin_on_a_model_route_answers_plain_text_403():
+    from reef.core.http.errors import MODEL_ROUTES
+
+    async def run():
+        app = web.Application(middlewares=[create_authentication_middleware("local-secret")])
+
+        async def model_call(request):
+            return web.json_response({"ok": True})
+
+        route = app.router.add_post("/v1/chat/completions", model_call)
+        app[MODEL_ROUTES] = {route}
+        configure_browser_access(app, (ORIGIN,))
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://evil.example", "Authorization": "Bearer local-secret"},
+            )
+            assert response.status == 403
+            assert response.content_type == "text/plain"
+            assert await response.text() == "console origin is not allowed"
 
     asyncio.run(run())
 
@@ -104,6 +130,7 @@ def test_preflight_rejects_unlisted_headers_and_methods():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Methods" not in response.headers
+                assert (await response.json())["error"]["code"] == "forbidden"
             assert calls == []
 
     asyncio.run(run())

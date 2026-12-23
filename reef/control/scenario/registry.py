@@ -33,7 +33,7 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import activation_setting, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
 
@@ -57,10 +57,11 @@ class ScenarioLifecycle(ABC):
         progress of the commit history, so the records after it need a record selection again."""
 
     @abstractmethod
-    def scenario_committed(self, instance: Scenario, *, publish: bool = True) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
         """React to a commit of ``instance`` that can change what it serves: a training step, an activation, a
-        served or stopped artifact. The commit is durable already, so this does not raise. The caller holds the
-        scenario's lock."""
+        served or stopped artifact. When ``publish_served`` is false, the caller already published the scenario's
+        serving request. The commit is durable already, so this does not raise. The caller holds the scenario's
+        lock."""
 
     @abstractmethod
     def close_replaced(self, instance: Scenario) -> None:
@@ -553,12 +554,14 @@ class ScenarioRegistry:
     def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
         """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
         (``ScenarioFactory.mounted_recipe``), and a recipe of a recipe source starts once in a recipe process
-        (``check_source_recipes``); the scenario need not exist. Raise ``ValueError`` for a recipe of another shape,
-        or one that the checks refuse."""
+        (``check_source_recipes``), and that its activation rule can activate an artifact
+        (``check_rule_can_activate``); the scenario need not exist. Raise ``ValueError`` for a recipe of another
+        shape, or one that the checks refuse."""
         try:
             mounted = self.factory.mounted_recipe(scenario, checked_recipe(recipe))
             check_source_recipes(mounted, self.factory.live, scenario)
-        except RecipeConfigError as exc:
+            check_rule_can_activate(mounted.activation_rule())
+        except (PluginConfigError, RecipeConfigError) as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
 
     def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
@@ -632,6 +635,13 @@ class ScenarioRegistry:
                 instance.name,
                 exc,
             )
+        try:
+            check_rule_can_activate(rule)
+        except PluginConfigError as exc:
+            logger.warning(
+                "Scenario %r keeps serving, but its activation rule is refused at a new mount: %s", instance.name, exc
+            )
+            return
         if settings.artifact_evaluation is None and rule.reads_scores():
             logger.warning(
                 "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",
@@ -645,8 +655,9 @@ class ScenarioRegistry:
         Reef stores no mode of its own (RFC #2117): the stored ``ScenarioSettings.training_mode`` is ignored.
 
         A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
-        warning: it activates no new artifact. A serving config that the runtime
-        now refuses loads with a warning: the scenario serves with the
+        warning: it activates no new artifact. So does a scenario whose rule a new mount
+        refuses (``check_rule_can_activate``): the scenario keeps serving. A serving config
+        that the runtime now refuses loads with a warning: the scenario serves with the
         deployment's values, and the stored config stays for a person to change.
         Any other failure closes the instance.
         """

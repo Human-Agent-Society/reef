@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-import time
 from contextlib import closing
 
 import pytest
+from sqlalchemy.exc import IntegrityError, OperationalError
+from tests.support.polling import wait_until
 
 from reef.core.work.queue import MAX_LOG_LINES, NewWork
 from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
+from reef.protocol.base import ReefError
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkLogLine
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -65,6 +68,7 @@ def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, capl
 
 @pytest.mark.unit
 def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(queue, caplog, monkeypatch):
+    assert MAX_LOG_LINES == 2000
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 5)
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, lines=9).run_once()
@@ -81,7 +85,6 @@ def test_a_worker_without_a_log_keeps_nothing(queue, caplog):
     with caplog.at_level(logging.INFO, logger="reef"):
         assert Quiet(queue).run_once()
     assert queue.logs.read("jobs", "a", 1) == ()
-    assert MAX_LOG_LINES == 2000
 
 
 class Judge(BackgroundJobRunner):
@@ -91,7 +94,7 @@ class Judge(BackgroundJobRunner):
         self.release = threading.Event()
 
     async def run(self, job):
-        await asyncio.to_thread(self.release.wait, 5)
+        await asyncio.to_thread(self.release.wait)
         logger.info("judged %s", job.receipt)
         return job
 
@@ -112,78 +115,361 @@ def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_a
             assert Submitting(queue).run_once()
             assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit"]
             judge.release.set()
-            while not background.poll():
-                time.sleep(0.01)
+            wait_until(lambda: bool(background.poll()), message="background job did not finish")
             # The job ended after its attempt: the flusher writes its line to that attempt.
             work_logs.FLUSHER.flush()
     finally:
+        judge.release.set()
         background.close()
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit", "judged r1"]
 
 
-@pytest.mark.unit
-def test_permanent_flush_failure_drops_batch_and_drains_flusher(queue, caplog):
-    from reef.storage.coordination.work_queue import WorkLeaseLostError
-
+@pytest.fixture
+def item(queue):
+    """The attempt that a worker took; its log is empty."""
     item = queue.take("jobs", "w", ["job"])
     assert item is not None
-    log = work_logs.AttemptLog(queue, item)
-    attempts = 0
+    return item
 
-    def fail_permanently(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        raise WorkLeaseLostError("lease lost")
 
-    queue.logs.append = fail_permanently
-    record = logging.LogRecord("reef.test", logging.INFO, __file__, 1, "hello", (), None)
-    log.add(record)
-    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
-        work_logs.FLUSHER.flush()
-    assert attempts == 1
-    assert log not in work_logs.FLUSHER.held
-    assert log.pending == []
-    assert "permanent flush failure" in caplog.text
+@pytest.fixture
+def flusher(monkeypatch):
+    """The flusher that the module uses. It has a thread already, so it starts none: only the test flushes."""
+    flusher = work_logs.Flusher()
+    flusher.thread = threading.current_thread()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    return flusher
+
+
+def fail_first_append(monkeypatch, queue, error: Exception) -> None:
+    """Raise ``error`` from the next write of log lines; the writes after it reach the queue."""
+    real_append = queue.logs.append
+
+    def fail(*args, **kwargs):
+        monkeypatch.setattr(queue.logs, "append", real_append)
+        raise error
+
+    monkeypatch.setattr(queue.logs, "append", fail)
+
+
+def make_log_record(message: str) -> logging.LogRecord:
+    return logging.LogRecord("reef.test.work_logs", logging.INFO, __file__, 1, message, (), None)
 
 
 @pytest.mark.unit
-def test_transient_flush_failure_retries_with_backoff_then_drops(queue, caplog):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    log = work_logs.AttemptLog(queue, item)
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorkLeaseLostError("lease lost"),
+        ReefError("the coordination database is closed"),
+        ValueError("invalid log payload"),
+        IntegrityError("INSERT INTO work_log ...", {}, Exception("duplicate")),
+    ],
+)
+def test_attempt_log_drops_permanent_failure_after_one_log(queue, item, flusher, caplog, monkeypatch, error):
     calls = 0
 
-    def fail_transiently(*args, **kwargs):
+    def fail_append(*args, **kwargs):
         nonlocal calls
         calls += 1
-        raise OSError("db unreachable")
+        raise error
 
-    queue.logs.append = fail_transiently
-    record = logging.LogRecord("reef.test", logging.INFO, __file__, 1, "transient", (), None)
-    log.add(record)
-    now = 100.0
+    monkeypatch.setattr(queue.logs, "append", fail_append)
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("hello"))
+    assert log in flusher.held
+
     with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
-        for retry in range(work_logs.MAX_FLUSH_RETRIES):
-            work_logs.FLUSHER.flush(now=now)
-            assert calls == retry + 1
-            assert log in work_logs.FLUSHER.held
-            # Flushing before the backoff expires does not hit the store again.
-            work_logs.FLUSHER.flush(now=now + 0.5)
-            assert calls == retry + 1
-            now += 60.0
-        work_logs.FLUSHER.flush(now=now)
-    assert calls == work_logs.MAX_FLUSH_RETRIES + 1
-    assert log not in work_logs.FLUSHER.held
+        # The first flush is the log's own, as at the end of an attempt: the log must leave the flusher itself.
+        log.flush()
+        assert flusher.held == set()
+        flusher.flush()
+
+    assert calls == 1
     assert log.pending == []
-    assert "transient flush failures" in caplog.text
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert caplog.records[0].exc_info is None
+    assert "dropped 1 log lines" in caplog.records[0].message
 
 
 @pytest.mark.unit
-def test_sql_work_logs_append_is_idempotent(queue):
-    from reef.core.work.queue import WorkLogLine
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("INSERT INTO work_log ...", {}, Exception("database is locked")),
+        WorkConflictError("log batch skips a line"),
+    ],
+)
+def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drops(
+    queue, item, flusher, caplog, monkeypatch, error
+):
+    clock = [100.0]
+    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
+    calls: list[float] = []
 
-    lines = [WorkLogLine(0, 1.0, "INFO", "reef.test", "first"), WorkLogLine(1, 2.0, "INFO", "reef.test", "second")]
-    queue.logs.append("jobs", "a", 1, lines)
-    queue.logs.append("jobs", "a", 1, lines)
-    stored = queue.logs.read("jobs", "a", 1)
-    assert [line.message for line in stored] == ["first", "second"]
+    def fail_append(*args, **kwargs):
+        calls.append(clock[0])
+        raise error
+
+    monkeypatch.setattr(queue.logs, "append", fail_append)
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("hello"))
+
+    expected_delays = [
+        min(work_logs.FLUSH_RETRY_MAX_SECONDS, work_logs.FLUSH_RETRY_BASE_SECONDS * (2**attempt))
+        for attempt in range(work_logs.MAX_FLUSH_RETRIES)
+    ]
+    expected_times = [100.0]
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+        assert len(calls) == 1
+        assert log in flusher.held
+        for delay in expected_delays:
+            clock[0] += delay - 0.1
+            flusher.flush()
+            assert len(calls) == len(expected_times)
+            assert log in flusher.held
+            clock[0] += 0.1
+            expected_times.append(clock[0])
+            flusher.flush()
+            assert len(calls) == len(expected_times)
+        clock[0] += 120.0
+        flusher.flush()
+
+    assert calls == expected_times
+    assert len(calls) == work_logs.MAX_FLUSH_RETRIES + 1
+    assert flusher.held == set()
+    assert log.pending == []
+    assert log.count == 0
+    assert log.retry_count == 0
+    assert log.next_flush_at is None
+    assert caplog.records[-1].levelno == logging.ERROR
+    assert f"after {work_logs.MAX_FLUSH_RETRIES} retries" in caplog.records[-1].message
+
+
+@pytest.mark.unit
+def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, item, flusher, caplog, monkeypatch):
+    clock = [50.0]
+    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
+    fail_first_append(monkeypatch, queue, OSError("temporary network error"))
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("first"))
+
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+        assert log in flusher.held
+        assert log.retry_count == 1
+        clock[0] += work_logs.FLUSH_RETRY_BASE_SECONDS
+        flusher.flush()
+
+    assert flusher.held == set()
+    assert log.pending == []
+    assert log.retry_count == 0
+    assert log.next_flush_at is None
+    assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["first"]
+
+
+@pytest.mark.unit
+def test_capture_log_final_flush_bypasses_backoff(queue, item, flusher, caplog, monkeypatch):
+    clock = [200.0]
+    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
+    fail_first_append(monkeypatch, queue, OSError("temporary disconnect"))
+    with caplog.at_level(logging.INFO, logger="reef"), work_logs.capture_log(queue, item):
+        logger.info("final line")
+        flusher.flush()
+        assert work_logs.CURRENT_LOG.get() is not None
+        assert work_logs.CURRENT_LOG.get().retry_count == 1
+        # Do not advance clock; exiting capture_log must force the final flush.
+
+    assert flusher.held == set()
+    # flusher.flush() ran on this thread inside capture_log, so its warning also entered the attempt log.
+    messages = [line.message for line in queue.logs.read("jobs", "a", 1)]
+    assert messages[0] == "final line"
+
+
+@pytest.mark.unit
+def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_count(queue, item, flusher, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def blocked_fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=5)
+        raise OSError("transient")
+
+    monkeypatch.setattr(queue.logs, "append", blocked_fail)
+    log = work_logs.AttemptLog(queue, item)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("hello"))
+
+    first = threading.Thread(target=log.flush)
+    second = threading.Thread(target=lambda: log.flush(force=True))
+    first.start()
+    assert entered.wait(timeout=5)
+    second.start()
+    # Second flush must block on flush_lock rather than seeing empty pending and resetting retry_count.
+    second.join(timeout=0.05)
+    assert second.is_alive()
+    assert log.retry_count == work_logs.MAX_FLUSH_RETRIES
+    release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert calls == 1
+    assert flusher.held == set()
+    assert log.pending == []
+    assert log.count == 0
+
+
+@pytest.mark.unit
+def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored(
+    queue, item, flusher, caplog, monkeypatch
+):
+    real_append = queue.logs.append
+    real_read = queue.logs.read
+
+    def strict_append(q_name, item_id, attempt, lines, *, created_sequence=None):
+        existing = {line.number: line for line in real_read(q_name, item_id, attempt, after=-1, limit=1000)}
+        if lines and lines[0].number and lines[0].number - 1 not in existing:
+            raise WorkConflictError("log batch skips a line")
+        for line in lines:
+            stored = existing.get(line.number)
+            if stored is not None and stored != line:
+                raise WorkConflictError("log number already has different content")
+        return real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    # Subcase A: line 0 dropped permanently without reaching the server; next line rewinds to 0 and succeeds.
+    fail_once = True
+
+    def fail_then_strict(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise ValueError("bad payload")
+        return strict_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", fail_then_strict)
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("dropped"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.count == 0
+    assert flusher.held == set()
+    log.add(make_log_record("kept-0"))
+    flusher.flush()
+    assert [line.number for line in real_read("jobs", "a", 1)] == [0]
+    assert [line.message for line in real_read("jobs", "a", 1)] == ["kept-0"]
+
+    # Subcase B: timed-out write actually persisted line 1 before retries exhausted; rewound line 1 conflicts,
+    # resyncs from stored_next_number() == 2, rebases to line 2, and succeeds.
+    commit_then_fail = True
+
+    def commit_then_drop(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal commit_then_fail
+        if commit_then_fail:
+            commit_then_fail = False
+            real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+            raise OSError("timed out after commit")
+        return strict_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", commit_then_drop)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("persisted-before-timeout"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.count == 1
+    log.add(make_log_record("after-recovery"))
+    flusher.flush()
+    stored = real_read("jobs", "a", 1)
+    assert [(line.number, line.message) for line in stored] == [
+        (0, "kept-0"),
+        (1, "persisted-before-timeout"),
+        (2, "after-recovery"),
+    ]
+
+    # Subcase C: direct SQLWorkLogs (without strict_append) preserves old line 3 without raising
+    # WorkConflictError; needs_resync reconciles stored_next_number() == 4 before reusing line 3.
+    sql_commit_then_fail = True
+
+    def sql_commit_then_drop(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal sql_commit_then_fail
+        if sql_commit_then_fail:
+            sql_commit_then_fail = False
+            real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+            raise OSError("timed out after SQL commit")
+        return real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", sql_commit_then_drop)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("sql-persisted-before-timeout"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.needs_resync is True
+    log.add(make_log_record("sql-after-recovery"))
+    flusher.flush()
+    assert log.needs_resync is False
+    assert [(line.number, line.message) for line in real_read("jobs", "a", 1)] == [
+        (0, "kept-0"),
+        (1, "persisted-before-timeout"),
+        (2, "after-recovery"),
+        (3, "sql-persisted-before-timeout"),
+        (4, "sql-after-recovery"),
+    ]
+
+
+@pytest.mark.unit
+def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, item, flusher, monkeypatch):
+    monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
+    log = work_logs.AttemptLog(queue, item)
+    for idx in range(6):
+        log.add(make_log_record(f"line-{idx}"))
+    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
+    assert log.pending[-1].message == "the log was cut after 4 lines"
+
+    # Simulate lines 0 and 1 having been detached into an in-flight batch that is then dropped.
+    with log.lock:
+        log.pending = log.pending[2:]
+        log.rebase_pending_locked(0)
+    assert [line.number for line in log.pending] == [0, 1]
+    assert all("was cut" not in line.message for line in log.pending)
+    assert log.count == 2
+
+    for idx in range(3):
+        log.add(make_log_record(f"after-rewind-{idx}"))
+    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
+    assert log.pending[-1].message == "the log was cut after 4 lines"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("via_conflict", [False, True])
+def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeypatch, via_conflict):
+    monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 2)
+    queue.logs.append(
+        "jobs",
+        item.id,
+        item.attempt_count,
+        [
+            WorkLogLine(0, 1.0, "INFO", "test", "line-0"),
+            WorkLogLine(1, 2.0, "INFO", "test", "line-1"),
+        ],
+        created_sequence=item.created_sequence,
+    )
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("line-2"))
+    if via_conflict:
+        fail_first_append(monkeypatch, queue, WorkConflictError("row already committed"))
+    else:
+        log.needs_resync = True
+    log.flush(force=True)
+    stored = queue.logs.read("jobs", item.id, item.attempt_count, after=-1, limit=10)
+    assert [(line.number, line.message) for line in stored] == [
+        (0, "line-0"),
+        (1, "line-1"),
+        (2, "the log was cut after 2 lines"),
+    ]
+    assert log.count == 3

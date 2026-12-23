@@ -15,19 +15,15 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.core.errors import ConfigError, DeployConfigError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.protocol.base import ReefError
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import RequestType
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.records import RecordConflictError, RecordStore
+from reef.storage.scenario.records import RecordStore
 
 
 @pytest.mark.unit
-def test_record_types_live_in_protocol_and_storage() -> None:
-    assert tuple(RequestType) == (RequestType.INFERENCE, RequestType.REPORT)
-    assert AgentRecord.__module__ == "reef.protocol.records"
-    assert RecordStore.__module__ == "reef.storage.scenario.records"
-    assert inspect.isabstract(RecordStore)
-    assert issubclass(ItemRecordStore, RecordStore)
-    assert all(symbol is not None for symbol in (RecordConflictError,))
+def test_the_record_types_keep_their_stored_values_and_the_record_store_is_an_interface() -> None:
+    assert [request_type.value for request_type in RequestType] == ["inference", "report"]
+    assert inspect.isabstract(RecordStore) and issubclass(ItemRecordStore, RecordStore)
 
 
 @pytest.mark.unit

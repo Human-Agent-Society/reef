@@ -29,7 +29,6 @@ from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TT
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials
-from reef.storage.scenario.records import RecordRetention
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.train.manager import TrainingManager
 
@@ -69,27 +68,27 @@ class ServerSection:
         if self.routing_manifest is not None and (
             not isinstance(self.routing_manifest, str) or not self.routing_manifest
         ):
-            raise ValueError("reef.routing_manifest must be a non-empty path")
+            raise ValueError("reef.routing-manifest must be a non-empty path")
         if self.scenario_idle_unload_s is not None and self.scenario_idle_unload_s <= 0:
-            raise ValueError("reef.scenario_idle_unload_s must be positive")
+            raise ValueError("reef.scenario-idle-unload-s must be positive")
         ScenarioLimits(max_loaded_scenarios=self.max_loaded_scenarios, max_scenarios=self.max_scenarios)
         if self.scenario_admission is not None:
             if self.max_loaded_scenarios is not None or self.max_scenarios is not None:
                 raise ValueError(
-                    "reef.max_loaded_scenarios and reef.max_scenarios configure the built-in admission; "
-                    "a reef.scenario_admission plugin reads its own config"
+                    "reef.max-loaded-scenarios and reef.max-scenarios configure the built-in admission; "
+                    "a reef.scenario-admission plugin reads its own config"
                 )
-            ScenarioAdmission.reference(self.scenario_admission, setting="reef.scenario_admission")
+            ScenarioAdmission.reference(self.scenario_admission, setting="reef.scenario-admission")
         if self.recipe_host is not None:
-            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
+            RecipeHost.reference(self.recipe_host, setting="reef.recipe-host", builtins=RECIPE_HOSTS)
         if self.recipe_sources is not None:
-            RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
+            RecipeSources.reference(self.recipe_sources, setting="reef.recipe-sources", builtins=RECIPE_SOURCES)
         if self.recipe_api_url is not None and (
             urlsplit(self.recipe_api_url).scheme not in ("http", "https") or not urlsplit(self.recipe_api_url).hostname
         ):
-            raise ValueError("reef.recipe_api_url must be an absolute http or https URL")
+            raise ValueError("reef.recipe-api-url must be an absolute http or https URL")
         if not isinstance(self.recipe_harbor, str) or not self.recipe_harbor.strip():
-            raise ValueError("reef.recipe_harbor must name the Harbor program")
+            raise ValueError("reef.recipe-harbor must name the Harbor program")
 
     def routed_service(self, *, inference_timeout_seconds: float) -> RoutedServiceSettings:
         """The settings that the controller of a routing deployment reads."""
@@ -144,7 +143,7 @@ class InferenceSection:
         if connection_limit is not None and (
             isinstance(connection_limit, bool) or not isinstance(connection_limit, int) or connection_limit < 1
         ):
-            raise ValueError("inference.connection_limit must be a positive integer")
+            raise ValueError("inference.connection-limit must be a positive integer")
         adapters = self.inference_max_loaded_adapters
         if isinstance(adapters, bool) or not isinstance(adapters, int) or adapters <= 0:
             raise ValueError("inference.max-loaded-adapters must be a positive int")
@@ -194,7 +193,7 @@ class TrainingSection:
             TrainingManager.reference(self.training_manager, setting="training.manager")
         max_jobs = self.training_max_jobs
         if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 1:
-            raise ValueError("training.max_jobs must be a positive integer")
+            raise ValueError("training.max-jobs must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,66 +246,70 @@ class StorageSection:
     agent_record_retention_max_bytes: int = 21474836480
 
     def __post_init__(self) -> None:
-        RecordRetention(max_bytes=self.agent_record_retention_max_bytes)
+        retained_bytes = self.agent_record_retention_max_bytes
+        if isinstance(retained_bytes, bool) or not isinstance(retained_bytes, int) or retained_bytes < 1:
+            raise ValueError("storage.agent-record-retention-max-bytes must be a positive integer")
         if self.artifact_backend != "git_lfs":
             if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
-                raise ValueError("storage.artifact_backend must be git_lfs or 'package.module:ClassName'")
-            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact_backend")
+                raise ValueError("storage.artifact-backend must be git_lfs or 'package.module:ClassName'")
+            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact-backend")
             if self.artifact_repository != ".reef/artifacts.git":
                 raise ValueError(
-                    "storage.artifact_repository requires storage.artifact_backend: git_lfs; "
+                    "storage.artifact-repository requires storage.artifact-backend: git_lfs; "
                     "a plugin backend reads its own config"
                 )
         for reader in self.artifact_sources:
-            ArtifactSourceReader.reference(reader, setting="storage.artifact_sources")
+            ArtifactSourceReader.reference(reader, setting="storage.artifact-sources")
         if self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("storage.record_backend must be sqlite or postgres")
+            raise ValueError("storage.record-backend must be sqlite or postgres")
         if isinstance(self.work_max_attempts, bool) or not isinstance(self.work_max_attempts, int):
-            raise ValueError("storage.work_max_attempts must be an integer")
+            raise ValueError("storage.work-max-attempts must be an integer")
         if self.work_max_attempts < 1:
-            raise ValueError("storage.work_max_attempts must be at least 1")
+            raise ValueError("storage.work-max-attempts must be at least 1")
         if not math.isfinite(self.work_retention_s) or self.work_retention_s <= 0:
-            raise ValueError("storage.work_retention_s must be a positive number of seconds")
+            raise ValueError("storage.work-retention-s must be a positive number of seconds")
         if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
-            raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
+            raise ValueError("storage.job-directory-ttl-s must be a positive number of seconds")
         if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
-            raise ValueError("storage.job_data_writers must be an integer")
+            raise ValueError("storage.job-data-writers must be an integer")
         if self.job_data_writers < 1:
-            raise ValueError("storage.job_data_writers must be at least 1")
+            raise ValueError("storage.job-data-writers must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.coordination_backend must be sqlite or postgres")
+            raise ValueError("storage.coordination-backend must be sqlite or postgres")
         if self.data_store not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.data_store must be sqlite or postgres")
+            raise ValueError("storage.data-store must be sqlite or postgres")
         data_store = self.data_store or self.record_backend
         if data_store == "postgres":
             if self.data_database_url is None and self.record_backend != "postgres":
                 raise ValueError(
-                    "storage.data_store: postgres needs storage.data_database_url, or record_backend: postgres"
+                    "storage.data-store: postgres needs storage.data-database-url, or storage.record-backend: postgres"
                 )
             if self.data_database_url is not None:
-                postgres_url(self.data_database_url, setting="data_database_url")
-            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
+                postgres_url(self.data_database_url, setting="storage.data-database-url")
+            validate_postgres_schema(self.data_database_schema, setting="storage.data-database-schema")
         elif self.data_database_url is not None or self.data_database_schema != "reef_data":
-            raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
+            raise ValueError(
+                "storage.data-database-url and storage.data-database-schema require storage.data-store: postgres"
+            )
         if self.segment_backend not in (None, "local"):
             if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
-                raise ValueError("storage.segment_backend must be local or 'package.module:ClassName'")
-            SegmentStore.reference(self.segment_backend, setting="storage.segment_backend")
+                raise ValueError("storage.segment-backend must be local or 'package.module:ClassName'")
+            SegmentStore.reference(self.segment_backend, setting="storage.segment-backend")
         if self.task_file_backend != "local":
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
-                raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
-            TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+                raise ValueError("storage.task-file-backend must be local or 'package.module:ClassName'")
+            TaskFileStore.reference(self.task_file_backend, setting="storage.task-file-backend")
         if "postgres" in (self.record_backend, self.coordination_backend):
             if not isinstance(self.record_database_url, str) or not self.record_database_url:
                 raise ValueError(
-                    "storage.record_database_url is required for a postgres record or coordination backend"
+                    "storage.record-database-url is required for a postgres record or coordination backend"
                 )
-            postgres_url(self.record_database_url)
-            validate_postgres_schema(self.record_database_schema)
+            postgres_url(self.record_database_url, setting="storage.record-database-url")
+            validate_postgres_schema(self.record_database_schema, setting="storage.record-database-schema")
         elif self.record_database_url is not None or self.record_database_schema != "reef_records":
             raise ValueError(
-                "record_database_url and record_database_schema require storage.record_backend or "
-                "storage.coordination_backend: postgres"
+                "storage.record-database-url and storage.record-database-schema require storage.record-backend or "
+                "storage.coordination-backend: postgres"
             )
 
 
@@ -336,7 +339,7 @@ class DataSection:
             raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
-            raise ValueError("data.max_task_archive_bytes must be a positive integer")
+            raise ValueError("data.max-task-archive-bytes must be a positive integer")
         if (self.task_import_manifest is None) != (self.task_import_tasks_root is None):
             raise ValueError("task-import needs both manifest and tasks-root")
         if self.task_import_manifest == "" or self.task_import_tasks_root == "":
@@ -371,27 +374,32 @@ class EvaluationSection:
     def __post_init__(self) -> None:
         checked_task_environment(self.task_sandbox_provider, "sandbox.tasks.provider")
         for sandbox, name in (
-            (self.harness_run_sandbox, "harness_runs"),
-            (self.harness_agent_sandbox, "harness_agent"),
+            (self.harness_run_sandbox, "harness-runs"),
+            (self.harness_agent_sandbox, "harness-agent"),
         ):
             if sandbox is not None and not isinstance(sandbox, Mapping):
                 raise ValueError(f"sandbox.{name} must be an object")
         sandboxes = self.evaluation_max_sandboxes
         if isinstance(sandboxes, bool) or not isinstance(sandboxes, int) or sandboxes < 1:
-            raise ValueError("evaluation.max_sandboxes must be a positive integer")
+            raise ValueError("evaluation.max-sandboxes must be a positive integer")
         if self.evaluation_on_stop not in ON_STOP_CHOICES:
-            raise ValueError(f"evaluation.on_stop must be one of {', '.join(ON_STOP_CHOICES)}")
-        check_finish_timeout(self.evaluation_on_stop, self.evaluation_finish_timeout_s, prefix="evaluation.")
+            raise ValueError(f"evaluation.on-stop must be one of {', '.join(ON_STOP_CHOICES)}")
+        check_finish_timeout(
+            self.evaluation_on_stop,
+            self.evaluation_finish_timeout_s,
+            timeout_name="evaluation.finish-timeout-s",
+            on_stop_name="evaluation.on-stop",
+        )
         if self.evaluation_trial_observer is not None:
-            TrialObserver.reference(self.evaluation_trial_observer, setting="evaluation.trial_observer")
+            TrialObserver.reference(self.evaluation_trial_observer, setting="evaluation.trial-observer")
         if not isinstance(self.evaluation_require_prepared_templates, bool):
-            raise ValueError("evaluation.require_prepared_templates must be true or false")
+            raise ValueError("evaluation.require-prepared-templates must be true or false")
         if not isinstance(self.evaluation_pin_task_files, bool):
-            raise ValueError("evaluation.pin_task_files must be true or false")
+            raise ValueError("evaluation.pin-task-files must be true or false")
         if self.evaluation_task_template_builder is not None:
             TaskTemplateBuilder.referenced_class(
                 TaskTemplateBuilder.reference(
-                    self.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                    self.evaluation_task_template_builder, setting="evaluation.task-template-builder"
                 )
             )
 

@@ -11,7 +11,7 @@ Start with `Check health and status`_.
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)    # the token that Use Reef made
 
 Check health and status
 -----------------------
@@ -42,7 +42,58 @@ List the versions (artifacts) of a scenario, newest first:
 Mount or replace a recipe
 -------------------------
 
-Give a scenario its recipe, or a new one. The command creates the scenario if it does not exist:
+A scenario learns from a recipe directory (``recipe.yml``) that runs on it, or from a recipe file (``recipe.yaml``)
+that it mounts. The files of the recipe show which form it has.
+
+Run a recipe directory
+~~~~~~~~~~~~~~~~~~~~~~
+
+Start a run. The command creates the scenario with the model of ``--model`` when it does not exist:
+
+.. code:: bash
+
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B --url "$REEF_URL"
+
+Result: the command prints the run, with its ``run_id`` and ``"state": "running"``. The deployment must set
+``reef.recipe-sources`` and ``reef.recipe-api-url``
+(`Run recipe directories <production.rst#run-recipe-directories>`__).
+
+Read the runs, or one run with its newest 20 rounds:
+
+.. code:: bash
+
+   reef recipe status demo --url "$REEF_URL"
+   reef recipe status demo RUN_ID --url "$REEF_URL"
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``state``
+     - Meaning
+   * - ``running``
+     - The rounds go on. They also go on after a restart of control
+   * - ``finished``
+     - A script of the recipe finished the run, or the deadline of its budget passed. ``reason`` says which
+   * - ``stopped``
+     - A person stopped the run
+   * - ``failed``
+     - A round failed three times. ``reason`` says why
+
+A scenario runs one recipe at a time: a second start answers 409 ``run_conflict``. To replace the recipe or its
+config, stop the run and start another one:
+
+.. code:: bash
+
+   reef recipe stop demo RUN_ID --url "$REEF_URL"
+
+A training or an evaluation that the run started goes on. The new run starts with an empty state.
+`HTTP API: recipe runs <../reference/http-api-recipe-runs.rst>`__ gives the routes, and
+`reef recipe <../reference/cli.rst#reef-recipe>`__ every option.
+
+Mount a recipe file
+~~~~~~~~~~~~~~~~~~~
+
+The command creates the scenario if it does not exist:
 
 .. code:: bash
 
@@ -71,14 +122,19 @@ Over HTTP, send the recipe in ``recipe`` of
 ``{"recipe": null}`` unmounts the recipe: the scenario keeps its records and trains nothing.
 `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
 
-A recipe directory, such as ``minimal``, is not mounted: ``reef recipe run demo <directory>`` starts it on the
-scenario, and ``reef recipe stop`` stops it (`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
-
 Hold new versions back
 ----------------------
 
-Keep new versions from serving at once. This ``activation`` section of ``recipe.yaml`` keeps each one inactive
-until you choose it:
+Keep new versions from serving at once. How depends on what makes the version:
+
+- **A recipe directory.** Its round decides what serves, and not the activation rule of the scenario. Give the directory
+  `tests <recipes/recipe-directory.rst#tests>`__: a script that chooses the candidate that serves, or none. The rule has
+  one effect: when it is ``always`` with ``review_kinds``, Reef refuses a proposal that changes one of these kinds.
+  Under every rule, it also refuses a proposal that changes a part with ``review: true`` in the harness adapter.
+- **A mounted recipe file, or** `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__. The
+  activation rule decides. The rest of this section sets it.
+
+This ``activation`` section of ``recipe.yaml`` keeps each new version inactive until you choose it:
 
 .. code:: yaml
 
@@ -95,22 +151,25 @@ Mount the file again. Or set the rule of one scenario with ``POST .../update``:
 
 Result: after the next job, the new artifact has ``active: false`` in the artifact list.
 
-The rule applies to the versions of a mounted recipe file and of `POST /reef/train
-<../reference/http-api-training.rst#post-reef-train>`__. A version that a recipe directory trained serves only when
-its round is decided for it. To hold such versions back, give the directory `tests
-<../developer-guide/write-a-recipe.rst#the-manifest>`__.
+.. list-table::
+   :header-rows: 1
 
-- ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
-  ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
-  section, the recipe decides the rule, and ``always`` is its default
-  (`The activation section <recipes/recipe-file.rst#the-activation-section>`__).
-- ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
-- ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
-  evaluation of the next section. A mean score can come from few rollouts when most of them failed. To require a
-  share of scored rollouts, also set ``min_scored_share``, from 0 to 1; the default 0 sets no limit.
+   * - Rule
+     - When a new version serves
+     - Config
+   * - ``always``
+     - At once. Without an ``activation`` section, the recipe decides the rule, and ``always`` is its default
+     - ``review_kinds``: kinds of harness file, such as ``[skill]``. A harness version that changes one of them waits
+       until you serve it
+   * - ``never``
+     - When you `set what the scenario serves <#set-what-a-scenario-serves>`__
+     - None
+   * - ``evaluated``
+     - When the mean score of its evaluation reaches ``min_mean_score``. It needs the evaluation of the next section
+     - ``min_mean_score``. ``min_scored_share``: the share of rollouts that must have a score, from 0 to 1. The default
+       0 sets no limit, so a mean score can come from few rollouts when most of them failed
 
-See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for each rule's
-config.
+See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for the full config of each rule.
 
 Serve only evaluated versions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -118,9 +177,22 @@ Serve only evaluated versions
 With ``evaluated``, Reef evaluates each new version before it serves. The evaluation runs the Harbor tasks of the
 scenario's ``eval`` split.
 
-Reef evaluates model versions only, and only on a runtime that answers from any version, such as Tinker
-(`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__). On other runtimes, such as Slime with SGLang,
-Reef refuses ``artifact_evaluation``: use ``never`` there.
+What Reef can evaluate depends on what the scenario trains
+(`HTTP API: evaluation <../reference/http-api-evaluation.rst>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - The new version is
+     - Runtime
+     - The agent, in ``artifact_evaluation``
+   * - A model
+     - Only one that answers from any version, such as Tinker's sampler. On others, such as Slime with SGLang, Reef
+       refuses ``artifact_evaluation``: use ``never`` there
+     - ``harness``: a Harbor agent, such as ``{"name": "terminus-2"}``
+   * - A harness
+     - Any one that serves the scenario's model
+     - ``"model": "active"`` in place of ``harness``: the harness runs on the model that serves now
 
 Two steps make it work:
 
@@ -142,8 +214,7 @@ Two steps make it work:
 #. **How to run them.** Set ``artifact_evaluation`` with
    `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__. It takes the keys
    of an `evaluation request <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__
-   without ``artifact_id``. ``harness`` is the agent that runs each task with the new version, such as the Harbor
-   agent ``terminus-2``:
+   without ``artifact_id``. This one is for a model:
 
    .. code:: bash
 
@@ -211,8 +282,26 @@ directory, and ``ckpt-step`` to the rollout.
 Set the checkpoint cadence
 --------------------------
 
-Choose how often a job saves: set ``save_interval`` in ``recipe.config.job-parameters`` of the recipe file, and
-mount it again. Note the spelling of the keys:
+Choose how often a job saves: set the job parameter ``save_interval``. Every job also saves at its end.
+
+**A recipe directory.** ``minimal`` takes job parameters in ``job_parameters`` of its ``config``. Stop the run, and
+start it again with the interval. ``--config`` merges into the ``config`` of ``recipe.yml``, not into that of the
+stopped run. So repeat the other values that you gave to the stopped run, such as Slime's options:
+
+.. code:: bash
+
+   reef recipe run demo recipes/minimal/recipe --config '{"job_parameters": {"save_interval": 2}}' --url "$REEF_URL"
+
+**A recipe file.** Set it in ``recipe.config.job-parameters``, and mount the file again:
+
+.. code:: yaml
+
+   recipe:
+     config:
+       job-parameters:
+         save_interval: 2
+
+Note the spelling of the keys in a recipe file:
 
 .. list-table::
    :header-rows: 1
@@ -230,18 +319,9 @@ mount it again. Note the spelling of the keys:
      - Underscores
      - ``min_mean_score``
 
-This part of ``recipe.yaml`` sets it to 2:
-
-.. code:: yaml
-
-   recipe:
-     config:
-       job-parameters:
-         save_interval: 2
-
-Every job also saves at its end. The units are in
-`job parameters <../reference/http-api-training.rst#post-reef-train>`__; Tinker counts optimizer steps. On Slime with
-``save`` set, Megatron also needs ``save-interval`` in ``training.options`` of the deployment file.
+``save_interval`` counts the optimizer steps of a job. Only a task job or a dataset job on Slime counts rollout
+iterations (`Training settings <../reference/configuration-training.rst>`__). On Slime with ``save`` set, Megatron also
+needs ``save-interval`` in ``training.options`` of the deployment file.
 
 Result: ``GET /reef/scenarios/demo/jobs`` lists each job's ``checkpoints`` by ``step``.
 
@@ -290,21 +370,51 @@ A request fails
 A report does not train
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-- **No recipe:** the scenario trains nothing. `Mount a recipe <#mount-or-replace-a-recipe>`__.
-- **The scenario does not load after a change of the deployment file:** its recipe no longer fits.
-  `Mount a recipe <#mount-or-replace-a-recipe>`__ that fits; the mount loads the scenario again.
-- **No job:** check ``training_mode`` in the status first. In ``manual`` no automatic job starts and
-  ``ready_samples`` is 0, however many samples wait: only a training request starts a job. In ``auto``, check
-  ``job_data_ready`` and ``pipeline``: a job starts when ``ready_samples`` reaches ``job_samples``. Consumed or stale
-  samples do not train again.
+With any recipe:
+
+- **No recipe:** the scenario trains nothing. `Run or mount a recipe <#mount-or-replace-a-recipe>`__.
 - **400:** the body names the failed check. **409:** send the same content again, or use another
   ``agent_record_id``.
-- **Failed job:** read its traceback, and check the loss flags in ``recipe.config.job-parameters`` of the recipe file.
 - **Disk full:** see `the checkpoint limits <#set-the-checkpoint-cadence>`__. Move files that Reef does not own out
   of the checkpoint directory.
 - **Work repeats after a restart:** only saved checkpoints keep progress.
 - **Slime job fails after train-from:** the artifact is from another deployment, or retention deleted its
   checkpoint. Start a `new deployment <#train-from-an-artifact>`__ from the checkpoint.
+
+With a recipe directory, read ``reef recipe status demo`` and ``reef recipe status demo RUN_ID``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - You see
+     - Do this
+   * - ``running``, and no round trains
+     - Compare the reports with what the recipe trains on. ``minimal`` trains when ``job_samples`` runs have a ``score``
+       of ``min_score`` or more
+   * - ``error`` in the ``training`` of a round
+     - The training job failed, and the run goes on. Correct the job parameters, and start the run again
+   * - ``this deployment keeps no recipe sources`` or ``set reef.recipe_api_url``
+     - Set ``reef.recipe-sources`` or ``reef.recipe-api-url``
+       (`Run recipe directories <production.rst#run-recipe-directories>`__)
+   * - ``round tokens need the deployment's service tokens``
+     - Set ``reef.tokens``
+   * - ``the evaluation service has no value of the secrets``
+     - Set each named variable in the environment of the evaluation service, and restart it
+   * - ``src failed``, with a connection error
+     - The sandbox does not reach ``reef.recipe-api-url``. On Linux, Docker gives a container no
+       ``host.docker.internal``
+   * - An error of Harbor or of Docker
+     - Check that the evaluation host runs Docker, or has the credentials of ``sandbox.tasks.provider``
+
+With a mounted recipe file:
+
+- **The scenario does not load after a change of the deployment file:** its recipe no longer fits.
+  `Mount a recipe <#mount-a-recipe-file>`__ that fits; the mount loads the scenario again.
+- **No job:** check ``training_mode`` in the status first. In ``manual`` no automatic job starts and
+  ``ready_samples`` is 0, however many samples wait: only a training request starts a job. In ``auto``, check
+  ``job_data_ready`` and ``pipeline``: a job starts when ``ready_samples`` reaches ``job_samples``. Consumed or stale
+  samples do not train again.
+- **Failed job:** read its traceback, and check the loss flags in ``recipe.config.job-parameters`` of the recipe file.
 
 A harness does not change
 ~~~~~~~~~~~~~~~~~~~~~~~~~

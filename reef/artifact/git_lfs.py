@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import os
 import shutil
 import tempfile
@@ -105,7 +106,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if self._workspace.client.git("ls-remote", "origin", *other.patterns):
             raise ArtifactSourceError(
                 f"artifact repository {self._workspace.repository} keeps its refs under {other.moving} and {other.fixed}; "
-                "configure the storage.artifact_backend refs that match it"
+                "configure the storage.artifact-backend refs that match it"
             )
 
     @classmethod
@@ -276,19 +277,22 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 files=files,
                 message=f"register scenario {uuid.uuid4().hex}",
             )
+            existing_head: str | None = None
             with self._workspace.writing_objects():
                 snapshot = self.stored_snapshot(commit)
                 self.bind_artifact_ids(snapshot)
                 try:
                     self._workspace.push(f"{commit}:{self.ref_name}")
                 except ArtifactPublicationError:
-                    existing = self._workspace.ls_remote(self.ref_name)
-                    if existing is None:
+                    existing_head = self._workspace.ls_remote(self.ref_name)
+                    if existing_head is None:
                         raise
-                    return self.local_snapshot(self._workspace.fetch_version(existing))
+            if existing_head is not None:
+                self.drop_published_objects(commit)
+                return self.local_snapshot(self._workspace.fetch_version(existing_head))
             self.cache_snapshot(commit, cache_source, paths, files)
             self._workspace.fetch_version(commit)
-            self._workspace.drop_objects(commit)
+            self.drop_published_objects(commit)
             return snapshot.ref
 
     def metadata(self) -> Mapping[str, object] | None:
@@ -424,8 +428,17 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 published = self.push_snapshot(commit, expected_parent, advance_head)
             if not linked:
                 self.cache_snapshot(commit, artifact.local_path, paths, files)
-            self._workspace.drop_objects(commit)
+            self.drop_published_objects(commit)
             return published
+
+    def drop_published_objects(self, commit: str) -> None:
+        """Best-effort removal of clone LFS objects for ``commit`` after publication completes."""
+        try:
+            self._workspace.drop_objects(commit)
+        except (ArtifactPublicationError, OSError):
+            logging.getLogger(__name__).warning(
+                "could not drop clone LFS objects for published commit %s", commit, exc_info=True
+            )
 
     def push_snapshot(
         self, commit: str, expected_parent: SnapshotRef, advance_head: bool, *, uploads_lfs: bool = True

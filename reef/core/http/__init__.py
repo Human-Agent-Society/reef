@@ -3,8 +3,8 @@
 ``web`` registers public routes and builds an authenticated aiohttp application. ``auth``, ``cors`` and ``errors``
 apply credential, browser and error handling rules. ``payload`` reads JSON bodies
 with optional upload admission checks. ``wire`` defines request headers and reports.
-``origins`` provides settings shared with non-HTTP callers. ``auth`` also holds the lifetime limit of a signed
-download link (``MAX_DOWNLOAD_URL_SECONDS``).
+``origins`` checks browser origins, loopback hosts and the URLs of services that receive a token. ``auth`` also
+holds the lifetime limit of a signed download link (``MAX_DOWNLOAD_URL_SECONDS``).
 
 ``routes`` checks declarations for ``public``, ``resources`` (Data), ``remote`` and ``generator``. ``generator``
 also encodes a task's files for a Harbor task digest (``task_document``).

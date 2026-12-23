@@ -6,7 +6,7 @@ and usage. They do not render prompts or manage inference and stream state.
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef_client.provider_protocol import usage_of
@@ -23,13 +23,18 @@ TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
 BILLING_HEADER = "x-anthropic-billing-header:"
 
 
-def without_billing_header(text: str) -> str:
-    """Remove leading Anthropic billing-header lines so turns keep a shared prompt prefix."""
-    lines = text.splitlines(keepends=True)
-    index = 0
-    while index < len(lines) and lines[index].startswith(BILLING_HEADER):
-        index += 1
-    return "".join(lines[index:]) if index else text
+def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
+    """Return ``blocks`` without mapping entries whose ``text`` starts with ``BILLING_HEADER``.
+
+    Input: ``blocks`` is any sequence of block values; it is not mutated. Output: a new list containing the kept
+    elements in their original order. Matching checks ``str(block.get("text")).startswith(BILLING_HEADER)`` with exact
+    case and no whitespace trimming.
+    """
+    return [
+        block
+        for block in blocks
+        if not (isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER))
+    ]
 
 
 def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -48,7 +53,12 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Anthropic messages max_tokens must be a positive integer")
 
     messages: list[dict[str, Any]] = []
-    system = anthropic_text_content(payload.get("system"), "system", allow_missing=True, strip_billing_header=True)
+    system = anthropic_text_content(
+        payload.get("system"),
+        "system",
+        allow_missing=True,
+        strip_billing_header=True,
+    )
     if system:
         messages.append({"role": "system", "content": system})
 
@@ -208,23 +218,23 @@ def anthropic_assistant_message(content: Any, message_index: int) -> dict[str, A
 
 
 def anthropic_text_content(
-    content: Any, label: str, *, allow_missing: bool = False, strip_billing_header: bool = False
+    content: Any,
+    label: str,
+    *,
+    allow_missing: bool = False,
+    strip_billing_header: bool = False,
 ) -> str:
     if content is None and allow_missing:
         return ""
     if isinstance(content, str):
-        return without_billing_header(content) if strip_billing_header else content
+        return content
     if not isinstance(content, list):
         raise ValueError(f"Anthropic {label} content must be text or text blocks")
-    texts: list[str] = []
     for block in content:
         if not isinstance(block, Mapping) or block.get("type") != "text" or not isinstance(block.get("text"), str):
             raise ValueError(f"Anthropic {label} supports only text blocks")
-        text = without_billing_header(block["text"]) if strip_billing_header else block["text"]
-        if strip_billing_header and not text:
-            continue
-        texts.append(text)
-    return "\n".join(texts)
+    blocks = strip_billing_header_blocks(content) if strip_billing_header else content
+    return "\n".join(block["text"] for block in blocks)
 
 
 def anthropic_tools(value: Any) -> list[dict[str, Any]] | None:

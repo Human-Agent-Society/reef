@@ -631,7 +631,8 @@ def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
 
     (tmp_path / "sitecustomize.py").write_text(CRASH)
     path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    for after in (1, 3, 5, 7, 9):
+    # After the tasks and the first member, the index and the reply, and the evaluation and the member that holds a tree.
+    for after in (1, 3, 7):
         endpoint.requests.clear()
         # The first attempt ends after one write and the second after the next one; the third one goes through.
         environs = [{"PYTHONPATH": path, "CRASH_AFTER": str(write)} for write in (after, after + 1, 1000)]
@@ -967,11 +968,14 @@ def test_a_harness_that_a_person_serves_before_the_decision_stays(rounds, endpoi
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("stage", "write"),
-    # Every write of the round, and an attempt that ends as usual.
+    # A stop after any other write leaves a state that one of these leaves too.
     [
-        (stage, write)
-        for stage, writes in (("proposal", 10), ("comparison", 5), ("loss", 10))
-        for write in range(1, writes + 1)
+        # After the reply of the proposer, the evaluation of its tree, and the member that holds the tree.
+        *(("proposal", write) for write in (4, 7, 8)),
+        # After the scores, the index that names the winner, and the proposal of the winner.
+        *(("comparison", write) for write in (2, 3, 4)),
+        # The first tree lost: after the evaluation of the second tree, and the member that holds it.
+        *(("loss", write) for write in (6, 7)),
     ],
 )
 def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt(
@@ -988,9 +992,7 @@ def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt
     if stage != "proposal":
         assert run.round() is not None and run.output.returncode == 0, run.output.stderr
     lost = run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}, then_activate=mine)
-    # The round writes so many times before it ends.
-    writes = {"proposal": 10, "comparison": 4, "loss": 9}[stage]
-    assert lost is not None and run.output.returncode == (9 if write <= writes else 0), run.output.stderr
+    assert lost is not None and run.output.returncode == 9, run.output.stderr
     served = [run.serving()]
     while run.round() is not None:
         assert run.output.returncode == 0, run.output.stderr

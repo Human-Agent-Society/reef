@@ -44,7 +44,11 @@ class HarnessImportPendingError(ArtifactError):
 
     The import stays queued, and control commits it when it takes the item; a retry of the same files waits for
     the same item. Purpose: ``QueuedImports`` raises it; the service answers 503.
+
+    Its code is ``harness_import_pending``, and it is retryable.
     """
+
+    code = "harness_import_pending"
 
 
 class HarnessImports(ABC):

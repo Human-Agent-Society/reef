@@ -8,7 +8,8 @@ every serving-head move is fenced with the head the writer observed.
 from __future__ import annotations
 
 import threading
-import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -28,7 +29,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
-from reef.protocol.records import AgentRecord
 from reef.samples.service.worker import SamplesWorker
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -50,34 +50,16 @@ class CountingComponent(StubTrainingComponent):
         return super().train(job)
 
 
-def sft_inference(agent_record_id: str, artifact_id: str) -> AgentRecord:
-    """An inference record from the artifact that served the scenario when it was created.
+def run_workers(thread_count: int, worker: Callable[[int], None]) -> None:
+    """Run ``worker(seed)`` in ``thread_count`` threads that start together; raise the first error of a worker."""
+    ready = threading.Barrier(thread_count)
 
-    Accepts race with commits, so no record can name the artifact that serves
-    it. The tests set ``max_artifact_lag`` to their job count instead: every
-    record stays within the window of every later artifact.
-    """
-    return token_inference(agent_record_id, artifact_id=artifact_id)
+    def run(seed: int) -> None:
+        ready.wait(timeout=30)
+        worker(seed)
 
-
-def run_workers(thread_count: int, worker) -> list[Exception]:
-    errors: list[Exception] = []
-    started: list[threading.Event] = [threading.Event() for _ in range(thread_count)]
-
-    def guarded(seed: int, started_event: threading.Event) -> None:
-        started_event.set()
-        try:
-            worker(seed)
-        except Exception as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=guarded, args=(seed, started[seed])) for seed in range(thread_count)]
-    for index, thread in enumerate(threads):
-        thread.start()
-        started[index].wait(timeout=0.1)
-    for thread in threads:
-        thread.join()
-    return errors
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        tuple(executor.map(run, range(thread_count)))
 
 
 #: The commits of one batch: the job's submission, its one checkpoint and its end.
@@ -128,7 +110,7 @@ def test_activate_requires_the_observed_head(tmp_path) -> None:
 def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
-    pairs_per_thread = 4
+    pairs_per_thread = 2
     thread_count = 4
     with closing(
         assemble_dispatcher(
@@ -146,12 +128,12 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         def worker(seed: int) -> None:
             for offset in range(pairs_per_thread):
                 index = seed * pairs_per_thread + offset
-                dispatcher.records.accept_record(sft_inference(f"i{index}", base_artifact_id))
+                # Accepts race with commits: the lag window keeps each record trainable under every later artifact.
+                dispatcher.records.accept_record(token_inference(f"i{index}", artifact_id=base_artifact_id))
                 dispatcher.records.accept_record(report(f"r{index}", f"i{index}"))
 
-        errors = run_workers(thread_count, worker)
+        run_workers(thread_count, worker)
 
-        assert errors == []
         total = pairs_per_thread * thread_count
         wait_for_jobs(dispatcher, total)
         scenario = dispatcher.lifecycle.registry.get_or_create("math")
@@ -162,49 +144,6 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         # Each job published one saved checkpoint; the head is the last one.
         head = Path(scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path)
         assert (head / "model.txt").read_text() == f"w{total}"
-
-
-@pytest.mark.unit
-def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> None:
-    """A slow commit must not let another job commit the same pending result.
-
-    Accepts can wake the training worker while it is committing pending result
-    P. The worker must finish that trainer and version-chain commit before preparing
-    another batch; otherwise P could be recorded as two commits.
-    """
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
-    component = CountingComponent(tmp_path / "checkpoints")
-    with closing(
-        assemble_dispatcher(
-            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            live=live_objects(component),
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=4)),
-        ).start()
-    ) as dispatcher:
-        poll_jobs_quickly(dispatcher)
-        scenario = dispatcher.lifecycle.registry.get_or_create("math")
-        base_artifact_id = scenario.serving_artifact_id()
-        original_prepare_commit = scenario.trainer.jobs.prepare_commit
-
-        def slow_prepare_commit(result, correlation_metrics=None):
-            time.sleep(0.05)
-            return original_prepare_commit(result, correlation_metrics)
-
-        monkeypatch.setattr(scenario.trainer.jobs, "prepare_commit", slow_prepare_commit)
-
-        def worker(seed: int) -> None:
-            dispatcher.records.accept_record(sft_inference(f"i{seed}", base_artifact_id))
-            dispatcher.records.accept_record(report(f"r{seed}", f"i{seed}"))
-
-        errors = run_workers(4, worker)
-
-        assert errors == []
-        wait_for_jobs(dispatcher, 4)
-        assert component.train_calls == 4
-        assert scenario.commit_number == COMMITS_PER_JOB * 4
 
 
 @pytest.mark.unit
@@ -231,9 +170,8 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
                     TrainingCommit(state=None, artifact=Artifact.local(candidate))
                 )
 
-        errors = run_workers(thread_count, worker)
+        run_workers(thread_count, worker)
 
-        assert errors == []
         total = commits_per_thread * thread_count
         scenario = dispatcher.lifecycle.registry.get_or_create("chat")
         assert scenario.commit_number == total

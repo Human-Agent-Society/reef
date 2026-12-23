@@ -19,7 +19,12 @@ from reef.protocol.records import AgentRecord, RequestType
 
 
 class RecordConflictError(ResourceConflictError):
-    """A record id already identifies different content."""
+    """A record id already identifies different content.
+
+    Its code is ``record_conflict``.
+    """
+
+    code = "record_conflict"
 
 
 class RecordAccess(ABC):

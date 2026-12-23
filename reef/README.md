@@ -50,8 +50,9 @@ Manages the scenarios and runs their training in the background.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
   - `operations/`: client data, task, harness and recipe operations.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, the decision
-    interface between control and a recipe, and `rounds/` (recipe runs, round storage, round loop and round worker).
+  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, and in
+    `rounds/` its runs and the loop that opens and decides their rounds. For a recipe class: the contract, its
+    loading, and the decision interface between control and the recipe.
 
 ### Domain
 

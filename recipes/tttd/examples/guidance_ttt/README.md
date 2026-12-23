@@ -1,14 +1,15 @@
 # Guidance-TTT on four discovery tasks
 
-Guidance-TTT trains a guidance model while a frozen executor writes the candidate programs. The guidance model reads
-the task and the summary and score of a parent program, and writes guidance.
-
-The executor turns the parent program and that guidance into a new program, and the task judge scores it. Only the
-guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../../README.md).
+Guidance-TTT trains a guidance model while a frozen executor writes the candidate programs. The guidance model reads the
+task and the summary and score of a parent program, and writes guidance. The executor turns the parent program and that
+guidance into a new program, and the task judge scores it. Only the guidance receipt reaches Reef, which trains with the
+[TTT-Discover recipe](../../README.md).
 
 - **You will:** prepare one task, start its judge, and run one training update of the guidance model.
-- **You need:** Linux, Docker, the supported Reef GPU environment with four GPUs, a judge for the task, and a frozen
-  executor (a local GPT-OSS-120B server or OpenRouter).
+- **You need:** Linux, Docker, the [Reef GPU
+  image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image) with four GPUs, a
+  judge for the task, and a frozen executor (a local GPT-OSS-120B server or OpenRouter).
 
 | `GUIDANCE_TASK` | Candidate | Evaluator | Archive ranking |
 |---|---|---|---|
@@ -110,7 +111,8 @@ The paper reports 91.89 for Polyomino, 0.1739 ms⁻¹ for Lasso,
 850,082,731 on AtCoder for AHC058, and 1,129 µs for TriMul.
 
 - [Discovered solutions](solutions/README.md): complete programs, evaluation commands, and measurement settings.
-- [Paper results and search trajectories](results/paper/README.md): comparison data, model configurations, and progress during search.
+- [Paper results and search trajectories](results/paper/README.md): comparison data, model configurations, and progress
+  during search.
 - [Earlier Reef runs](results/README.md): separate Polyomino and TriMul experiments with different configurations.
 
 ## Local checks

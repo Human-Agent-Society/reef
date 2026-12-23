@@ -256,24 +256,17 @@ class ServedModelsPublisher(IntervalWorker):
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
-            current_request = self.coordination.serving_requests.current_request(current.name)
-            if (
-                not retry_failed
-                and current_request is not None
-                and current_request.state == "failed"
-                and current_request.ended_at is not None
-            ):
-                count = automatic_retry_count(current_request)
-                if moment >= current_request.ended_at + retry_delay_seconds(count):
+            if not redeploy and not retry_failed:
+                existing = self.coordination.serving_requests.current_request(current.name)
+                if existing is not None and canonical_json(
+                    SERVE_KIND_CONTRACT.payload_of(existing).without_redeploy().to_json()
+                ) == canonical_json(desired.to_json()):
+                    if existing.state != "failed" or existing.ended_at is None:
+                        return
+                    count = automatic_retry_count(existing)
+                    if moment < existing.ended_at + retry_delay_seconds(count):
+                        return
                     retry_failed, retries = True, count + 1
-            if (
-                current_request is not None
-                and desired.redeploy is None
-                and not (retry_failed and current_request.state == "failed")
-                and canonical_json(SERVE_KIND_CONTRACT.payload_of(current_request).without_redeploy().to_json())
-                == canonical_json(desired.to_json())
-            ):
-                return
             request = self.coordination.serving_requests.request(
                 current.name,
                 desired,

@@ -378,7 +378,7 @@ class DistillAlgorithm(SlimeAlgorithm):
         return self.teacher.prepare(rollout_data)
 
     def close(self) -> None:
-        """Close the teacher engine client pool when this instance holds one."""
+        """Close the bound teacher engine's pooled HTTP client, if present."""
         if self.teacher is not None:
             self.teacher.close()
 

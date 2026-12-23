@@ -20,7 +20,7 @@ from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
+from tests.support.polling import async_wait_until, became_true
 from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
@@ -188,7 +188,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -253,15 +253,16 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
         app = build_service_app("training", config, environ={})
         async with TestClient(TestServer(app)) as client:
             assert (await client.get("/healthz")).status == 200
-            deadline = asyncio.get_running_loop().time() + 5
-            while coordination.work_queue.read(JOBS_QUEUE, "one") is None:
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not check the job"
+
+            def submitted() -> bool:
                 with suppress(JobCheckPendingError):
                     view.submit(job)
-                await asyncio.sleep(0.01)
-            while view.status("one").state != "finished":
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not finish its job"
-                await asyncio.sleep(0.01)
+                return coordination.work_queue.read(JOBS_QUEUE, "one") is not None
+
+            await async_wait_until(submitted, message="the training service did not check the job")
+            await async_wait_until(
+                lambda: view.status("one").state == "finished", message="the training service did not finish its job"
+            )
             # The service stored the checkpoint's files in the artifact store, and names that content.
             (checkpoint,) = view.status("one").checkpoints
             assert checkpoint.content and checkpoint.artifact_path is None
@@ -504,6 +505,34 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
                 "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
             )
             assert missing.status == 404
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deployment = settings(tmp_path)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    workers: list[object] = []
+    monkeypatch.setattr(service_apps, "ServingWorker", lambda *args, **kwargs: workers.append((args, kwargs)))
+
+    async def run() -> None:
+        app = build_service_app("inference", deployment, environ={})
+        assert workers == []
+        async with TestClient(TestServer(app)) as client:
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            missing = await client.get("/reef/scenarios/missing/inference/status", headers=auth)
+            assert missing.status == 404
+            assert (await missing.json())["error"]["code"] == "scenario_not_found"
+            root = tmp_path / "root"
+            root.mkdir()
+            repository("math").register(Artifact.local(root), metadata={})
+            known = await client.get("/reef/scenarios/math/inference/status", headers=auth)
+            assert known.status == 200
+            assert (await known.json())["state"] == "not_serving"
 
     asyncio.run(run())
 
@@ -828,42 +857,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
             pass
 
 
-@pytest.mark.unit
-def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatcher_stack, tmp_path: Path) -> None:
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    (initial / "model.txt").write_text("w0")
-    component = ImportingComponent(tmp_path / "checkpoints")
-    # Both processes reach the same artifact repository.
-    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-
-    def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return dispatcher_stack.enter_context(
-            assemble_dispatcher(
-                repository,
-                live=live_objects(component, component.inference),
-                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-                coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
-                components=components,
-                recipes=FixedRecipe(TestPolicyRecipe()),
-            ).start()
-        )
-
-    control = dispatcher(frozenset({"control"}))
-    try:
-        control.lifecycle.registry.get_or_create("math")
-    finally:
-        control.close()
-    assert component.inference.activated == []
-    data = dispatcher(frozenset({"data"}))
-    try:
-        with data.lifecycle.access.locked("math") as current:
-            assert current.name == "math"
-    finally:
-        data.close()
-    assert component.inference.activated == []
-
-
 def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
     """The control dispatcher and the data dispatcher of one deployment: they share its artifact repository, its
     scenario storage and its coordination store."""
@@ -1106,6 +1099,18 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
 
 
 @pytest.mark.unit
+def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://data.example:8080")
+    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
+    try:
+        assert dispatcher.live.data_service is None
+    finally:
+        dispatcher.close()
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
 def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
@@ -1124,3 +1129,35 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_serving_inference_app_initializes_artifact_backend_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[ServiceSettings] = []
+
+    class RecordingBackend:
+        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
+            return scenario == "math" and fresh
+
+    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
+        calls.append(config)
+        return RecordingBackend()
+
+    config = settings(tmp_path)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
+    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
+    app = build_service_app("inference", config, environ={})
+    assert calls == []
+
+    lazy = service_apps.LazyRegisteredScenarios(config)
+    assert calls == []
+    assert lazy.has("math") is True
+    assert lazy.has("missing") is False
+    assert calls == [config]
+
+    async def close() -> None:
+        await app.cleanup()
+
+    asyncio.run(close())

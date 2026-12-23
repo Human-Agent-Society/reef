@@ -19,7 +19,7 @@ from reef.core.http.wire import SERVED_MODEL_HEADER
 from reef.inference.http import HOP_BY_HOP_HEADERS
 from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import StreamCompletionVerifier
+from reef.inference.remote.pins import StreamCompletionVerifier, generation_stopped
 from reef.inference.remote.server_control import EngineControl, authorize, control_call
 from reef.inference.remote.server_weights import RemoteInferenceWeights
 
@@ -341,16 +341,13 @@ class RemoteInferenceServer:
         async def relay_pinned() -> web.StreamResponse:
             nonlocal client_gone
             response: web.StreamResponse | None = None
+            captured: bytearray | None = None
+            verifier: StreamCompletionVerifier | None = None
             connected = True
             try:
                 async with session.request(
                     request.method, upstream_url + path_qs, headers=headers, data=body
                 ) as upstream:
-                    verifier = (
-                        StreamCompletionVerifier(upstream.headers.get("Content-Type", ""), self.engine)
-                        if upstream.status < 400
-                        else None
-                    )
                     response = web.StreamResponse(
                         status=upstream.status,
                         headers={
@@ -359,6 +356,12 @@ class RemoteInferenceServer:
                             if name.lower() not in HOP_BY_HOP_HEADERS
                         },
                     )
+                    content_type = upstream.headers.get("Content-Type", "")
+                    if upstream.status < 400:
+                        if "text/event-stream" in content_type:
+                            verifier = StreamCompletionVerifier(self.engine)
+                        else:
+                            captured = bytearray()
                     if not client_gone:
                         try:
                             await response.prepare(request)
@@ -369,17 +372,21 @@ class RemoteInferenceServer:
                     async for chunk in upstream.content.iter_any():
                         if verifier is not None:
                             verifier.feed(chunk)
+                        elif captured is not None:
+                            captured.extend(chunk)
                         if connected and not client_gone:
                             try:
                                 await response.write(chunk)
                             except ConnectionResetError:
                                 # The engine may still generate: retain its pin and drain the upstream response.
                                 connected = False
-                    if not 400 <= upstream.status < 500:
-                        if upstream.status >= 500:
-                            raise ValueError("the upstream failed without establishing whether generation stopped")
-                        if verifier is None or not verifier.verified():
+                    if upstream.status >= 500:
+                        raise ValueError("the upstream failed without establishing whether generation stopped")
+                    if verifier is not None:
+                        if not verifier.finish():
                             raise ValueError("the upstream ended without a verified native generation")
+                    elif captured is not None and not generation_stopped(bytes(captured), content_type, self.engine):
+                        raise ValueError("the upstream ended without a verified native generation")
                     if connected and not client_gone:
                         # Completion was verified above; losing the client now cannot invalidate the weights.
                         with suppress(ConnectionResetError):

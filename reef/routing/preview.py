@@ -354,7 +354,7 @@ class RoutingPreviewClient(TargetSelector):
     async def start(self) -> None:
         if self.session is not None:
             raise RuntimeError("routing preview client is already started")
-        # No environment proxies, netrc credentials, cookies, transparent decompression, or 100-connection cap.
+        # No environment proxies, netrc credentials, cookies, transparent decompression, or connection limit.
         self.session = ClientSession(
             connector=TCPConnector(limit=0),
             cookie_jar=DummyCookieJar(),

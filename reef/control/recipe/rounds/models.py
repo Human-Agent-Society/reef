@@ -109,8 +109,8 @@ class RoundResume:
             raise RoundStoreError("script is src or tests, beside done")
 
     def document(self) -> dict[str, JsonValue]:
-        """The condition as the JSON object that the store keeps and the round route answers: its one condition,
-        with the three counts beside ``new_records``."""
+        """The condition as the JSON object that the store keeps: its one condition, with the three counts beside
+        ``new_records``."""
         if self.new_records is not None:
             document: dict[str, JsonValue] = {"new_records": self.new_records, "after_sequence": self.after_sequence}
             if self.request_type is not None:
@@ -125,6 +125,14 @@ class RoundResume:
             # not open the round while the evaluation runs, as it would with "done".
             return {"evaluation": self.done, "script": self.script, "at": NEVER}
         return {"done": self.done}
+
+    def answer(self) -> dict[str, JsonValue]:
+        """The condition as the JSON object that the round routes answer: ``document``, without the ``at`` that it adds
+        for an evaluation. That time never comes and is for an older release alone."""
+        document = self.document()
+        if self.script is not None:
+            document.pop("at")
+        return document
 
     @classmethod
     def from_document(cls, document: JsonValue) -> RoundResume:
@@ -308,8 +316,9 @@ class RoundRecord:
     """One attempt of one round of a scenario's recipe, as the round store keeps it.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1. ``stage`` is ``src`` while ``src``
-    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` and
-    ``serving_artifact`` are the artifacts of the round's context, each None while the runtime has none.
+    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` is
+    the training start when the attempt opened, also when it did not serve, and ``serving_artifact`` the active
+    artifact then, also while its runtime was stopped (``RoundContext``); each is None while the scenario had none.
     ``candidates`` holds the distinct non-empty artifact IDs that ``src`` proposed, in order, at most
     ``MAX_CANDIDATES``. ``resume`` is the condition of the next round that a script set, or None: the next round
     opens once this round is decided. ``finish_reason`` is the non-empty reason, at most ``MAX_REASON_CHARACTERS``
@@ -350,8 +359,8 @@ class RoundRecord:
             raise RoundStoreError("a round's activation commit is an integer from 0")
 
     def document(self) -> dict[str, JsonValue]:
-        """The record as the JSON object that the store keeps and the routes answer. ``activation_commit`` is left
-        out while it is None, so the scripts of a round, which end before control decides it, never see it."""
+        """The record as the JSON object that the store keeps. ``activation_commit`` is left out while it is None, so
+        the scripts of a round, which end before control decides it, never see it."""
         document: dict[str, JsonValue] = {
             "round": self.round,
             "attempt": self.attempt,
@@ -365,6 +374,10 @@ class RoundRecord:
         if self.activation_commit is not None:
             document["activation_commit"] = self.activation_commit
         return document
+
+    def answer(self) -> dict[str, JsonValue]:
+        """The record as the JSON object that the routes answer: ``document`` with ``RoundResume.answer``."""
+        return self.document() | {"resume": None if self.resume is None else self.resume.answer()}
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> RoundRecord:

@@ -17,7 +17,7 @@ from reef.control.recipe.rounds.access import RoundClosedError
 from reef.control.recipe.rounds.models import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
 from reef.control.recipe.rounds.store import round_evaluation, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id, train_action_progress
-from reef.core.errors import RequestStatusError
+from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.base import JsonValue, require_text
@@ -181,12 +181,13 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
 
 
 def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
-    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``)."""
+    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``).
+    ``MissingResourceError`` for a key that no ``train`` action of the run has."""
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         open_round(current, credential)
         progress = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, key)
         if progress is None:
-            raise ValueError(f"the run took no train action with the key {key!r}")
+            raise MissingResourceError(f"the run took no train action with the key {key!r}")
         return progress.document()
 
 
@@ -224,7 +225,7 @@ def resume_when(
             if training is None and evaluation is None:
                 raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
             resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)
-        return rounds.resume_when(record, resume).document()
+        return rounds.resume_when(record, resume).answer()
 
 
 def new_records_condition(records: RecordStore, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
@@ -263,4 +264,4 @@ def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[st
     reason = check_reason(require_text(body["reason"], "reason"))
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         rounds, record = open_round(current, credential)
-        return rounds.finish(record, reason).document()
+        return rounds.finish(record, reason).answer()

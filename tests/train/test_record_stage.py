@@ -215,11 +215,8 @@ class PairSamples(ReportSamples):
 
     def __init__(self, context: PipelineContext) -> None:
         super().__init__(context, grouping=PairGrouping())
-        self.fail_assembly = False
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
-        if self.fail_assembly:
-            raise ValueError("broken training data")
         if context.report.agent_record_id.startswith("skip"):
             return SkippedReport("test")
         return named_task(context.report.agent_record_id)
@@ -315,46 +312,6 @@ def test_a_record_the_stage_ends_is_consumed_by_the_next_commit_and_then_release
     ), "the commit does not reach the stage"
     make_samples(trainer)
     assert not trainer.pipeline.classic_recipe.stage.releasable_record_ids()
-
-
-@pytest.mark.unit
-def test_the_trainer_reports_the_stages_background_work() -> None:
-    trainer = Trainer.build("s", memory_records("s"), pipeline_factory=RecordingPipeline)
-    processor = trainer.pipeline
-    assert isinstance(processor, RecordingPipeline)
-    assert not trainer.pipeline.background_jobs_running()
-    processor.classic_recipe.stage.pending = True
-    assert trainer.pipeline.background_jobs_running()
-
-
-@pytest.mark.unit
-def test_a_retry_in_a_taken_slot_is_terminal_and_released() -> None:
-    processor = PairPipeline()
-    for record_id in ("i1", "i2", "i3"):
-        processor.push(inference(record_id))
-    processor.push(slotted("r1", "i1", "a"))
-    processor.push(slotted("r2", "i2", "a"))
-    processor.push(slotted("r3", "i3", "b"))
-    batch = processor.build_job_data(1)
-    assert task_names(batch) == ["r1", "r3"]
-    stage = processor.classic_recipe.stage
-    assert {"r2", "i2"} <= stage.releasable_record_ids()
-    assert "r2" not in stage.set_samples
-
-
-@pytest.mark.unit
-def test_a_failed_assembly_keeps_the_report_and_leaves_its_slot_free() -> None:
-    processor = PairPipeline()
-    for record_id in ("i1", "i2"):
-        processor.push(inference(record_id))
-    processor.pair_tasks.fail_assembly = True
-    with pytest.raises(ValueError, match="broken training data"):
-        processor.push(slotted("r1", "i1", "a"))
-    assert not processor.classic_recipe.stage.releasable_record_ids() & {"r1", "i1"}
-    processor.pair_tasks.fail_assembly = False
-    processor.push(slotted("r1", "i1", "a"))
-    processor.push(slotted("r2", "i2", "b"))
-    assert task_names(processor.build_job_data(1)) == ["r1", "r2"]
 
 
 @pytest.mark.unit

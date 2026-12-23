@@ -15,6 +15,7 @@ from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, Rec
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
+from reef.core.http.errors import error_response
 from reef.core.http.payload import read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
@@ -88,9 +89,11 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
             request.match_info["record_id"],
         )
         if result is None:
-            return web.json_response(
-                {"error": "Trace body is unavailable. It may have expired or never been retained."},
-                status=404,
+            return error_response(
+                404,
+                "record_not_found",
+                "Trace body is unavailable. It may have expired or never been retained.",
+                retryable=False,
                 headers={"Cache-Control": "no-store"},
             )
         return web.json_response(result, headers={"Cache-Control": "no-store"})

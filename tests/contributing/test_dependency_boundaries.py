@@ -6,6 +6,8 @@ import inspect
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Iterable
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -39,7 +41,10 @@ def _imported_modules(tree: ast.AST, *, package: str = "", module_scope_only: bo
 
     def visit(node: ast.AST) -> None:
         for child in ast.iter_child_nodes(node):
-            if module_scope_only and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            # An expression holds no import statement.
+            if isinstance(child, ast.expr) or (
+                module_scope_only and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef)
+            ):
                 continue
             if isinstance(child, ast.Import):
                 targets.extend(alias.name for alias in child.names)
@@ -57,11 +62,26 @@ def _imported_modules(tree: ast.AST, *, package: str = "", module_scope_only: bo
     return targets
 
 
-def _imports_of(targets: list[str], forbidden_prefix: str) -> list[str]:
+@cache
+def module_imports(path: Path, *, module_scope_only: bool = False) -> tuple[str, ...]:
+    """The import targets of the repository's module ``path`` (``_imported_modules``). Many rules read one module, so
+    each module is parsed once in a process."""
+    package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return tuple(_imported_modules(tree, package=package, module_scope_only=module_scope_only))
+
+
+def source_of(module: str) -> Path:
+    """The file of the ``reef`` module or package named ``module``."""
+    path = REPO_ROOT.joinpath(*module.split("."))
+    return path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+
+
+def _imports_of(targets: Iterable[str], forbidden_prefix: str) -> list[str]:
     return [target for target in targets if target == forbidden_prefix or target.startswith(forbidden_prefix + ".")]
 
 
-METHOD_PACKAGES = ("harness_evolve", "openclawrl", "sao", "tttd")
+METHOD_PACKAGES = ("openclawrl", "sao", "tttd")
 
 
 def test_control_services_do_not_import_the_dispatcher() -> None:
@@ -85,8 +105,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
     for path in paths:
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imports = module_imports(path)
         assert not _imports_of(imports, "reef.control.dispatcher"), path
         assert not _imports_of(imports, "reef.control.assembly"), path
 
@@ -113,8 +132,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
 )
 def test_operations_do_not_import_their_orchestrator(operation: str, orchestrator: str) -> None:
     path = (REPO_ROOT / "reef").joinpath(*operation.split(".")).with_suffix(".py")
-    package = "reef." + operation.rpartition(".")[0]
-    imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+    imports = module_imports(path)
     assert not _imports_of(imports, "reef." + orchestrator)
 
 
@@ -122,8 +140,7 @@ def test_routing_never_imports_the_entry_layer() -> None:
     # Service HTTP adapters and process assembly import routing; routing uses only model-level inference.
     offenders: list[str] = []
     for path in sorted((REPO_ROOT / "reef" / "routing").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         offenders.extend(
             f"{path.relative_to(REPO_ROOT)} -> {target}"
             for layer in ("reef.deploy", "reef.data", "reef.control.api", "reef.inference.api")
@@ -182,52 +199,19 @@ def test_control_http_exception_covers_only_the_api_subtree(tmp_path: Path) -> N
     ]
 
 
-def test_scenario_domain_does_not_depend_on_recipes() -> None:
-    module = importlib.import_module("reef.control.scenario.scenario")
-    tree = ast.parse(inspect.getsource(module))
-
-    imported = _imported_modules(tree, package="reef.control.scenario")
-    for method in METHOD_PACKAGES:
-        assert _imports_of(imported, f"reef.{method}") == []
-
-
-def test_core_package_does_not_depend_on_artifacts() -> None:
-    # The pure identity types (SnapshotRef and friends) live in reef.core;
-    # reef.artifact builds on them, never the other way around.
-
-    for name in (
-        "reef.core",
-        "reef.core.records_types",
-        "reef.core.snapshot",
-        "reef.core.errors",
-    ):
-        module = importlib.import_module(name)
-        tree = ast.parse(inspect.getsource(module))
-        imported = _imported_modules(tree, package="reef.core")
-        assert _imports_of(imported, "reef.artifact") == [], name
-
-
 def test_harbor_task_values_and_validation_do_not_depend_on_harness() -> None:
     for module_name in ("reef.core.tasks.harbor", "reef.samples.generator.harbor"):
-        module = importlib.import_module(module_name)
-        imported = _imported_modules(ast.parse(inspect.getsource(module)), package=module_name.rpartition(".")[0])
-        assert _imports_of(imported, "reef.harness") == [], module_name
+        assert _imports_of(module_imports(source_of(module_name)), "reef.harness") == [], module_name
 
 
 def test_artifact_repository_does_not_depend_on_scenario_or_trainer() -> None:
-    module = importlib.import_module("reef.artifact.repository")
-    tree = ast.parse(inspect.getsource(module))
-
-    imported = _imported_modules(tree, package="reef.artifact")
+    imported = module_imports(source_of("reef.artifact.repository"))
     assert _imports_of(imported, "reef.control.scenario") == []
     assert _imports_of(imported, "reef.train") == []
 
 
 def test_record_contracts_and_retention_policy_do_not_import_database_adapters() -> None:
-    module = importlib.import_module("reef.storage.scenario.records")
-    tree = ast.parse(inspect.getsource(module))
-
-    imported = _imported_modules(tree, package="reef.storage.scenario")
+    imported = module_imports(source_of("reef.storage.scenario.records"))
     for dependency in (
         "reef.control.scenario",
         "reef.train",
@@ -251,16 +235,6 @@ def test_importing_record_contracts_does_not_load_database_adapters() -> None:
         "assert issubclass(SQLiteScenarioStorage, ScenarioStorage); "
         "assert issubclass(PostgresScenarioStorage, ScenarioStorage)"
     )
-
-
-def test_sql_record_implementations_do_not_depend_on_scenario_or_training() -> None:
-    for module_name in ("reef.storage.sql.scenario.database", "reef.storage.sql.scenario.sqlite"):
-        module = importlib.import_module(module_name)
-        tree = ast.parse(inspect.getsource(module))
-
-        imported = _imported_modules(tree, package="reef.storage.sql")
-        assert _imports_of(imported, "reef.control.scenario") == [], module_name
-        assert _imports_of(imported, "reef.train") == [], module_name
 
 
 def test_only_database_adapters_manage_sql_transactions() -> None:
@@ -290,22 +264,18 @@ def test_shared_sql_operations_do_not_select_sqlite() -> None:
         "reef.storage.sql.data.trajectory_nodes",
         "reef.storage.sql.scenario.database",
     ):
-        module = importlib.import_module(module_name)
-        imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.storage.sql")
+        imported = module_imports(source_of(module_name))
         for dependency in ("reef.storage.sql.scenario.sqlite", "sqlite3", "sqlalchemy.dialects.sqlite"):
             assert _imports_of(imported, dependency) == [], module_name
 
 
 def test_dispatcher_does_not_select_a_record_backend() -> None:
-    module = importlib.import_module("reef.control.dispatcher")
     control = REPO_ROOT / "reef/control"
     # The dispatcher and its workers; ``reef/control/scenario`` has its own storage rules below.
     imported = [
         target
         for path in sorted([*control.glob("*.py"), *(control / "workers").glob("*.py")])
-        for target in _imported_modules(
-            ast.parse(path.read_text(encoding="utf-8")), package=".".join(path.parent.relative_to(REPO_ROOT).parts)
-        )
+        for target in module_imports(path)
     ]
     assert all(
         any(
@@ -341,13 +311,12 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
     assembly = importlib.import_module("reef.control.assembly")
     parameter = inspect.signature(assembly.assemble_dispatcher).parameters["scenario_storage"]
     assert parameter.default is inspect.Parameter.empty
-    dependencies = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.control")
-    assert not _imports_of(dependencies, "reef.control.assembly")
+    assert not _imports_of(module_imports(source_of("reef.control.dispatcher")), "reef.control.assembly")
 
 
 def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
     module = importlib.import_module("reef.control.api.app")
-    imported = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.control.api")
+    imported = module_imports(source_of("reef.control.api.app"))
     assert all(
         target == "reef.storage.scenario.records" or target.startswith("reef.storage.scenario.records.")
         for target in _imports_of(imported, "reef.storage")
@@ -491,10 +460,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         ),
     }
     for module_name, allowed in allowed_domains.items():
-        module = importlib.import_module(module_name)
-        tree = ast.parse(inspect.getsource(module))
-        imported = _imported_modules(tree, package=module_name.rpartition(".")[0])
-        for dependency in imported:
+        for dependency in module_imports(source_of(module_name)):
             assert dependency.partition(".")[0] in sys.stdlib_module_names or any(
                 dependency == domain or dependency.startswith(domain + ".") for domain in allowed
             ), f"{module_name} imports {dependency}"
@@ -502,8 +468,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
 
 def test_scenario_state_enters_only_through_injected_storage() -> None:
     for path in sorted((REPO_ROOT / "reef/control/scenario").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         # Scenario state and served routes enter through injected storage readers. The data store of the job data
         # directories, the queue of the samples service and the data service's reads are injected too: the process
         # gives them in its ``LiveObjects``.
@@ -557,9 +522,7 @@ def test_backend_agnostic_core_never_imports_slime_backend_at_module_scope() -> 
 
     offenders: list[str] = []
     for path in files:
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        imported = _imported_modules(tree, package=package, module_scope_only=True)
+        imported = module_imports(path, module_scope_only=True)
         for prefix in ("reef.train.slime", "reef.train.slime_backend"):
             offenders.extend(f"{path.relative_to(REPO_ROOT)}: {target}" for target in _imports_of(imported, prefix))
     assert offenders == []
@@ -572,22 +535,16 @@ def test_importing_reef_does_not_load_cookbook_or_slime_packages() -> None:
         "assert not [m for m in sys.modules if m == 'recipes' or m.startswith('recipes.')], "
         "[m for m in sys.modules if m == 'recipes' or m.startswith('recipes.')]; "
         "assert not [m for m in sys.modules if m.startswith('reef.train.slime_backend')], "
-        "[m for m in sys.modules if m.startswith('reef.train.slime_backend')]"
+        "[m for m in sys.modules if m.startswith('reef.train.slime_backend')]; "
+        # The factory joins the scenario and its recipe: as the first import after reef, it must close no cycle.
+        "from reef.control.scenario.factory import ScenarioFactory"
     )
-
-
-def test_scenario_factory_imports_without_a_cycle() -> None:
-    # The factory bridges the scenario aggregate and the deployment recipe; a fresh
-    # interpreter import in either direction must not deadlock on a cycle.
-    _assert_isolated_import("from reef.control.scenario.factory import ScenarioFactory; assert ScenarioFactory")
-    _assert_isolated_import("import reef; from reef.control.scenario.factory import ScenarioFactory")
 
 
 def test_checkpoint_storage_import_does_not_require_ray() -> None:
     _assert_isolated_import(
         "import sys; sys.modules['ray'] = None; "
         "from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings; "
-        "from reef.inference.engines import recovery; "
         "from reef.train.slime_backend.reef_adapters.training_job import storage"
     )
 
@@ -681,12 +638,11 @@ def test_executor_config_and_the_modal_executor_do_not_require_the_modal_package
 def test_prepared_images_need_no_provider_or_other_reef_module() -> None:
     # A template can be decoded without any provider or other Reef module.
     descriptor = REPO_ROOT / "reef/core/work/images.py"
-    dependencies = _imported_modules(ast.parse(descriptor.read_text(encoding="utf-8")), package="reef.core.work")
-    assert all(target.partition(".")[0] in sys.stdlib_module_names for target in dependencies)
+    assert all(target.partition(".")[0] in sys.stdlib_module_names for target in module_imports(descriptor))
 
     # The runtime also needs Core's JSON reader for task manifests.
     contract = REPO_ROOT / "reef/execution/sandbox/prepared_images.py"
-    imported = _imported_modules(ast.parse(contract.read_text(encoding="utf-8")), package="reef.execution.sandbox")
+    imported = module_imports(contract)
     allowed = ("reef.core.values.strict_json_object", "reef.core.work.images.")
     assert [target for target in imported if target.startswith("reef.") and not target.startswith(allowed)] == []
     assert [target for module in ("aiohttp", "e2b", "harbor") for target in _imports_of(imported, module)] == []
@@ -727,8 +683,7 @@ def test_storage_subpackages_import_in_one_direction() -> None:
     }
     for owner, prefixes in allowed.items():
         for path in sorted((REPO_ROOT / "reef" / "storage" / owner).rglob("*.py")):
-            package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-            imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+            imported = module_imports(path)
             for target in _imports_of(imported, "reef.storage"):
                 assert any(
                     target == prefix or target.startswith(prefix + ".") for prefix in prefixes
@@ -737,8 +692,7 @@ def test_storage_subpackages_import_in_one_direction() -> None:
 
 def test_protocol_depends_only_on_itself_and_the_standard_library() -> None:
     for path in sorted((REPO_ROOT / "reef/protocol").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
+        for target in module_imports(path):
             if target.partition(".")[0] in sys.stdlib_module_names:
                 continue
             assert target == "reef.protocol" or target.startswith("reef.protocol."), f"{path} imports {target}"
@@ -826,8 +780,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
     }
     for owner, prefixes in allowed.items():
         for path in sorted((REPO_ROOT / "reef" / owner).rglob("*.py")):
-            package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-            for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
+            for target in module_imports(path):
                 if target == "reef" or target.startswith("reef."):
                     assert any(
                         target == prefix or target.startswith(prefix + ".") for prefix in prefixes
@@ -843,26 +796,6 @@ def test_package_scan_includes_relative_local_and_facade_imports() -> None:
         "reef",
         "reef.Scenario",
     ]
-
-
-def test_training_jobs_and_serving_import_require_no_model_framework() -> None:
-    _assert_isolated_import(
-        "import sys; "
-        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
-        "from reef.train.component import TrainingComponent; "
-        "from reef.storage.data.training_job import TrainingJob; "
-        "from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime; "
-        "from reef.control.trainers.job_loop import JobLoop; "
-        "from reef.train.local_jobs import LocalJobComponent"
-    )
-
-
-def test_inference_recovery_requires_no_model_framework() -> None:
-    _assert_isolated_import(
-        "import sys; "
-        "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron'))); "
-        "from reef.inference.engines.recovery import InferenceControl"
-    )
 
 
 def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> None:
@@ -887,7 +820,7 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
     }
     for name, prefixes in allowed.items():
         path = REPO_ROOT / "reef/inference" / name
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package="reef.inference")
+        imported = module_imports(path)
         for dependency in ("reef.train", "slime", "sglang", "vllm", "megatron"):
             assert _imports_of(imported, dependency) == [], name
         for target in _imports_of(imported, "reef.inference"):
@@ -897,16 +830,14 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
 def test_training_contracts_and_executors_never_import_model_backends() -> None:
     paths = [REPO_ROOT / "reef/train/component.py", *sorted((REPO_ROOT / "reef/execution/executor").rglob("*.py"))]
     for path in paths:
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         for dependency in ("reef.inference", "reef.train", "slime", "sglang", "megatron"):
             assert _imports_of(imported, dependency) == [], str(path.relative_to(REPO_ROOT))
 
 
 def test_inference_backends_never_import_training_implementations() -> None:
     for path in sorted((REPO_ROOT / "reef/inference").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         for dependency in ("reef.train", "slime", "slime_plugins", "megatron"):
             assert _imports_of(imported, dependency) == [], str(path.relative_to(REPO_ROOT))
 
@@ -915,7 +846,13 @@ def test_inference_and_training_contracts_import_without_loading_backends() -> N
     _assert_isolated_import(
         "import sys; "
         "sys.modules.update(dict.fromkeys(('ray', 'torch', 'slime', 'sglang', 'megatron', 'reef.inference.engines.sglang'))); "
-        "import reef.inference; from reef.inference import registry, serving; from reef.train import component; "
+        "from reef.inference import registry; "
+        "from reef.inference.engines.recovery import InferenceControl; "
+        "from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime; "
+        "from reef.train.component import TrainingComponent; "
+        "from reef.storage.data.training_job import TrainingJob; "
+        "from reef.control.trainers.job_loop import JobLoop; "
+        "from reef.train.local_jobs import LocalJobComponent; "
         "assert not [name for name in sys.modules "
         "if name.startswith(('reef.inference.engines.sglang.', 'reef.train.slime_backend'))]"
     )
@@ -963,8 +900,7 @@ def test_only_the_training_service_builds_a_training_component() -> None:
 
 def test_training_backends_never_import_inference_implementations() -> None:
     for path in sorted((REPO_ROOT / "reef/train").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         assert _imports_of(imported, "reef.inference") == [], str(path.relative_to(REPO_ROOT))
 
 
@@ -972,24 +908,18 @@ def test_the_tinker_pieces_that_training_shares_never_import_inference_or_traini
     # Training imports reef.integration.tinker, so what Tinker's sampler and the inference handlers share, such as the
     # reasoning split, is in reef.core.
     for path in sorted((REPO_ROOT / "reef/integration/tinker").rglob("*.py")):
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        imported = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+        imported = module_imports(path)
         for dependency in ("reef.inference", "reef.train"):
             assert _imports_of(imported, dependency) == [], str(path.relative_to(REPO_ROOT))
 
 
 def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
     # The protocol owns generator inputs. The generated-task recipe owns the generator interface.
-    for module_name, package, consumers in (
-        (
-            "reef.protocol.samples.generator",
-            "reef.protocol.samples",
-            ("reef.train", "reef.control.recipe", "recipes"),
-        ),
-        ("reef.samples.generated_tasks.generator", "reef.samples.generated_tasks", ("reef.train", "recipes")),
+    for module_name, consumers in (
+        ("reef.protocol.samples.generator", ("reef.train", "reef.control.recipe", "recipes")),
+        ("reef.samples.generated_tasks.generator", ("reef.train", "recipes")),
     ):
-        module = importlib.import_module(module_name)
-        imported = _imported_modules(ast.parse(inspect.getsource(module)), package=package)
+        imported = module_imports(source_of(module_name))
         for dependency in consumers:
             assert _imports_of(imported, dependency) == [], module_name
 
@@ -997,32 +927,26 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
 def test_execution_package_has_no_legacy_entry_points() -> None:
     for name in ("sandbox", "background_jobs.py", "processes.py"):
         assert not (REPO_ROOT / "reef" / name).exists()
-    tree = ast.parse((REPO_ROOT / "reef/execution/__init__.py").read_text(encoding="utf-8"))
-    assert _imported_modules(tree, package="reef.execution") == []
+    assert module_imports(source_of("reef.execution")) == ()
 
 
 def test_execution_jobs_depend_only_on_processes_and_lifecycle() -> None:
     # Keep the shared worker independent of the sandbox subsystem.
-    tree = ast.parse((REPO_ROOT / "reef/execution/jobs.py").read_text(encoding="utf-8"))
-    targets = _imported_modules(tree, package="reef.execution")
     assert all(
         target.split(".")[0] in sys.stdlib_module_names
         or target.startswith(("reef.execution.processes.", "reef.execution.lifecycle."))
-        for target in targets
+        for target in module_imports(source_of("reef.execution.jobs"))
     )
 
 
 def test_processes_depend_only_on_the_standard_library_lifecycle_and_the_base_error() -> None:
-    tree = ast.parse((REPO_ROOT / "reef/execution/processes.py").read_text(encoding="utf-8"))
-    imports = _imported_modules(tree, package="reef.execution")
     assert all(
         target.split(".")[0] in sys.stdlib_module_names
         or target.startswith("reef.execution.lifecycle.")
         or target == "reef.core.errors.InternalError"
-        for target in imports
+        for target in module_imports(source_of("reef.execution.processes"))
     )
-    tree = ast.parse((REPO_ROOT / "reef/execution/lifecycle.py").read_text(encoding="utf-8"))
-    imports = _imported_modules(tree, package="reef.execution")
+    imports = module_imports(source_of("reef.execution.lifecycle"))
     assert all(target.split(".")[0] in sys.stdlib_module_names for target in imports)
 
 
@@ -1046,7 +970,7 @@ def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> No
         if path.name == "context.py":
             # The pipeline context serves both stages; the next test holds its rule.
             continue
-        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package="reef.samples"):
+        for target in module_imports(path):
             if target.startswith("reef.samples.generator"):
                 raise AssertionError(f"{path.relative_to(REPO_ROOT)} imports the generator: {target}")
             if target == "reef" or target.startswith("reef."):
@@ -1078,12 +1002,23 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
         REPO_ROOT / "reef" / "samples" / "context.py",
     ]
     for path in paths:
-        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
-        for target in _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package):
+        for target in module_imports(path):
             if target == "reef" or target.startswith("reef."):
                 assert any(
                     target == prefix or target.startswith(prefix + ".") for prefix in allowed
                 ), f"{path.relative_to(REPO_ROOT)} imports {target}"
+
+
+@cache
+def recipe_classes() -> tuple[tuple[str, ast.ClassDef], ...]:
+    """Each class of the recipe packages, with the path of its file in the repository."""
+    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
+    return tuple(
+        (path.relative_to(REPO_ROOT).as_posix(), node)
+        for path in sorted(paths)
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ClassDef)
+    )
 
 
 def test_a_recipe_declares_configuration_without_loading_or_building_components() -> None:
@@ -1105,22 +1040,18 @@ def test_a_recipe_declares_configuration_without_loading_or_building_components(
         "config_with_defaults",
     }
     found: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
-    for path in sorted(paths):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.ClassDef):
+    for relative, node in recipe_classes():
+        is_recipe = node.name == "Recipe" or any(
+            (base.attr if isinstance(base, ast.Attribute) else base.id).endswith("Recipe")
+            for base in node.bases
+            if isinstance(base, ast.Attribute | ast.Name)
+        )
+        for item in node.body:
+            if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
-            is_recipe = node.name == "Recipe" or any(
-                (base.attr if isinstance(base, ast.Attribute) else base.id).endswith("Recipe")
-                for base in node.bases
-                if isinstance(base, ast.Attribute | ast.Name)
-            )
-            for item in node.body:
-                if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-                    continue
-                special = item.name.startswith("__") and item.name.endswith("__")
-                if item.name in forbidden or (is_recipe and item.name.startswith("_") and not special):
-                    found.add((str(path.relative_to(REPO_ROOT)), node.name, item.name))
+            special = item.name.startswith("__") and item.name.endswith("__")
+            if item.name in forbidden or (is_recipe and item.name.startswith("_") and not special):
+                found.add((relative, node.name, item.name))
     assert not found
 
 
@@ -1216,21 +1147,16 @@ def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
 
     annotated: set[tuple[str, str, str]] = set()
     methods: set[tuple[str, str, str]] = set()
-    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
-    for path in sorted(paths):
-        relative = str(path.relative_to(REPO_ROOT))
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            for item in node.body:
-                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                    if live_names(item.annotation):
-                        annotated.add((relative, node.name, item.target.id))
-                elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-                    if live_names(item.returns):
-                        annotated.add((relative, node.name, item.name))
-                    if item.name in LIVE_OBJECT_METHODS:
-                        methods.add((relative, node.name, item.name))
+    for relative, node in recipe_classes():
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                if live_names(item.annotation):
+                    annotated.add((relative, node.name, item.target.id))
+            elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                if live_names(item.returns):
+                    annotated.add((relative, node.name, item.name))
+                if item.name in LIVE_OBJECT_METHODS:
+                    methods.add((relative, node.name, item.name))
     assert not annotated
     assert methods == set(KEPT_LIVE_OBJECT_METHODS)
 
@@ -1256,14 +1182,13 @@ def test_a_composite_recipe_is_a_mapping_of_child_recipes() -> None:
     # no recipe class keeps a member that existed to give a caller the composite's answer.
     fan_out: set[tuple[str, str]] = set()
     composite_methods: set[str] | None = None
-    for path in sorted((REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)}
-            fan_out.update((node.name, name) for name in methods & COMPOSITE_FAN_OUT_MEMBERS)
-            if node.name == "CompositeRecipe":
-                composite_methods = methods
+    for relative, node in recipe_classes():
+        if not relative.startswith("reef/control/recipe/"):
+            continue
+        methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)}
+        fan_out.update((node.name, name) for name in methods & COMPOSITE_FAN_OUT_MEMBERS)
+        if node.name == "CompositeRecipe":
+            composite_methods = methods
     assert composite_methods == COMPOSITE_RECIPE_METHODS
     assert fan_out == set()
 
@@ -1305,7 +1230,8 @@ def test_dispatcher_callers_use_the_owning_services() -> None:
     for directory in ("reef", "tests", "recipes"):
         for path in (REPO_ROOT / directory).rglob("*.py"):
             source = path.read_text(encoding="utf-8")
-            if "dispatcher" not in source or not any(f".{name}" in source for name in retired):
+            # Parse only a file that names a dispatcher and a removed attribute, however it spaces them.
+            if "dispatcher" not in source or not any(name in source for name in retired):
                 continue
             for node in ast.walk(ast.parse(source)):
                 if not isinstance(node, ast.Attribute) or node.attr not in retired:

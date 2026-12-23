@@ -7,7 +7,8 @@ a recipe directory, `recipe/`: each round trains Slime's built-in `sao` algorith
 
 - **You will:** train Qwen2.5-1.5B-Instruct on three IMOAnswerBench problems, one optimizer step per scored rollout.
 - **You need:**
-  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), which holds the Slime training stack.
   - Docker: Harbor runs the verifier of each task in a container.
   - Two GPUs for the example: the actor and the critic share one, and the serving engine uses the other.
 
@@ -30,19 +31,37 @@ prints its reward and `trained: N/M rollouts committed`. The service log is `wor
 ## Run the recipe directory
 
 The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories
-(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md)). Start it on a scenario:
+(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md)). Write the changes to the
+recipe's `config` to `sao-config.json`, with Slime's options of each job. These are the options of the example's
+`recipe.yaml`:
+
+```json
+{
+  "job_samples": 1,
+  "max_artifact_lag": 18,
+  "job_parameters": {
+    "algorithm_options": {"lambda-alpha": "1.5"},
+    "options": {
+      "num-rollout": "100000000", "rollout-batch-size": "1", "global-batch-size": "1", "n-samples-per-prompt": "1",
+      "rollout-max-response-len": "2048",
+      "optimizer": "adam", "lr": "1e-6", "lr-decay-style": "constant",
+      "eps-clip": "0.3", "eps-clip-high": "5.0",
+      "critic-lr": "5e-6", "critic-steps-per-actor": "2", "num-critic-only-steps": "10",
+      "gamma": "1.0", "lambd": "1.0", "entropy-coef": "0.0"
+    }
+  }
+}
+```
+
+The objects merge key by key, so `length-adaptive-lambda` of the recipe stays on. Start the recipe on a scenario:
 
 ```bash
 reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct --config @sao-config.json
 ```
 
-`sao-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
-of the example's `recipe.yaml`: `{"job_samples": 1, "job_parameters": {"options": {"global-batch-size": 1, ...}}}`.
-Keep `algorithm_options` in `job_parameters` when you replace it.
-
 Each round reads the reports after the last job, takes the next `job_samples` scored rollouts that are not stale,
 registers them (each rollout one sample: the reply of its last call, with its score as the reward) and trains `sao` on
-them. A report of several conversations does not train. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
+them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
 rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
 served; it does not train. Without enough rollouts, a round waits for the missing ones.
 
@@ -51,11 +70,24 @@ run.
 
 ## What it trains
 
-The served model's weights. Each report gives the receipt of one rollout and its score:
+The served model's weights, from one report for each rollout.
+
+### The report
+
+`POST /reef/report`, with the header `x-reef-scenario`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list with one string | yes | The receipt of the last model call of the rollout. A report of several conversations does not train |
+| `score` | number | yes | The reward of the rollout. A report without a finite score does not train |
 
 ```json
-{"references": ["<inference receipt>"], "score": 1.0}
+{"references": ["<receipt>"], "score": 1.0}
 ```
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
+
+### The algorithm
 
 The recipe file names Reef's generic weight recipe and Slime's built-in `sao` algorithm; SAO has no recipe class of
 its own. Each scored rollout becomes one sample (`ScoredRolloutSamples`), and one job holds `job-samples` rollouts from
@@ -76,12 +108,13 @@ Use another algorithm or recipe for other feedback:
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
 
-- `job_samples`: the rollouts of one job (8), equal to Slime's `global-batch-size`.
-- `max_artifact_lag`: how many versions older than the serving one a rollout may be (64).
-- `job_parameters`: the parameters of each job: `algorithm_options` (`length-adaptive-lambda: true`) and, on Slime,
-  `options`.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `job_samples` | integer | 8 | The rollouts of one job, 1 to 1000, equal to Slime's `global-batch-size` |
+| `max_artifact_lag` | integer | 64 | How many versions older than the serving one a rollout may be |
+| `job_parameters` | object | `{"algorithm_options": {"length-adaptive-lambda": true}}` | The parameters of each job: `algorithm_options` and, on Slime, `options` |
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 

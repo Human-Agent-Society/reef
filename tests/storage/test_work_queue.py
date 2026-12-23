@@ -46,7 +46,11 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.database import (
+    WORK_SEQUENCE,
+    PostgresCoordinationDatabase,
+    SQLiteCoordinationDatabase,
+)
 from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
 from reef.storage.sql.coordination.schema import ADDED_INDEXES
 from reef.storage.sql.coordination.served_models import SQLServedModels
@@ -1310,6 +1314,38 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
 
 
 @pytest.mark.unit
+def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordination, monkeypatch):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table, queue = stores.served, stores.queue
+    payload = serve_payload("a")
+    first = table.request("s", payload, control_lease_number=lease.number, now=0)
+    writes: list[int] = []
+    real_write = table.database.write
+
+    def tracked_write(sequence):
+        writes.append(sequence)
+        return real_write(sequence)
+
+    monkeypatch.setattr(table.database, "write", tracked_write)
+    assert table.request("s", payload, control_lease_number=lease.number, now=1).id == first.id
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("s", payload, control_lease_number=lease.number + 1, now=2)
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("empty", payload, control_lease_number=lease.number + 1, now=2)
+
+    item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=3)
+    queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=4)
+    writes.clear()
+    assert table.request("s", payload, control_lease_number=lease.number, now=5).id == first.id
+    assert writes == []
+    retried = table.request("s", payload, control_lease_number=lease.number, retry_failed=True, now=6)
+    assert retried.id != first.id and writes == [WORK_SEQUENCE]
+
+
+@pytest.mark.unit
 def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_stop(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1499,6 +1535,27 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
     queue.append(job("a"), now=4)
     queue.logs.append("jobs", "a", 1, first, created_sequence=claim.created_sequence)
     assert queue.logs.read("jobs", "a", 1) == ()
+
+
+@pytest.mark.unit
+def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
+    from reef.core.work.queue import WorkLogLine
+
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    assert claim is not None
+    first = WorkLogLine(0, 1.0, "INFO", "reef.test", "line 0")
+    second = WorkLogLine(1, 2.0, "INFO", "reef.test", "line 1")
+    queue.logs.append("jobs", "a", 1, [first], created_sequence=claim.created_sequence)
+    queue.logs.append(
+        "jobs",
+        "a",
+        1,
+        [WorkLogLine(0, 9.0, "ERROR", "reef.test", "replacement"), second],
+        created_sequence=claim.created_sequence,
+    )
+    assert queue.logs.read("jobs", "a", 1) == (first, second)
 
 
 def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_coordination):

@@ -13,23 +13,36 @@ says.
     (`docker/Dockerfile.reef`). Reef downloads `Qwen/Qwen2.5-1.5B-Instruct` from Hugging Face; to use a local
     copy, give its directory to `--model`.
   - Or **a Tinker account** with access to `Qwen/Qwen3-8B`, its key in `TINKER_API_KEY`, and the Tinker extra:
-    `uv pip install -e '.[tinker]' -e ./third_party/reef-client`.
+    `uv pip install -e '.[tinker]'`.
 
 ## Run the example
 
-Start Reef with one of the two deployment files:
+Make a random token once, and start Reef. For Tinker, use `examples/tinker/serve.yaml`. The two flags are for Linux:
+with Docker Desktop, leave them out.
 
 ```bash
-export REEF_TOKEN=reef-local
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml    # or examples/tinker/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url`. The deployment
+file has `http://host.docker.internal:8900`, a name that Docker Desktop gives the host and Docker on Linux does not. On
+Linux, a container also does not reach a Reef that listens on `127.0.0.1`. So the flags make Reef listen on every
+address of the host, and give the rounds the usual address of Docker's bridge.
+
+Other machines may then reach Reef, and the token opens every route. So keep the token secret, and never use one from
+an example, such as `reef-local`. The first lines keep it in a file that only you can read, and each terminal reads it
+there.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario, `demo`, and
 run the client. On Slime:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
 python recipes/minimal/examples/client.py
@@ -49,27 +62,40 @@ reef recipe status demo
 reef recipe stop demo RUN_ID
 ```
 
-Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url` of
-`serve.yaml`: `http://host.docker.internal:8900`. Docker Desktop gives the host this name. On Linux, Docker does not
-give it by default: bind Reef to an address that the container reaches, such as `reef.host: 0.0.0.0` (Reef then
-needs a token), and set `reef.recipe-api-url` to an address of the host that the container reaches, such as the
-address of Docker's bridge, `http://172.17.0.1:8900`.
-
 ## What it trains
 
-The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client. A client
-reports every run, with the last call of the run and the score of its check.
+The served model's weights, with supervised fine-tuning on the agent runs that pass a check of the client.
+
+### The report
+
+The client sends one report for each run, to `POST /reef/report` or with `ReefClient.report`:
+
+```json
+{"references": ["<receipt of the run's last call>"], "score": 1.0}
+```
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `references` | list of strings | yes | The receipt of the last model call of the run. Reef finds the earlier calls of the run from it. |
+| `score` | number | yes | The result of your check. The run trains when it is `min_score` or more. A report without a score counts as 0, so it trains only when `min_score` is 0 or less. |
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
+
+### How a round goes
 
 Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
-2. It reads the reports that came since the last job. When at least `job_samples` runs scored `min_score` or more,
-   it registers them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply
-   of the served model in its runs, with cross-entropy.
+2. It reads the reports that came since the last job. When `job_samples` runs scored `min_score` or more, it registers
+   them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply of the served
+   model in its runs, with cross-entropy.
 
-The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
-each run that is missing, and reads again the reports since the last job. A round that fails runs again, and repeats the same calls with the same keys.
+When the round started a job, the next round opens when the job ends. Else the next round opens when as many new
+reports came as passing runs are missing. It then reads all reports since the last job again.
+
+A round that fails runs again, up to three attempts, and repeats the same calls with the same keys. When a job fails,
+its reports do not train again: the next round reads the reports after them.
 
 ## When to use it
 
@@ -80,24 +106,33 @@ To train on target responses that you write, use [SFT](../../docs/user-guide/rec
 
 ## Configuration
 
-Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` changes key by key):
+### Recipe config
 
-- `min_score`: the lowest score of a run that trains (1.0).
-- `job_samples`: the runs of one job (4).
-- `job_parameters`: the parameters of each training job, which the training backend checks. On Slime, its
-  `options` are the training hyperparameters, such as `global-batch-size` and `lr`
-  ([`examples/slime/config.json`](examples/slime/config.json)). Keep `global-batch-size` equal to `job_samples`.
+The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml):
 
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `min_score` | number | `1.0` | The lowest score of a run that trains. |
+| `job_samples` | integer | `4` | The runs of one job. |
+| `job_parameters` | object | `{}` | The parameters of each training job, which the training backend checks. |
+| `job_parameters.options` | object | none | On Slime: the training hyperparameters, such as `global-batch-size` and `lr`. Keep `global-batch-size` equal to `job_samples`. |
+
+`reef recipe run --config` takes a JSON object, or `@PATH` of a JSON file, and merges it into these keys. Nested
+objects merge key by key too.
+
+[`examples/slime/config.json`](examples/slime/config.json) holds the Slime options of the example.
 `--model` names the model of a new scenario. Neither example's `serve.yaml` names a model.
 
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+### Deployment file
 
-- `reef.recipe-sources`: where Reef keeps the recipe directories that `reef recipe run` uploads.
-- `reef.recipe-api-url`: the address at which a round's container reaches Reef.
-- `training.backend`: `slime` or `tinker`, one in each example directory.
-- `training.options`: the backend's options. On Slime, they set the GPUs, the parallelism and the model flags;
-  `reef serve` refuses the training hyperparameters here. On Tinker, they include `batch-size` and
-  `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)).
+The keys of `serve.yaml` ([the deployment file](../../docs/reference/configuration.rst)) that the recipe needs:
+
+| Key | Meaning |
+| --- | --- |
+| `reef.recipe-sources` | Where Reef keeps the recipe directories that `reef recipe run` uploads. |
+| `reef.recipe-api-url` | The address at which a round's container reaches Reef. |
+| `training.backend` | `slime` or `tinker`, one in each example directory. |
+| `training.options` | The backend's options. On Slime: the GPUs, the parallelism and the model flags; `reef serve` refuses the training hyperparameters here. On Tinker: also `batch-size` and `learning-rate` (see [Train with Tinker](../../docs/user-guide/production.rst#train-with-tinker)). |
 
 The [settings reference](../../docs/reference/configuration-settings.rst) lists every key of `serve.yaml`.
 

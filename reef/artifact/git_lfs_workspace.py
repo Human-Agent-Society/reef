@@ -334,6 +334,8 @@ class GitWorkspace:
         self.manifest_cache: OrderedDict[str, Mapping[str, object]] = OrderedDict()
         self.manifest_cache_lock = Lock()
         self.known_local_commits: OrderedDict[str, None] = OrderedDict()
+        #: The full IDs of the commits that ``fetch_version`` got from the remote into the clone.
+        self.fetched_commits: set[str] = set()
 
     def cached_manifest(self, commit: str) -> Mapping[str, object] | None:
         if not COMMIT_SHA.fullmatch(commit):
@@ -464,9 +466,11 @@ class GitWorkspace:
 
     def checkout(self, version: str) -> None:
         """Fetch the remote revision or ref ``version`` and leave a clean, detached work tree at that commit."""
-        self.fetch_version(version)
-        self.client.git("checkout", "--detach", "FETCH_HEAD")
-        self.client.git("reset", "--hard", "FETCH_HEAD")
+        # ``FETCH_HEAD`` can name another commit: a commit that the clone holds is not fetched again.
+        commit = self.fetch_version(version)
+        # Force skips the LFS clean filter on discarded work tree files, which would rewrite old objects into the clone.
+        self.client.git("checkout", "--force", "--detach", commit)
+        self.client.git("reset", "--hard", commit)
         self.client.git("clean", "-fdx")
 
     def orphan_checkout(self) -> None:
@@ -778,6 +782,9 @@ class GitWorkspace:
     def fetch_version(self, version: str) -> str:
         """Fetch ``version`` from the remote and return its commit id.
 
+        A commit never changes, so a full commit ID that this workspace fetched before needs no second fetch while the
+        clone still holds it. A ref name is always fetched.
+
         Every publish path fetches the snapshot it builds on or pushes through
         here. The remote holds that commit and its history, and a remote
         tracking ref records it, so the LFS pre push check scans only the
@@ -787,9 +794,18 @@ class GitWorkspace:
         the scan.
         """
         with self.lock:
+            if version in self.fetched_commits:
+                try:
+                    # Git refuses a ref to an object that the clone lacks.
+                    self.client.git("update-ref", FETCHED_SNAPSHOT_REF, version)
+                    return version
+                except ArtifactPublicationError:
+                    # A new clone took the place of the old one, or Git pruned the commit.
+                    self.fetched_commits.discard(version)
             self.client.git("fetch", "origin", version)
             self.client.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
             commit = self.client.git("rev-parse", "FETCH_HEAD")
+            self.fetched_commits.add(commit)
             self.remember_local_commit(commit)
             return commit
 

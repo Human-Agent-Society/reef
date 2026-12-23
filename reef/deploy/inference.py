@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import random
 import secrets
@@ -17,6 +16,7 @@ from urllib.parse import urlsplit
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
+from reef.core.http.origins import loopback_host
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
@@ -380,22 +380,12 @@ def reef_server_process(config: Mapping[str, Any], settings: ServiceSettings) ->
 
 def require_authentication(settings: ServiceSettings) -> None:
     """Refuse to serve without bearer tokens on an address that other machines can reach."""
-    if settings.tokens or settings.allow_unauthenticated or is_loopback_host(settings.host):
+    if settings.tokens or settings.allow_unauthenticated or loopback_host(settings.host):
         return
     raise DeployConfigError(
         f"reef.host {settings.host!r} accepts connections from other machines, but reef.tokens is empty. "
         "Set reef.tokens, bind reef.host to 127.0.0.1, or set reef.allow-unauthenticated to true."
     )
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True when only this machine can connect to host."""
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def is_local_path(value: str) -> bool:

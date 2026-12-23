@@ -27,7 +27,7 @@ import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
-from reef.inference.anthropic import BILLING_HEADER
+from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.chat_streaming import sse_failure_from_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -664,7 +664,7 @@ class MessagesCall(ConvertedCall):
             blocks = objects(system, "system")
             if any(block.get("type") != "text" for block in blocks):
                 raise refused("system takes only text blocks")
-            fields["system"] = [block for block in blocks if not str(block.get("text")).startswith(BILLING_HEADER)]
+            fields["system"] = strip_billing_header_blocks(blocks)
         return await litellm.anthropic.messages.acreate(
             **fields, stream=stream, litellm_router=NO_ROUTER, **litellm_settings(self.payload, exchange)
         )

@@ -756,7 +756,21 @@ def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dic
     return start
 
 
-NOT_READY = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+NOT_READY = ReefClientError(
+    409,
+    json.dumps(
+        {
+            "error": {
+                "code": "model_not_ready",
+                "message": "scenario 's' does not serve its active artifact v1 yet",
+                "retryable": True,
+                "details": {},
+            },
+            "request_id": "0" * 32,
+        }
+    ),
+    "application/json",
+)
 
 
 @pytest.mark.unit
@@ -777,6 +791,11 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     _, _, step = calibrating(ReefClientError(409, "action_conflict: the run used the key for another request"))
     with pytest.raises(ReefClientError, match="action_conflict"):
         step()
+
+    # The legacy plain-text prefix also waits on rollback to an older Control.
+    legacy = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+    _, slot, step = calibrating(legacy, [1.0, 0.0, 1.0, 0.0])
+    assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
 
 @pytest.mark.unit
