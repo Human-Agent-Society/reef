@@ -6,20 +6,24 @@ configurations, and a completed comparison with GRPO(+DIS).
 
 - **You will:** solve three IMOAnswerBench problems in order with Qwen2.5-1.5B-Instruct. Each problem is served by
   the weights that the previous problem trained.
-- **You need:** the GPU environment of [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst), two
+- **You need:** the [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), two
   GPUs, and Docker.
 
 ## Setup (once)
 
-In the GPU environment (Ray, Slime, and CUDA builds of torch, SGLang, and Megatron), from this directory:
+In a shell of the GPU image, which the command below starts at the root of the checkout, go to this example's directory.
+Run every command of this page there:
 
 ```bash
+cd recipes/sao/examples/imo_answerbench
 pip install -e .
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
 ```
 
-Harbor runs the verifier of each task in its own container, so `run.py` needs `docker`. When the stack runs inside
-the reef image, add the Docker socket to the `docker run` line of Evolve your model:
+Harbor runs the verifier of each task in its own container, so `run.py` needs `docker`. Start the
+image with the Docker socket, in place of the `docker run` line of
+[the installation page](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training). `REPO` is
+the path of the checkout on the host:
 
 ```bash
 docker run --gpus all --network host --ipc host --shm-size 32g -it \
@@ -140,7 +144,7 @@ response, agent_record_id = await asyncio.to_thread(self._ask_reef, instruction)
 completion = response["choices"][0]["message"]["content"]
 predicted = extract_answer(completion)
 score = 1.0 if answers_equal(gold, predicted) else 0.0
-self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]}, recipe=RECIPE)
+self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]})
 ```
 
 1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
@@ -245,7 +249,7 @@ SAO_PROBLEMS=work/imo_answerbench.jsonl SAO_HOLDOUT=0,1,7,... SAO_POOL=2,5,... \
 SAO_IN_FLIGHT=8 SAO_BUDGET=320 ./run.sh
 python evaluate.py --problems work/imo_answerbench.jsonl --indices 0,1,7,... --runs 8 \
     --url http://127.0.0.1:30001/v1/chat/completions --label sao --out work/eval-sao.jsonl
-python plot_stream.py results/curve.png --records work/records/stream-*.jsonl \
+python plot_stream.py results/curve.png --records work/records/stream.jsonl \
     --eval base=work/eval-base.jsonl sao=work/eval-sao.jsonl --batch 8
 ```
 

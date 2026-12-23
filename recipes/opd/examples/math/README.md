@@ -5,8 +5,9 @@ evaluates on AIME'24. Each update samples 64 prompts four times through Reef. Th
 student generated, and one optimizer step moves the student toward the teacher.
 
 - **You will:** run 55 updates and get a learning curve: the AIME'24 score of the served student every five updates.
-- **You need:** eight 80 GB GPUs with the repository's Slime GPU image (`docker/README.md`), and Docker on the host of
-  Reef for the rounds of the recipe.
+- **You need:** eight 80 GB GPUs with the
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  and Docker on the host of Reef for the rounds of the recipe.
 
 The teacher is four times the student's size and shares only its tokenizer. So it runs on the teacher
 engine of the deployment file's `teacher` section, not inside the actor.
@@ -17,6 +18,12 @@ Qwen3-8B/Qwen3-32B pair after SFT on about 400k examples, and reported AIME'24 m
 example starts from a published SFT checkpoint; it does not train one.
 
 ## Setup (once)
+
+Start the GPU image with the command that
+[runs recipe rounds from the image](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+and add the mount `-v /work:/work` to it. The host's Docker reads the files of each round below `OPD_RUN_DIR`, so this
+directory must have the same path on the host and in the image. The mount also keeps the models and the results on the
+host.
 
 `serve.yaml` puts the TP2 actor, four single-GPU serving engines and the TP2 teacher engine on separate GPUs. It
 expects the models, the data and the output under `/work`.
@@ -45,7 +52,8 @@ recipes/opd/examples/math/run.sh
 
 `run.sh` does these steps:
 
-1. It writes a new service token, starts `reef serve` with `serve.yaml`, and waits for `/healthz`.
+1. It writes a service token to `$OPD_RUN_DIR/token` when there is none, starts `reef serve` with `serve.yaml`, and
+   waits for `/healthz`.
 2. It runs the recipe directory [`recipes/opd/recipe`](../../recipe) on the campaign's scenario, with the config of
    `config.json`.
 3. It runs the campaign. After each evaluation, the driver prints the metric as one JSON line.
@@ -57,13 +65,22 @@ The output goes to `$OPD_RUN_DIR/results`:
 
 These variables change the run:
 
-- `OPD_DATA`: the output of `prepare.py` (default `/work/data`).
-- `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and `OPD_EVAL_REPEATS`: the schedule and the budgets.
-- `REEF_PORT` (default 8900) and `REEF_SCENARIO`: the port on which Reef listens, and the campaign's scenario. They
-  must belong to this experiment. `REEF_PORT` replaces `reef.port` of `serve.yaml`.
-- `OPD_RECIPE_API_URL`: the address at which the Docker container of each round reaches Reef (default
-  `http://host.docker.internal:$REEF_PORT`). On Linux, Docker does not give the host this name. Set the variable to an
-  address of the host that the container reaches, such as the address of Docker's bridge, `http://172.17.0.1:8900`.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OPD_MODEL_PATH` | required | The directory of the student. |
+| `OPD_TEACHER_PATH` | required | The directory of the teacher. |
+| `OPD_RUN_DIR` | `work` beside `run.sh` | The state, the logs and the results of the run. |
+| `OPD_DATA` | `/work/data` | The output of `prepare.py`. |
+| `OPD_STEPS` | `55` | The updates. |
+| `OPD_EVAL_EVERY` | `5` | Evaluate every so many updates. |
+| `OPD_EVAL_TOKENS` | `30720` | The most tokens of an evaluation response. |
+| `OPD_EVAL_REPEATS` | `16` | The samples of each evaluation question. |
+| `REEF_SCENARIO` | `opd-math` | The scenario of the run. Use it for this experiment only. |
+| `REEF_PORT` | `8900` | The port of Reef. It replaces `reef.port` of `serve.yaml`. |
+| `OPD_RECIPE_API_URL` | `http://host.docker.internal:$REEF_PORT` | The address at which the Docker container of each round reaches Reef. |
+
+On Linux, Docker does not give the host the name `host.docker.internal`. Set `OPD_RECIPE_API_URL` to an address of the
+host that the container reaches, such as the address of Docker's bridge, `http://172.17.0.1:8900`.
 
 ### How the driver trains
 
@@ -75,10 +92,14 @@ and `checkpoint` in `commit-<step>.json`.
 
 ### Resume an interrupted run
 
-The driver refuses an existing output directory or a scenario that trained before, unless `--resume` is given. `run.sh --resume` recovers
-an interrupted driver against the same live service, scenario and output directory. It reuses the completed
-responses, and generates again only the missing samples of the active selection. Resume does not restore a stopped
-trainer or its optimizer.
+The driver refuses an existing output directory, and a scenario that trained before, unless you give `--resume`:
+
+- For a Reef that still runs, run `run.py --resume` with the arguments that `run.sh` gives it.
+- `run.sh --resume` starts its own Reef on the state of `OPD_RUN_DIR`, and stops it when it ends. Use the same
+  `OPD_RUN_DIR`, scenario and settings.
+
+The driver reuses the completed responses, and generates again only the missing samples of the active selection. Resume
+does not restore a stopped trainer or its optimizer.
 
 ### Evaluate a frozen model
 
