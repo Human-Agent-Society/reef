@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from tests.recipes.openclawrl.support import StubPRM, write_fake_transformers
-from tests.support.round_scripts import ServedReef, current_resume, run_round
+from tests.support.round_scripts import ServedReef, current_resume, finish_reason, run_round
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
@@ -302,6 +302,20 @@ def test_a_turn_waits_past_a_call_that_is_no_next_state_and_a_call_answers_only_
 
     assert set(made) == {"reply-e1", "reply-e3", "reply-s1"}
     assert {turn for turn, _ in prm.calls} == {"e1", "e3", "s1"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("prm_url", ["", None])
+def test_a_run_without_the_prm_ends_in_its_first_round_with_the_reason(
+    reef: ServedReef, tmp_path: Path, prm_url: str | None
+) -> None:
+    for record in stream(time.time())[:2]:
+        reef.dispatcher.records.accept_record(replace(record, scenario="s"))
+    run_id = run_round(tmp_path, reef, "openclawrl", {"prm_url": prm_url})
+
+    reason = finish_reason(reef, run_id)
+    assert reason is not None and reason.startswith("config needs prm_url")
+    assert current_resume(reef, run_id) is None and not reef.batches
 
 
 @pytest.mark.unit

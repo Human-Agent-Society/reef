@@ -312,13 +312,14 @@ class EvaluationReads(EvaluationCallReads):
 
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
-        attempt_count, started_at, ended_at, score, rewards, error, trial_exception, truncated_calls, calls,
-        verifier_calls, latest_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
+        attempt_count, started_at, ended_at, score, outcome, rewards, error, cause, trial_exception, truncated_calls,
+        calls, verifier_calls, latest_calls}``; None when ``scenario`` has no evaluation ``evaluation_id``.
 
         ``state`` is the rollout's queue state, or ``waiting`` for a rollout that ``max_concurrent_rollouts`` keeps
         out of the queue yet, also one that a retry or a resume runs again (``rollout_waits``). ``started_at`` and
         ``ended_at`` are its work item's times; a rollout that waits to run again has no ``ended_at``, ``score`` or
-        ``error``.
+        ``error``. ``outcome`` is the state of its ``RolloutOutcome``, and null until the rollout ended
+        (``rollout_ended``).
         ``score`` is the rollout's ``RolloutScore`` as JSON once it finished, else null; ``rewards`` is every reward
         of its verifier (``verifier_rewards``, RFC #1297), and null when it has none, as for a rollout that finished
         before Reef kept them; ``error`` is the reason of a failed rollout, else null. ``calls`` is the ``EvaluationCallTotals`` of the rollout's kept agent calls as JSON,
@@ -359,6 +360,7 @@ class EvaluationReads(EvaluationCallReads):
             result = (
                 EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" and not waits else None
             )
+            outcome = rollout_outcome(item) if rollout_ended(item) else None
             views[task_index, repeat] = {
                 "task": stored.request.task_names[task_index],
                 "task_index": task_index,
@@ -370,12 +372,13 @@ class EvaluationReads(EvaluationCallReads):
                 "started_at": item.started_at,
                 "ended_at": None if waits else item.ended_at,
                 "score": None if result is None else result.score.to_json(),
+                "outcome": None if outcome is None else outcome.state,
                 "rewards": None if result is None or result.rewards is None else dict(result.rewards),
                 # A rollout that finished with a failed score keeps its reason in its result. A rollout that
                 # waits for a retry shows no result of its last attempt.
                 "error": None if waits else (item.error if result is None else result.error),
                 # A cancel or a stop ended a rollout whose work did not fail, so it has no cause, as in the progress.
-                "cause": rollout_outcome(item).cause if rollout_ended(item) else None,
+                "cause": None if outcome is None else outcome.cause,
                 "trial_exception": None if result is None else result.trial_exception,
                 "truncated_calls": None if result is None else result.truncated_calls,
             }
@@ -401,6 +404,7 @@ class EvaluationReads(EvaluationCallReads):
                 "started_at": None,
                 "ended_at": None,
                 "score": None,
+                "outcome": None,
                 "rewards": None,
                 "error": None,
                 "cause": None,

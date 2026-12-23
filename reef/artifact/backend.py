@@ -516,8 +516,11 @@ class ArtifactBackend(Plugin, ABC):
     def list_registrations(self) -> tuple[str, ...]:
         """The name of each scenario whose registration the store holds. Control loads these scenarios when it
         starts."""
+        # One listing of the store names most scenarios. Only a backend that it leaves out is asked: a store in memory
+        # lists none, and a scenario can register after the listing.
+        persisted = set(self.persisted_registrations())
         with self._lock:
-            backends = dict(self._backends)
+            backends = {name: backend for name, backend in self._backends.items() if name not in persisted}
         loaded: set[str] = set()
         for name, backend in backends.items():
             registered = False
@@ -534,7 +537,7 @@ class ArtifactBackend(Plugin, ABC):
                 raise failure
             if registered:
                 loaded.add(name)
-        return tuple(sorted(loaded | set(self.persisted_registrations())))
+        return tuple(sorted(loaded | persisted))
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Forget the scenario's backend and move its durable registration aside; what was archived, by name.

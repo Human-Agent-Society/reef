@@ -1169,7 +1169,6 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
 @pytest.mark.parametrize(
     ("config", "error"),
     [
-        ({"description": " "}, "needs a description"),
         ({"skills": "inspection"}, "skills lists names"),
         ({"skills": ["Repair"]}, "skills lists names"),
         ({"difficulty": "extreme"}, "difficulty is one of"),
@@ -1194,6 +1193,19 @@ def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
     start: Callable[..., Rounds], config: dict[str, Any], error: str
 ) -> None:
     start(**config).step(error=error)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("config", "missing"), [({"description": " "}, "a description"), ({"description": None}, "a description")]
+)
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    rounds = start(**config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.unit

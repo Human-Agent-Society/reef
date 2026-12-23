@@ -1,13 +1,12 @@
 """Check the business REST contracts, local references, examples and source mappings.
 
-Run this file directly, or run the parent validate.py to include the earlier design.
+The parent validate.py runs these checks.
 The source checks use isolated in-memory SQLite admission, not a running HTTP server.
 Network behavior, authorization and transaction races remain integration-test concerns.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import textwrap
@@ -15,10 +14,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import cast
 
-import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry
-from referencing.jsonschema import DRAFT202012
 
 from reef.core.http.data import response_schemas, work_item
 from reef.core.http.records import record_from_json
@@ -167,29 +164,3 @@ def validate_training_walkthrough(documents: dict[Path, dict[str, JsonValue]], r
         except ValueError as error:
             raise ValueError(f"runtime-training.rst body {index}: {error}") from error
     return len(blocks)
-
-
-def main() -> None:
-    """Reuse the existing OpenAPI validator with only the independent runtime documents."""
-    source = importlib.util.spec_from_file_location("reef_contract_validation", DIRECTORY.parent / "validate.py")
-    if source is None or source.loader is None:
-        raise RuntimeError("cannot load shared OpenAPI validation")
-    shared = importlib.util.module_from_spec(source)
-    source.loader.exec_module(shared)
-    documents = {}
-    for path in [*sorted(DIRECTORY.glob("*.yaml")), DIRECTORY.parent / "messages.schema.json"]:
-        documents[path] = json.loads(path.read_text()) if path.suffix == ".json" else yaml.safe_load(path.read_text())
-    registry = Registry().with_resources(
-        (path.as_uri(), DRAFT202012.create_resource(document)) for path, document in documents.items()
-    )
-    examples = shared.validate_documents(documents, registry)
-    source_examples, probes = validate_runtime(documents, registry)
-    walkthrough = validate_training_walkthrough(documents, registry)
-    print(
-        f"Validated {len(documents) - 1} independent OpenAPI files, {examples} examples, "
-        f"{source_examples} source examples, {probes} boundary probes and {walkthrough} training HTTP bodies."
-    )
-
-
-if __name__ == "__main__":
-    main()
