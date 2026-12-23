@@ -22,6 +22,15 @@ _MISSING = object()
 _SECRET_KEY = re.compile(r"token|api[_-]?key|secret|password|database[_-]?url|authorization", re.IGNORECASE)
 #: Settings reported even when they keep their defaults: the HTTP bind.
 _ALWAYS_REPORTED = {("reef", "host"), ("reef", "port")}
+#: The service settings whose default derives from another one (``parse_service_arguments``), by path: the field of the
+#: other setting, and the rule as the report prints it.
+DERIVED_DEFAULTS: Mapping[tuple[str, ...], tuple[str, str]] = {
+    ("reef", "inference_retry_timeout_s"): ("inference_timeout_s", "the value of inference.timeout-s"),
+    ("reef", "upstream_api"): (
+        "upstream_apis",
+        "openai when inference.upstream-apis has it, else the first entry of that list",
+    ),
+}
 
 
 def _lookup(config: Any, path: tuple[str, ...]) -> Any:
@@ -107,7 +116,9 @@ def startup_report(
     supplied_source = "file" if from_file else "environment"
     # Layout translation seeds the record-only recipe and a loopback bind.
     seeds = translate_layout({})
-    service_values, _ = parse_service_arguments(resolved)
+    service_values, service_arguments = parse_service_arguments(resolved)
+    # An empty list is as good as none: nothing derives from it.
+    set_fields = {argument.name for argument in service_arguments if service_values[argument.name]}
     overridden = _leaf_paths(_apply_overrides({}, dict(overrides), arguments=arguments))
     lines = ["resolved settings:"]
     for argument in arguments:
@@ -123,11 +134,11 @@ def startup_report(
             environ=environ,
         )
         if source is None:
-            effective = service_values.get(argument.name, argument.default)
-            if value is _MISSING and effective != argument.default:
-                # A default that derives from another setting, such as the retry timeout.
-                value = effective
-            if value is _MISSING or value == argument.default or value == seed:
+            origin, rule = DERIVED_DEFAULTS.get(argument.path, (None, None))
+            if value is _MISSING and origin in set_fields:
+                value = service_values[argument.name]
+                source = f"automatic: {rule}"
+            elif value is _MISSING or value == argument.default or value == seed:
                 if not include_defaults and argument.path not in _ALWAYS_REPORTED:
                     continue
                 source = "default"

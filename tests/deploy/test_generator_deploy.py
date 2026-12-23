@@ -155,20 +155,23 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
 
 
 @pytest.mark.parametrize(
-    ("upstream_api", "generator", "designer_api"),
+    ("inference", "generator", "designer_api"),
     [
-        ("openai", {}, "openai"),
-        ("responses", {}, "responses"),
-        ("responses", {"designer-api": "openai"}, "openai"),
-        ("responses", {"designer-url": "http://127.0.0.1:9000"}, "openai"),
+        ({"upstream-api": "openai"}, {}, "openai"),
+        ({"upstream-api": "responses"}, {}, "responses"),
+        ({"upstream-api": "responses"}, {"designer-api": "openai"}, "openai"),
+        ({"upstream-api": "responses"}, {"designer-url": "http://127.0.0.1:9000"}, "openai"),
+        # The designer options of a file with this list are fields of Chat Completions.
+        ({"upstream-apis": ["responses", "openai"]}, {"designer-options": {"reasoning_effort": "none"}}, "openai"),
+        ({"upstream-apis": ["responses"]}, {}, "responses"),
     ],
 )
 def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
-    tmp_path: Path, upstream_api: str, generator: dict[str, str], designer_api: str
+    tmp_path: Path, inference: dict[str, object], generator: dict[str, object], designer_api: str
 ) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-api": upstream_api},
+        "inference": {"upstream-url": "http://localhost:8000", **inference},
         "generator": {"tasks-root": str(tmp_path / "tasks"), **generator},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

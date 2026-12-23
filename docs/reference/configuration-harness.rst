@@ -114,10 +114,14 @@ any other key than these:
      - number
      - ``600``
      - The time limit of a call in seconds.
+   * - ``api-key``
+     - string
+     - Unset
+     - The key itself. Reef uses it before ``api-key-env``.
    * - ``api-key-env``
      - string
      - Unset
-     - The environment variable that holds the key. Use it in place of ``api-key``, which puts the key in the file.
+     - The environment variable that holds the key. Use it to keep the key out of the file.
    * - ``metadata``
      - object
      - Unset

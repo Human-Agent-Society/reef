@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 #: The adapter a method's agent runs on when ``harness.agent.adapter`` names none.
 DEFAULT_ADAPTER = "pi"
-#: How long one agent run may take when ``harness.agent.timeout_s`` says nothing.
+#: How long one agent run may take when ``harness.agent.timeout-s`` says nothing.
 DEFAULT_TIMEOUT_S = 1800.0
 #: The keys of ``harness.agent``. The agent's sandbox and its options are in ``sandbox.harness-agent``.
 AGENT_KEYS = frozenset({"adapter", "binary", "timeout_s"})
@@ -60,6 +60,32 @@ class AgentSettings:
         return AgentExecution(descriptor, executor, binary, self.timeout_s)
 
 
+def agent_program(section: object) -> tuple[str, str | None, float]:
+    """The adapter, the binary (None for the pinned one) and the time limit in seconds that ``section``
+    (``harness.agent``) names, with the defaults of the omitted keys.
+
+    A key takes hyphens or underscores. Raise ``ValueError`` for a bad value, a key outside ``AGENT_KEYS``, and a key
+    in both spellings. It builds no sandbox and does not look for the binary.
+    """
+    values = folded_keys(section, setting="harness.agent")
+    unknown = sorted(set(values) - AGENT_KEYS)
+    if unknown:
+        raise ValueError(
+            f"harness.agent takes adapter, binary and timeout-s, not {', '.join(unknown).replace('_', '-')}: the "
+            "agent's sandbox and its options are in sandbox.harness-agent"
+        )
+    adapter = values.get("adapter", DEFAULT_ADAPTER)
+    binary = values.get("binary")
+    if not isinstance(adapter, str) or not adapter.strip():
+        raise ValueError("harness.agent.adapter must name an adapter")
+    if binary is not None and (not isinstance(binary, str) or not binary.strip()):
+        raise ValueError("harness.agent.binary must be the path of the agent's binary when it is set")
+    timeout_s = values.get("timeout_s", DEFAULT_TIMEOUT_S)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        raise ValueError("harness.agent.timeout-s must be a positive number")
+    return adapter, binary, float(timeout_s)
+
+
 def agent_settings(
     section: Any, sandbox: Mapping[str, Any] | None, environ: Mapping[str, str], *, state_dir: Path
 ) -> AgentSettings | None:
@@ -80,30 +106,14 @@ def agent_settings(
     - ``none`` runs it unisolated with the Reef server's privileges, and must be chosen.
 
     Without ``sandbox`` or its ``provider``, the agent runs in the host's sandbox where the host has one, and is off
-    where it has none. No ``section`` runs no agent. A key of ``section`` takes hyphens or
-    underscores. Raise ValueError for a bad value, for a key outside ``AGENT_KEYS``, and for options without a cloud provider.
+    where it has none. No ``section`` runs no agent. Raise ValueError for a section that ``agent_program`` refuses, for
+    a bad ``sandbox``, and for options without a cloud provider.
     """
     if section is None:
         return None
-    section = folded_keys(section, setting="harness.agent")
-    unknown = sorted(set(section) - AGENT_KEYS)
-    if unknown:
-        raise ValueError(
-            f"harness.agent takes adapter, binary and timeout-s, not {', '.join(unknown).replace('_', '-')}: the "
-            "agent's sandbox and its options are in sandbox.harness-agent"
-        )
+    adapter, binary, timeout_s = agent_program(section)
     if sandbox is not None and not isinstance(sandbox, Mapping):
         raise ValueError("sandbox.harness-agent must be a mapping")
-    adapter = section.get("adapter", DEFAULT_ADAPTER)
-    binary = section.get("binary")
-    if not isinstance(adapter, str) or not adapter.strip():
-        raise ValueError("harness.agent.adapter must name an adapter")
-    if binary is not None and (not isinstance(binary, str) or not binary.strip()):
-        raise ValueError("harness.agent.binary must be the path of the agent's binary when it is set")
-    timeout_s = section.get("timeout_s", DEFAULT_TIMEOUT_S)
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-        raise ValueError("harness.agent.timeout-s must be a positive number")
-    timeout_s = float(timeout_s)
     options = {key: value for key, value in (sandbox or {}).items() if key != "provider"}
     provider = str((sandbox or {}).get("provider") or "").strip()
     if selects_remote_executor(provider):
@@ -137,4 +147,4 @@ def agent_settings(
     return AgentSettings(adapter, executor, timeout_s, binary)
 
 
-__all__ = ["AGENT_KEYS", "DEFAULT_ADAPTER", "AgentSettings", "agent_settings"]
+__all__ = ["AGENT_KEYS", "DEFAULT_ADAPTER", "AgentSettings", "agent_program", "agent_settings"]

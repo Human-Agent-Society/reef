@@ -327,12 +327,106 @@ def test_a_refused_value_is_named_by_its_public_setting_and_the_file(tmp_path, p
         ({"harness": {"model-metadata": {"m": {"context-window": 1}}}}, "model metadata requires context-window and"),
         ({"observability": {"wandb": {"group": "g"}}}, "observability.wandb does not take group; it takes "),
         ({"observability": {"tracing": {"url": "u"}}}, "observability.tracing does not take url; it takes "),
+        (
+            {"harness": {"agent": {"timeout-ss": 30}}},
+            "harness.agent takes adapter, binary and timeout-s, not timeout-ss",
+        ),
+        ({"harness": {"agent": {"timeout-s": 30, "timeout_s": 30}}}, "harness.agent names timeout-s twice"),
     ],
 )
-def test_a_key_that_no_component_reads_stops_the_load_before_any_process_starts(tmp_path, section, message):
+def test_a_key_that_no_component_reads_stops_the_deployment_before_any_process_starts(
+    tmp_path, monkeypatch, section, message
+):
+    def must_not_start(*args, **kwargs):
+        raise AssertionError("the deployment started")
+
+    monkeypatch.setattr(orchestrator, "_Stack", must_not_start)
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump({"inference": {"upstream-url": "http://localhost:8000"}, **section}))
+    with pytest.raises(DeployConfigError) as refused:
+        orchestrator._run_orchestrator(str(path))
+    assert str(refused.value).startswith(f"config {path.resolve()}: {message}")
+
+
+def test_an_operation_that_reads_no_component_section_does_not_check_it(tmp_path):
+    """The standalone inference service, the generator and the router renderer resolve the file alone."""
+    path = tmp_path / "serve.yaml"
+    raw = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "observability": {"wandb": {"group": "g"}},
+        "harness": {"agent": {"timeout-ss": 30}},
+    }
+    path.write_text(yaml.safe_dump(raw))
+    assert orchestrator.load_deployment(str(path), None).resolved["observability"] == raw["observability"]
+    assert orchestrator.load_service_settings(path).wandb_config == {"group": "g"}
+
+
+@pytest.mark.parametrize(
+    ("section", "flag", "value", "resolved"),
+    [
+        (
+            {"harness": {"models": {"teacher": {"url": "http://u", "model": "m", "timeout-s": 30}}}},
+            "harness.models.teacher.timeout_s",
+            "60",
+            {"models": {"teacher": {"url": "http://u", "model": "m", "timeout-s": 60}}},
+        ),
+        # The spelling of a parent key matches too, and the name of a model keeps its own.
+        (
+            {"harness": {"model-metadata": {"my-model": {"context-window": 1, "reasoning": True}}}},
+            "harness.model_metadata.my-model.context_window",
+            "2",
+            {"model-metadata": {"my-model": {"context-window": 2, "reasoning": True}}},
+        ),
+        (
+            {"harness": {"models": {"my-model": {"url": "http://u"}}}},
+            "harness.models.my_model.url",
+            "http://v",
+            {"models": {"my-model": {"url": "http://u"}, "my_model": {"url": "http://v"}}},
+        ),
+        ({"harness": {"agent": {"timeout_s": 30}}}, "harness.agent.timeout-s", "60", {"agent": {"timeout_s": 60}}),
+        ({"harness": {"state-dir": "a"}}, "harness.state_dir", "b", {"state-dir": "b"}),
+        ({"generator": {"tasks-root": "a"}}, "generator.tasks_root", "b", {"tasks-root": "b"}),
+        (
+            {"observability": {"wandb": {"group-prefix": "a"}}},
+            "observability.wandb.group_prefix",
+            "b",
+            {"wandb": {"group-prefix": "b"}},
+        ),
+        (
+            {"observability": {"tracing": {"headers": {"x-team": "a"}}}},
+            "observability.tracing.headers.x_team",
+            "b",
+            {"tracing": {"headers": {"x-team": "a", "x_team": "b"}}},
+        ),
+    ],
+)
+def test_a_flag_replaces_the_files_value_in_either_spelling_and_keeps_the_users_names(
+    tmp_path, section, flag, value, resolved
+):
     raw = {"inference": {"upstream-url": "http://localhost:8000"}, **section}
-    with pytest.raises(DeployConfigError, match=re.escape(message)):
-        orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    config = orchestrator.resolve_config(raw, {flag: value}, tmp_path / "serve.yaml").config
+    (name,) = section
+    assert config[name] == resolved
+
+
+def test_a_routing_flag_replaces_the_files_value_in_the_other_spelling(tmp_path):
+    raw = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "reef": {"routing-deployment": {"sr-cpus": 1}},
+    }
+    settings = service_config_from_mapping(
+        orchestrator.resolve_config(raw, {"reef.routing-deployment.sr_cpus": "2"}, tmp_path / "serve.yaml").config
+    )
+    assert settings.routing_deployment.sr_cpus == 2
+
+
+def test_a_flag_does_not_hide_a_key_that_the_file_names_twice(tmp_path):
+    raw = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "reef": {"routing-deployment": {"sr-cpus": 1, "sr_cpus": 1}},
+    }
+    with pytest.raises(DeployConfigError, match="names sr-cpus twice, in both spellings"):
+        orchestrator.resolve_config(raw, {"reef.routing-deployment.sr-cpus": "2"}, tmp_path / "serve.yaml")
 
 
 def mounted(recipe):

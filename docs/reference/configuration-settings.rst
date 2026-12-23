@@ -275,11 +275,11 @@ Request providers and engines that serve trained weights.
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
 
-   ``inference.upstream-api`` : string : the first of ``inference.upstream-apis``, else openai
-       The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, set that list alone, or name an entry of it here.
+   ``inference.upstream-api`` : string : openai, else the first of ``inference.upstream-apis``
+       The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, it is an entry of that list: by default openai when the list has it, else the first entry.
 
    ``inference.upstream-apis`` : list : []
-       The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). The first one is the API in which Reef calls the provider itself, unless inference.upstream-api names another. With openai in the list, Reef converts calls in the other dialects to it.
+       The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). With openai in the list, Reef converts calls in the other dialects to it.
 
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.

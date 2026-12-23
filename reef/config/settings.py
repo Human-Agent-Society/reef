@@ -265,18 +265,16 @@ class ServiceSettings:
         public_path=("inference", "upstream_api"),
         help=(
             "The API in which Reef calls the provider itself: openai (Chat Completions), responses (OpenAI "
-            "Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, set that list alone, or name "
-            "an entry of it here."
+            "Responses) or anthropic (Anthropic Messages). With inference.upstream-apis, it is an entry of that list: "
+            "by default openai when the list has it, else the first entry."
         ),
     )
-    #: All provider API dialects served by the upstream endpoint, in preference order. ``upstream_api``
-    #: is one of them: the first, unless the deployment names another (``reef.config.parsing``).
+    #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
     upstream_apis: tuple[str, ...] = config_option(
         (),
         public_path=("inference", "upstream_apis"),
         help=(
-            "The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). The first one "
-            "is the API in which Reef calls the provider itself, unless inference.upstream-api names another. "
+            "The APIs that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
             "With openai in the list, Reef converts calls in the other dialects to it."
         ),
     )

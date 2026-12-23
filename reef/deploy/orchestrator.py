@@ -165,7 +165,7 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
         if training:
             apply_configured_model(normalized_config)
         # Check the values together here, so that every caller names the file for a value that the server refuses.
-        check_component_sections(service_config_from_mapping(normalized_config))
+        service_config_from_mapping(normalized_config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -343,6 +343,12 @@ def _run_orchestrator(
     config_path: str | None, overrides: dict[str, str] | None = None, *, print_config: bool = False
 ) -> int:
     loaded = load_deployment(config_path, overrides)
+    try:
+        check_component_sections(service_config_from_mapping(loaded.resolved))
+    except ValueError as exc:
+        if loaded.listener is not None:
+            loaded.listener.close()
+        raise DeployConfigError(f"config {loaded.path}: {exc}") from exc
     report = startup_report(
         loaded.given,
         loaded.resolved,

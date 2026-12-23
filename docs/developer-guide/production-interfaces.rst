@@ -471,7 +471,8 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - Unset
    * - ``inference.upstream-apis``
      - A list of the APIs that the provider answers. With ``openai`` in the list, Reef converts the calls of the other
-       APIs to it. Without ``upstream-api``, the first entry is the API in which Reef calls the provider itself.
+       APIs to it. Without ``upstream-api``, Reef itself calls the provider in ``openai`` when the list has it, and else
+       in the first entry.
      - Empty: each call goes to the provider unchanged
    * - ``inference.serving-config``
      - The settings of a ``RuntimeFactory`` of your own

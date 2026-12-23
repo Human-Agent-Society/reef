@@ -32,6 +32,7 @@ from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import routing_deployment_settings
 from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
+from reef.train.harness_backend.agent.settings import agent_program
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
@@ -80,8 +81,8 @@ def parse_settings(
 def parse_service_arguments(config: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[ConfigArgument, ...]]:
     """The values of the service settings, and the arguments that the caller supplied.
 
-    An omitted retry timeout is the inference timeout. An omitted ``inference.upstream-api`` is the first entry of
-    ``inference.upstream-apis``, when that list has one.
+    An omitted retry timeout is the inference timeout. With a non-empty ``inference.upstream-apis``, an omitted
+    ``inference.upstream-api`` is ``openai`` when the list has it, else the first entry of the list.
     """
     values, supplied = parse_settings(config, service_config_arguments())
     # Keep rotation order and discard empty environment substitutions.
@@ -89,8 +90,9 @@ def parse_service_arguments(config: Mapping[str, Any]) -> tuple[dict[str, Any], 
     supplied_names = {argument.name for argument in supplied}
     if "inference_retry_timeout_s" not in supplied_names:
         values["inference_retry_timeout_s"] = values["inference_timeout_s"]
-    if "upstream_api" not in supplied_names and values["upstream_apis"]:
-        values["upstream_api"] = values["upstream_apis"][0]
+    apis = values["upstream_apis"]
+    if "upstream_api" not in supplied_names and apis and "openai" not in apis:
+        values["upstream_api"] = apis[0]
     return values, supplied
 
 
@@ -129,9 +131,13 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
 
 
 def check_component_sections(settings: ServiceSettings) -> None:
-    """Read the ``observability`` sections, and the models of the ``harness`` section, as the service reads them when
-    it builds their components. Thus a wrong key stops ``reef serve`` before any process starts. Raise ``ValueError``
-    for a section that its reader refuses. It reads no credential from the environment."""
+    """Read the ``observability`` sections, and the models and the agent of the ``harness`` section, as the services
+    read them when they build their components. Raise ``ValueError`` for a section that its reader refuses.
+
+    Only a start of the whole deployment calls it, so that a wrong key stops ``reef serve`` before any process starts.
+    One service, or a tool that reads the file for another section, does not: the reader of a section checks it. The
+    check reads no credential from the environment, and starts no sandbox.
+    """
     WandbSettings.from_mapping(settings.wandb_config)
     TracingSettings.from_mapping(settings.tracing_config)
     if settings.harness_settings is None:
@@ -141,6 +147,8 @@ def check_component_sections(settings: ServiceSettings) -> None:
         ModelBinding.from_config(entry, {}, where=f"harness.models.{name}")
     for entry in harness.model_metadata.values():
         ModelMetadata.from_config(entry)
+    if harness.agent is not None:
+        agent_program(harness.agent)
 
 
 def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:

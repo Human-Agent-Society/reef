@@ -60,8 +60,8 @@ in the foreground: run the commands of this page in another terminal, with ``REE
 file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
 scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
-``responses`` or ``anthropic``. For a provider that answers several, set the list ``inference.upstream-apis`` instead:
-Reef speaks the first one.
+``responses`` or ``anthropic``. For a provider that answers several, set the list ``inference.upstream-apis``. The
+default is then ``openai`` when the list has it, and else the first entry.
 
 Then make the scenario, with the model that serves it. A scenario holds one workload: its records, its samples and
 its versions. The model of a scenario does not change. So skip the first command when your deployment has ``demo``

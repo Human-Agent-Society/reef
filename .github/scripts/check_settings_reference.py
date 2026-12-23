@@ -303,7 +303,7 @@ PARTS = (
 #: a Python caller that builds the settings itself, so the page names the other key.
 DERIVED_DEFAULTS = {
     "inference.retry-timeout-s": "``inference.timeout-s``",
-    "inference.upstream-api": "the first of ``inference.upstream-apis``, else openai",
+    "inference.upstream-api": "openai, else the first of ``inference.upstream-apis``",
 }
 
 #: Settings classes that the page does not list, each with the reason.

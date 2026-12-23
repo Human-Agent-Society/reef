@@ -9,7 +9,8 @@ from __future__ import annotations
 import argparse
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import fields
 from typing import Any
 
 import yaml
@@ -18,9 +19,17 @@ from reef.config.layout import SECTION_PATHS, component_config_arguments, deploy
 from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError
+from reef.core.model_metadata import ModelMetadata
+from reef.deploy.generator import GeneratorSettings
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
+from reef.harness.runs.model_binding import MODEL_KEYS
+from reef.observability.tracing import TracingSettings
+from reef.observability.wandb import WandbSettings
 from reef.protocol.base import ReefError
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.train.harness_backend.agent.settings import AGENT_KEYS
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
 
@@ -93,6 +102,29 @@ def native_override(key: str) -> tuple[tuple[str, ...], str] | None:
     return None
 
 
+def field_names(settings_type: type) -> frozenset[str]:
+    """The names of the settings that the dataclass ``settings_type`` declares."""
+    return frozenset(setting.name for setting in fields(settings_type))
+
+
+METADATA_KEYS = field_names(ModelMetadata)
+#: The object settings whose reader takes a key in either spelling and refuses a key in both (``folded_keys``): the
+#: keys that Reef declares in each one, by the resolved path of the object. ``*`` stands for a name that the user
+#: chooses. An object outside this table holds the user's own keys, or its reader takes the last spelling, which is
+#: that of the flag.
+DECLARED_KEYS: Mapping[tuple[str, ...], frozenset[str]] = {
+    ("harness",): field_names(HarnessDeploymentSettings),
+    ("harness", "agent"): AGENT_KEYS,
+    ("harness", "models", "*"): MODEL_KEYS,
+    ("harness", "models", "*", "metadata"): METADATA_KEYS,
+    ("harness", "model_metadata", "*"): METADATA_KEYS,
+    ("generator",): field_names(GeneratorSettings),
+    ("observability", "wandb"): field_names(WandbSettings),
+    ("observability", "tracing"): field_names(TracingSettings),
+    ("reef", "routing_deployment"): field_names(RoutingDeploymentSettings),
+}
+
+
 def object_override_path(key: str, arguments: tuple[ConfigArgument, ...]) -> tuple[str, ...] | None:
     """Locate a leaf in a declared opaque object; its component owns value validation."""
     prefixes: list[tuple[str, tuple[str, ...]]] = []
@@ -107,6 +139,29 @@ def object_override_path(key: str, arguments: tuple[ConfigArgument, ...]) -> tup
                 raise DeployConfigError("object override paths must have non-empty fields")
             return (*path, *suffix)
     return None
+
+
+def given_path(config: Mapping[str, Any], path: Sequence[str]) -> list[str]:
+    """``path``, with each key that Reef declares (``DECLARED_KEYS``) in the spelling that ``config`` gives it.
+
+    A declared key that ``config`` does not hold, and any other name, stays as it is.
+    """
+    spelled = []
+    node: Any = config
+    place: tuple[str, ...] = ()
+    for part in path:
+        values = node if isinstance(node, Mapping) else {}
+        name = part.replace("-", "_")
+        if name in DECLARED_KEYS.get(place, frozenset()):
+            part = next((given for given in values if str(given).replace("-", "_") == name), part)
+            place = (*place, name)
+        elif (*place, "*") in DECLARED_KEYS:
+            place = (*place, "*")
+        else:
+            place = (*place, part)
+        spelled.append(part)
+        node = values.get(part)
+    return spelled
 
 
 class InvalidOverrideError(ReefError, ValueError):
@@ -183,7 +238,8 @@ def _apply_overrides(
 
     A declared flag sets its setting. Another dotted key traverses nested
     sections (e.g. ``training.checkpoint_dir``). The caller refuses a key that
-    no selected schema declares.
+    no selected schema declares. The value of a declared key of an object (``DECLARED_KEYS``) replaces the value that
+    ``config`` gives it in either spelling. A name that the user chooses, such as a model's, matches only itself.
     """
     config = copy.deepcopy(config)
     for key, raw_value in overrides.items():
@@ -223,7 +279,7 @@ def _apply_overrides(
                     break
         if "." not in key and declared is None:
             key = f"reef.{key}"
-        parts = key.split(".")
+        parts = given_path(config, key.split("."))
         node: dict[str, Any] = config
         for index, part in enumerate(parts[:-1]):
             if part not in node:

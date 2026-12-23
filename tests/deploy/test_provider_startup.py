@@ -306,11 +306,18 @@ def test_provider_upstream_apis_config_validation_and_runtime_assembly():
     [
         ({}, "openai", ("openai",)),
         ({"upstream-apis": ["responses"]}, "responses", ("responses",)),
-        ({"upstream-apis": ["anthropic", "openai"]}, "anthropic", ("anthropic", "openai")),
-        ({"upstream-apis": ["anthropic", "openai"], "upstream-api": "openai"}, "openai", ("openai", "anthropic")),
+        ({"upstream-apis": ["responses", "openai"]}, "openai", ("openai", "responses")),
+        ({"upstream-apis": ["responses", "anthropic"]}, "responses", ("responses", "anthropic")),
+        (
+            {"upstream-apis": ["openai", "anthropic"], "upstream-api": "anthropic"},
+            "anthropic",
+            ("anthropic", "openai"),
+        ),
     ],
 )
-def test_the_first_upstream_api_is_the_primary_one_unless_the_file_names_it(tmp_path, inference, api, apis):
+def test_the_primary_upstream_api_is_openai_when_the_list_has_it_else_the_first_unless_the_file_names_it(
+    tmp_path, inference, api, apis
+):
     from reef.deploy.server.startup_recipes import upstream_runtime
 
     raw = {"inference": {"upstream-url": "http://localhost:8000", **inference}}

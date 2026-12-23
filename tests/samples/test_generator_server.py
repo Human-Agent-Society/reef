@@ -867,7 +867,7 @@ def test_the_generator_section_is_parsed_in_either_spelling_and_unknown_fields_a
     assert settings.tasks_root == "/tmp/t" and settings.designer_timeout_s == 60.0 and settings.port == 8910
     assert GeneratorSettings.from_config({"tasks_root": "/tmp/t"}, setting="generator").tasks_root == "/tmp/t"
     for section, message in (
-        ({}, "tasks_root is required"),
+        ({}, "generator.tasks-root is required"),
         ({"tasks-root": "/tmp/t", "bogus": 1}, "unknown config fields: bogus"),
         ({"tasks-root": "/tmp/t", "concurrency": 0}, "concurrency must be at least 1"),
         ({"tasks-root": "/tmp/t", "agent": {"kwargs": {}}}, "Harbor agent name"),

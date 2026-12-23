@@ -1548,7 +1548,7 @@ class CustomHandler(SGLangInferenceHandler):
         # Only the built-in engines with their own handlers keep each request on its weights; nothing turns that off.
         ({"engine": "my.engines:create"}, TOKENS, "cannot serve published weights"),
         ({"inference_handler_factory": CustomHandler}, TOKENS, "built-in request handlers"),
-        ({"prefix_sharing": "sometimes"}, TOKENS, "runtime.prefix_sharing must be a valid bool"),
+        ({"prefix_sharing": "sometimes"}, TOKENS, "runtime.prefix-sharing must be a valid bool"),
         ({"request_pinning": False}, TOKENS, "unknown config fields: request_pinning"),
         ({}, {"REEF_REMOTE_CONTROL_TOKEN": CONTROL_TOKEN}, "REEF_REMOTE_INFERENCE_TOKEN"),
         ({}, {"REEF_REMOTE_INFERENCE_TOKEN": INFERENCE_TOKEN}, "REEF_REMOTE_CONTROL_TOKEN"),

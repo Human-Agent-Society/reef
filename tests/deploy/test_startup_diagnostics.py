@@ -172,11 +172,46 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     assert not (tmp_path / ".reef").exists()
 
 
-def test_the_report_shows_the_values_that_derive_from_other_settings(tmp_path):
-    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-apis": ["responses"], "timeout-s": 20}}
+@pytest.mark.parametrize(("apis", "api"), [(["responses"], "responses"), (["responses", "openai"], "openai")])
+def test_the_report_shows_the_values_that_derive_from_other_settings_with_the_rule(tmp_path, apis, api):
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-apis": apis, "timeout-s": 20}}
     lines = _report(raw, None, tmp_path / "serve.yaml")
-    assert "  inference.upstream-api = responses  (automatic)" in lines
-    assert "  inference.retry-timeout-s = 20.0  (automatic)" in lines
+    rule = "openai when inference.upstream-apis has it, else the first entry of that list"
+    assert f"  inference.upstream-api = {api}  (automatic: {rule})" in lines
+    assert "  inference.retry-timeout-s = 20.0  (automatic: the value of inference.timeout-s)" in lines
+
+
+@dataclass(frozen=True)
+class PortSettings:
+    port: int = config_option(7000)
+    upstream_api: str = config_option("none")
+
+
+class PortRuntime(RuntimeFactory):
+    """A runtime whose settings have the names of service settings; it builds no runtime."""
+
+    kind = "port"
+
+    def config_type(self):
+        return PortSettings
+
+    def __call__(self, config, model_path, recipe_config, environ):
+        raise NotImplementedError
+
+
+def test_a_runtime_setting_does_not_report_the_service_setting_of_the_same_name(tmp_path):
+    raw = {
+        "reef": {"port": 9000},
+        "inference": {
+            "runtime": {"type": "tests.deploy.test_startup_diagnostics:PortRuntime"},
+            "upstream-apis": ["responses"],
+        },
+    }
+    resolved, _ = resolve_deployment_config(raw, None, tmp_path / "stack.yaml")
+    lines = startup_report(raw, resolved, {}, environ={}, from_file=True, include_defaults=True)
+    assert "  inference.runtime.port = 7000  (default)" in lines
+    assert "  inference.runtime.upstream-api = none  (default)" in lines
+    assert "  reef.port = 9000  (file)" in lines
 
 
 def test_print_config_for_a_provider_needs_no_training_imports(tmp_path):
