@@ -200,8 +200,8 @@ RUN pip install --no-cache-dir --no-deps "megatron-bridge==0.6.2" && \
     rm -rf "$DRIVER_STUB"
 
 # Optional TTT-Discover target. It adds only the generated-program solver
-# dependencies used by recipes/tttd/examples/tttd/deployments/qwen3_8b_lora; LoRA serving
-# itself is in the common layer above.
+# dependencies used by recipes/tttd/examples/tttd; LoRA serving itself is in the common
+# layer above.
 #
 # The experiment guide supplies the qualified SLIME_IMAGE_TAG digest at build
 # time, so deployments can advance that base independently of the default
@@ -212,7 +212,7 @@ FROM reef-common AS tttd
 RUN pip install --no-cache-dir cvxpy && \
     python -c "import cvxpy, numpy"
 
-CMD ["bash", "-c", "echo 'reef TTT-Discover image. Run python -m recipes.tttd.examples.tttd.deployments.qwen3_8b_lora.cluster'"]
+CMD ["bash", "-c", "echo 'reef TTT-Discover image. See recipes/tttd/examples/tttd/README.md'"]
 
 # Keep this target last so `docker build -f docker/Dockerfile.reef .` retains
 # the repository's default image behavior.
