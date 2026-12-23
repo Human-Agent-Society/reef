@@ -93,7 +93,7 @@ serving engines.
 7. A committed archive is restored only with its matching training identity and checkpoint. A restart keeps the
    running recipe run and waits until the checkpoint of the last step serves. `run.sh` stops when that run ended, or
    when `config.json` changed since it started, and asks for a new state directory. The run
-   stops when another artifact than the one at the start of a step answered a rollout of it.
+   stops when more than one artifact answered the rollouts of a step: the recipe does not train such a step.
 
 The harness makes one guidance attempt per rollout. Malformed guidance gets a zero reward, with no format repair and
 no executor call. The executor returns a full `<solution>` and a canonical `<summary>`.

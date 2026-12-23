@@ -762,7 +762,7 @@ class _OneJobProgress(TrainingProgress):
         self.activated: str | None = None
 
     def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
-        return {self.activated or f"artifact-{self.jobs}" for _ in agent_record_ids}
+        return {f"artifact-{self.jobs}"} | ({self.activated} if self.activated else set())
 
     def position(self, artifact_id: str | None = None) -> TrainingPosition:
         self.awaited.append(artifact_id)
@@ -803,10 +803,10 @@ def _one_job_controller(
     )
 
 
-def test_a_step_that_another_artifact_sampled_is_not_saved(tmp_path: Path) -> None:
+def test_a_step_that_two_artifacts_sampled_is_not_saved(tmp_path: Path) -> None:
     store, progress = GuidanceRunStateStore(tmp_path / "state", _identity()), _OneJobProgress()
     progress.activated = "rollback"
-    with pytest.raises(GuidanceRunStateError, match=r"step 0 began on the artifact artifact-0, but \['rollback'\]"):
+    with pytest.raises(GuidanceRunStateError, match=r"\['artifact-0', 'rollback'\] sampled step 0"):
         _one_job_controller(store, progress, []).run(1)
     assert store.load() is None and not store.committed_library_path.exists()
 

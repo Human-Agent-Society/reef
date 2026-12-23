@@ -522,12 +522,13 @@ class GuidanceRunController:
             started_at = time.monotonic()
             self.emit({"event": "guidance_step_started", "step": step})
             results = tuple(self.harness.run_step(step))
-            # The step belongs to the artifact that served at its start: an operator may activate another one meanwhile.
+            # The recipe trains a step that one artifact sampled, and leaves out a mixed one: no job would come. An
+            # operator who activates another artifact during the step mixes it.
             sampled = self.progress.sampled_artifacts([result.agent_record_id for result in results])
-            if sampled - {position.served_artifact_id}:
+            if len(sampled) > 1:
                 raise GuidanceRunStateError(
-                    f"step {step} began on the artifact {position.served_artifact_id}, but "
-                    f"{sorted(map(str, sampled))} sampled it; another artifact was activated during the step"
+                    f"the artifacts {sorted(map(str, sampled))} sampled step {step}, which does not train: another "
+                    "artifact was activated during the step"
                 )
             outcome = self.progress.wait_for_step(after=position, expected_rollout_id=step)
             grouped_rewards = [
