@@ -103,6 +103,8 @@ def _discover_example_deployments() -> list[Path]:
 EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
 
 
+#: The recipe directory of each tutorial deployment that runs one.
+TUTORIAL_RECIPES = {"tutorials/tinker/serve.yaml": REPO_ROOT / "recipes" / "tttd" / "recipe"}
 #: The recipe files that ``recipe_file_for`` writes; they last as long as the test process.
 RECIPE_FILES = tempfile.TemporaryDirectory(prefix="reef-config-test-recipes-")
 
@@ -114,14 +116,15 @@ def recipe_file_for(config_path: Path) -> Path:
     deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
     recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
     run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it
-    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight recipe with these job parameters. A recipe directory without objectives
-    trains no weights, so its deployment has no recipe file.
+    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight
+    recipe with these job parameters. A recipe directory without objectives trains no weights, so its deployment has
+    no recipe file. A tutorial runs the recipe directory that ``TUTORIAL_RECIPES`` names.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
     beside = recipe_file_of(config_path)
     # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
-    directory = next(
+    directory = TUTORIAL_RECIPES.get(_config_id(config_path)) or next(
         (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
     )
     if beside.is_file() or directory is None:

@@ -670,7 +670,8 @@ the two hosted backends.
        ``group_mean_baseline`` and ``tttd`` (TTT-Discover). Refuses a job with ``algorithm_options``, so a recipe file for it sets no
        ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
-       `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
+       `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, needs Docker, and
+       costs Tinker credits.
    * - ``spindle_full``
      - A Spindle service that you deploy on Modal
      - ``reef-infra[tinker]`` and ``reef-infra[modal]``

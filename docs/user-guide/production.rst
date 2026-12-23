@@ -339,8 +339,8 @@ Train with Tinker
 ~~~~~~~~~~~~~~~~~
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
-that this deployment alone uses. Each scenario names its model in its recipe file
-(`The model <recipes/recipe-file.rst#the-model>`__), and Tinker trains a LoRA of that model:
+that this deployment alone uses. Each scenario names its model, in its recipe file
+(`The model <recipes/recipe-file.rst#the-model>`__) or with ``--model`` of ``reef recipe run``, and Tinker trains a LoRA of that model:
 
 .. code:: yaml
 
@@ -350,7 +350,8 @@ that this deployment alone uses. Each scenario names its model in its recipe fil
        state-dir: /var/lib/reef/tinker   # keep it, and use it for this deployment only
        lora-rank: 32
 
-Run the paid smoke test once for each new state directory. It trains one step on synthetic rewards and prints
+Run the paid smoke test once for each new state directory. It needs Docker on the host of Reef, because it runs a
+recipe directory, and on Linux another address of Reef in ``serve.yaml``, as its page says. It trains one step on synthetic rewards and prints
 ``Committed one Tinker update`` (`the example <../../tutorials/tinker/README.md>`__):
 
 .. code:: bash
