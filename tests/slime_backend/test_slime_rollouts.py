@@ -505,6 +505,7 @@ class BlockingLab(AgentLab):
         self.release = threading.Event()
         self.running = 0
         self.most = 0
+        self.all_released = True
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         with self.lock:
@@ -514,8 +515,9 @@ class BlockingLab(AgentLab):
                 self.two_running.set()
             elif self.running == 3:
                 self.three_running.set()
-        self.release.wait(5)
+        released = self.release.wait(5)
         with self.lock:
+            self.all_released = self.all_released and released
             self.running -= 1
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
@@ -537,6 +539,8 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
         await asyncio.gather(*rollouts)
 
     asyncio.run(scenario())
+    # A wait that ended by itself would hide a loop that the agents blocked.
+    assert lab.all_released
     assert lab.most == 2 and lab.runs == 5
 
 
