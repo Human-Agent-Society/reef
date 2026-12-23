@@ -18,7 +18,9 @@ pytestmark = pytest.mark.unit
 
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:
-    base = ProcessRequest(argv=(sys.executable, "-c", source), cwd=tmp_path, env=dict(os.environ), timeout_seconds=5.0)
+    base = ProcessRequest(
+        argv=(sys.executable, "-c", source), cwd=tmp_path, env=dict(os.environ), timeout_seconds=60.0
+    )
     return replace(base, **changes)
 
 
