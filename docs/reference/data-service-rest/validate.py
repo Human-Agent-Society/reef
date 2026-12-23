@@ -17,13 +17,13 @@ from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import OpenAPIV31SpecValidator
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
+from runtime.validate import validate_runtime, validate_training_walkthrough
 
 from reef.core.trajectory.rendering import trained_turns
 from reef.core.work.catalog import QUEUES
 from reef.core.work.samples import MadeSamples
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
-from runtime.validate import validate_runtime, validate_training_walkthrough
 
 DIRECTORY = Path(__file__).resolve().parent
 
