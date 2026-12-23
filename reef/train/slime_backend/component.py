@@ -456,6 +456,9 @@ class SlimeTrainingComponent(SlimeJobs):
         family = objective_loss_family(job.parameters["objective"])
         parameters = SlimeJobParameters.from_parameters(job.parameters)
         args = copy.copy(self.loss_family_args(family, parameters))
+        # The job only copies the deployment's file. An algorithm can choose another in configure_backend_args.
+        if args.megatron_config_path != self.args.megatron_config_path:
+            return False
         if args.megatron_config_path is not None:
             args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
         # New workers load the optimizer state as the checkpoint's record says. Both roles share the record, which

@@ -1371,6 +1371,38 @@ def test_a_driver_whose_algorithm_turns_on_slimes_old_actor_trains_one_job(parse
     assert component.can_keep_workers(job) is not old_actor
 
 
+class RoleConfigAlgorithm(PgAlgorithm):
+    """The test family ``pg`` with its own file of ``--megatron-config-path``, which does not exist here."""
+
+    def configure_backend_args(self, args: Namespace) -> None:
+        args.megatron_config_path = "/algorithm/megatron.yaml"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("has_deployment_file", [False, True])
+def test_a_driver_whose_algorithm_names_its_own_overrides_trains_one_job(
+    role_config, monkeypatch, has_deployment_file
+):
+    def configure(args, family, arguments):
+        family.configure_backend_args(args)
+        return args, None
+
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    settings = SETTINGS
+    if has_deployment_file:
+        settings = replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}"))
+    component = Component(settings)
+    try:
+        # Only the driver needs access to the algorithm's file.
+        job = replace(sft_job(component), parameters=parameters(f"{__name__}:RoleConfigAlgorithm"))
+        status = ran(component, job)
+        assert status.state == "finished", status.error
+        assert not component.can_keep_workers(job)
+        assert component.idle_driver is None
+    finally:
+        component.close()
+
+
 @pytest.mark.unit
 def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(tmp_path, parsed):
     component = Component(SETTINGS)
