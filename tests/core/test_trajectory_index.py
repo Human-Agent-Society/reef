@@ -135,9 +135,10 @@ def test_a_retry_takes_the_place_of_the_call_with_the_same_request() -> None:
 
 
 def calls() -> list[AgentRecord]:
-    """Calls of two conversations, with a retry, a continued retry, a tool change and records without messages."""
+    """Calls of two conversations, with competing retries, a tool change and a record without messages."""
     first = conversation("first", 1)
     retry = replace(first, agent_record_id="retry", payload={**first.payload, "response": {"output": [turn(9)]}})
+    newest = replace(first, agent_record_id="newest", payload={**first.payload, "response": {"output": [turn(11)]}})
     later = conversation("later", 1)
     later.payload["messages"] += [turn(9), turn(2)]
     plain = AgentRecord.create(
@@ -147,6 +148,7 @@ def calls() -> list[AgentRecord]:
         *(conversation(f"call-{turns}", turns, filler="!") for turns in (1, 2, 3)),
         first,
         retry,
+        newest,
         later,
         conversation("retooled", 2, tools=("bash",)),
         plain,
@@ -164,18 +166,25 @@ def stored_trajectory(data: SQLiteDataStore, record_id: str) -> tuple[str, ...]:
     return trajectory_calls(path[::-1])
 
 
-def test_the_index_links_the_calls_as_the_data_store_does(tmp_path) -> None:
+def test_the_index_links_the_calls_as_the_data_store_does() -> None:
+    paths = {
+        "call-1": ("call-1",),
+        "call-2": ("call-1", "call-2"),
+        "call-3": ("call-1", "call-2", "call-3"),
+        "first": ("first",),
+        "retry": ("retry",),
+        "newest": ("newest",),
+        # Its prompt repeats the reply of "retry", not that of the newest retry.
+        "later": ("retry", "later"),
+        "retooled": ("retooled",),
+    }
     index = TrajectoryIndex()
     with closing(LocalTaskFileStore(None)) as task_files, closing(SQLiteDataStore(None, task_files)) as data:
         for call in calls():
             index.add(call)
             data.create("math", [record_item(call)])
-        for call in calls():
-            if call.agent_record_id == "plain":
-                continue
-            assert index.trajectory(call.agent_record_id) == stored_trajectory(data, call.agent_record_id)
-    assert index.trajectory("later") == ("retry", "later")
-    assert index.trajectory("call-3") == ("call-1", "call-2", "call-3")
+        assert {record_id: index.trajectory(record_id) for record_id in paths} == paths
+        assert {record_id: stored_trajectory(data, record_id) for record_id in paths} == paths
     assert index.trajectory("plain") == ("plain",)
     assert index.trajectory("missing") == ()
     assert index.continued("call-2") and index.continued("retry")

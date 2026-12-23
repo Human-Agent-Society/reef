@@ -132,6 +132,9 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
        IDs that start with ``recipe:`` are reserved for recipes.
 
+``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
+
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
 
@@ -750,6 +753,11 @@ Each rollout has:
    ``score`` : number, string or null
        Null until it ends; ``"failed"`` when the scoring failed.
 
+   ``outcome`` : string or null
+       How it ended: ``scored``, also with a score of 0, ``unscored`` when its work failed, or ``cancelled`` when a
+       cancel or a stop of the evaluation ended it. Null until it ends, for a rollout that waits to run again, and when
+       the queue no longer holds the rollout.
+
    ``rewards`` : object or null
        The rewards that the verifier wrote.
 
@@ -800,8 +808,9 @@ Each total of calls is ``{count, failed, prompt_tokens, completion_tokens}``, or
        "rollouts": [
          {"task": "sum-391", "task_index": 0, "repeat": 0, "state": "finished", "attempt_count": 1,
           "stopped_attempt_count": 0, "deferred_attempt_count": 0, "started_at": 1767000010.0, "ended_at": 1767000350.0,
-          "score": 1.0, "rewards": {"reward": 1.0}, "error": null, "cause": null, "trial_exception": null,
-          "truncated_calls": 0, "latest_calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
+          "score": 1.0, "outcome": "scored", "rewards": {"reward": 1.0}, "error": null, "cause": null,
+          "trial_exception": null, "truncated_calls": 0,
+          "latest_calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
           "calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
           "verifier_calls": null}]}
 

@@ -108,6 +108,9 @@ HOP_BY_HOP = frozenset(
 RELAY_SECRET_HEADER = "x-relay-secret"
 #: Maximum number of recent request IDs retained in :attr:`TunnelPump.taken` for redelivery deduplication.
 MAX_TAKEN_REQUESTS = 1024
+#: How long the reply POST may wait to hand one piece of a reply to the relay before the pump gives the reply up.
+#: Waiting for the Reef host's next piece does not count, so a long, healthy stream keeps going.
+REPLY_WRITE_TIMEOUT_S = 30.0
 #: How long an unconfirmed request ID stays in :attr:`TunnelPump.unresolved` before expiring past the relay lifetime.
 UNRESOLVED_RETENTION_S = ANSWER_SECONDS + REOFFER_SECONDS
 #: An HTTP header name: an RFC 9110 token.
@@ -688,6 +691,14 @@ class TunnelPump:
         upstream_failed = False
         body_started = False
         stream_finished = False
+        # The deadline of the reply POST in flight: armed while one piece waits to reach the relay, so a relay that
+        # stops reading ends the POST, and cleared while the pump waits for the Reef host.
+        write_deadline: asyncio.Timeout | None = None
+
+        def handing(piece_due: bool) -> None:
+            if write_deadline is not None:
+                write_deadline.reschedule(self.loop.time() + REPLY_WRITE_TIMEOUT_S if piece_due else None)
+
         try:
             try:
                 url = loopback_url(self.port, request.get("path") or "/")
@@ -709,13 +720,18 @@ class TunnelPump:
 
                 async def body_chunks() -> AsyncIterator[bytes]:
                     nonlocal upstream_failed, body_started, stream_finished
+                    # The POST asks for the next piece only once it has written the last one.
+                    handing(True)
                     yield head_line
+                    handing(False)
                     try:
                         async for chunk in response.content.iter_any():
                             if not chunk:
                                 continue
                             body_started = True
+                            handing(True)
                             yield chunk
+                            handing(False)
                     except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError):
                         upstream_failed = True
                         raise
@@ -724,14 +740,17 @@ class TunnelPump:
                 for attempt in range(3):
                     stream_finished = False
                     try:
-                        async with tunnel.post(
-                            reply,
-                            data=body_chunks(),
-                            headers=self.headers,
-                            allow_redirects=False,
-                            chunked=True,
-                            timeout=stream_timeout,
-                        ) as relay_response:
+                        async with (
+                            asyncio.timeout(None) as write_deadline,
+                            tunnel.post(
+                                reply,
+                                data=body_chunks(),
+                                headers=self.headers,
+                                allow_redirects=False,
+                                chunked=True,
+                                timeout=stream_timeout,
+                            ) as relay_response,
+                        ):
                             if relay_response.status == 410:
                                 relay_response.close()
                                 return True
@@ -763,8 +782,10 @@ class TunnelPump:
             raise
         except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
             logger.warning("the sandbox tunnel response was interrupted: %s", exc)
-            redirected = isinstance(exc, ClientResponseError) and 300 <= exc.status < 400
-            if upstream_failed or (body_started and not redirected):
+            # Even after body bytes went out, the relay may have passed none on: it refuses an oversized head and
+            # closes the connection, and a reply POST that stalled never had its head read. The 502 below then
+            # reaches the caller; a relay that did take the head answers it with 410.
+            if upstream_failed:
                 return False
             if isinstance(exc, ClientResponseError) and exc.status == 410:
                 return True

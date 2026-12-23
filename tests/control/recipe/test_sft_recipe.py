@@ -264,16 +264,44 @@ def test_a_sample_over_max_tokens_is_left_out_by_the_component(tokenizer: TurnTo
 
 
 @pytest.mark.unit
-def test_a_broken_training_contract_raises() -> None:
-    demonstration = _pipeline()
-    demonstration.push(_inference("i1"))
-    with pytest.raises(ValueError, match="teacher_context"):
-        demonstration.push(_report("r1", ("i1",), teacher_context=""))
-    response = _pipeline(target="response")
-    # A recorded call without a response message ends with the request, not an agent step.
-    response.push(_inference("i2", {"output": []}))
-    with pytest.raises(ValueError, match="recorded response message"):
-        response.push(_report("r2", ("i2",)))
+@pytest.mark.parametrize(
+    ("target", "teacher_context", "response", "references", "reason"),
+    [
+        ("demonstration", "", None, ("bad",), "it has no demonstration in metadata.teacher_context"),
+        ("demonstration", " \n", None, ("bad",), "it has no demonstration in metadata.teacher_context"),
+        # A recorded call without a response message ends with the request, not an agent step.
+        ("response", "", {"output": []}, ("bad",), "has no reply"),
+        ("response", "", None, ("bad", "bad2"), "it references 2"),
+    ],
+)
+def test_a_report_without_its_target_is_left_out_and_the_next_report_trains(
+    caplog: pytest.LogCaptureFixture,
+    target: str,
+    teacher_context: str,
+    response: Mapping[str, Any] | None,
+    references: tuple[str, ...],
+    reason: str,
+) -> None:
+    pipeline = _pipeline(target=target)
+    pipeline.push(_inference("bad", response))
+    pipeline.push(_inference("bad2", messages=[{"role": "user", "content": "Another question?"}]))
+    pipeline.push(_inference("good", messages=[{"role": "user", "content": "A third question?"}]))
+    pipeline.push(_report("r-bad", references, teacher_context))
+    pipeline.push(_report("r-good", ("good",)))
+
+    assert source_record_id(_sample(pipeline)) == "good"
+    (warning,) = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert "report r-bad does not train" in warning.getMessage() and reason in warning.getMessage()
+    assert {"r-bad", *references} <= pipeline.classic_recipe.stage.releasable_record_ids()
+
+
+@pytest.mark.unit
+def test_a_pipeline_with_another_report_type_raises() -> None:
+    context = PipelineContext("science")
+    pipeline = TrainingPipeline(context, samples=SFTSamples(context), jobs=DistillJobData(context, 1, None))
+    pipeline.push(_inference("i1"))
+    with pytest.raises(ValueError, match="TeacherContextReport"):
+        pipeline.push(_report("r1", ("i1",)))
 
 
 @pytest.mark.unit
@@ -310,16 +338,6 @@ def test_settings_reject_invalid_values(config: dict[str, Any], message: str) ->
         SFTSettings(**config)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "config", [{"tokenizer_path": "/models/served"}, {"chat_template_kwargs": {"enable_thinking": False}}]
-)
-def test_settings_refuse_the_removed_rendering_keys(config: dict[str, Any]) -> None:
-    # The training component renders with its own model's chat template, so the stage takes no tokenizer.
-    with pytest.raises(PluginConfigError, match=f"unknown config fields: {next(iter(config))}"):
-        SFTSettings.parse(config, plugin_class=SFTSamples)
-
-
 # --- recipe -------------------------------------------------------------------
 
 
@@ -354,9 +372,11 @@ def test_the_sft_recipe_file_builds_its_stages_and_names_the_objective() -> None
 def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_keys() -> None:
     context = PipelineContext("science", TeacherContextReport)
     assert TrainingPipeline.of(sft_recipe({}).stages(), context).classic_recipe.samples.target == "demonstration"
-    removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
-    with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
-        TrainingPipeline.of(sft_recipe(removed).stages(), context)
+    # The training component renders with its own model's chat template, so the stage takes no tokenizer.
+    for name, value in (("tokenizer_path", "/models/served"), ("chat_template_kwargs", {"enable_thinking": False})):
+        removed = {"pipeline": {"samples": {"config": {name: value}}}}
+        with pytest.raises(PluginConfigError, match=f"unknown config fields: {name}"):
+            TrainingPipeline.of(sft_recipe(removed).stages(), context)
 
 
 @pytest.mark.unit

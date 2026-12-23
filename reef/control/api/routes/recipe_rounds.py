@@ -80,7 +80,7 @@ def register_recipe_round_routes(
     def read_round(credential: RoundCredential) -> dict[str, JsonValue]:
         with dispatcher.lifecycle.access.locked(credential.scenario) as current:
             _, record = open_round(current, credential)
-            return record.document()
+            return record.answer()
 
     def read_state(credential: RoundCredential, owner: str, key: str | None) -> dict[str, JsonValue]:
         with dispatcher.lifecycle.access.locked(credential.scenario) as current:
