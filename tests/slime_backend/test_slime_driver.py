@@ -65,6 +65,7 @@ from reef.train.slime_backend.component import (
 )
 from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLE_CONFIG_FILE, ROLLOUT_FILE
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
@@ -1134,6 +1135,61 @@ def test_a_job_that_requires_optimizer_state_needs_both_roles_to_save_it(
     role_config.write_text(yaml.safe_dump({"megatron": roles}))
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": requires_optimizer})
+    component.write_driver_files(job, component.job_directory(job.job_id))
+    assert component.can_keep_workers(job) is can_reuse
+
+
+class ProvidedCriticAlgorithm(PgAlgorithm):
+    """A provided family that requires optimizer state for its critic."""
+
+    def configure_critic_args(self, critic_args):
+        critic_args.reef_load_optimizer_state = True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("objective", "use_critic", "hook", "can_reuse"),
+    [
+        ("sao", True, None, True),
+        (SLIME_ALGORITHMS["pg"], True, None, True),
+        (f"{__name__}:ProvidedCriticAlgorithm", True, None, False),
+        # The hook can choose what the critic loads. The check does not call it: this module does not exist.
+        ("sao", True, "deployment.hooks.configure_critic", False),
+        ("sft", False, "deployment.hooks.configure_critic", True),
+    ],
+)
+def test_a_custom_critic_hook_needs_new_workers(parsed, monkeypatch, objective, use_critic, hook, can_reuse):
+    def configure(args, family, arguments):
+        args.use_critic, args.custom_critic_args_hook_path = use_critic, hook
+        # As loss_family_arguments does: Reef's own hook takes the place of the deployment's.
+        configure_critic_args_hook(args)
+        return args, None
+
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    component = Component(SETTINGS)
+    assert component.can_keep_workers(replace(sft_job(component), parameters=parameters(objective))) is can_reuse
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "can_reuse"),
+    [
+        ({"lr": 3e-6}, True),
+        ({"reef_load_optimizer_state": True}, False),
+        ({"reef_load_optimizer_state": False}, False),
+    ],
+)
+def test_a_critics_override_of_its_optimizer_load_needs_new_workers(role_config, monkeypatch, overrides, can_reuse):
+    def configure(args, family, arguments):
+        args.use_critic = True
+        return args, None
+
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    roles = [{"name": role, "role": role, "overrides": {}} for role in ("actor", "critic")]
+    roles[1]["overrides"] = overrides
+    role_config.write_text(yaml.safe_dump({"megatron": roles}))
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    job = replace(sft_job(component), parameters=parameters("sao"))
     component.write_driver_files(job, component.job_directory(job.job_id))
     assert component.can_keep_workers(job) is can_reuse
 

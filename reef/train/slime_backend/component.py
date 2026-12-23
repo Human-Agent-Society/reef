@@ -90,7 +90,11 @@ from reef.train.slime_backend.jobs import (
     objective_loss_family,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import (
+    BUILTIN_LOSS_FAMILIES,
+    loss_family_reference,
+    resolve_loss_family,
+)
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
@@ -441,7 +445,8 @@ class SlimeTrainingComponent(SlimeJobs):
         each job needs new workers.
 
         An override of what the actor loads, such as ``no_load_optim``, applies when workers start, so each job needs
-        new ones. ``write_driver_files`` must run first: the check reads the job's copy of the overrides
+        new ones. A critic also needs new workers when a role override or a custom hook can change whether it loads
+        its optimizer state. ``write_driver_files`` must run first: the check reads the job's copy of the overrides
         (``ROLE_CONFIG_FILE``), as the driver does.
         """
         # Slime applies a custom config after parsing flags. It can replace even the job's role file.
@@ -452,8 +457,18 @@ class SlimeTrainingComponent(SlimeJobs):
         args = copy.copy(self.loss_family_args(family, parameters))
         if args.megatron_config_path is not None:
             args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
+        if args.use_critic:
+            critic_args = role_arguments(args, "critic")
+            # Only a new critic runs the deployment and algorithm hooks (configure_critic_objective).
+            if critic_args.reef_chained_critic_args_hook_path or critic_args.reef_load_optimizer_state is not None:
+                return False
+            if (
+                loss_family_reference(family) not in BUILTIN_LOSS_FAMILIES
+                and type(family).configure_critic_args is not SlimeAlgorithm.configure_critic_args
+            ):
+                return False
             # A checkpoint has one record for both roles. It cannot attest to a role that omits its optimizer.
-            if parameters.load_optimizer_state and args.use_critic and role_arguments(args, "critic").no_save_optim:
+            if parameters.load_optimizer_state and critic_args.no_save_optim:
                 return False
         # Slime and the driver set these for the start of each job. Without their values, only an override sets one.
         args.load, args.ckpt_step = None, None
