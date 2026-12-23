@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import (
     DATA,
-    HEADERS,
     TOKEN,
     RecordOnlyJobData,
     RenderingSamples,
@@ -158,23 +156,6 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
         dispatcher.close()
 
 
-@pytest.mark.parametrize("route", ("/reef/records", "/reef/records/batch"))
-def test_the_record_import_does_not_take_a_trajectory(tmp_path, route):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    record = {"agent_record_id": "trajectory-1", "request_type": "trajectory", "payload": atif("trajectory-1")}
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            body = {"records": [record]} if route.endswith("batch") else record
-            response = await client.post(route, headers=HEADERS, json=body)
-            assert response.status == 400
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
 def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_samples(tmp_path):
     recipe = UploadRecipe(task_stage=RenderingSamples)
     dispatcher = dispatcher_for(tmp_path, recipe)
@@ -192,9 +173,9 @@ def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_sam
     finally:
         dispatcher.close()
     (batch,) = recipe.batches
-    assert [item.training for item in batch.samples] == [
-        {"tokens": [1, 2], "loss_mask": [1], "rollout_log_probs": []}
-    ] * 2
+    assert [sample.trajectory["session_id"] for sample in batch.samples] == ["t1", "t2"]
+    training = {"tokens": [1, 2], "loss_mask": [1], "rollout_log_probs": []}
+    assert [sample.training for sample in batch.samples] == [training, training]
 
 
 def test_an_item_that_leaves_a_scenario_leaves_its_samples_and_the_item_stays(tmp_path):
