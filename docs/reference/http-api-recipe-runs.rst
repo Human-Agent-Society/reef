@@ -1365,7 +1365,7 @@ Other lists and objects of the backend are left out, since nothing limits their 
 
 .. container:: errors
 
-   400
+   404
        A key that names no train action of the run.
 
 **Example:**
@@ -1862,8 +1862,8 @@ can set it, and a later call replaces it. Python: `resume_when <recipe-script-ap
        ``{"at"}``.
 
    ``done`` : condition
-       ``{"done"}`` for a training. ``{"evaluation", "script", "at"}`` when the key names an evaluation. Ignore ``at``
-       there: it is a time that never comes.
+       ``{"done"}`` for a training. ``{"evaluation", "script"}`` when the key names an evaluation: the key, and the
+       script that started it, ``src`` or ``tests``.
 
 **Errors:**
 

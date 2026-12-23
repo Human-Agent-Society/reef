@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from email.message import Message
 from typing import Any
 
@@ -138,6 +138,11 @@ class ReportPayload:
             references=parse_references(payload),
             metadata=dict(metadata),
         )
+
+    @classmethod
+    def ignored_fields(cls, payload: Mapping[str, Any]) -> list[str]:
+        """The keys of ``payload`` that ``from_dict`` does not read, sorted. Reef does not store them."""
+        return sorted(payload.keys() - {known.name for known in fields(cls)})
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {}

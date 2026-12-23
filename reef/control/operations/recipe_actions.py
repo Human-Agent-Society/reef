@@ -659,12 +659,13 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
 
 
 def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
-    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``)."""
+    """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``).
+    ``MissingResourceError`` for a key that no ``train`` action of the run has."""
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         open_round(current, credential)
         progress = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, key)
         if progress is None:
-            raise ValueError(f"the run took no train action with the key {key!r}")
+            raise MissingResourceError(f"the run took no train action with the key {key!r}")
         return progress.document()
 
 
@@ -702,7 +703,7 @@ def resume_when(
             if training is None and evaluation is None:
                 raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
             resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)
-        return rounds.resume_when(record, resume).document()
+        return rounds.resume_when(record, resume).answer()
 
 
 def new_records_condition(records: RecordStore, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
@@ -741,4 +742,4 @@ def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[st
     reason = check_reason(require_text(body["reason"], "reason"))
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         rounds, record = open_round(current, credential)
-        return rounds.finish(record, reason).document()
+        return rounds.finish(record, reason).answer()

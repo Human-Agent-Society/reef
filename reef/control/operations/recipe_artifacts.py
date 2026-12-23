@@ -165,7 +165,7 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
             rounds, record = open_round(current, credential)
             require_phase(credential, "src", "propose a candidate")
             if artifact_id in record.candidates:
-                return record.document()
+                return record.answer()
             listed = current.artifact_catalog.artifacts()
             row = next((row for row in listed if row["artifact_id"] == artifact_id), None)
             if row is None:
@@ -178,10 +178,10 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
             component = current.components.files_component
             if component is None or row["component"] != component:
                 # An artifact without files, such as model weights, has no reviewed part.
-                return rounds.propose(record, artifact_id).document()
+                return rounds.propose(record, artifact_id).answer()
             serving = current.artifact_status()[component]["active"]
             if compared == (serving,):
-                return rounds.propose(record, artifact_id).document()
+                return rounds.propose(record, artifact_id).answer()
             before = None if serving is None else current.resolve_artifact(serving, component)[1]
             after = current.resolve_artifact(artifact_id, component)[1]
         waiting = unreviewed_changes(current, component, before, after)

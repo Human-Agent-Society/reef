@@ -638,7 +638,7 @@ Read where a training job stands. A later round can read a job of an earlier one
 
    * - Error
      - When
-   * - 400
+   * - 404
      - The run started no training with this key
 
 wait

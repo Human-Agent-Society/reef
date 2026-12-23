@@ -557,9 +557,9 @@ def set_listing(
     limit: int,
 ) -> dict[str, Any]:
     """The sets of ``kind`` that have an item of ``owner`` (``DataStore.sets``), with only the items that
-    ``scenario`` uses when it is given, newest first: ``{owner, sets, next, next_name}``. Each set is ``{name, item_count,
-    first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is the
-    metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
+    ``scenario`` uses when it is given, newest first: ``{owner, sets, next, next_name}``. Each set is ``{kind, name,
+    item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is
+    the metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
     (``StoredSet``), or null for a set that has none.
 
     ``next`` and ``next_name`` are the ``before`` and the ``before_name`` of the next page, or null after the last
@@ -575,6 +575,7 @@ def set_listing(
         "owner": owner,
         "sets": [
             {
+                "kind": kind,
                 "name": group.value,
                 "item_count": group.item_count,
                 "first_sequence": group.first_sequence,
@@ -612,9 +613,10 @@ def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str
 def read_stored_sets(
     data: DataAccess, owner: str, kind: str, *, source_key: str | None = None, names: Sequence[str] = ()
 ) -> dict[str, Any]:
-    """The stored sets of ``kind`` of ``owner`` (``create_stored_set``), as ``{owner, sets}``: the one set with
-    ``source_key``, or the sets among ``names``. A source key or a name without a stored set gives no entry.
-    ``ValueError`` for more than ``MAX_QUERY_LIMIT`` names."""
+    """The stored sets of ``kind`` of ``owner`` (``create_stored_set``), as ``{owner, sets, next, next_name}``: the one
+    set with ``source_key``, or the sets among ``names``. A source key or a name without a stored set gives no entry.
+    The answer has every set, so ``next`` and ``next_name``, the keys of ``set_listing``, are None. ``ValueError`` for
+    more than ``MAX_QUERY_LIMIT`` names."""
     if len(names) > MAX_QUERY_LIMIT:
         raise ValueError(f"a read of sets names at most {MAX_QUERY_LIMIT} sets")
     store = data.require_store()
@@ -623,7 +625,7 @@ def read_stored_sets(
         if source_key
         else store.stored_sets.read(owner, kind, names=list(names))
     )
-    return {"owner": owner, "sets": [stored.to_json() for stored in found]}
+    return {"owner": owner, "sets": [stored.to_json() for stored in found], "next": None, "next_name": None}
 
 
 def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:

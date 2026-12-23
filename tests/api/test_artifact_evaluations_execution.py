@@ -140,6 +140,7 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
             assert [row["state"] for row in listed] == ["failed", "waiting", "waiting", "waiting"]
             # The cancel ended the failed rollout, and its work did not fail: it has no cause, as in the progress.
             assert [row["cause"] for row in listed] == [None] * 4
+            assert [row["outcome"] for row in listed] == ["cancelled", None, None, None]
             # A second cancel changes nothing; an unknown evaluation is 404.
             again = await (await client.post(f"{route}/cancel", headers=AUTH)).json()
             assert again == answer
@@ -610,7 +611,7 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
             # Control ended the peer because the queue lost the first rollout, not the provider.
             rows = evaluation_reads.rollouts_json("s", evaluation_id, calls=False)
             [row] = [row for row in rows or [] if row["state"] == "failed"]
-            assert (row["error"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "harness_error")
+            assert (row["error"], row["outcome"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "unscored", "harness_error")
             with dispatcher.lifecycle.access.locked("s") as current:
                 progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
             assert progress is not None and progress["failed_by_cause"] == {"harness_error": 1}

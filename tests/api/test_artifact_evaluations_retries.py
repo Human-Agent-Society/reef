@@ -998,6 +998,15 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             assert sorted(
                 (entry["trial_exception"], entry["truncated_calls"]) for entry in rollouts if entry["score"] == 1.0
             ) == [("AgentTimeoutError", 3)]
+            # A score of 0 is a score, and a rollout that finished without one is unscored.
+            ended = [(entry["score"], entry["outcome"]) for entry in rollouts if entry["ended_at"] is not None]
+            assert sorted(ended, key=str) == [
+                *[("failed", "unscored")] * 6,
+                (0.0, "scored"),
+                (0.5, "scored"),
+                (1.0, "scored"),
+            ]
+            assert {entry["outcome"] for entry in rollouts if entry["ended_at"] is None} == {None}
             assert progress["eta_seconds"] is not None and progress["eta_seconds"] > 0
             assert progress["benchmarks"] == []
             # The verifier's error has its cause. An error that the list does not name is a harness error.
@@ -1022,6 +1031,7 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             page = await (await client.get(f"{route}/rollouts?limit=12&state=failed&calls=false", headers=AUTH)).json()
             assert page["total"] == 7
             assert all(row["error"] != FAILURES_ERROR for row in page["rollouts"])
+            assert {row["outcome"] for row in stopped} == {"cancelled"}
             assert sorted(row["cause"] for row in page["rollouts"]) == ["harness_error"] * 6 + ["verifier_failed"]
             progress = (await (await client.get(f"{route}?score_levels=true", headers=AUTH)).json())["progress"]
             assert progress["score_levels"] == {

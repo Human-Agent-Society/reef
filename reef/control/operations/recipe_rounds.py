@@ -98,7 +98,7 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
     """The run ``run_id`` of ``scenario`` as its route answers it: the run, and in ``rounds`` its newest rounds, at
     most ``ANSWERED_ROUNDS``, in increasing order.
 
-    A round holds its record (``RoundRecord.document``) with two more keys. ``decision`` is the round's summary with
+    A round holds its record (``RoundRecord.answer``) with two more keys. ``decision`` is the round's summary with
     the tests' metrics and reason, or None until the round is decided. ``training`` is the progress of the training
     for whose end the next round waits (``TrainingProgress.document``), with the error of a failed job, or None when
     the round waits for none or Reef keeps nothing of it any more. ``MissingResourceError`` for an unknown run.
@@ -119,7 +119,7 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
             key = None if record.resume is None else record.resume.done
             training = None if key is None else train_action_progress(current, queue, run_id, key, history)
             rounds.append(
-                record.document()
+                record.answer()
                 | {
                     "decision": None if summary is None else summary.document(for_tests=True),
                     "training": None if training is None else training.document(),
