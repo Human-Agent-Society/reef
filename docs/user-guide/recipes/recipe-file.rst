@@ -474,8 +474,19 @@ control first, with the service token, then name it in ``pipeline.source``:
 - Each stage that names a ``module`` comes from the source. A stage without one stays the recipe's own class.
 - Control never imports the source. It keeps the bytes, and the recipe runs in a process of its own, which unpacks
   them and imports from there. The package can import Reef and the packages installed with it, and cannot replace
-  one of them. So the deployment sets ``reef.recipe-host`` to a host other than ``in_process``, with a store of
-  sources: ``reef.recipe-sources``, or else ``reef.recipe-host.config.sources``.
+  one of them. So the deployment sets ``reef.recipe-host`` to a host other than ``in_process``, with a store of sources
+  in ``reef.recipe-host.config.sources``:
+
+  .. code-block:: yaml
+
+     reef:
+       recipe-host:
+         module: subprocess
+         config:
+           sources: {module: directory, config: {path: /mnt/reef/recipe-sources}}
+
+  An upload also goes to this store, unless the deployment sets ``reef.recipe-sources``. The recipe host does not read
+  ``reef.recipe-sources``: when you set both, give both the same path, or the mount refuses the source.
 - Only a weight recipe names a source, and only for these two classes. The implementation, the report type, the
   activation rule and the objective are the deployment's own.
 - A mount starts the recipe once and checks what it reports: the classes import and take their config, a jobs class

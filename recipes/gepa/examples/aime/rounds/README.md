@@ -40,7 +40,8 @@ sed -e 's/host: 127.0.0.1/host: 0.0.0.0/' -e 's/host.docker.internal/172.17.0.1/
 reef serve -c recipes/gepa/work/serve.yaml
 ```
 
-In a second terminal, with the same variables, create the scenario and give it the two benchmarks for training:
+In a second terminal, set the same variables; on Linux, `REEF_TOKEN` is again `$(cat ~/.reef-gepa-token)`. Then create
+the scenario and give it the two benchmarks for training:
 
 ```bash
 api=http://127.0.0.1:8900/reef auth="Authorization: Bearer $REEF_TOKEN" json="Content-Type: application/json"
@@ -64,9 +65,10 @@ reef recipe status aime
 ```
 
 The run checks its budget of 150 metric calls only before each iteration. The 45 validation runs of the first harness
-count from the start, and an iteration takes up to 51 calls: two minibatches of 3 and a validation pass of 45. So the run
-can end with 198 calls, for example when 17 children lose and the next one goes to validation. A harness that a person
-activates adds 45 more. `reef recipe status` gives the reason when the run ended.
+count from the start, and an iteration takes up to 51 calls: two minibatches of 3 and a validation pass of 45. So the
+run can end with 198 calls, for example when 17 children lose and the next one goes to validation. When a person
+activates a harness that the search did not make, its validation pass adds 45 more. `reef recipe status` gives the
+reason when the run ended.
 
 A child replaces the harness that serves when its mean is higher over the validation runs that have a score of that
 harness. [How a search goes on](../../../README.md#how-a-search-goes-on) says how failed runs count.

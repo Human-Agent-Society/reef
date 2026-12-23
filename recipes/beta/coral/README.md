@@ -9,6 +9,7 @@ the model, and later attempts run on the new weights. The recipe is beta
 - **You will:** connect your CORAL run to Reef, and train a LoRA of the served model on the scores of its attempts.
 - **You need**, from a Reef checkout:
   - The [Reef GPU image](../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
     with GPUs to train and to serve the model.
   - Docker on the host of Reef, for the rounds.
   - CORAL at the commit that the adapter is written against, the CLI of a CORAL agent runtime on `PATH`, such as
@@ -21,10 +22,16 @@ in rounds. The other modules of this directory run on your side. They connect CO
 
 ### 1. Start Reef
 
-The deployment file needs the two keys that run recipe directories (`reef.recipe-sources` and `reef.recipe-api-url`,
-as in [minimal](../../minimal/README.md)), and Slime as its `training.backend`. TTT-Discover's
+The deployment file needs the two keys that run recipe directories (`reef.recipe-sources` and `reef.recipe-api-url`, as
+in [minimal](../../minimal/README.md#run-the-example)), and Slime as its `training.backend`. TTT-Discover's
 [`serve.yaml`](../../tttd/examples/tttd/serve.yaml) trains the same algorithm on Qwen3-8B, and shows the other keys:
-the GPUs, the engines and the LoRA flags.
+the GPUs, the engines and the LoRA flags. It listens on every address of the host, so other machines may reach Reef.
+Make a random token once, in a file that only you can read, and start Reef with it:
+
+```bash
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
+```
 
 ### 2. Start the recipe
 
@@ -53,7 +60,7 @@ These options train one group of four attempts in each job, the recipe's default
 Then start the recipe on the scenario of the CORAL run, from the root of the checkout:
 
 ```bash
-export REEF_TOKEN=reef-local    # the token of the deployment
+export REEF_TOKEN=$(cat ~/.reef-token)    # the token of step 1
 reef recipe run coral-demo recipes/beta/coral/recipe --model Qwen/Qwen3-8B --config @coral-config.json
 ```
 
@@ -161,7 +168,7 @@ finally:
 Run it with the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 PYTHONPATH=/path/to/reef python run_coral.py
 ```
 

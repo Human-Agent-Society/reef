@@ -79,6 +79,9 @@ class ExampleRound(script_api.Reef):
 
     def request(self, method: str, path: str, body=None) -> dict:
         path = path.partition("?")[0]
+        if method == "POST" and path == "/evaluations":
+            # The script ``src`` names a benchmark (``reef.control.operations.recipe_evaluations``).
+            assert "benchmark" in body and "collection" not in body
         if path.startswith("/state/"):
             kept = self.__dict__.setdefault("kept", {})
             key = path.split("/")[3] if path.count("/") == 3 else None
@@ -132,6 +135,44 @@ class ExampleRound(script_api.Reef):
     def fetch(self, method: str, path: str, body=None) -> bytes:
         assert path == "/tasks/task-1/archive"
         return script_api.pack_tasks(["work/add-numbers"])
+
+
+class RunOfRounds(ExampleRound):
+    """The rounds of one run in which one more report passed before each round. A key keeps its first request, as in
+    Reef: the same key with another body is refused."""
+
+    keys: dict[tuple[str, str], dict]
+    proposed: list[str]
+
+    def request(self, method: str, path: str, body=None) -> dict:
+        number = self.round.round
+        if path.startswith("/records"):
+            return {"records": [{"sequence": n, "agent_record_id": f"rec-{n}", "score": 1.0} for n in range(number)]}
+        if path.startswith("/train/"):
+            return {"request_id": "r", "state": "finished", "artifact_id": f"artifact:{path.split('/')[-1]}"}
+        if path == "/propose":
+            self.proposed.append(body["artifact_id"])
+            return {"candidates": self.proposed}
+        if self.keys.setdefault((path, body["key"]), body) != body:
+            raise script_api.ReefClientError(409, "action_conflict")
+        return {"set": f"demo-{body['key']}", "records": number, "trajectory_count": number, "skipped": []}
+
+
+@pytest.mark.unit
+def test_the_whole_round_at_the_top_runs_in_each_round_of_a_run(monkeypatch, tmp_path: Path) -> None:
+    example = code_blocks(PAGE.read_text(encoding="utf-8"), "python")[0]
+    monkeypatch.setattr(RunOfRounds, "keys", {}, raising=False)
+    monkeypatch.setattr(RunOfRounds, "proposed", [], raising=False)
+    monkeypatch.setattr(script_api, "Reef", RunOfRounds)
+    monkeypatch.setenv("REEF_RECIPE_API_URL", "http://reef.example")
+    monkeypatch.setenv("REEF_RECIPE_TOKEN", "token")
+    monkeypatch.setenv("REEF_ROUND_FILE", str(tmp_path / "round.json"))
+    for number in (1, 2):
+        context = {"recipe": {"name": "my-recipe", "version": "1"}, "round": number, "attempt": 1}
+        context |= {"serving_artifact": "artifact:base", "config": {}}
+        (tmp_path / "round.json").write_text(json.dumps(context))
+        exec(compile(example, f"{PAGE.name}: round {number}", "exec"), {})
+    assert RunOfRounds.proposed == ["artifact:job-1", "artifact:job-2"]
 
 
 @pytest.mark.unit

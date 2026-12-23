@@ -34,23 +34,28 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-Docker Desktop gives the host this name. On Linux, set `reef.host` and `reef.recipe-api-url` as
-[minimal](../../minimal/README.md#run-the-example) explains. Then start Reef:
+Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags below replace `reef.host`
+and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal` explains them).
+Other machines may then reach Reef, so the first line makes a random token, in a file that only you can read. With
+Docker Desktop, leave out the flags. Start Reef:
 
 ```bash
-export TINKER_API_KEY=tml-your-key REEF_TOKEN=reef-local REEF_SPADE_STATE_DIR="$PWD/work/spade"
-reef serve -c my-serve.yaml
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
+export TINKER_API_KEY=tml-your-key REEF_SPADE_STATE_DIR="$PWD/work/spade"
+reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
 When `/healthz` answers, start the recipe on a new scenario in a second terminal:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run spade recipes/beta/spade/recipe --model Qwen/Qwen3-8B \
   --config @recipes/beta/spade/examples/tinker/config.json
 ```
 
-`reef recipe status spade` shows the rounds, and `reef recipe stop spade RUN_ID` stops the run.
+`reef recipe status spade` shows the runs, `reef recipe status spade RUN_ID` the newest rounds of one, and
+`reef recipe stop spade RUN_ID` stops it.
 
 ### How a generation goes
 

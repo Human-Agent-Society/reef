@@ -34,6 +34,7 @@ How a request selects its artifact
   that names no artifact goes to one of 100 buckets, and the weights share out the buckets. The bucket comes from
   ``x-reef-session-key``. Without it, it comes from the system text, the first message and the first user message.
 
+  - A conversation stays in its bucket. A changed weight can give the bucket to another artifact.
   - The active artifact answers when Reef cannot identify the conversation: a request without a message, or with
     ``previous_response_id`` and no session key. It also answers when the selected artifact has no route yet.
   - Rollout calls and requests that name an artifact skip the split.
@@ -65,7 +66,8 @@ Answers an OpenAI Chat Completions request and stores its record.
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -176,7 +178,8 @@ Answers an OpenAI Responses request and stores its record. Reef `converts
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -247,7 +250,8 @@ Answers an Anthropic Messages request and stores its record. Reef `converts
        The scenario.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -376,7 +380,8 @@ The same call as ``/v1/{route}``, for a client that cannot send ``x-reef-scenari
        ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
 
    ``x-reef-session-key`` : header : none
-       Your ID of the conversation. It keeps the conversation on one artifact of a traffic split.
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
 
    ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
        See `Headers <http-api.rst#headers>`__.
@@ -914,12 +919,24 @@ starts nothing.
 
 .. container:: config
 
-   ``artifact_id`` : string
-       The artifact.
+   ``artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``; the same as ``requested_artifact_id``.
+
+   ``requested_artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``. Null for ``not_serving``.
+
+   ``served_artifact_id`` : string or null
+       The artifact that the published route of ``model`` serves now. While a new artifact starts, this is still the
+       old one. Null when no route serves ``model``.
+
+   ``generation`` : integer or null
+       Grows each time the scenario asks for another serving: a new artifact, mapping, withdrawal or retry. Use it to
+       tell a new request from the one that you saw. Null when the scenario has never asked.
 
    ``state`` : string
-       ``pending``, ``starting``, ``ready`` or ``failed``. An artifact with a published route stays ``ready`` while
-       others start.
+       ``pending``, ``starting``, ``ready``, ``failed`` or ``not_serving``. An artifact with a published route stays
+       ``ready`` while others start. ``not_serving``: the scenario asked for no serving yet, or it serves nothing
+       (``serves: false``, or an empty ``served`` mapping).
 
    ``error`` : string or null
        Why the start failed.
@@ -952,7 +969,8 @@ starts nothing.
 
    .. code:: json
 
-      {"artifact_id": "artifact:a1", "state": "ready", "error": null, "engine": null, "engine_detail": null,
+      {"artifact_id": "artifact:a1", "requested_artifact_id": "artifact:a1", "served_artifact_id": "artifact:a1",
+       "generation": 1, "state": "ready", "error": null, "engine": null, "engine_detail": null,
        "engine_replicas": null, "startup": null}
 
 **Errors:**
@@ -960,7 +978,7 @@ starts nothing.
 .. container:: errors
 
    404
-       An unknown scenario, or a model that it does not serve.
+       ``scenario_not_found``: an unknown scenario. ``not_found``: a model that the scenario does not serve.
    503
        Reef cannot read the startup state. Try again.
 
@@ -993,7 +1011,9 @@ A routed request
        scenario, which pins that target.
 
 Reef changes only ``model`` in the body, and every attempt keeps the target. The answer is 200 with the target's body
-and ``x-reef-agent-record-id``; it has no ``x-reef-artifact-id``.
+and the header ``x-reef-agent-record-id``. A stream has the receipt as ``reef.agent_record_id`` in a chunk before
+``data: [DONE]``, and not in the header, as for `an unrouted call <#create-a-chat-completion>`__. Neither has
+``x-reef-artifact-id``.
 
 Each attempt stores an inference record. Report on the receipt of the attempt that succeeded. The record's
 ``payload.metadata.routing`` holds:

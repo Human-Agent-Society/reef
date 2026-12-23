@@ -381,7 +381,7 @@ Reads one record with its payload. A read does not change retention.
 .. container:: errors
 
    404
-       An unknown ID, or a body that expired or was not kept, with the JSON ``{"error": "..."}``. Or an unknown
+       ``record_not_found``: an unknown ID, or a body that expired or was not kept. ``scenario_not_found``: an unknown
        scenario.
 
 List operations

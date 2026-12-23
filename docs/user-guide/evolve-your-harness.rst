@@ -24,6 +24,7 @@ What you need
 - Docker on the host of Reef, for the rounds and the tasks. No GPU.
 - A model endpoint that speaks the OpenAI API, its key and the name of a model. The model answers the tasks and writes
   the new rules, so each run costs tokens. The search ends after 150 scored runs, at most 198.
+  When a person activates a harness that the search did not make, its validation pass adds 45 more.
 
 The commands below are for macOS. On Linux, start Reef as `the README of the example
 <../../recipes/gepa/examples/aime/rounds/README.md#run-it>`__ says.

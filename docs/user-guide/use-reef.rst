@@ -59,10 +59,14 @@ workload, with its own model, records and versions.
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
+   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   export REEF_TOKEN=$(cat ~/.reef-token)
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/slime/serve.yaml \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+
+The first line makes one random token, in a file that only you can read. Every later command reads the token from this
+file.
 
 Each round runs in a Docker container, which reaches Reef at ``reef.recipe-api-url``. The two flags are for Linux:
 Docker does not give a container the name ``host.docker.internal``, which the file uses, and a container does not reach
@@ -71,8 +75,8 @@ Desktop, leave both flags out.
 
 .. warning::
 
-   With ``--reef.host 0.0.0.0``, other machines can reach Reef on port 8900, and the token opens every route. On a
-   shared network, set ``REEF_TOKEN`` to a secret value, or close the port with a firewall.
+   With ``--reef.host 0.0.0.0``, other machines can reach Reef on port 8900, and the token opens every route. Keep the
+   token secret, and never use one from an example, such as ``reef-local``.
 
 ``reef serve`` starts the inference engine and the Reef services, and stays in the foreground.
 
@@ -87,7 +91,7 @@ command until it prints ``{"ok": true}``:
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)
    reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
      --config @recipes/minimal/examples/slime/config.json
 
@@ -139,7 +143,8 @@ Every later step is the same. In the first terminal, from the checkout root:
    source .venv/bin/activate
    uv pip install -e '.[tinker]'
    export TINKER_API_KEY="..."
-   export REEF_TOKEN=reef-local
+   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   export REEF_TOKEN=$(cat ~/.reef-token)
    export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
    reef serve -c recipes/minimal/examples/tinker/serve.yaml
 
@@ -150,7 +155,7 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
 .. code:: bash
 
    source .venv/bin/activate
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)
    reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 
 2. Call the model
@@ -218,7 +223,7 @@ Run the client in the second terminal (on Tinker, with the environment active):
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)
    python recipes/minimal/examples/client.py
 
 You should see four passed runs, the new version, and an answer from it:
