@@ -17,8 +17,10 @@ from reef.storage.data.job_data import (
     SAMPLES_FILE,
     JobDataRef,
     LocalJobData,
+    WrittenJobData,
     job_data_key,
     job_data_samples,
+    job_header,
     job_task_files,
     read_job_data,
     write_job_data,
@@ -85,6 +87,42 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     with pytest.raises(ValueError, match="the task file store does not keep the task directory"):
         write_job_data(JobData("loose", (TaskSample(task_dir(tmp_path / "c", "add")),)), tmp_path / "loose")
     assert not (tmp_path / "loose").exists()
+
+
+def test_the_header_is_one_typed_value(tmp_path):
+    samples = JobData("s:data:1", (policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0),))
+    written = write_job_data(samples, tmp_path / "job")
+    assert job_header(tmp_path / "job") == written == WrittenJobData(job_data_key(samples), 1, "trajectory")
+    assert read_job_data(tmp_path / "job", ()).data_id == written.key
+
+
+KEY = "0" * 64
+HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("{", "is not JSON"),
+        (json.dumps([HEADER]), "is not a JSON object"),
+        (json.dumps({**HEADER, "format": 1}), "no job data directory of format 2"),
+        (json.dumps({**HEADER, "format": 2.0}), "no job data directory of format 2"),
+        (json.dumps({key: value for key, value in HEADER.items() if key != "kind"}), "exactly the keys"),
+        (json.dumps({**HEADER, "extra": 1}), "exactly the keys"),
+        (json.dumps({**HEADER, "key": "A" * 64}), "64 lowercase hexadecimal"),
+        (json.dumps({**HEADER, "key": KEY[:-1]}), "64 lowercase hexadecimal"),
+        (json.dumps({**HEADER, "sample_count": True}), "sample_count must be a non-negative int"),
+        (json.dumps({**HEADER, "sample_count": -1}), "sample_count must be a non-negative int"),
+        (json.dumps({**HEADER, "kind": "image"}), "kind must be trajectory, task or None"),
+    ],
+)
+def test_a_malformed_header_is_refused(tmp_path, text, message):
+    write_job_data(JobData("s:data:1", ()), tmp_path / "job")
+    (tmp_path / "job" / JOB_FILE).write_text(text)
+    with pytest.raises(ValueError, match=message):
+        job_header(tmp_path / "job")
+    with pytest.raises(ValueError, match=message):
+        read_job_data(tmp_path / "job", ())
 
 
 def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of_its_files(tmp_path):

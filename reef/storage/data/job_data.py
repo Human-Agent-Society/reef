@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
@@ -58,6 +59,10 @@ from reef.protocol.training.job_data import JobData
 JOB_DATA_FORMAT = 2
 JOB_FILE = "job.json"
 SAMPLES_FILE = "samples.jsonl"
+#: The keys of ``job.json``: no more and no fewer.
+JOB_HEADER_KEYS = frozenset({"format", "key", "sample_count", "kind"})
+#: A job data key: the lowercase hexadecimal SHA-256 of the lines of the samples.
+JOB_DATA_KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -174,13 +179,15 @@ def key_encoding(entry: Mapping[str, Any]) -> bytes:
 
 @dataclass(frozen=True)
 class WrittenJobData:
-    """What one written job data directory holds.
+    """What one written job data directory holds: the header of the directory, which ``job.json`` stores.
 
-    Values: ``key`` is its ``job_data_key``, 64 hexadecimal characters. ``sample_count`` is its number of samples,
-    a non-negative int. ``kind`` is the kind of those samples, or None when it has none.
+    Values: ``key`` is its ``job_data_key``, 64 lowercase hexadecimal characters. ``sample_count`` is its number of
+    samples, a non-negative int and not a bool. ``kind`` is the kind of those samples, ``"trajectory"`` or
+    ``"task"``, or None when it has none.
 
     Purpose: ``write_job_data_rows`` returns it, and ``JobDirectories.write`` reads it to make the
-    ``JobDataRef`` of the directory.
+    ``JobDataRef`` of the directory. ``job_header`` reads it back from ``job.json``, and ``read_job_data`` takes the
+    default data ID from its key.
     """
 
     key: str
@@ -188,8 +195,8 @@ class WrittenJobData:
     kind: SampleKind | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.key, str) or len(self.key) != 64:
-            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 characters")
+        if not isinstance(self.key, str) or JOB_DATA_KEY_PATTERN.fullmatch(self.key) is None:
+            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 lowercase hexadecimal characters")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
             raise ValueError("WrittenJobData.sample_count must be a non-negative int")
         if self.kind is not None and self.kind not in SAMPLE_KINDS:
@@ -207,12 +214,28 @@ def job_file(written: WrittenJobData) -> bytes:
     return json.dumps(header).encode("utf-8")
 
 
-def parse_job_header(text: str, directory: Path) -> Mapping[str, Any]:
-    """Decode the job header and report an unsupported format at its source directory."""
-    header = json.loads(text)
-    if not isinstance(header, Mapping) or header.get("format") != JOB_DATA_FORMAT:
+def parse_job_header(text: str, directory: Path) -> WrittenJobData:
+    """The header that the text ``text`` of ``job.json`` of the directory ``directory`` holds.
+
+    The text must be one JSON object with exactly the keys ``format``, ``key``, ``sample_count`` and ``kind``.
+    ``format`` is the int ``JOB_DATA_FORMAT``, and the other three hold a valid ``WrittenJobData``. ``ValueError``,
+    which names ``directory``, for any other text.
+    """
+    try:
+        header = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{directory}/{JOB_FILE} is not JSON: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"{directory}/{JOB_FILE} is not a JSON object")
+    format_number = header.get("format")
+    if type(format_number) is not int or format_number != JOB_DATA_FORMAT:
         raise ValueError(f"{directory} is no job data directory of format {JOB_DATA_FORMAT}")
-    return header
+    if set(header) != JOB_HEADER_KEYS:
+        raise ValueError(f"{directory}/{JOB_FILE} must hold exactly the keys {sorted(JOB_HEADER_KEYS)}")
+    try:
+        return WrittenJobData(header["key"], header["sample_count"], header["kind"])
+    except ValueError as exc:
+        raise ValueError(f"{directory}/{JOB_FILE} is malformed: {exc}") from exc
 
 
 def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
@@ -385,15 +408,16 @@ def write_job_data(data: JobData, directory: Path) -> WrittenJobData:
     return write_job_data_rows(data.samples, directory)
 
 
-def job_header(directory: Path) -> Mapping[str, Any]:
-    """The content of ``job.json`` of the job data directory ``directory``; ``ValueError`` for another format."""
+def job_header(directory: Path) -> WrittenJobData:
+    """The header in ``job.json`` of the job data directory ``directory`` (``parse_job_header``). ``ValueError`` for
+    another format or a malformed header."""
     return parse_job_header((directory / JOB_FILE).read_text(encoding="utf-8"), directory)
 
 
 def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
     """The name in the task file store of each task of the job data directory ``directory``, in job order; empty
     for a job of trajectories. ``ValueError`` for another format."""
-    if job_header(directory)["kind"] != "task":
+    if job_header(directory).kind != "task":
         return ()
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
         return task_files_from_lines(lines)
@@ -421,7 +445,7 @@ def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | No
     ``ValueError`` as ``job_data_samples`` raises it.
     """
     header = job_header(directory)
-    return JobData(data_id or header["key"], tuple(job_data_samples(directory, task_paths)))
+    return JobData(data_id or header.key, tuple(job_data_samples(directory, task_paths)))
 
 
 class JobDataReader(ABC):
