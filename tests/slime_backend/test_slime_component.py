@@ -1584,6 +1584,15 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         start_slime_runner(settings(), *first_job(tmp_path), serving=True)
     assert events == ["start", "rollout-start:session-lease", "adopt:session-bundles", "rollout-close", "close"]
 
+    def failed_detach(group):
+        raise RuntimeError("could not detach")
+
+    monkeypatch.setattr(RolloutGroup, "close", failed_detach)
+    events.clear()
+    with pytest.raises(slime_runner.WorkerReleaseError) as raised:
+        start_slime_runner(settings(), *first_job(tmp_path), serving=True)
+    assert str(raised.value.__cause__) == "could not detach" and events[-1] == "close"
+
 
 @pytest.mark.unit
 def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
@@ -1671,6 +1680,20 @@ def test_a_failed_worker_start_closes_the_resources(tmp_path, build_calls) -> No
     with pytest.raises(RuntimeError, match="workers failed to start"):
         start_slime_runner(settings(), *first_job(tmp_path))
     assert build_calls["events"] == ["start", "close"]
+
+
+@pytest.mark.unit
+# SIGTERM raises SystemExit in the driver.
+@pytest.mark.parametrize("error", [RuntimeError("a node does not answer"), SystemExit(15)])
+def test_a_failed_worker_start_reports_that_its_release_failed(tmp_path, build_calls, monkeypatch, error):
+    def fail_to_close(resources):
+        raise error
+
+    build_calls["group_error"] = True
+    monkeypatch.setattr(build_calls["resources_class"], "close", fail_to_close)
+    with pytest.raises(slime_runner.WorkerReleaseError) as raised:
+        start_slime_runner(settings(), *first_job(tmp_path))
+    assert raised.value.__cause__ is error and "workers failed to start" in str(error.__context__)
 
 
 @pytest.mark.unit

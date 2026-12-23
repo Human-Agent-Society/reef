@@ -14,7 +14,8 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. The exit status is then 0 after EOF and the signal's number, 15,
-after SIGTERM. A failed job and a failed release exit with status 1 and log the error.
+after SIGTERM. After a failed job or start, the driver releases them too, logs the error and exits with status 1.
+When the release itself fails, it logs the error and exits with ``RELEASE_FAILED_EXIT_STATUS``.
 
 ``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records under ``LEASE``: the component runs it when it closes.
@@ -27,6 +28,7 @@ import os
 import signal
 import sys
 import time
+import traceback
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -36,9 +38,15 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLE_CONFIG_FILE
+from reef.train.slime_backend.jobs import (
+    DRIVER_FILE,
+    DRIVER_LOG,
+    DRIVER_RESULT_FILE,
+    RELEASE_FAILED_EXIT_STATUS,
+    ROLE_CONFIG_FILE,
+)
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
+from reef.train.slime_backend.runner import WorkerReleaseError, dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
 
 #: How long the disposal of the serving session may take, in seconds.
@@ -87,7 +95,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs. An error of ``close``
     # replaces the ``SystemExit``, so the exit status tells the component whether the release worked.
     signal.signal(signal.SIGTERM, stop)
-    runner = start_slime_runner(settings, job, directory, serving=serving)
+    # The component blocked SIGTERM at the process's start, so a signal that it sent since arrives now.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
+    try:
+        runner = start_slime_runner(settings, job, directory, serving=serving)
+    except WorkerReleaseError as exc:
+        traceback.print_exc()
+        raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
     try:
         # Ray can install a handler of its own while the runner starts.
         signal.signal(signal.SIGTERM, stop)
@@ -105,7 +119,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             runner.prepare_next_job()
     finally:
         closing = True
-        runner.close()
+        try:
+            runner.close()
+        except BaseException as exc:
+            # The traceback also shows the error of a failed job, which this status replaces.
+            traceback.print_exc()
+            raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
 
 
 def read_job(directory: Path) -> TrainingJob:

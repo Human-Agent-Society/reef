@@ -83,6 +83,14 @@ SERVING_DISPOSE_TIMEOUT_S = 120.0
 SERVING_LOCK_FILE = "reef-serving.lock"
 
 
+class WorkerReleaseError(RuntimeError):
+    """A failed start could not release the workers, the engines or the GPUs that it took, so they can still be in use.
+
+    ``start_slime_runner`` raises it from the error of the release. The driver then exits with
+    ``RELEASE_FAILED_EXIT_STATUS``.
+    """
+
+
 class SlimeJobRunner(SlimeJobs):
     """Train a job as Slime rollouts on the runner's workers, from Slime's latest checkpoint.
 
@@ -699,6 +707,8 @@ def start_slime_runner(
     and trains on its placements; otherwise it places the job with Slime's own placement and starts no engines.
     The engines start before the workers, as in Slime's own training loop: colocated engines take their GPU
     memory and release it before the workers load the model on the same GPUs.
+
+    A failed start releases what it started and raises its error. ``WorkerReleaseError``: that release failed too.
     """
     parameters = SlimeJobParameters.from_parameters(job.parameters)
     family = objective_loss_family(parameters.objective)
@@ -752,9 +762,15 @@ def start_slime_runner(
             rollout_group=rollout_group,
         )
     except BaseException:
-        if rollout_group is not None:
-            rollout_group.close()
-        resources.close()
+        try:
+            try:
+                if rollout_group is not None:
+                    rollout_group.close()
+            finally:
+                resources.close()
+        except BaseException as exc:
+            # SIGTERM raises SystemExit here. An interrupted release is no confirmed one either.
+            raise WorkerReleaseError("could not release Slime workers after a failed start") from exc
         raise
 
 
@@ -803,4 +819,10 @@ def dispose_component_serving(root: Path, lease: str, *, ray_address: str, names
         (root / SERVING_FILE).unlink()
 
 
-__all__ = ["SlimeJobRunner", "dispose_component_serving", "serving_record", "start_slime_runner"]
+__all__ = [
+    "SlimeJobRunner",
+    "WorkerReleaseError",
+    "dispose_component_serving",
+    "serving_record",
+    "start_slime_runner",
+]

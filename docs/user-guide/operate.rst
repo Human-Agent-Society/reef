@@ -265,6 +265,10 @@ With ``conflict``, later commits wait and the earlier commit stays; ``error`` gi
 `control failover <production.rst#restart-a-service>`__ and the
 `commit order <../concepts/state-model.rst#commit-ordering>`__.
 
+If a Slime OPSD job with ``--no-save-optim`` skipped every optimizer step and stopped during a save, the teacher
+and student checkpoints may no longer match. Before downgrading Reef, restore the scenario's ``save`` directory
+and its sibling ``opsd-self-teacher`` from the same backup.
+
 Troubleshoot
 ------------
 
@@ -306,6 +310,9 @@ A report does not train
 - **Work repeats after a restart:** only saved checkpoints keep progress.
 - **Slime job fails after train-from:** the artifact is from another deployment, or retention deleted its
   checkpoint. Start a `new deployment <#train-from-an-artifact>`__ from the checkpoint.
+- **Slime cannot confirm that workers stopped.** The component blocks new jobs and archiving because workers
+  may still hold GPUs or write checkpoints. Verify in Ray that they stopped, then
+  `restart the training service <production.rst#restart-a-service>`__.
 
 A harness does not change
 ~~~~~~~~~~~~~~~~~~~~~~~~~

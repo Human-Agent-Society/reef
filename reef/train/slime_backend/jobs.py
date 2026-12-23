@@ -44,6 +44,9 @@ ROLE_CONFIG_FILE = "role-config.yaml"
 DRIVER_RESULT_FILE = "driver-result.json"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
+#: The exit status of a driver that could not release its workers, which can then still run. After a failed job or
+#: start, a driver that released its workers exits with 1 instead.
+RELEASE_FAILED_EXIT_STATUS = 4
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 

@@ -67,6 +67,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_FILE,
     DRIVER_LOG,
     DRIVER_RESULT_FILE,
+    RELEASE_FAILED_EXIT_STATUS,
     ROLE_CONFIG_FILE,
     ROLLOUT_FILE,
     objective_loss_family,
@@ -457,13 +458,23 @@ def test_a_failed_driver_fails_its_job_with_the_end_of_its_output(tmp_path, pars
         component.close()
 
 
+#: A driver that trains until SIGTERM, which it takes as ``driver.main`` does: the component starts it with SIGTERM
+#: blocked.
+TRAINING_DRIVER = """
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(signum))
+signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
+(Path(sys.argv[1]) / "started").touch()
+time.sleep(600)
+"""
+
+
 @pytest.mark.unit
 def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path, parsed):
     component = Component(SETTINGS)
     component.start_jobs()
-    component.script = (
-        "import sys, time; from pathlib import Path; (Path(sys.argv[1]) / 'started').touch(); time.sleep(600)"
-    )
+    component.script = TRAINING_DRIVER
     try:
         component.submit(sft_job(component))
         directory = component.job_directory("job-0")
@@ -479,9 +490,7 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
     # A job whose driver a close stopped has not ended: a restarted component runs its driver again.
     component = Component(SETTINGS)
     component.start_jobs()
-    component.script = (
-        "import sys, time; from pathlib import Path; (Path(sys.argv[1]) / 'started').touch(); time.sleep(600)"
-    )
+    component.script = TRAINING_DRIVER
     try:
         component.submit(sft_job(component, "job-1"))
         directory = component.job_directory("job-1")
@@ -566,6 +575,7 @@ class Runner:
 runner = types.ModuleType("reef.train.slime_backend.runner")
 runner.start_slime_runner = lambda settings, job, directory, *, serving: Runner(settings, job, directory)
 runner.dispose_component_serving = None
+runner.WorkerReleaseError = type("WorkerReleaseError", (RuntimeError,), {})
 sys.modules[runner.__name__] = runner
 from reef.train.slime_backend import driver
 driver.main()
@@ -578,6 +588,8 @@ def stepped(tmp_path, parsed):
     component = Component(SETTINGS)
     component.script = REUSABLE_DRIVER
     yield component
+    # A test whose driver did not release its workers leaves the failure, which this close would raise.
+    component.release_failure = None
     component.close()
 
 
@@ -735,8 +747,17 @@ def test_a_continuing_job_that_ends_without_its_checkpoint_ends_its_driver_and_t
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("previous", [None, "job-0"])
-def test_a_job_whose_driver_does_not_release_its_workers_fails_and_trains_once(reusing, previous):
+@pytest.mark.parametrize(
+    ("previous", "marker"),
+    [
+        # The job ends with its metrics and without a checkpoint.
+        (None, "skipping"),
+        ("job-0", "skipping"),
+        # The job trained nothing, but the old workers can still hold the GPUs that a new driver needs.
+        ("job-0", "lost-worker"),
+    ],
+)
+def test_no_driver_starts_until_a_restart_after_one_did_not_release_its_workers(reusing, previous, marker):
     if previous is not None:
         ended(reusing, sft_job(reusing))
 
@@ -745,18 +766,58 @@ def test_a_job_whose_driver_does_not_release_its_workers_fails_and_trains_once(r
 
     directory = reusing.job_directory("job-1")
     directory.mkdir()
-    for marker in ("skipping", "failing-close"):
-        (directory / marker).touch()
-    status = ended(reusing, next_job("job-1"))
+    for name in (marker, "failing-close"):
+        (directory / name).touch()
+    failed = ended(reusing, next_job("job-1"))
 
-    assert status.state == "failed" and "exited with 1;" in status.error and "the workers did not end" in status.error
-    # The job has its metrics, so it does not run again in a new driver.
-    assert read_json(directory / DRIVER_RESULT_FILE)["metrics"]["skipped"] == 1
-    trained = [] if previous is None else ["train job-0"]
-    assert [event for _, event in driver_events(reusing)] == ["start", *trained, "close"]
-    # The failure stays with this job: the job thread runs the next one in a new driver.
-    assert ended(reusing, next_job("job-2")).state == "finished"
-    assert [event for _, event in driver_events(reusing)][-2:] == ["start", "train job-2"]
+    assert failed.state == "failed" and "the workers did not end" in failed.error
+    assert f"exited with {RELEASE_FAILED_EXIT_STATUS};" in failed.error
+    assert ("a training worker died" in failed.error) is (marker == "lost-worker")
+    assert (directory / DRIVER_RESULT_FILE).exists() is (marker == "skipping")
+    events = ["start", *([] if previous is None else ["train job-0"]), "close"]
+    assert [event for _, event in driver_events(reusing)] == events
+
+    # The failure stays for each retry, without the log of the driver, which can hold another scenario's samples.
+    failure = "driver of job job-1 did not confirm the release of its workers"
+    for job_id in ("job-2", "job-3"):
+        refused = ended(reusing, next_job(job_id))
+        assert refused.state == "failed" and failure in refused.error
+        assert "the workers did not end" not in refused.error
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=failure):
+            reusing.archive_scenario("s")
+    with pytest.raises(RuntimeError, match=failure):
+        reusing.close()
+    assert scenario_save_root(reusing.root, "s").is_dir()
+    assert [event for _, event in driver_events(reusing)] == events
+
+    # The operator checked the workers and restarted the service.
+    restarted = Component(SETTINGS)
+    restarted.script = REUSABLE_DRIVER
+    try:
+        assert ran(restarted, next_job("job-4")).state == "finished"
+    finally:
+        restarted.close()
+    assert [event for _, event in driver_events(reusing)] == [*events, "start", "train job-4", "close"]
+
+
+@pytest.mark.unit
+def test_a_cancel_while_the_driver_starts_leaves_no_failure(stepped, monkeypatch):
+    driver_metrics = stepped.driver_metrics
+
+    def cancel_then_wait(process, job, directory):
+        # The process still imports its modules, so it does not handle SIGTERM yet.
+        stepped.cancel(job.job_id)
+        return driver_metrics(process, job, directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stepped, "driver_metrics", cancel_then_wait)
+        cancelled = ran(stepped, sft_job(stepped))
+
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
+    # The driver ended before it started workers, and the next job gets a new one.
+    assert not (stepped.root / "driver-events").exists()
+    assert ran(stepped, sft_job(stepped, "job-1")).state == "finished"
 
 
 @pytest.mark.unit
@@ -789,9 +850,11 @@ def test_a_cancelled_job_stays_cancelled_when_its_driver_does_not_release_its_wo
 
     status = reusing.status("job-0")
     assert (status.state, status.error) == ("failed", "cancelled") and reusing.idle_driver is None
-    # The job thread is alive and runs the next job.
+    # The job thread is alive, and it starts no driver for the next job.
     following = continuing_job(reusing, "job-0", "job-1") if status.checkpoints else sft_job(reusing, "job-1")
-    assert ended(reusing, following).state == "finished"
+    refused = ended(reusing, following)
+    assert refused.state == "failed" and "driver of job job-0 did not confirm the release" in refused.error
+    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "close"]
 
 
 @pytest.mark.unit
@@ -1270,15 +1333,37 @@ def test_a_custom_critic_hook_needs_new_workers(parsed, monkeypatch, objective, 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("hook", "can_reuse"), [(None, True), ("deployment.hooks.initialize", False)])
+def test_a_custom_megatron_init_hook_needs_new_workers(parsed, monkeypatch, hook, can_reuse):
+    def configure(args, family, arguments):
+        # As finalize_reef_slime_args does: each worker's start runs Reef's own hook, which calls the deployment's.
+        args.custom_megatron_init_path = "reef.initialize"
+        args.reef_chained_megatron_init_path = hook
+        return args, None
+
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    component = Component(SETTINGS)
+    assert component.can_keep_workers(sft_job(component)) is can_reuse
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("overrides", "can_reuse"),
     [
         ({"lr": 3e-6}, True),
         ({"reef_load_optimizer_state": True}, False),
         ({"reef_load_optimizer_state": False}, False),
+        # What a critic without a checkpoint of its own loads. Slime set the first three for the startup weights.
+        ({"no_load_optim": True}, False),
+        ({"no_load_rng": True}, False),
+        ({"finetune": True}, False),
+        ({"load": "/models/critic"}, False),
+        ({"ckpt_step": 3}, False),
+        ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
+        ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
     ],
 )
-def test_a_critics_override_of_its_optimizer_load_needs_new_workers(role_config, monkeypatch, overrides, can_reuse):
+def test_a_critics_override_of_what_it_loads_needs_new_workers(role_config, monkeypatch, overrides, can_reuse):
     def configure(args, family, arguments):
         args.use_critic = True
         return args, None
@@ -1310,6 +1395,7 @@ def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config
         ({"load": "/models/megatron"}, False),
         ({"ckpt_step": 3}, False),
         ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
+        ({"custom_megatron_init_path": "deployment.hooks.initialize"}, False),
     ):
         write_actor_overrides(role_config, overrides)
         component.write_driver_files(job, component.job_directory(job.job_id))
@@ -1646,17 +1732,22 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     last_event = "stuck" if "driver" in failing else "close"
     wait_until(lambda: driver_events(stepped)[-1][1] == last_event)
 
-    (stepped.root / "unreachable").unlink(missing_ok=True)
-    if "driver" in failing:
+    def close_again() -> None:
+        """Close with a short time for the driver's stop, which kills the driver before it confirms the release."""
         monkeypatch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
-        with pytest.raises(RuntimeError, match=f"exited with {-signal.SIGKILL} "):
+        if "driver" in failing:
+            with pytest.raises(RuntimeError, match=f"exit status {-signal.SIGKILL};"):
+                stepped.close()
+        else:
             stepped.close()
-    stepped.close()
+
+    (stepped.root / "unreachable").unlink(missing_ok=True)
+    close_again()
     assert process.poll() is not None and stepped.idle_driver is None and not session.exists()
-    # The released session is not disposed again. A further close has nothing to do, also when a session started since.
+    # The released session is not disposed again, also when a session started since.
     newer = {"session": "rollout:abc", "lease": "1" * 32}
     write_json(session, newer)
-    stepped.close()
+    close_again()
     assert read_json(session) == newer
     assert len((stepped.root / "disposals").read_text().splitlines()) == (2 if "session" in failing else 1)
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", last_event]
@@ -1697,9 +1788,11 @@ def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypa
     write_json(session, newer)
     if failing == "driver":
         monkeypatch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
-        with pytest.raises(RuntimeError, match=f"exited with {-signal.SIGKILL} "):
-            stepped.close()
-    stepped.close()
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=f"exit status {-signal.SIGKILL};"):
+                stepped.close()
+    else:
+        stepped.close()
 
     assert read_json(session) == newer
     assert process.poll() is not None and stepped.idle_driver is None
@@ -1727,7 +1820,7 @@ def test_a_driver_that_ends_just_before_its_signal_counts_as_stopped(stepped, mo
 
 
 @pytest.mark.unit
-def test_a_driver_whose_stop_failed_gets_no_other_job(stepped, monkeypatch):
+def test_a_driver_whose_stop_failed_gets_no_other_job_and_no_successor(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
     with monkeypatch.context() as patch:
         prevent_stop(stepped, patch)
@@ -1738,31 +1831,25 @@ def test_a_driver_whose_stop_failed_gets_no_other_job(stepped, monkeypatch):
     # Retrying SIGTERM during cleanup cannot make the driver report a successful release.
     with monkeypatch.context() as patch:
         patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
-        status = ran(stepped, continuing_job(stepped, "job-0", "job-1"))
-    assert status.state == "failed" and f"exited with {-signal.SIGKILL} " in status.error
-    assert ran(stepped, continuing_job(stepped, "job-0", "job-2")).state == "finished"
-    assert [event for _, event in driver_events(stepped)] == [
-        "start",
-        "train job-0",
-        "stuck",
-        "start",
-        "train job-2",
-    ]
+        for job_id in ("job-1", "job-2"):
+            status = ran(stepped, continuing_job(stepped, "job-0", job_id))
+            assert status.state == "failed" and f"exit status {-signal.SIGKILL};" in status.error
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "stuck"]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("caller", "marker", "exit_status"),
     [
-        ("job", "failing-close", 1),
-        ("archive", "failing-close", 1),
-        ("release", "failing-close", 1),
-        ("close", "failing-close", 1),
+        ("job", "failing-close", RELEASE_FAILED_EXIT_STATUS),
+        ("archive", "failing-close", RELEASE_FAILED_EXIT_STATUS),
+        ("release", "failing-close", RELEASE_FAILED_EXIT_STATUS),
+        ("close", "failing-close", RELEASE_FAILED_EXIT_STATUS),
         # The driver takes SIGTERM but does not end in time.
         ("archive", "stuck", -signal.SIGKILL),
     ],
 )
-def test_the_caller_that_stops_the_idle_driver_gets_its_release_failure_once(
+def test_the_caller_that_stops_the_idle_driver_and_each_later_one_get_its_release_failure(
     stepped, monkeypatch, caller, marker, exit_status
 ):
     assert ran(stepped, sft_job(stepped)).state == "finished"
@@ -1772,35 +1859,41 @@ def test_the_caller_that_stops_the_idle_driver_gets_its_release_failure_once(
     stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
     (stepped.job_directory("job-0") / marker).touch()
 
-    def run_other_scenarios_job(job_id: str) -> None:
-        status = ran(stepped, replace(sft_job(stepped, job_id), scenario="other"))
-        if status.state == "failed":
-            raise RuntimeError(status.error)
+    job_ids = iter(("job-1", "job-2"))
+
+    def run_other_scenarios_job() -> None:
+        status = ran(stepped, replace(sft_job(stepped, next(job_ids)), scenario="other"))
+        assert status.state == "failed"
+        raise RuntimeError(status.error)
 
     calls = {
+        "job": run_other_scenarios_job,
         "archive": lambda: stepped.archive_scenario("s"),
         "release": lambda: stepped.release_job_resources(idle),
         "close": stepped.close,
     }
-    failure = f"driver of job job-0 exited with {exit_status} and did not confirm the release"
+    failure = f"driver of job job-0 did not confirm the release of its workers .exit status {exit_status};"
     with monkeypatch.context() as patch:
         if marker == "stuck":
             patch.setattr(slime_component, "DRIVER_STOP_TIMEOUT_S", 0.1)
         with pytest.raises(RuntimeError, match=failure) as raised:
-            calls.get(caller, lambda: run_other_scenarios_job("job-1"))()
+            calls[caller]()
 
     # The driver's log can hold the samples of a scenario that is not the caller's.
     assert "the workers did not end" not in str(raised.value)
     assert idle.process.returncode == exit_status and stepped.idle_driver is None
-    # The failed call archived nothing and started no driver. Only ``close`` disposes the session, also when it fails.
-    assert save_root.is_dir() and [event for _, event in driver_events(stepped)].count("start") == 1
+    # Only ``close`` disposes the session, also when it fails.
     assert session.exists() is (caller != "close")
 
-    # The driver ended, so the next call does its work.
-    calls.get(caller, lambda: run_other_scenarios_job("job-2"))()
-    assert save_root.is_dir() is (caller != "archive")
-    trained = [event for _, event in driver_events(stepped) if event.startswith("train")]
-    assert trained == (["train job-0", "train job-2"] if caller == "job" else ["train job-0"])
+    # A retry gets the same failure, and so does each other call. A closed component takes no job.
+    for later in ("archive", "close") if caller == "close" else ("job", "archive", "close"):
+        with pytest.raises(RuntimeError, match=failure):
+            calls[later]()
+    # Nothing is left to release.
+    calls["release"]()
+    # No call archived the scenario or started a driver.
+    assert save_root.is_dir() and not session.exists()
+    assert [event for _, event in driver_events(stepped)].count("start") == 1
 
 
 @pytest.mark.unit
@@ -1891,44 +1984,72 @@ def test_a_stop_escalates_and_closes_the_drivers_input(monkeypatch, ends_on, ref
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("ends_on", "status", "is_released"),
+    ("ends_on", "status", "is_replaceable"),
     [
         ("SIGTERM", signal.SIGTERM, True),
+        # The job failed when the signal came, and the driver still released the workers.
+        ("SIGTERM", 1, True),
+        ("SIGTERM", RELEASE_FAILED_EXIT_STATUS, False),
         ("SIGTERM", -signal.SIGTERM, False),
-        ("SIGTERM", 1, False),
         ("SIGTERM", -signal.SIGSEGV, False),
         ("SIGKILL", -signal.SIGKILL, False),
+        # The driver ended before the stop. A lost one is no failed release.
+        ("nothing", -signal.SIGKILL, True),
+        ("nothing", RELEASE_FAILED_EXIT_STATUS, False),
     ],
 )
-def test_the_exit_status_tells_whether_a_stopped_driver_released_its_workers(
-    stepped, monkeypatch, ends_on, status, is_released
+def test_the_exit_status_tells_whether_a_new_driver_can_replace_the_idle_one(
+    stepped, monkeypatch, ends_on, status, is_replaceable
 ):
     process = FakeDriver(ends_on, status=status)
+    if ends_on == "nothing":
+        process.returncode = status
     monkeypatch.setattr(os, "killpg", process.signal_group)
     stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(stepped))
-    if is_released:
+    for _ in range(2):
+        if is_replaceable:
+            stepped.stop_idle_driver()
+        else:
+            with pytest.raises(RuntimeError, match=f"exit status {status};"):
+                stepped.stop_idle_driver()
+        assert stepped.idle_driver is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status", [0, RELEASE_FAILED_EXIT_STATUS])
+def test_the_retry_of_a_refused_stop_reports_how_the_release_ended_since(stepped, monkeypatch, status):
+    process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"), status=status)
+    monkeypatch.setattr(os, "killpg", process.signal_group)
+    stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(stepped))
+    # The driver still runs, so each call tries again.
+    for _ in range(2):
+        with pytest.raises(PermissionError):
+            stepped.stop_idle_driver()
+        assert stepped.idle_driver is not None and stepped.release_failure is None
+
+    # The first call closed the input, so the driver released its workers after that call.
+    process.steps.append("release")
+    if status == 0:
         stepped.stop_idle_driver()
     else:
-        with pytest.raises(RuntimeError, match=f"exited with {status} "):
+        with pytest.raises(RuntimeError, match=f"exit status {status};"):
             stepped.stop_idle_driver()
     assert stepped.idle_driver is None
 
 
 @pytest.mark.unit
-def test_the_retry_of_a_refused_stop_reports_the_release_that_failed_since(stepped, monkeypatch):
-    process = FakeDriver("release error", refused=("SIGTERM", "SIGKILL"), status=1)
+def test_no_driver_replaces_one_that_no_signal_stopped_after_its_job(stepped, monkeypatch):
+    process = FakeDriver("nothing", refused=("SIGTERM", "SIGKILL"))
     monkeypatch.setattr(os, "killpg", process.signal_group)
-    stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(stepped))
+    job = sft_job(stepped)
+    stepped.submit(job)
+    stepped.cancel(job.job_id)
     with pytest.raises(PermissionError):
-        stepped.stop_idle_driver()
-    assert stepped.idle_driver is not None
-
-    # The first call closed the input, so the driver released its workers after that call, and failed.
-    process.steps.append("release error")
-    with pytest.raises(RuntimeError, match="exited with 1 "):
-        stepped.stop_idle_driver()
+        stepped.driver_metrics(process, job, stepped.job_directory(job.job_id))
+    # The component keeps no handle of the driver, which still runs.
     assert stepped.idle_driver is None
-    stepped.stop_idle_driver()
+    with pytest.raises(RuntimeError, match="exit status None;"):
+        stepped.stop_idle_driver()
 
 
 class Runner:
@@ -2016,3 +2137,25 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
     assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("released_by", ["the failed start", "the end of the driver", "an interrupted close"])
+def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, capsys, released_by):
+    class Unreleased(Runner):
+        def close(self):
+            if released_by == "an interrupted close":
+                raise SystemExit("the workers did not end")
+            raise RuntimeError("the workers did not end")
+
+    def start(settings, job, directory, *, serving):
+        if released_by == "the failed start":
+            raise slime_runner.WorkerReleaseError("the workers did not end")
+        return Unreleased(settings, {})
+
+    monkeypatch.setattr(driver, "start_slime_runner", start)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    with pytest.raises(SystemExit) as exited:
+        driver.main([str(job_directory(tmp_path, batch_for(0), False))])
+    assert exited.value.code == RELEASE_FAILED_EXIT_STATUS
+    assert "the workers did not end" in capsys.readouterr().err
