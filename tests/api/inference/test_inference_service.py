@@ -1318,3 +1318,21 @@ def test_answer_reads_served_models_config_once_per_request(tmp_path: Path) -> N
         return calls
 
     assert asyncio.run(run()) == 1
+
+
+@pytest.mark.unit
+def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_path: Path) -> None:
+    async def plain_sse(request: web.Request) -> web.StreamResponse:
+        # SSE data under another content type: the service forwards it, and no SSE relay reads it.
+        response = web.StreamResponse(headers={"Content-Type": "text/plain"})
+        await response.prepare(request)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"The answer."}}]}\n\n')
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    engine = web.Application()
+    engine.router.add_post("/v1/chat/completions", plain_sse)
+    status, _, text, records = asyncio.run(ask(tmp_path, engine, stream=True))
+    assert status == 200 and "[DONE]" in text
+    (item,) = inference_records(records)
+    assert item.payload["response"]["message"] == {"role": "assistant", "content": "The answer."}

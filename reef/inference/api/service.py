@@ -105,7 +105,7 @@ from reef.inference.api.served_models import (
     read_object,
     row_for_model,
 )
-from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
+from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
@@ -260,7 +260,7 @@ class InferenceReplica:
         *,
         complete: bool,
         error: str | None,
-        aggregated_text: str | None,
+        aggregated_text: str | object | None,
     ) -> str:
         """Build the stream record off the event loop and append it via ``record``."""
         captured = stream_record(upstream, raw_body, complete=complete, error=error, aggregated_text=aggregated_text)
@@ -822,7 +822,9 @@ class InferenceReplica:
                         traffic,
                         complete=complete,
                         error=error,
-                        aggregated_text=None,
+                        # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
+                        # that ``stream_record`` reads from its body.
+                        aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
                     )
                 except Exception:
                     logger.exception("could not append the record of a stream of %s", parsed.scenario)

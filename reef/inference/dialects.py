@@ -311,7 +311,11 @@ class ConvertedCall(ModelCall):
 
     async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
         converted, exchange = await self.exchanged(artifact, stream=False)
-        reply = self.reply(converted, exchange.completion)
+        try:
+            reply = self.reply(converted, exchange.completion)
+        finally:
+            # The whole answer is read, so the exchange and the HTTP client that it owns close here.
+            await exchange.close()
         if inference_aborted(exchange.completion):
             # Neither dialect has a stop reason for an engine abort, so the reply names it as ``chat`` does.
             reply["meta_info"] = {"finish_reason": "abort"}

@@ -709,3 +709,19 @@ def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
     with pytest.raises(UpstreamStatusError, match="stream error"):
         asyncio.run(run())
     assert isinstance(exchange.failure, UpstreamStatusError)
+
+
+@BOTH
+def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchanges: list[dialects.ChatExchange] = []
+    exchange_type = dialects.ChatExchange
+
+    def noted_exchange(*args: Any) -> dialects.ChatExchange:
+        exchange = exchange_type(*args)
+        exchanges.append(exchange)
+        return exchange
+
+    monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
+    send(ChatBackend(), path)
+    (exchange,) = exchanges
+    assert exchange.http_client is None
