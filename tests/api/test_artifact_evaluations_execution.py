@@ -107,6 +107,39 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("start_id", [None, "start-1"])
+@pytest.mark.parametrize("value", [True, False])
+def test_an_evaluation_request_refuses_supersede_older_and_the_automatic_settings_keep_it(
+    dispatcher_stack, tmp_path: Path, start_id: str | None, value: bool
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            settings = {"harness": {"name": "terminus-2"}, "task_names": ["sort"]}
+            body = {"artifact_id": artifact_id, **settings, **({} if start_id is None else {"start_id": start_id})}
+            url = "/reef/scenarios/s/evaluations"
+            refused = await client.post(url, headers=AUTH, json={**body, "supersede_older": value})
+            text = await refused.text()
+            assert refused.status == 400 and "takes no supersede_older" in text and "artifact_evaluation" in text
+            # The refused request started nothing, and its start ID stays free.
+            assert (await (await client.get(url, headers=AUTH)).json())["evaluations"] == []
+            assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            accepted = await client.post(url, headers=AUTH, json=body)
+            assert accepted.status == 202, await accepted.text()
+
+            automatic = {"artifact_evaluation": {**settings, "supersede_older": value}}
+            updated = await client.post("/reef/scenarios/s/update", headers=AUTH, json=automatic)
+            assert updated.status == 200, await updated.text()
+            stored = dispatcher.lifecycle.access.registry.storage.read_settings("s").artifact_evaluation
+            assert stored is not None and stored.get("supersede_older", False) is value
+
+    asyncio.run(run())
+
+
 def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_rollout(
     dispatcher_stack, tmp_path: Path
 ) -> None:

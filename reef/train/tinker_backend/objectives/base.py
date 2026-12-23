@@ -138,15 +138,26 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
     ``forward_backward`` call; rows carry ``sampler_topk`` sampler log
     probabilities per response token when it is positive. ``loss_family`` is
     the name of the loss, or is empty for a loss that is no algorithm (``ScoreCenteredLoss``).
+
+    A class with a name (``objective_name``) sets or inherits ``loss_fn``, the non-empty name of a Tinker loss. Else
+    its definition raises ``TypeError``.
     """
 
     backend: ClassVar[str] = "tinker"
     loss_family = ""
-    loss_fn = "importance_sampling"
+    loss_fn: str
     needs_base_logprobs = False
     #: Whether the inputs read each row's rollout log probabilities and the trajectory advantage.
     uses_rollout_log_probs = True
     uses_advantages = True
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls.objective_name() and not getattr(cls, "loss_fn", ""):
+            raise TypeError(
+                f"{cls.__name__} sets no loss_fn: a named Tinker algorithm names the Tinker loss that reads its "
+                'inputs, such as "importance_sampling"'
+            )
 
     @property
     def loss_fn_config(self) -> Mapping[str, float]:

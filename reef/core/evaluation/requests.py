@@ -326,7 +326,8 @@ class ArtifactEvaluationSettings:
     evaluation runs them in.
     ``log_probs`` is whether to capture token log probabilities.
     ``supersede_older`` is whether an automatic evaluation cancels older queued or running automatic evaluations
-    of the same component when a newer artifact is committed.
+    of the same component when a newer artifact is committed. Only a scenario's settings hold it: ``request_settings``
+    refuses it in a client's request.
     ``stop_when_decided`` is a bool (default ``False``) passed through to ``ArtifactEvaluationRequest``; see
     ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
     assumed score bounds, and explicit ``resume()`` override behavior.
@@ -502,8 +503,8 @@ def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettin
     alone, or has a ``model`` beside it, which asks for one of the model that the scenario serves.
 
     Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id`` otherwise, names the old key
-    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
-    refuses.
+    ``environment`` (``refuse_legacy_sandbox_key``), names ``supersede_older``, which only automatic evaluations read,
+    or has settings that ``ArtifactEvaluationSettings.from_json`` refuses.
     """
     if not isinstance(body, Mapping):
         raise ValueError("an evaluation request is a JSON object")
@@ -517,6 +518,11 @@ def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettin
             "an artifact"
         )
     refuse_legacy_sandbox_key(body)
+    if "supersede_older" in body:
+        raise ValueError(
+            "an evaluation request takes no supersede_older: it is a setting of automatic evaluations, in the "
+            "scenario's artifact_evaluation"
+        )
     return artifact_id, ArtifactEvaluationSettings.from_json(
         {key: value for key, value in body.items() if key != "artifact_id"}
     )

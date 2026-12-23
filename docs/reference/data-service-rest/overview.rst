@@ -1,24 +1,22 @@
 Data Service REST APIs
 ======================
 
-The Data Service REST APIs are the internal HTTP routes that the services of a
-split deployment can use to exchange work. Control submits training jobs,
-evaluation rollouts and sample generation requests to Data. Workers call Data to
-collect and report work. Control can also append and read records synchronously.
-Each resource has its own REST contract on the same Data server.
+This API is internal. The services of one split Reef deployment use it to
+exchange work, so that they need no direct access to the work queues in SQL.
+Read this page if you operate such a deployment or change its services.
+Applications and agents use the public `HTTP API <../http-api.rst>`__ instead.
 
-**Status: implemented.** This page and the
-`training walkthrough <runtime-training.rst>`__ describe the API that the server
-runs. The `proposal <proposal.rst>`__ and its
-`walkthrough <walkthrough.rst>`__, `message catalog <messages.rst>`__ and
-`shared resources <resources.rst>`__ describe a wider design. The server does
-not expose the paths of that design.
+Control submits training jobs, evaluation rollouts and sample generation
+requests to Data. Workers call Data to collect and report work. Control can
+also append and read records synchronously. The API is optional: by default,
+each service uses the shared SQL store directly.
 
-The following paths are relative to ``/internal/v1``. Each link opens the
-OpenAPI file for that resource. Keep `common definitions <runtime/common.yaml>`__
-and the `message schemas <messages.schema.json>`__ alongside the files when
-resolving references. The `training walkthrough <runtime-training.rst>`__
-shows complete requests and responses from a running server.
+Each resource has its own REST contract on the same Data server. The following
+paths are relative to ``/internal/v1``. Each link opens the OpenAPI file for
+that resource. Keep `common definitions <runtime/common.yaml>`__ and the
+`message schemas <messages.schema.json>`__ alongside the files when resolving
+references. The `training walkthrough <runtime-training.rst>`__ shows complete
+requests and responses from a server.
 
 .. list-table::
    :header-rows: 1
@@ -165,6 +163,24 @@ How work completes
    Data logs its sequence, omits that resource from the response and returns
    ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
 
+Message fields
+--------------
+
+A submission holds the fields of one work message beside its resource fields,
+such as ``job_id`` and ``ordering_key``. The `service reference <../services.rst>`__
+describes the fields of each payload, result and progress entry. The
+`message schemas <messages.schema.json>`__ give the same fields as JSON Schema.
+
+Data accepts only the form that Reef itself writes:
+
+* Send each required field, with ``null`` when it is nullable and has no value.
+  Only a training job can omit its nullable fields.
+* Omit an optional field that has no value, unless its schema allows ``null``.
+* Do not send unknown fields.
+
+Another form returns HTTP 422. This also applies to a ``result``. The result of
+a ``generate_tasks`` item must name the generation of its payload.
+
 Records
 -------
 
@@ -206,6 +222,5 @@ artifacts, scenario state and internal record consumption and change tracking.
 The SQL scheduler remains in place. No Temporal installation is required.
 
 `RFC #2123 <https://github.com/Human-Agent-Society/reef/issues/2123>`__ tracks
-the design review. The `original proposal <proposal.rst>`__ covers a wider
-storage boundary and an earlier generic task format. Use the contracts
-linked above when calling the running server.
+a wider design, with shared metadata behind the same API. The server does not
+implement that design.
