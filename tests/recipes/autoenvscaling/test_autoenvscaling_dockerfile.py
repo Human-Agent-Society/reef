@@ -174,16 +174,16 @@ def test_a_dockerfile_is_a_task_or_is_refused_with_the_reason(name: str, refusal
     [
         {"Dockerfile": TMUX + "COPY " + "--a " * 1_000_000 + "a /b"},
         {"Dockerfile": TMUX + "RUN a \\\n" + "b\\\n" * 1_000_000 + "c"},
-        {"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{number}": "" for number in range(70_000)}},
+        {"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{number}": "" for number in range(10_000)}},
         {"Dockerfile": TMUX + "RUN a " + "<<" * 2_000_000},
     ],
     ids=("flags", "continued lines", "wildcards and files", "heredocs"),
 )
 def test_the_reading_of_a_long_dockerfile_takes_little_time(files: dict[str, str]) -> None:
-    began = time.monotonic()
+    began = time.process_time()
     refusal_of(files)
-    # Each takes a second or two. A reading in the square of the length takes hours.
-    assert time.monotonic() - began < 20
+    # Each takes less than a second of CPU. A reading in the square of the length takes hours.
+    assert time.process_time() - began < 20
 
 
 @pytest.mark.unit

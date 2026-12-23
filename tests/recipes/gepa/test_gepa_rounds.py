@@ -219,7 +219,8 @@ class SearchLab(TaskLab):
     """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the answer. ``scores`` maps
     rules to the score of each train task and that of each validation task; other rules get ``score_of`` the answer.
     ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and one of rules and a task
-    in it, as a pair. ``open`` holds back every run while it is not set."""
+    in it, as a pair. ``open`` holds back every run while it is not set. ``no_script`` does so while a script runs, so
+    that a slow script finds no evaluation that ended early, which would save a round."""
 
     def __init__(self) -> None:
         self.runs: list[tuple[str, str]] = []
@@ -227,10 +228,13 @@ class SearchLab(TaskLab):
         self.scores: dict[str, tuple[float, float]] = {}
         self.open = threading.Event()
         self.open.set()
+        self.no_script = threading.Event()
+        self.no_script.set()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         rules = (Path(agent["kwargs"]["tree_dir"]) / "rules.md").read_text()
         await asyncio.to_thread(self.open.wait)
+        await asyncio.to_thread(self.no_script.wait)
         self.runs.append((rules, task_path.name))
         if rules in self.broken or (rules, task_path.name) in self.broken:
             return RolloutRow(rewards={}, error="the harness does not start")
@@ -349,6 +353,7 @@ class GepaRounds:
     def close(self) -> None:
         # A failed test can leave runs that wait.
         self.lab.open.set()
+        self.lab.no_script.set()
         self.served.close()
         self.dispatcher.close()
 
@@ -427,6 +432,7 @@ class GepaRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
+        self.lab.no_script.clear()
         self.output = run_script(
             [str(self.recipe / self.manifest.src.entry)],
             env={
@@ -440,6 +446,7 @@ class GepaRounds:
             },
             timeout=300,
         )
+        self.lab.no_script.set()
         self.rounds += 1
         error = None if self.output.returncode == 0 else "src failed"
         self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
@@ -604,17 +611,66 @@ Reef.request = request
 """
 
 
+#: Adds each write of the script to the file ``WRITES``: the ``PHASE`` of the round, the path and the key, without their
+#: numbers. With ``STOPS``, it ends the script, as a lost sandbox does, after the first write that the file does not hold.
+CRASH_AT_NEW_WRITE = """
+import os
+import re
+from pathlib import Path
+
+from reef_client.recipe import Reef
+
+asked = Reef.request
+writes = Path(os.environ["WRITES"])
+
+
+def request(self, method, path, body=None):
+    answer = asked(self, method, path, body)
+    if method != "GET":
+        key = body.get("key", "") if isinstance(body, dict) else ""
+        write = re.sub("[0-9a-f]{8,}|[0-9]+", "N", f"{os.environ['PHASE']} {path} {key}")
+        if write not in writes.read_text().splitlines():
+            with writes.open("a") as lines:
+                print(write, file=lines)
+            if os.environ["STOPS"] == "True":
+                os._exit(9)
+    return answer
+
+
+Reef.request = request
+"""
+
+
+def next_round(run: GepaRounds, writes: Path, *, stops: bool) -> RoundRecord | None:
+    """``run.round`` whose script adds its writes to the file ``writes``. One that ``stops`` ends after its first write
+    that the file does not hold, so the file holds only writes with a stop."""
+    directory = run.tmp_path / "crash"
+    directory.mkdir(exist_ok=True)
+    (directory / "sitecustomize.py").write_text(CRASH_AT_NEW_WRITE)
+    writes.touch()
+    environ = {
+        "PYTHONPATH": f"{directory}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+        "WRITES": str(writes),
+        "PHASE": ((run.state() or {}).get("step") or {}).get("phase", "plan"),
+        "STOPS": str(stops),
+    }
+    record = run.round(environ=environ)
+    assert run.output.returncode in ((0, 9) if stops else (0,)), run.output.stderr
+    return record
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("evaluations_end", [False, True])
 def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
-    model: SearchModel, tmp_path: Path, evaluations_end: bool
+    model: SearchModel, tmp_path: Path
 ) -> None:
+    every_write = tmp_path / "writes"
     with contextlib.closing(GepaRounds(tmp_path / "whole", model, max_metric_calls=30)) as run:
         small_search(run)
         served = []
         for _ in range(11):
             served.append(run.rules())
-            run.passed()
+            assert next_round(run, every_write, stops=False) is not None
+            run.idle()
         # Round 0 gives the harness its base rules. The first iteration takes rounds 1 to 4: the parent, the child, the
         # validation and the proposal. Its child serves, so round 5 plans the next one. That one takes rounds 5 to 7:
         # the child loses, so round 7 also plans the third one, whose child joins the archive and does not serve in
@@ -630,26 +686,28 @@ def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_no
         assert len(model.prompts) == 3
         whole_search = result_of(run)
 
-    (tmp_path / "sitecustomize.py").write_text(CRASH)
-    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    for after in (1, 3, 5, 7):
-        with contextlib.closing(GepaRounds(tmp_path / f"after-{after}", model, max_metric_calls=30)) as run:
+    # The evaluations of a lost attempt can still run when the next attempt starts, or, in the first two searches, ended
+    # before it. Reef gives a round three attempts, and the third one runs through. So a stop after each write takes some
+    # searches.
+    stopped = {ended: tmp_path / f"stopped-{ended}" for ended in (True, False)}
+    searches = 0
+    while searches < 3 or not set(every_write.read_text().splitlines()) <= set(
+        stopped[False].read_text().splitlines()
+    ):
+        assert searches <= 6, "a write of the search never came before a stop"
+        evaluations_end = searches < 2
+        with contextlib.closing(GepaRounds(tmp_path / f"stops-{searches}", model, max_metric_calls=30)) as run:
             small_search(run)
-            crashes = attempt = 0
-            # In each round, the first attempt ends after ``after`` writes, the second after one more, and the third runs
-            # through. When an evaluation of a lost attempt ended before the next attempt, that round goes on with its
-            # scores. So the search can take fewer rounds, and only its end is compared.
-            while (
-                run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None
-            ):
+            attempt = 0
+            while (next_round(run, stopped[evaluations_end], stops=True) if attempt < 2 else run.round()) is not None:
                 assert run.output.returncode in (0, 9), run.output.stderr
                 attempt = attempt + 1 if run.output.returncode else 0
-                crashes += run.output.returncode == 9
                 if evaluations_end:
                     run.idle()
-            # No evaluation ran twice, and the search is the same.
-            assert result_of(run) == whole_search, after
-            assert crashes
+            # No evaluation ran twice, and the search is the same. It can take fewer rounds: when an evaluation of a
+            # lost attempt ended before the next attempt, that round goes on with its scores.
+            assert result_of(run) == whole_search
+        searches += 1
 
 
 @pytest.mark.integration
@@ -1075,11 +1133,10 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     rounds, model: SearchModel, trickling: str
 ) -> None:
-    run = rounds()
+    run = rounds(model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    run.set_constant("model.py", "TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0")
     waits = run.passed(trickling)
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
@@ -1126,11 +1183,10 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: P
         "no_proxy": "*",
         "NO_PROXY": "*",
     }
-    run = rounds(model_url="http://two.test")
+    run = rounds(model_url="http://two.test", model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    run.set_constant("model.py", "TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0")
     waits = run.round(environ=environ)
     # A call that went on to the second address would say that there is no route.
     assert run.output.returncode == 0 and "no whole reply in 2 seconds" in run.output.stdout, run.output.stderr
@@ -1182,7 +1238,8 @@ def test_an_iteration_ends_after_12_rounds_without_an_answer(rounds, tmp_path: P
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+# Without its own handler, ``urllib`` follows the first one with a GET, and refuses the second one.
+@pytest.mark.parametrize("status", [302, 307])
 def test_a_model_call_follows_no_redirect(rounds, model: SearchModel, status: int) -> None:
     elsewhere = SearchModel()
     thread = threading.Thread(target=elsewhere.serve_forever, daemon=True)
@@ -1234,6 +1291,8 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
         ({"seed": "x"}, "the config value seed cannot be 'x'"),
         ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
         ({"base_rules": ""}, "holds no file of rules"),
+        ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
+        ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
         ({"model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
@@ -1253,35 +1312,41 @@ def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate()
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("write", [0, 1, 2, 3, 4, 5, 6])
 def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_person_activates_it(
-    rounds, tmp_path: Path, write: int
+    rounds, tmp_path: Path
 ) -> None:
-    run = rounds()
-    run.script((0.25, 0.25), better=(0.5, 0.5), other=(0.75, 0.75), best=(1.0, 1.0))
-    run.lab.broken = {("better", f"aime-validation-{number:03d}") for number in range(4)}
-    # The base rules, the parent, the child, and the validation that starts and ends.
-    for _ in range(5):
-        run.passed()
-    child = run.candidates()[1]
-    assert run.rules() == SEED_TEXT and all(score is None for task in child["runs"] for score in task)
-    run.lab.broken = set()
-    run.dispatcher.serving.activate("s", run.state("candidate-1")["artifact"])
-    # The open iteration goes on against the seed, so its child does not serve. The next one has the candidate as its head.
-    # The first attempt of each round stops after its ``write``th write, and 0 stops none.
-    (tmp_path / "sitecustomize.py").write_text(CRASH)
-    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    crashes = 0
-    while run.rules() != "best":
-        assert run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}) is not None
-        assert run.output.returncode in (0, 9), run.output.stderr
-        if run.output.returncode:
-            crashes += 1
+    every_write, stopped = tmp_path / "writes", tmp_path / "stopped"
+    stopped.touch()
+    searches = 0
+    # The first search has no stop. The next ones stop once after each of its writes.
+    while searches == 0 or not set(every_write.read_text().splitlines()) <= set(stopped.read_text().splitlines()):
+        assert searches <= 4, "a write of the search never came before a stop"
+        run = rounds()
+        run.script((0.25, 0.25), better=(0.5, 0.5), other=(0.75, 0.75), best=(1.0, 1.0))
+        run.lab.broken = {("better", f"aime-validation-{number:03d}") for number in range(4)}
+        # The base rules, the parent, the child, and the validation that starts and ends.
+        for _ in range(5):
             run.passed()
-    assert bool(crashes) == bool(write)
-    assert run.candidates()[1]["runs"] == [[0.5]] * 4
-    # Three iterations of two minibatches and a validation, the validation of the seed, and the repeated one.
-    assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
+        child = run.candidates()[1]
+        assert run.rules() == SEED_TEXT and all(score is None for task in child["runs"] for score in task)
+        run.lab.broken = set()
+        run.dispatcher.serving.activate("s", run.state("candidate-1")["artifact"])
+        # The open iteration goes on against the seed, so its child does not serve. The next one has the candidate as its
+        # head.
+        attempt = 0
+        while run.rules() != "best":
+            if searches == 0:
+                assert next_round(run, every_write, stops=False) is not None
+            elif attempt < 2:
+                assert next_round(run, stopped, stops=True) is not None
+            else:
+                assert run.round() is not None
+            assert run.output.returncode in (0, 9), run.output.stderr
+            attempt = attempt + 1 if run.output.returncode else 0
+        assert run.candidates()[1]["runs"] == [[0.5]] * 4
+        # Three iterations of two minibatches and a validation, the validation of the seed, and the repeated one.
+        assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
+        searches += 1
 
 
 def test_the_archive_draws_as_that_of_the_built_in_method() -> None:

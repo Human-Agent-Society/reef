@@ -82,10 +82,10 @@ class Model:
         without a ``model_url``, the one that the scenario serves. ``SystemExit`` with the reason for a config that
         names none."""
         name, api, options = str(config["model"]), str(config["model_api"]), config["model_options"]
-        timeout = float(config["model_timeout_seconds"])
+        timeout = float(config["model_timeout_s"])
         if api not in PATHS or not isinstance(options, Mapping) or timeout <= 0:
             raise SystemExit(
-                f"model_api is one of {', '.join(PATHS)}, model_options an object and model_timeout_seconds above 0"
+                f"model_api is one of {', '.join(PATHS)}, model_options an object and model_timeout_s above 0"
             )
         if not config["model_url"]:
             if reef.model_url is None:

@@ -83,9 +83,9 @@ number = reef.round.round
 serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add a playbook to")
-model = model_of(reef, str(config.get("model", "served")), config)
+model = model_of(reef, config)
 if 2 * model.timeout_s > RUN_SECONDS:
-    raise SystemExit(f"timeout_s of the model is at most {RUN_SECONDS // 2}: a run makes two calls in one round")
+    raise SystemExit(f"model_timeout_s is at most {RUN_SECONDS // 2}: a run makes two calls in one round")
 
 
 def save_progress() -> None:

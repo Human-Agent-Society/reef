@@ -177,7 +177,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `model` | string | `active` | The Designer's model; `active` is the model that the scenario serves |
 | `model_api` | string | `openai` | The API of the Designer's calls: `openai` or `responses` |
 | `model_options` | object | `{}` | More fields of each request |
-| `model_timeout_seconds` | number | 1800 | The seconds of one Designer call, at most 3000 |
+| `model_timeout_s` | number | 1800 | The seconds of one Designer call, at most 3000 |
 | `model_url` | string | empty | The address of a Designer outside Reef, without `/v1` |
 | `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
 | `check_concurrency` | integer | 1 | The most sandboxes of one check |
@@ -189,6 +189,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `hint_plays` | integer | 2 | The rollouts of each trained task with its hint, 0 to 64. They run on the model that the scenario serves, with Reef's `terminus-2` agent |
 | `hint_concurrency` | integer | 2 | The most of these rollouts at once |
 | `hint_agent_options` | object | `{}` | The options of that agent ([what the regret compares](#what-the-regret-compares)) |
+
+When a required key is empty, the run ends in its first round, and its `reason` names the key.
 
 The recipe file: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).

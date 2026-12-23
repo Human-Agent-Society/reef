@@ -7,7 +7,7 @@ keeps the data safe: it unloads only idle scenarios. If too few scenarios are
 idle, Reef refuses the load.
 
 :class:`ScenarioLimits` is the built-in plugin. It applies
-``reef.max_loaded_scenarios`` and ``reef.max_scenarios``.
+``reef.max-loaded-scenarios`` and ``reef.max-scenarios``.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ class ScenarioLimits(ScenarioAdmission):
     """
 
     def __init__(self, *, max_loaded_scenarios: int | None = None, max_scenarios: int | None = None) -> None:
-        for setting, value in (("max_loaded_scenarios", max_loaded_scenarios), ("max_scenarios", max_scenarios)):
+        for setting, value in (("max-loaded-scenarios", max_loaded_scenarios), ("max-scenarios", max_scenarios)):
             if value is not None and value < 1:
                 raise ValueError(f"reef.{setting} must be positive, got {value}")
         self.max_loaded_scenarios = max_loaded_scenarios
@@ -85,7 +85,7 @@ class ScenarioLimits(ScenarioAdmission):
         if self.max_scenarios is not None and registered_count >= self.max_scenarios:
             raise ScenarioLimitReachedError(
                 f"cannot create scenario {scenario!r}: the service holds its limit of {self.max_scenarios} "
-                "scenarios (reef.max_scenarios); delete a scenario first"
+                "scenarios (reef.max-scenarios); delete a scenario first"
             )
 
     def admit_load(self, scenario: str, *, loaded: tuple[LoadedScenario, ...]) -> LoadAdmission:

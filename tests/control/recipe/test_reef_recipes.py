@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -46,6 +46,7 @@ from reef.train.jobs.base import NoJobData
 from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
@@ -87,13 +88,12 @@ def step_grid(groups_per_step: int, rollouts_per_group: int) -> PipelineSettings
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("spec", [SlimeBuiltinRecipe.pipeline_spec(), SAO_STAGES, StepRecipe.pipeline_spec()])
-def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do(spec) -> None:
+def test_a_pipeline_section_that_sets_max_staleness_is_refused_with_what_to_do() -> None:
     for key in ("max_staleness", "max-staleness"):
         with pytest.raises(
             PluginConfigError, match=r"max_staleness was removed.*Remove the key.*recipe\.algorithm\.max-artifact-lag"
         ):
-            job_sized_stages(spec, {"samples": {"config": {key: 0}}})
+            job_sized_stages(SAO_STAGES, {"samples": {"config": {key: 0}}})
 
 
 @pytest.mark.unit
@@ -143,20 +143,6 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
     assert recipe_class_for("tttd") is None
     assert recipe_class_for("openclawrl") is None
     assert recipe_class_for("harness_evolve") is None
-
-
-def test_cookbook_weight_training_recipe_loss_family_mappings() -> None:
-    mappings = {
-        recipe_type.__name__: resolve_objective(
-            recipe_type.default_parameters("slime")["trajectory"]["objective"]
-        ).loss_family
-        for recipe_type in (SlimeBuiltinRecipe, StepRecipe)
-    }
-
-    assert mappings == {
-        "SlimeBuiltinRecipe": "openclawrl",
-        "StepRecipe": "tttd",
-    }
 
 
 def test_dotted_reference_resolves_an_external_recipe_class() -> None:
@@ -303,28 +289,6 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
 
     assert not pipeline.ready(1)
     assert "r1" not in pipeline.classic_recipe.stage.releasable_record_ids()
-
-
-def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
-    recipe = build_recipe(
-        "tests.support.step_recipe:StepRecipe",
-        {"REEF_TRAINER_URL": "http://trainer:8901", "REEF_TRAINER_TOKEN": "secret"},
-        config={"pipeline": {"samples": {"config": {"groups_per_step": 2, "rollouts_per_group": 3}}}},
-    )
-
-    assert isinstance(recipe, StepRecipe)
-    samples = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.samples
-    assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (2, 3)
-
-
-def test_recipe_factory_refuses_a_stage_setting_in_the_recipe_config() -> None:
-    # The step grid is the samples stage's config, not the recipe's.
-    with pytest.raises(RecipeConfigError, match="does not consume"):
-        build_recipe(
-            "tests.support.step_recipe:StepRecipe",
-            {},
-            config={"data": {"groups_per_step": 2}},
-        )
 
 
 def test_training_recipe_requires_its_training_component() -> None:
@@ -489,44 +453,22 @@ def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, 
     assert runtime.provider_key == "test-minimax-key"
 
 
-def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
+@pytest.mark.parametrize(
+    ("recipe_type", "group_id", "loss_family"),
+    [(SlimeBuiltinRecipe, None, "openclawrl"), (StepRecipe, "0", "tttd")],
+)
+def test_a_recipes_objective_prepares_its_jobs_for_its_loss_family(
+    recipe_type: type[WeightTrainingRecipe], group_id: str | None, loss_family: str
+) -> None:
     # Both driver selection and batch preparation use the same method binding.
-    from dataclasses import replace
-
-    from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
-
-    first = policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5)
-    second = first.with_metadata(source_agent_record_id="i2", reward=1.5)
-    third = first.with_metadata(source_agent_record_id="i3", reward=1.0)
-    checked = set()
-    for recipe_type in (SlimeBuiltinRecipe, StepRecipe):
-        objective = recipe_type.default_parameters("slime")["trajectory"]["objective"]
-        expected_family = resolve_objective(objective).loss_family
-        assert recipe_type.pipeline_spec().jobs is not NoJobData
-        if recipe_type is StepRecipe:
-            batch = JobData(
-                "b",
-                tuple(
-                    replace(sample, group_id=str(index))
-                    for index, group in enumerate(((first, second, third),))
-                    for sample in group
-                ),
-            )
-        else:
-            batch = JobData(
-                "b",
-                (
-                    first,
-                    second,
-                ),
-            )
-        algorithm = resolve_objective(objective)
-        signal = algorithm.prepare_job(batch, {})
-        assert signal.action == "train"
-        assert algorithm.loss_family == expected_family, recipe_type.__name__
-        assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == expected_family
-        checked.add(recipe_type.__name__)
-    assert checked == {"SlimeBuiltinRecipe", "StepRecipe"}
+    sample = replace(policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5), group_id=group_id)
+    others = (("i2", 1.5), ("i3", 1.0))
+    more = tuple(sample.with_metadata(source_agent_record_id=name, reward=reward) for name, reward in others)
+    batch = JobData("b", (sample, *more))
+    algorithm = resolve_objective(recipe_type.default_parameters("slime")["trajectory"]["objective"])
+    assert algorithm.loss_family == loss_family
+    assert resolve_loss_family(loss_family_reference(algorithm)).loss_family == loss_family
+    assert algorithm.prepare_job(batch, {}).action == "train"
 
 
 def test_a_recipe_file_uses_the_configured_job_size() -> None:

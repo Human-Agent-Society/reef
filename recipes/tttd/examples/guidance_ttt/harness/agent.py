@@ -124,8 +124,8 @@ class ReefGuidanceTTTHarness(SearchHarness):
         model: str,
         contract: TaskContract,
         scorer: Scorer,
-        groups_per_step: int = 8,
-        rollouts_per_group: int = 16,
+        groups_per_step: int,
+        rollouts_per_group: int,
         guidance_max_tokens: int = 8_192,
         max_workers: int | None = None,
     ) -> None:

@@ -203,20 +203,6 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
 
 
 @pytest.mark.unit
-def test_scenario_with_a_request_in_flight_stays_loaded(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None
-        measurement = current.operations.start("ingest/write")
-        assert not dispatcher.lifecycle.unload_if_idle("math")
-        measurement.finish(succeeded=True)
-        assert dispatcher.lifecycle.unload_if_idle("math")
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.unit
 def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     try:
@@ -286,6 +272,7 @@ def test_full_service_refuses_a_load_when_no_scenario_is_idle(tmp_path) -> None:
         busy = dispatcher.lifecycle.registry.get_or_create("a")
         assert busy is not None
         measurement = busy.operations.start("ingest/write")
+        assert not dispatcher.lifecycle.unload_if_idle("a")
 
         with pytest.raises(ScenarioCapacityFullError) as refused:
             dispatcher.lifecycle.registry.get_or_create("b")
@@ -338,7 +325,7 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.lifecycle.registry.get_or_create("a") is not None
-        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max_scenarios"):
+        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max-scenarios"):
             dispatcher.lifecycle.registry.get_or_create("b")
         with pytest.raises(ScenarioLimitReachedError):
             dispatcher.lifecycle.create_scenario("b")
@@ -351,9 +338,9 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
 @pytest.mark.unit
 def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="max_loaded_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
         ScenarioLimits(max_loaded_scenarios=0)
-    with pytest.raises(ValueError, match="max_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
         ScenarioLimits(max_scenarios=0)
 
 

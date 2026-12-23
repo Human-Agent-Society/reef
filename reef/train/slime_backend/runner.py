@@ -214,6 +214,10 @@ class SlimeJobRunner(SlimeJobs):
 
     def close_resources(self) -> None:
         errors = []
+        try:
+            self.algorithm.close()
+        except Exception as exc:
+            errors.append(exc)
         for group in (self.critic_group, self.group):
             if group is not None:
                 try:
@@ -237,7 +241,7 @@ class SlimeJobRunner(SlimeJobs):
     # -- One job
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-        parameters = self.job_parameters(job.parameters)
+        parameters = self.job_parameters(job.parameters, is_submitted=True)
         if parameters.dataset is not None:
             return self.run_dataset(job, directory, parameters.dataset, parameters.save_interval)
         if parameters.harbor is not None:
@@ -645,7 +649,7 @@ def start_slime_runner(
     The engines start before the workers, as in Slime's own training loop: colocated engines take their GPU
     memory and release it before the workers load the model on the same GPUs.
     """
-    parameters = SlimeJobParameters.from_parameters(job.parameters)
+    parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
     family = objective_loss_family(parameters.objective)
     args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
     storage = prepare_checkpoint_storage(args, retention)

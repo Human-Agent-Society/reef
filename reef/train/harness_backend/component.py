@@ -94,6 +94,8 @@ from reef.train.local_jobs import JOB_FILE, LocalJobComponent
 #: The backend's history and job records under the state directory of a scenario component.
 HISTORY_DIR = "history"
 JOB_RECORDS_DIR = "steps"
+#: The runs in task containers, each in a directory of its own while it runs, beside the history.
+TASK_RUNS_DIR = "task-runs"
 #: The outcome of a job and the harness state after it: written before the job's checkpoint, so a resumed job
 #: does not run the method again.
 OUTCOME_FILE = "outcome.json"
@@ -449,7 +451,9 @@ class HarnessTrainingComponent(LocalJobComponent):
             raise ConfigError(f"harness.state_dir cannot hold {root}: {exc}") from exc
         # The runs call the scenario's model when it names one.
         models = self.models.bindings(scenario, model)
-        evaluator = None if objects.scorer is None else self.build_evaluator(models, history, objects)
+        evaluator = (
+            None if objects.scorer is None else self.build_evaluator(models, history, objects, root / TASK_RUNS_DIR)
+        )
         return HarnessBackend(
             descriptor=self.descriptor,
             method=objects.method,
@@ -470,9 +474,11 @@ class HarnessTrainingComponent(LocalJobComponent):
             task_directories=settings.task_directories(self.descriptor),
         )
 
-    def build_evaluator(self, models: ModelBindings, history: History, objects: JobObjects) -> HarnessTaskEvaluator:
+    def build_evaluator(
+        self, models: ModelBindings, history: History, objects: JobObjects, work_directory: Path
+    ) -> HarnessTaskEvaluator:
         """The run evaluator: the adapter's binary installed, the worker pool placed, the scorer of ``objects``
-        bound."""
+        bound. ``work_directory`` holds the runs in task containers while they run."""
         deployment, evaluation = self.settings, objects.settings.evaluation
         scorer = objects.scorer
         if scorer is None:
@@ -505,6 +511,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             history=history,
             task_directories=objects.settings.task_directories(descriptor),
             agent_host=evaluation.agent_host,
+            work_directory=work_directory,
         )
 
     def state_after(self, job_id: str | None) -> tuple[int, HarnessState]:

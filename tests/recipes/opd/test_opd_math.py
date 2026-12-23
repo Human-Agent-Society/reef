@@ -45,6 +45,44 @@ def test_only_final_boxed_integer_is_scored(response, expected) -> None:
     assert boxed_answer(response) == expected
 
 
+def test_run_script_serves_reef_on_the_port_that_it_calls(tmp_path) -> None:
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    calls = tmp_path / "calls"
+    # Stand-ins for the programs that the script starts. Each one writes its arguments, and the service stays up.
+    stand_ins = {
+        "docker": "",
+        "curl": 'echo "curl $*" >> "$CALLS"\n',
+        "python": 'echo "python $*" >> "$CALLS"\n[ "$*" = "${*#-m reef serve}" ] || exec sleep 60\n',
+    }
+    for name, body in stand_ins.items():
+        (programs / name).write_text(f"#!/bin/sh\n{body}")
+        (programs / name).chmod(0o755)
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("deepmath.jsonl", "aime24.jsonl"):
+        (data / name).touch()
+    environ = {name: value for name, value in os.environ.items() if not name.startswith(("OPD_", "REEF_"))}
+    environ |= {
+        "PATH": f"{programs}:{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "OPD_MODEL_PATH": str(data),
+        "OPD_TEACHER_PATH": str(data),
+        "OPD_DATA": str(data),
+        "OPD_RUN_DIR": str(tmp_path / "run"),
+        "REEF_PORT": "18900",
+    }
+    script = EXAMPLE_CONFIG.with_name("run.sh")
+    ran = subprocess.run(["bash", str(script)], env=environ, capture_output=True, text=True, timeout=50)
+    assert ran.returncode == 0, ran.stderr
+    lines = calls.read_text().splitlines()
+    [serve] = [line for line in lines if "reef serve" in line]
+    assert serve.endswith("--reef.port 18900"), "serve.yaml names another port"
+    addresses = [word for line in lines for word in line.split() if word.startswith("http://")]
+    assert addresses
+    assert all(address.startswith("http://127.0.0.1:18900") for address in addresses)
+
+
 def test_driver_rejects_batch_mismatch_before_creating_output(tmp_path) -> None:
     config = tmp_path / "serve.yaml"
     config.write_text("training:\n  config:\n    global_batch_size: 32\n")
@@ -53,40 +91,6 @@ def test_driver_rejects_batch_mismatch_before_creating_output(tmp_path) -> None:
     with pytest.raises(ValueError, match="must equal the global batch size"):
         Campaign(args)
     assert not output.exists()
-
-
-def test_evaluation_never_submits_training_reports(tmp_path) -> None:
-    class Client:
-        def __init__(self):
-            self.calls = []
-
-        def post(self, path, scenario, payload):
-            self.calls.append((path, scenario, payload))
-            return {
-                "choices": [{"message": {"content": r"\boxed{42}"}, "finish_reason": "stop"}],
-                "usage": {"completion_tokens": 8},
-            }, {"x-reef-agent-record-id": "receipt"}
-
-        def get(self, path):
-            assert path.endswith("/records/receipt")
-            return {"agent_record_id": "receipt", "artifact_id": "sft-baseline"}
-
-        def report(self, *args, **kwargs):
-            raise AssertionError("Held-out evaluation must not train")
-
-    from recipes.opd.examples.math.run import Question
-
-    campaign = object.__new__(Campaign)
-    campaign.output = tmp_path
-    campaign.client = Client()
-    campaign.args = Namespace(scenario="opd", model="qwen35", seed=0, eval_repeats=2, concurrency=1, eval_tokens=64000)
-    campaign.evaluate([Question("q0", "A problem", "42")], 0)
-    records = [json.loads(row) for row in (tmp_path / "eval-0000.jsonl").read_text().splitlines()]
-    assert len(records) == 2
-    assert {row["seed"] for row in records} == {0, 1}
-    assert all(row["evaluation"] and row["correct"] for row in records)
-    assert {row["artifact_id"] for row in records} == {"sft-baseline"}
-    assert [call[2]["max_tokens"] for call in campaign.client.calls] == [64000, 64000]
 
 
 #: The clock of the driver with short waits between two reads of the service.

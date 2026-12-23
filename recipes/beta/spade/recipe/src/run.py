@@ -78,32 +78,11 @@ REMEMBERED_TASKS = 2000
 #: The file of a task whose text Reef gives the agent after the instruction.
 EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 
-
-def reef_refusal(refusal: ReefClientError) -> tuple[str, str]:
-    """The code and the message of Reef's JSON error body ``{"error": {"code", "message", ...}, "request_id"}``.
-
-    Recognizes the legacy ``model_not_ready:`` text prefix for rollback compatibility. Any other body gives an empty
-    code and the whole body as the message.
-    """
-    try:
-        body = json.loads(refusal.body)
-    except ValueError:
-        if refusal.body.startswith("model_not_ready:"):
-            return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
-        return "", refusal.body
-    error = body.get("error") if isinstance(body, dict) else None
-    if isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
-        return error["code"], error["message"]
-    if refusal.body.startswith("model_not_ready:"):
-        return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
-    return "", refusal.body
-
-
 started_at = time.monotonic()
 reef = Reef.from_env()
 config = reef.config
 number = reef.round.round
-description = str(config["description"])
+description = str(config["description"] or "")
 generations = int(config["generations"])
 count = int(config["count"])
 skills = config["skills"]
@@ -114,7 +93,9 @@ hint_agent_options = config["hint_agent_options"]
 eval_fraction = float(config["eval_fraction"])
 job_tasks = int(config["job_tasks"])
 if not description.strip():
-    raise SystemExit("config needs a description: what the tasks are about")
+    # A person must correct the config: no attempt can pass, so the run ends with the reason.
+    reef.finish("config needs a description: what the tasks are about")
+    raise SystemExit(0)
 if not isinstance(skills, list) or not all(
     isinstance(skill, str) and SKILL_PATTERN.fullmatch(skill) for skill in skills
 ):
@@ -140,8 +121,8 @@ if hint_agent_options.get("score_full_context") and hint_agent_options.get("enab
     raise SystemExit("score_full_context of hint_agent_options needs enable_summarize false")
 if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
-if not 0 < float(config["model_timeout_seconds"]) <= MAX_CALL_SECONDS:
-    raise SystemExit(f"model_timeout_seconds is above 0 and at most {MAX_CALL_SECONDS:g}")
+if not 0 < float(config["model_timeout_s"]) <= MAX_CALL_SECONDS:
+    raise SystemExit(f"model_timeout_s is above 0 and at most {MAX_CALL_SECONDS:g}")
 
 
 def new_generation(generation: int) -> dict[str, Any]:
@@ -482,18 +463,17 @@ def play_with_hints() -> dict[str, Any] | None:
                 max_concurrent_rollouts=int(config["hint_concurrency"]),
             )
         except ReefClientError as exc:
-            code, message = reef_refusal(exc)
-            if exc.status == 409 and code == "model_not_ready":
+            if exc.status == 409 and exc.code == "model_not_ready":
                 # The wait is no attempt. The number of the round counts, so a round that runs again counts once.
                 if play["first_wait"] is None:
                     play["first_wait"] = number
                 waits = number - play["first_wait"] + 1
                 if waits < VERSION_WAITS:
                     save()
-                    print(f"the plays with the hint wait: {code}: {message}")
+                    print(f"the plays with the hint wait: {exc.code}: {exc.message}")
                     return {"at": time.time() + MODEL_RETRY_SECONDS}
-                why = f"no plays with the hint, the active version did not load in {waits} rounds: {code}: {message}"
-                progress["error"] = progress["error"] or cut(why)
+                why = f"the active version did not load in {waits} rounds: {exc.code}: {exc.message}"
+                progress["error"] = progress["error"] or cut(f"no plays with the hint, {why}")
                 return None
             # Such as a scenario that serves no model.
             if exc.status not in (400, 404):

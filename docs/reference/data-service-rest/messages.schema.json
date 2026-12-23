@@ -2595,6 +2595,7 @@
         "kind": {
           "enum": [
             "conflict",
+            "scenario_not_found",
             "not_found",
             "invalid"
           ]

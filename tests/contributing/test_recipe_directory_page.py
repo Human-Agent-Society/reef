@@ -12,8 +12,18 @@ from reef_client.recipe import Reef
 from tests.support.guide_code_blocks import code_blocks
 
 from reef.core.recipe_rounds.manifest import RECIPE_ACTIONS, RecipeBudget, RecipeManifest, read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import (
+    ANNOTATIONS,
+    CHECKED_KEYWORDS,
+    MAX_ANY_OF_OPTIONS,
+    MAX_SCHEMA_BYTES,
+    MAX_SCHEMA_DEPTH,
+    check_report_body,
+    read_report_schema,
+)
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, task_config
 from reef.core.recipe_rounds.round_values import RoundSummary
+from reef.protocol.reports import ReportValidationError
 
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "recipes" / "recipe-directory.rst"
 #: Every key of the manifest; the test below gives this document to the parser, which refuses an unknown key.
@@ -46,6 +56,8 @@ def example_manifest(root: Path, text: str) -> RecipeManifest:
     for name in files:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("")
+    if "report" in document:
+        (root / document["report"]).write_text(code_blocks(page(), "json")[0])
     (root / "recipe.yml").write_text(text)
     return read_recipe_manifest(root)
 
@@ -69,7 +81,20 @@ def test_the_page_names_every_key_and_action() -> None:
 def test_the_manifests_of_the_page_are_accepted(tmp_path: Path) -> None:
     smallest, full = code_blocks(page(), "yaml")
     assert example_manifest(tmp_path / "smallest", smallest).tests is None
-    assert example_manifest(tmp_path / "full", full).budget.deadline is not None
+    manifest = example_manifest(tmp_path / "full", full)
+    assert manifest.budget.deadline is not None
+    schema = read_report_schema(tmp_path / "full", manifest)
+    assert schema is not None
+    with pytest.raises(ReportValidationError, match="score is required"):
+        check_report_body({}, schema)
+
+
+@pytest.mark.unit
+def test_the_page_names_every_keyword_and_limit_of_a_report_schema() -> None:
+    for keyword in (*CHECKED_KEYWORDS, *ANNOTATIONS):
+        assert f"``{keyword}``" in page()
+    limits = f"at most {MAX_SCHEMA_BYTES // 1024} KiB, {MAX_SCHEMA_DEPTH} levels of schemas, and {MAX_ANY_OF_OPTIONS} "
+    assert limits in page()
 
 
 @pytest.mark.unit

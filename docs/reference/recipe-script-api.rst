@@ -33,7 +33,7 @@ run, the next round opens after a new report. The state keeps the chosen runs, s
 same ones. The number of the round is in each key, so the next round trains again. The `script of the minimal recipe
 <../../recipes/minimal/recipe/src/run.py>`__ also waits for runs, and trains on each run once.
 
-Install the package in the recipe's image with ``pip install "reef-client>=0.18"``. It has no dependencies.
+Install the package in the recipe's image with ``pip install "reef-client>=0.19"``. It has no dependencies.
 
 .. list-table::
    :header-rows: 1
@@ -77,8 +77,48 @@ records in `state`_ before you use them.
 Errors
 ~~~~~~
 
-When Reef refuses a request, a method raises ``reef_client.ReefClientError``, with ``status``, the HTTP status, and
-``body``, the `JSON error body <http-api.rst#errors>`__ as text. Read ``code`` in it. A refused action writes nothing.
+When Reef refuses a request, a method raises ``reef_client.ReefClientError``. A refused action writes nothing. The error
+has the values of the `JSON error body <http-api.rst#errors>`__:
+
+.. container:: config
+
+   ``status`` : ``int``
+       The HTTP status.
+
+   ``code`` : ``str | None``
+       The name of the failure, such as ``model_not_ready``. Act on ``status`` and ``code``. None when the answer names
+       no code.
+
+   ``message`` : ``str``
+       What is wrong, for a person. The text can change. It is the whole body when the answer has no message of its own.
+
+   ``retryable`` : ``bool | None``
+       Whether the same request can pass later without a change. None when the answer does not say, as for a
+       model route and an older Reef.
+
+   ``request_id`` : ``str | None``
+       The ID of the failure in Reef's log. None in the same cases as ``retryable``.
+
+   ``body`` : ``str``
+       The whole answer as text.
+
+   ``content_type`` : ``str | None``
+       The media type of the answer, or None when it names none.
+
+.. code:: python
+
+   import time
+
+   from reef_client import ReefClientError
+
+   try:
+       evaluation = reef.evaluate(key="eval-3", model="active", benchmark="demo-tasks-3")
+   except ReefClientError as exc:
+       if exc.code != "model_not_ready":
+           raise
+       print(f"the next round tries again: {exc.message}")
+       reef.resume_when(at=time.time() + 300)
+
 These errors are common to the methods; each entry lists its own.
 
 .. list-table::
@@ -89,7 +129,7 @@ These errors are common to the methods; each entry lists its own.
      - Meaning
      - What to do
    * - 400
-     - An argument has a wrong value; ``body`` names it
+     - An argument has a wrong value; ``message`` names it
      - Fix the script
    * - 403 ``round_forbidden``
      - This script may not do it, or ``permissions`` of ``recipe.yml`` does not list it
@@ -195,8 +235,9 @@ Read the round as Reef holds it now. The tests read the candidates of ``src`` he
 **Scripts:** src and tests.
 
 **Returns:** a ``dict`` with ``round``, ``attempt``, ``stage`` (``src``, ``tests`` or ``decided``),
-``start_artifact``, ``serving_artifact``, ``candidates`` (artifact IDs, in the order proposed), ``resume`` (the
-condition of the next round, or None) and ``finish_reason`` (or None).
+``start_artifact`` and ``serving_artifact`` (as in `RoundContext`_), ``candidates`` (artifact IDs, in the order
+proposed), ``resume`` (the condition of the next round, None until a script calls `resume_when`_) and ``finish_reason``
+(None until a script calls `finish`_).
 
 .. code:: python
 
@@ -270,7 +311,9 @@ Read one record with its content.
 
 **Returns:** a ``dict``: the fields of `records`_, with ``payload``, the stored request and response, or the report. A
 model call also has ``call`` (``messages``, ``tools``, ``reply`` and ``reply_message``, or None when the response is
-no reply) and ``trajectory``, the calls of the conversation that it ends, oldest first.
+no reply) and ``trajectory``, the calls of the conversation that it ends, oldest first. Each of them has ``record`` (its
+ID), ``artifact_id`` and ``kept``. For a call that the scenario no longer keeps, ``kept`` is False and ``artifact_id``
+None.
 
 .. code:: python
 
@@ -656,7 +699,7 @@ Read where a training job stands. A later round can read a job of an earlier one
 
    * - Error
      - When
-   * - 400
+   * - 404
      - The run started no training with this key
 
 wait
@@ -915,6 +958,7 @@ Read what the agent and the verifier wrote in one rollout, for example to write 
        repeat: int,
        *,
        script: str | None = None,
+       messages: bool = False,
    ) -> dict[str, Any]
 
 **Scripts:** src and tests.
@@ -935,9 +979,16 @@ Read what the agent and the verifier wrote in one rollout, for example to write 
    ``script`` : ``str | None`` : the script that asks
        As for `evaluation`_.
 
+   ``messages`` : ``bool`` : ``False``
+       True also gives the conversation of the agent.
+
 **Returns:** a ``dict`` with ``task``, ``task_index``, ``repeat``, ``state``, ``score``, ``rewards``, ``error``,
-``reply`` (the agent's last reply, or None) and ``verifier_calls`` (each ``label`` and ``reply``). The texts can come
-some seconds after the rollout ended.
+``reply`` (the agent's last reply with text, or None) and ``verifier_calls`` (each ``label`` and ``reply``, where either
+can be None). The texts can come some seconds after the rollout ended.
+
+With ``messages=True``, it also has ``messages`` and ``messages_left_out``. ``messages`` is the conversation of the
+agent's last answered call, oldest message first and its reply last, or None without such a call.
+``messages_left_out`` is the number of the oldest messages that Reef left out of a long conversation.
 
 .. code:: python
 
@@ -1037,7 +1088,7 @@ Store edited harness files as a new artifact. It serves only after `propose`_ an
    * - Error
      - When
    * - 400
-     - The harness adapter refuses the files; ``body`` names each problem
+     - The harness adapter refuses the files; ``message`` names each problem
    * - 409
      - A training result waits for its commit: call again later
    * - 413
@@ -1329,8 +1380,12 @@ What `round`_ gives.
        that a person set with `train-from
        <http-api-training.rst#post-reef-scenarios-scenario-train-from>`__.
 
+   ``training_start`` : ``str | None``
+       A property: the value of ``start_artifact`` under a clearer name. A job that finishes in this attempt does not
+       change it.
+
    ``serving_artifact`` : ``str | None``
-       The artifact that serves.
+       The artifact that served when the attempt opened. Like ``start_artifact``, it is None while the runtime has none.
 
    ``config`` : ``dict[str, Any]``
        As `config`_.
@@ -1358,7 +1413,7 @@ One earlier round, in ``history``.
        What ``src`` proposed.
 
    ``served_artifact`` : ``str | None``
-       The candidate that serves after it.
+       The candidate that serves after it. None when the outcome is not ``served``.
 
    ``feedback`` : ``dict[str, Any]``
        What the tests told ``src``.
@@ -1367,7 +1422,8 @@ One earlier round, in ``history``.
        The numbers of the tests, with ``reward``. Empty for ``src``.
 
    ``reason`` : ``str | None``
-       The reason of the tests. None for ``src``.
+       The reason of the tests. For a round without tests, Reef writes it, such as ``the round has no tests``. None for
+       ``src``.
 
 TrajectorySet
 ~~~~~~~~~~~~~
@@ -1469,7 +1525,9 @@ What `evaluate`_, `evaluation`_ and `wait_evaluation`_ give.
 
    ``tasks`` : ``tuple[dict[str, Any], ...]``
        A property, read on first use: each task's ``task`` (its ID), ``task_index`` and ``rollouts``, each with
-       ``repeat``, ``state``, ``score``, ``rewards`` and ``error``.
+       ``repeat``, ``state`` (``waiting``, ``running``, ``scored`` or ``failed``), ``score``, ``rewards`` and
+       ``error``. ``score`` is None unless the rollout is ``scored``, and ``error`` None unless it ``failed``.
+       ``rewards`` is None unless it is ``scored``, and also when Reef no longer keeps them.
 
 ArtifactTree
 ~~~~~~~~~~~~
