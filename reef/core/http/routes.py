@@ -165,8 +165,9 @@ class PublicRoute(Route):
         - ``owner`` is the ``{owner}`` parameter of a namespace route (``/reef/namespaces/{owner}``), else None.
           The ``{owner}`` of another route, such as the state of a round, names no namespace.
 
-        A route without these values targets the deployment: both are None. ``KeyError`` when ``path_parameters``
-        lacks a parameter that the target reads.
+        A route without these values targets the deployment: both are None. The target does not include a scenario
+        that the request body names, such as the destination of ``data.post_collection_scenarios``. ``KeyError``
+        when ``path_parameters`` lacks a parameter that the target reads.
         """
         names = self.parameter_names()
         owner = path_parameters["owner"] if self.path.startswith(NAMESPACE_PREFIX) else None
