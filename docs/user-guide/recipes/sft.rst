@@ -81,6 +81,9 @@ What it trains
 
 - Each report references exactly one recorded request. The target is the report's ``metadata.teacher_context``,
   or the recorded response.
+- A report without its target does not train: its demonstration is missing or blank, its request has no recorded reply,
+  or it references several requests. The reports after it train. Reef logs a warning with the report's ID and the
+  reason, in the process that makes the samples.
 - Scores do not filter or weight the targets, so report only what should train.
 - Targets still train after new weights serve.
 

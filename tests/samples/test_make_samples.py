@@ -20,6 +20,7 @@ from reef.control.recipe.host import HostedSampleWorkers, SubprocessHost
 from reef.control.recipe.interface.decisions import MakeSamples, RequestSamples, SkipRecords
 from reef.control.recipe.interface.events import RecordArrived, SampleServiceStarted, SamplesMade, TimePassed
 from reef.core.plugins import class_reference
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
@@ -36,9 +37,11 @@ from reef.protocol.base import MessageError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.base import ReadyUnit, Samples
 from reef.samples.context import PipelineContext
+from reef.samples.distill import DemonstrationSamples
 from reef.samples.reports import ReportSamples
 from reef.samples.service.making import QueuedSampleSets, SampleMaker, StoredSampleSources, set_to_make
 from reef.samples.service.worker import SampleProducers, SamplesWorker
+from reef.samples.sft import SFTSamples
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import NoJobData
@@ -364,6 +367,45 @@ def test_a_stage_that_sends_its_sets_takes_in_the_samples_that_the_service_made(
 
     assert queued.made() == [(str(set_id), samples) for set_id, samples in expected]
     assert not queued.stage.background_jobs_running()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("samples_class", [DemonstrationSamples, SFTSamples])
+def test_a_report_that_cannot_train_leaves_the_other_sets_of_its_item(storage, samples_class, caplog):
+    scenario_storage, session = storage
+    records = []
+    for name, metadata in (("bad", {}), ("good1", {"teacher_context": "4"}), ("good2", {"teacher_context": "5"})):
+        scored = AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.REPORT,
+            payload={"references": [f"i-{name}"], "metadata": metadata},
+            agent_record_id=f"r-{name}",
+            references=(f"i-{name}",),
+        )
+        records.extend((call(f"i-{name}"), scored))
+    for record in records:
+        session.records.append(record)
+    context = PipelineContext("math", report_type=TeacherContextReport)
+    queued = QueuedRecipe(
+        samples_class.from_config({}, context=context, environ={}), scenario_storage, {}, TeacherContextReport
+    )
+    for record in records:
+        queued.give(RecordArrived(record))
+    queued.sample_sets.flush()
+
+    assert queued.worker.run_once() is True
+
+    (item,) = queued.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)
+    assert item.state != "failed"
+    made = MAKE_SAMPLES_KIND_CONTRACT.result_of(item)
+    assert [(made_set.set_id, made_set.status) for made_set in made.sets] == [
+        ("r-bad", "skipped"),
+        ("r-good1", "ready"),
+        ("r-good2", "ready"),
+    ]
+    assert "report r-bad does not train" in caplog.text and "no demonstration" in caplog.text
+    queued.take_in()
+    assert [set_id for set_id, _ in queued.made()] == ["r-good1", "r-good2"]
 
 
 @pytest.mark.unit

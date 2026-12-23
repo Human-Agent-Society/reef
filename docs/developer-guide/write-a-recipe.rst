@@ -431,7 +431,8 @@ that report. ``context`` holds the report and the model calls of the runs that i
 The other members of ``context`` are in `Recipe classes <../user-guide/recipes/recipe-classes.rst#samples>`__.
 
 ``make_sample`` returns one ``Sample``: one piece of training data. For a report that should not train, it returns
-``SkippedReport(reason)``. The base class ``ReportSamples`` already returns a useful sample: the run's calls as one
+``SkippedReport(reason)``: the reports after it train, and Reef logs the reason as a warning. Do not raise an error
+for what one report holds, because it stops the reports after it too. The base class ``ReportSamples`` already returns a useful sample: the run's calls as one
 trajectory, in which each reply of the model is a step that trains. So this samples class only decides which runs
 train (`scored_runs.py <../../tests/support/scored_runs.py>`__):
 

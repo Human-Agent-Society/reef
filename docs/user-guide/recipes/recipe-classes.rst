@@ -204,7 +204,8 @@ from reports, and override ``make_sample``.
    * - ``TaskSample``
      - A Harbor task that the training component runs
    * - ``SkippedReport(reason)``
-     - A valid report that trains nothing
+     - A valid report that trains nothing. The reports after it train. Reef logs the reason as a warning, with the
+       report's ID, in the process that makes the samples
 
 The default returns the report's calls as one ``TrajectorySample``, with the report's ``score`` and its ``feedback``
 (`make_trajectory <../../../reef/core/trajectory/atif.py>`__). The fields of both types are in `Samples
@@ -259,8 +260,9 @@ The default returns the report's calls as one ``TrajectorySample``, with the rep
      - When
      - What happens
    * - ``ValueError``
-     - The report breaks the recipe's contract. ``require_score()`` raises it without a score
-     - The item of the report fails
+     - The recipe file or the class is wrong. ``require_score()`` also raises it for a report without a score: return
+       ``SkippedReport`` first when a client can leave the score out
+     - The item of the report fails, and the reports after it wait or fail with it
    * - ``TypeError``
      - ``make_sample`` returns another type
      - The item of the report fails

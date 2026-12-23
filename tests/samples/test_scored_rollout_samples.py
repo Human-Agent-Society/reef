@@ -81,6 +81,18 @@ def test_processor_reads_the_producing_artifact_from_the_payload_of_a_record_wit
 
 
 @pytest.mark.unit
+def test_a_report_without_a_score_is_left_out_and_the_next_report_trains(caplog: pytest.LogCaptureFixture) -> None:
+    processor = rollout_pipeline(PipelineContext("math"))
+    processor.push(rollout_inference("i1"))
+    processor.push(rollout_inference("i2"))
+    processor.push(report("r1", "i1", score=None))
+    processor.push(report("r2", "i2", score=0.5))
+
+    assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["i2"]
+    assert "report r1 does not train" in caplog.text and "no finite score" in caplog.text
+
+
+@pytest.mark.unit
 def test_processor_rejects_non_finite_report_scores() -> None:
     processor = rollout_pipeline(PipelineContext("math"))
     processor.push(rollout_inference("i1"))

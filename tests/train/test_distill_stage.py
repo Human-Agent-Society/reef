@@ -136,13 +136,15 @@ def test_a_teacher_sequence_over_the_window_is_left_out_when_the_component_rende
 
 
 @pytest.mark.unit
-def test_the_processor_requires_one_recorded_request_per_report() -> None:
+def test_a_report_of_several_requests_is_left_out(caplog: pytest.LogCaptureFixture) -> None:
     processor = distill_pipeline(accept_multi_turn_policy_samples=True)
     processor.push(inference_record("i1"))
     processor.push(inference_record("i2"))
 
-    with pytest.raises(ValueError, match="one recorded request per report"):
-        processor.push(teacher_context_report("r1", ("i1", "i2")))
+    processor.push(teacher_context_report("r1", ("i1", "i2")))
+
+    assert not processor.ready(1)
+    assert "report r1 does not train" in caplog.text and "it references 2" in caplog.text
 
 
 @pytest.mark.unit
