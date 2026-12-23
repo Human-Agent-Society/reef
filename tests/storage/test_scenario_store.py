@@ -23,6 +23,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.store import ScenarioStoreConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
@@ -207,6 +208,8 @@ def test_close_is_idempotent_and_rejects_further_use(store, monkeypatch):
         store.recover(checkpoint=None)
     with pytest.raises(RuntimeError, match="store is closed"):
         _ = store.records
+    with pytest.raises(RuntimeError, match="store is closed"):
+        store.observe(CommitObserver())
 
 
 def sqlite_session(*, database=None, initial_commit_number=0):

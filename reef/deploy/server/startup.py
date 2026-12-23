@@ -67,7 +67,7 @@ from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, S
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
-from reef.storage.scenario.observer import CommitObserver
+from reef.storage.scenario.observer import CommitObserver, close_observers
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.scenario.task_import import TaskImport
@@ -198,12 +198,13 @@ def open_scenario_storage(
     """The deployment's scenario storage (``storage.record_backend``), which owns the task file store, and the data
     store (``build_data_store``), which keeps the scenarios' records. The storage gives ``observers`` its commits and
     its first-time record inserts, and closes them with itself; it prepares each scenario that control loads with
-    ``task_import``. The caller closes the data store before the storage, because the data store shares the task file
-    store."""
+    ``task_import``. When the storage cannot open, this function closes ``observers``. The caller closes the data
+    store before the storage, because the data store shares the task file store."""
     record_directory = Path(settings.agent_record_dir)
-    task_files = build_task_files(settings)
+    task_files: TaskFileStore | None = None
     data: DataStore | None = None
     try:
+        task_files = build_task_files(settings)
         data = build_data_store(settings, task_files)
         if settings.record_backend == "postgres":
             storage: ScenarioStorage = PostgresScenarioStorage(
@@ -220,10 +221,14 @@ def open_scenario_storage(
                 record_directory, task_files=task_files, data=data, observers=observers, task_import=task_import
             )
     except BaseException:
-        # The storage owns the task file store after it exists. Until then, this code closes it.
-        if data is not None:
-            data.close()
-        task_files.close()
+        # The storage owns the task file store and the observers after it exists. Until then, this code closes them.
+        try:
+            if data is not None:
+                data.close()
+            if task_files is not None:
+                task_files.close()
+        finally:
+            close_observers(observers)
         raise
     return storage, data
 

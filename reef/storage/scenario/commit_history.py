@@ -258,6 +258,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
 
     def observe(self, observer: CommitObserver) -> None:
         with self._lock:
+            self._ensure_open()
             self.observers = (*self.observers, observer)
 
     def recover(self, *, checkpoint: CommitRecord | None) -> CommitRecord | None:

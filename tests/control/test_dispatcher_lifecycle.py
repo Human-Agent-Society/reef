@@ -15,9 +15,11 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_activations import EvaluationActivations
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import training
 from reef.control.workers.store_changes import ScenarioWork
 from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -163,6 +165,23 @@ def test_dispatcher_context_manager_closes_without_starting(tmp_path: Path) -> N
         assert dispatcher.background_threads.preload_thread is None
     assert dispatcher.closed is True
     assert dispatcher.lifecycle.publisher.held is False
+
+
+@pytest.mark.unit
+def test_dispatcher_closes_a_deployment_data_store_apart_from_the_scenario_storage(tmp_path: Path) -> None:
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    data = SQLiteDataStore(tmp_path / "data", storage.task_files)
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(),
+        live=LiveObjects(data_store=data),
+        scenario_storage=storage,
+        coordination=memory_coordination(),
+    )
+
+    dispatcher.close()
+
+    assert data.connection is None
+    assert storage.data.connection is None
 
 
 @pytest.mark.unit

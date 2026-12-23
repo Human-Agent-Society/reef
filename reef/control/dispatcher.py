@@ -212,8 +212,8 @@ class Dispatcher:
            publisher releases the control lease only when no cycle of this instance can commit any more.
         3. Join the metrics thread and record the last metrics.
         4. Close the replaced and the loaded scenarios.
-        5. Close the store of the job data directories, the scenario storage, the runtimes, the experiment reports
-           and tracker, and the coordination store.
+        5. Close the store of the job data directories, the deployment's data store, the scenario storage, the
+           runtimes, the experiment reports and tracker, and the coordination store.
 
         An error of step 1 is raised at once. Each error of steps 2 to 5 is kept, the remaining steps run, and then
         the first error is raised. An error of the experiment tracker is only logged. ``close_done`` is set at the
@@ -247,8 +247,12 @@ class Dispatcher:
                 # stop before the store closes, or a stage's worker in flight
                 # finds a closed store.
                 _keep_error(scenario.close)
-            # The store of the job data directories is the data store, or one that the dispatcher made without one.
+            # The store of the job data directories, and the deployment's data store when it is another store. Both
+            # close before the scenario storage, which closes the task file store that they can share.
             _keep_error(self.job_directory_store.close)
+            deployment_data_store = self.data.store
+            if deployment_data_store is not None and deployment_data_store is not self.job_directory_store:
+                _keep_error(deployment_data_store.close)
             _keep_error(self.storage.close)
             errors.extend(
                 close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime_lifecycle)

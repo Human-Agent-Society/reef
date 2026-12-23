@@ -244,6 +244,25 @@ def test_split_app_rejects_combined_options_before_opening_storage(tmp_path):
 
 
 @pytest.mark.unit
+def test_scenario_storage_closes_its_observers_when_it_cannot_open(tmp_path, monkeypatch):
+    closed = []
+
+    class Observer(RecordObserver):
+        def close(self):
+            closed.append(self)
+
+    def fail_data_store(settings, task_files):
+        raise RuntimeError("data store failed")
+
+    observer = Observer()
+    monkeypatch.setattr(assembly, "build_data_store", fail_data_store)
+
+    with pytest.raises(RuntimeError, match="data store failed"):
+        assembly.open_scenario_storage(_settings(tmp_path), (observer,))
+    assert closed == [observer]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", ["routes", "startup"])
 def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch, failure):
     from reef.deploy.server import services
