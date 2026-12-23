@@ -257,6 +257,10 @@ class SearchLab(TaskLab):
         return ""
 
 
+#: More script runs than any search of these tests takes, so a search that never ends fails its test.
+MOST_ROUNDS = 60
+
+
 class GepaRounds:
     """A run of the GEPA recipe directory on the scenario ``s``, which has an empty pi harness and uses the benchmarks
     ``aime-train`` and ``aime-validation`` in ``train``. The round loop opens and decides each round; ``round`` runs
@@ -416,6 +420,7 @@ class GepaRounds:
         """Wait for the next round, run it to its decision with the model's ``replies``, and return its record; None
         when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt.
         ``meanwhile`` runs once the script ended, before the next attempt opens."""
+        assert self.rounds < MOST_ROUNDS, "the search does not end"
         self.endpoint.replies = list(replies)
         for _ in range(3000):
             self.loop.step_scenario("s")
