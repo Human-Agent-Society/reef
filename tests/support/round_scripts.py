@@ -31,6 +31,7 @@ from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_rec
 from reef.control.recipe.round_worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.work.recipe_rounds import RoundWork
 from reef.inference.named_models import NamedModels
 from reef.storage.data.queries import ItemFilter
@@ -112,6 +113,7 @@ def run_round(
                 {**manifest.config, **config},
                 actions=manifest.permissions.actions,
                 objectives=manifest.permissions.objectives,
+                report_schema=read_report_schema(directory, manifest),
             )
             run_id = run.run_id
             rounds = scenario_recipe_rounds(current, run_id)

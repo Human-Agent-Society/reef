@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.control.recipe.directory import read_recipe_directory
+from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.round_access import current_round, require_stage
 from reef.control.recipe.round_store import (
@@ -30,7 +30,6 @@ from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -42,20 +41,20 @@ ANSWERED_ROUNDS = 20
 class RecipeRunStart:
     """A recipe run that passed every check and has not started.
 
-    Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``manifest`` the checked
-    manifest of its directory, with the run's config merged in (``read_recipe_directory``).
+    Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``directory`` its checked
+    recipe directory, with the run's config merged in (``read_recipe_directory``).
 
     Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it. Construction
     checks the types and the form of the digest; ``check_recipe_run`` checks both against the deployment.
     """
 
     source: str
-    manifest: RecipeManifest
+    directory: RecipeDirectory
 
     def __post_init__(self) -> None:
         check_source_digest(self.source)
-        if not isinstance(self.manifest, RecipeManifest):
-            raise TypeError("a recipe run start's manifest is a RecipeManifest")
+        if not isinstance(self.directory, RecipeDirectory):
+            raise TypeError("a recipe run start's directory is a RecipeDirectory")
 
 
 class RoundPermissionError(RequestStatusError):
@@ -111,7 +110,7 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
         raise ValueError(f"a recipe run takes source and config, not {unknown}")
     sources = run_sources(live)
     try:
-        manifest = read_recipe_directory(
+        directory = read_recipe_directory(
             body.get("source"),
             body.get("config", {}),
             sources,
@@ -119,13 +118,13 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-    return RecipeRunStart(str(body["source"]), manifest)
+    return RecipeRunStart(str(body["source"]), directory)
 
 
 def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStart) -> RecipeRun:
     """Start the checked run ``start`` on ``scenario``. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
     ``RunConflictError`` for one that runs a recipe."""
-    manifest = start.manifest
+    manifest = start.directory.manifest
     with access.locked(scenario) as current:
         return scenario_recipe_runs(current).start(
             start.source,
@@ -133,6 +132,7 @@ def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStar
             manifest.config,
             actions=manifest.permissions.actions,
             objectives=manifest.permissions.objectives,
+            report_schema=start.directory.report_schema,
         )
 
 

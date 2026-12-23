@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from reef.control.recipe.errors import RecipeConfigError
@@ -22,8 +22,21 @@ from reef.control.recipe.sources import (
     unpack_source,
 )
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.values import deep_merge
 from reef.protocol.base import JsonValue, object_copy
+
+
+@dataclass(frozen=True)
+class RecipeDirectory:
+    """A recipe directory that passed every check of the start of a run (``read_recipe_directory``).
+
+    Values: ``manifest`` is its manifest with the run's config merged in. ``report_schema`` is the content of the file
+    that the manifest's ``report`` names (``read_report_schema``), or None when it names none.
+    """
+
+    manifest: RecipeManifest
+    report_schema: dict[str, JsonValue] | None
 
 
 def read_recipe_directory(
@@ -31,14 +44,15 @@ def read_recipe_directory(
     config: object,
     sources: RecipeSources,
     components: Mapping[str, frozenset[str] | None],
-) -> RecipeManifest:
-    """The checked manifest of the recipe directory in the recipe source ``source``, with ``config`` merged in.
+) -> RecipeDirectory:
+    """The checked recipe directory in the recipe source ``source``, with ``config`` merged into its manifest's config.
 
     ``source`` is a recipe source's digest, and ``config`` an object merged into the manifest's ``config``, key by
     key. The checks: the deployment keeps the source in ``sources``; the source unpacks and holds a valid
-    ``recipe.yml`` at its top (``read_recipe_manifest``); the manifest's ``config`` has each top-level key of
-    ``config`` (``check_config_keys``); ``components``, the components that the deployment declares,
-    holds the manifest's ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
+    ``recipe.yml`` at its top (``read_recipe_manifest``) and a report schema that Reef can check
+    (``read_report_schema``); the manifest's ``config`` has each top-level key of ``config``
+    (``check_config_keys``); ``components``, the components that the deployment declares, holds the manifest's
+    ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
     backend that trains the target: ``components`` maps each component to its backend's names
     (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
     Raise ``RecipeConfigError`` for a failed check.
@@ -59,6 +73,7 @@ def read_recipe_directory(
         try:
             unpack_source(data, Path(directory))
             manifest = read_recipe_manifest(Path(directory))
+            report_schema = read_report_schema(Path(directory), manifest)
         except (RecipeSourceError, RecipeManifestError) as exc:
             raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
     check_config_keys(manifest, config)
@@ -79,7 +94,7 @@ def read_recipe_directory(
         merged: dict[str, JsonValue] = object_copy(deep_merge(manifest.config, config))
     except ValueError as exc:
         raise RecipeConfigError("the config of a recipe run is a JSON object") from exc
-    return replace(manifest, config=merged)
+    return RecipeDirectory(replace(manifest, config=merged), report_schema)
 
 
 def check_config_keys(manifest: RecipeManifest, config: Mapping[str, object]) -> None:

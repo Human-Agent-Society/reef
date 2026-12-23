@@ -83,14 +83,14 @@ The client sends one report for each attempt, to `POST /reef/report` or with `Re
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `references` | list of one string | yes | The receipt of the attempt's call. The request must end with the user's question. |
-| `score` | number | yes | The score of the attempt. It is correct from `success_reward_threshold` on. |
+| `score` | number | yes | The score of the attempt. It is correct from `success_reward_threshold` on. While the recipe runs, Reef answers 400 to a report without it. |
 | `metadata.step` | integer | yes | The step of the attempt. All attempts of one step carry the same number. |
 | `metadata.group` | integer | yes | The question, from 0 to `groups_per_step` - 1. All attempts of a group must have the same request. |
 | `metadata.rollout` | integer | yes | The attempt at the question, from 0 to `rollouts_per_group` - 1. |
 | `metadata.teacher_context` | string | no | The environment's feedback on this attempt. Only `include_environment_feedback` uses it. |
 
-A report without a required field, or with a value out of the grid, takes no place, so its step does not complete. The
-first report of a place counts. [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the
+A report without another required field, or with a value out of the grid, takes no place, so its step does not
+complete. The first report of a place counts. [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the
 whole request and its errors.
 
 ### How a round goes
@@ -195,6 +195,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 sdpo/
   recipe/                the recipe directory that reef recipe run uploads, and nothing else
     recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    report.schema.json   what Reef requires of a report: a score
     environment/
       Dockerfile         the image of each round: Python and reef-client
     src/

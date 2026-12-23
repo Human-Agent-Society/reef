@@ -40,19 +40,11 @@ def test_default_component_validator_accepts_anything() -> None:
     scenario_components(LiveObjects()).validate(Path("unread"))
 
 
-def test_text_file_tree_ignores_repository_bookkeeping(tmp_path) -> None:
+def test_text_file_tree_leaves_out_repository_bookkeeping_and_the_entries_file(tmp_path) -> None:
     root = tmp_path / "artifact"
     root.mkdir()
     (root / "rules.md").write_text("rule", encoding="utf-8")
     (root / "reef-artifact.json").write_text("{}", encoding="utf-8")
     (root / ".gitattributes").write_text("* text", encoding="utf-8")
+    (root / ENTRIES_FILE).write_text('[{"id": "rules"}]', encoding="utf-8")
     assert TextFileTree().read_files(Artifact.local(root)) == {"rules.md": "rule"}
-
-
-def test_a_client_pull_leaves_the_entries_file_of_a_harness_artifact_out(tmp_path) -> None:
-    tree = tmp_path / "harness"
-    tree.mkdir()
-    (tree / "AGENTS.md").write_text("be brief\n", encoding="utf-8")
-    (tree / ENTRIES_FILE).write_text('[{"id": "rules"}]', encoding="utf-8")
-
-    assert TextFileTree().read_files(Artifact.local(tree)) == {"AGENTS.md": "be brief\n"}
