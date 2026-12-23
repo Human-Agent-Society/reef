@@ -47,7 +47,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
-from reef.storage.data.sets import ScenarioHold
+from reef.storage.data.sets import MAX_SET_ATTRIBUTES_BYTES, ScenarioHold
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
@@ -2760,6 +2760,11 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
         store.create("acme", [trajectory("old-math", trajectory_sets=["samples:math"])])
         store.create("acme", [trajectory("old-code", trajectory_sets=["samples:code"])])
         assert store.stored_sets.create("acme", "trajectory_set", name="samples:code")[1]
+        # A restore puts a deleted sample in its set again.
+        store.create("acme", [trajectory("old-eval", trajectory_sets=["samples:eval"])])
+        assert store.delete("acme", "old-eval")
+        # No stored set can have the attributes of a scenario name this long.
+        store.create("acme", [trajectory("old-long", trajectory_sets=["samples:" + "a" * MAX_SET_ATTRIBUTES_BYTES])])
         prefix = "" if store.uses_table.schema is None else f"{store.uses_table.schema}."
         with store.transaction() as connection:
             # A database of version 9: an artifact item stores the older harness kind, with the digest of that content.
@@ -2784,7 +2789,8 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
                 assert versions.fetchall() == [(10,)]
             sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
-            assert sets.keys() == {"samples:math", "samples:code"}
+            assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
+            assert sets["samples:eval"].source_key == "samples:eval"
             assert sets["samples:math"].source_key == "samples:math"
             assert sets["samples:math"].attributes == {"source": {"kind": "record_samples", "scenario": "math"}}
             assert (sets["samples:code"].source_key, sets["samples:code"].attributes) == ("samples:code", {})

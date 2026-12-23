@@ -48,6 +48,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import canonical_json
 from reef.storage.data.item_kinds import json_digest
+from reef.storage.data.sets import MAX_SET_ATTRIBUTES_BYTES, SET_KEYS
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range
@@ -643,12 +644,14 @@ class CurrentNames(SchemaStep):
     * An artifact item, in ``data_item`` or ``data_deleted_item``, whose content has the kind ``harness_plugin`` gets
       the kind ``harness``. Its ``digest`` becomes the ``json_digest`` of the new content, as a create of that
       content gives it. An artifact's content is always in ``content_json``, never in a segment.
-    * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` and is the set
-      of the samples that the stages of the scenario made before RFC #2047, gets that name as its source key, as
-      ``record_samples_set`` reads it. When the owner has a stored set of this source key, nothing changes. Else a
-      stored set of this name without a source key gets the key. Else a new stored set of this name and key gets
-      the attributes ``{source: {kind: "record_samples", scenario}}``. A stored set of this name with another
-      source key stays as it is.
+    * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` or deleted
+      trajectories in ``data_deleted_item`` that a restore puts in it, and is the set of the samples that the
+      stages of the scenario made before RFC #2047, gets that name as its source key, as ``record_samples_set``
+      reads it. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
+      name without a source key gets the key. Else a new stored set of this name and key gets the attributes
+      ``{source: {kind: "record_samples", scenario}}``, unless these attributes are longer than
+      ``MAX_SET_ATTRIBUTES_BYTES``: then no stored set is made. A stored set of this name with another source key
+      stays as it is.
 
     The step logs the number of artifact items and stored sets that it changed. The version changes, so that an
     earlier Reef refuses the tables: it would write ``harness_plugin`` again.
@@ -707,15 +710,35 @@ class CurrentNames(SchemaStep):
             Column("created_at", Float),
         )
         prefix = "samples:"
-        set_count = 0
-        for owner, key in connection.execute(
-            select(item_sets.c.owner, item_sets.c.name)
-            .where(
-                item_sets.c.kind == "trajectory_set",
-                func.substr(item_sets.c.name, 1, len(prefix)) == prefix,
+        keys = set(
+            connection.execute(
+                select(item_sets.c.owner, item_sets.c.name).where(
+                    item_sets.c.kind == "trajectory_set",
+                    func.substr(item_sets.c.name, 1, len(prefix)) == prefix,
+                )
+            ).tuples()
+        )
+        # A deleted trajectory keeps its sets in its metadata, and a restore puts it in them again.
+        deleted_items = Table(
+            "data_deleted_item",
+            MetaData(schema=schema),
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("metadata_json", Text),
+        )
+        for row in connection.execute(
+            select(deleted_items.c.owner, deleted_items.c.metadata_json).where(
+                deleted_items.c.kind == "trajectory",
+                deleted_items.c.metadata_json.contains(f'"{prefix}', autoescape=True),
             )
-            .distinct()
-        ).all():
+        ):
+            keys.update(
+                (row.owner, name)
+                for name in json.loads(row.metadata_json).get(SET_KEYS["trajectory_set"], ())
+                if name.startswith(prefix)
+            )
+        set_count = 0
+        for owner, key in sorted(keys):
             owned = (stored_sets.c.owner == owner, stored_sets.c.kind == "trajectory_set")
             if connection.execute(select(stored_sets.c.name).where(*owned, stored_sets.c.source_key == key)).first():
                 continue
@@ -724,8 +747,11 @@ class CurrentNames(SchemaStep):
             ).first()
             if named is not None and named.source_key is not None:
                 continue
+            attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
+            if named is None and len(canonical_json(attributes).encode("utf-8")) > MAX_SET_ATTRIBUTES_BYTES:
+                # No stored set can have these attributes; ``record_samples_set`` refuses this scenario too.
+                continue
             if named is None:
-                attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
                 connection.execute(
                     insert(stored_sets).values(
                         owner=owner,
