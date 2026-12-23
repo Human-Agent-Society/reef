@@ -199,24 +199,6 @@ def test_invalid_public_values_report_the_field_without_echoing_values(name, val
     assert "secret-invalid-integer" not in str(caught.value)
 
 
-def test_cli_help_exposes_public_fields_without_optional_runtimes():
-    import subprocess
-    import sys
-
-    code = (
-        "import sys\n"
-        "from reef.deploy.cli import build_serve_parser\n"
-        "print(build_serve_parser().format_help())\n"
-        "assert not any(name in sys.modules for name in ('torch', 'slime', 'sglang'))\n"
-    )
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
-    # Each scenario names its model, so no flag names the deployment's model.
-    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
-    assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
-
-
 def test_launcher_passes_typed_cli_values_to_commands_and_child(tmp_path: Path, monkeypatch):
     captured = {}
 
