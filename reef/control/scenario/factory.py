@@ -448,6 +448,7 @@ class ScenarioFactory:
         scenario: Scenario | None = None
         trainers: tuple[ComponentTrainer, ...] = ()
         try:
+            self.storage.prepare_scenario(name)
             store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
@@ -508,7 +509,6 @@ class ScenarioFactory:
                     store=store,
                     reports=self.experiment_reports,
                 )
-                store = experiment_observer.store
             scenario = Scenario(
                 name=name,
                 binding=self.scenario_binding(recipe, components, request_component=requested),

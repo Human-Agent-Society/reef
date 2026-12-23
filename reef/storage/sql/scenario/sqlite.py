@@ -10,7 +10,7 @@ import hashlib
 import shutil
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
@@ -25,8 +25,11 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.item_storage import ItemScenarioStorage
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
@@ -244,7 +247,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         self.close()
 
 
-class SQLiteScenarioStorage(ScenarioStorage):
+class SQLiteScenarioStorage(ItemScenarioStorage):
     """Open hashed SQLite database paths and manage their lifecycle.
 
     Each scenario has one database file for its commits, settings, generated tasks, training state and evaluations.
@@ -263,6 +266,8 @@ class SQLiteScenarioStorage(ScenarioStorage):
         *,
         task_files: TaskFileStore | None = None,
         data: DataStore | None = None,
+        observers: tuple[CommitObserver, ...] = (),
+        task_import: TaskImport | None = None,
     ) -> None:
         self._directory = None if directory is None else Path(directory)
         self._lock = RLock()
@@ -279,10 +284,14 @@ class SQLiteScenarioStorage(ScenarioStorage):
         if self._directory is not None:
             self._directory.mkdir(parents=True, exist_ok=True)
         self._owns_data = data is None
-        self.data = (
-            SQLiteDataStore(None if self._directory is None else self._directory / "data", task_files)
-            if data is None
-            else data
+        super().__init__(
+            (
+                SQLiteDataStore(None if self._directory is None else self._directory / "data", task_files)
+                if data is None
+                else data
+            ),
+            observers,
+            task_import,
         )
 
     @property
@@ -358,7 +367,8 @@ class SQLiteScenarioStorage(ScenarioStorage):
             try:
                 if self._directory is not None:
                     owner = database.read_settings().owner or scenario
-                records = ItemRecordStore(self.data, owner, scenario, self.data.scenario_generation(owner, scenario))
+                generation = self.data.scenario_generation(owner, scenario)
+                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
                 return CommitHistoryScenarioStore(
                     scenario,
                     records,
@@ -367,6 +377,7 @@ class SQLiteScenarioStorage(ScenarioStorage):
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,
+                    observers=self.observers,
                 )
             except BaseException:
                 database.close()
@@ -420,13 +431,27 @@ class SQLiteScenarioStorage(ScenarioStorage):
         with self._lock:
             if not self._closed:
                 self._closed = True
-                for _, anchor in self._memory_anchors.values():
-                    anchor.close()
+                anchors = list(self._memory_anchors.values())
                 self._memory_anchors.clear()
-                if self._owns_data:
-                    # The data store shares the task file store, so it closes first.
-                    self.data.close()
-                self.task_files.close()
+                errors: list[BaseException] = []
+
+                def _close(step: Callable[[], object]) -> None:
+                    try:
+                        step()
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                try:
+                    for _, anchor in anchors:
+                        _close(anchor.close)
+                    if self._owns_data:
+                        # The data store shares the task file store, so it closes first.
+                        _close(self.data.close)
+                    _close(self.task_files.close)
+                finally:
+                    self.close_observers()
+                if errors:
+                    raise errors[0]
 
     def _ensure_open(self) -> None:
         if self._closed:

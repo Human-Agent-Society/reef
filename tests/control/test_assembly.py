@@ -43,7 +43,6 @@ from reef.samples.service.worker import SamplesWorker
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.manager import ManagerAction, ManagerView, TrainingManager
@@ -166,7 +165,6 @@ class AssemblyContext:
     registry: ScenarioRegistry
     access: ScenarioAccess
     backend_factory: ArtifactBackend
-    record_storage: ScenarioStorage
     record_retention_lock: Lock
     local_workers: LocalTrainingWorkers
     training_manager: TrainingManager | None
@@ -207,7 +205,6 @@ def build_assembly_context(
         registry=registry,
         access=access,
         backend_factory=backend,
-        record_storage=storage,
         record_retention_lock=Lock(),
         local_workers=local_workers,
         training_manager=training_manager,
@@ -235,7 +232,6 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         registry=context.registry,
         access=context.access,
         backend_factory=context.backend_factory,
-        record_storage=context.record_storage,
         record_retention_lock=context.record_retention_lock,
         local_workers=context.local_workers,
         local_artifact_dir=None,
