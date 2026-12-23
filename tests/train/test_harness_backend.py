@@ -69,27 +69,30 @@ def state_of(result: TrainingCommit) -> HarnessState:
 
 
 def test_a_winning_candidate_publishes_and_the_history_keeps_it(tmp_path: Path) -> None:
+    patch = TreePatch({**MARKER.changes, "extensions/notify.ts": "export default function (pi) {}\n"})
+    expected_tree = PI_SEED.apply(patch)
+
     def step(workspace, services):
-        workspace.write_tree(workspace.tree().apply(MARKER))
+        workspace.write_tree(workspace.tree().apply(patch))
         workspace.write_output("added the marker", {"why": "it scores"})
 
     backend, _ = harness_backend(tmp_path, step)
     head = HarnessTree(head_of(backend).files)
     result = backend_step(backend, data(1), HarnessState().to_json())
     # The job names the tree kinds its patch changes; the scenario's activation rule decides from them.
-    assert result.metrics["selected"] is True and set(result.metrics["patch_parts"].values()) == {"rules"}
-    assert result.metrics["patch"] == MARKER.to_json() and result.metrics["head_checksum"] == head.checksum()
+    assert result.metrics["selected"] is True and set(result.metrics["patch_parts"].values()) == {"rules", "extension"}
+    assert result.metrics["patch"] == patch.to_json() and result.metrics["head_checksum"] == head.checksum()
     assert result.metrics["method_summary"] == "added the marker" and result.metrics["method_notes"] == {
         "why": "it scores"
     }
-    assert HarnessTree.read(result.artifact.local_path) == PI_SEED.apply(MARKER)
+    assert HarnessTree.read(result.artifact.local_path) == expected_tree
     selection = result.metrics["selection"]
     assert (selection["policy"], selection["candidate_id"]) == ("compare", "demo:1:candidate")
     # No pair had a failed run, so the comparison dropped none.
     assert (result.metrics["wins"], result.metrics["losses"], result.metrics["dropped"]) == (1, 0, 0)
     # The history holds the head and the candidate, the runs of both, and the decision.
     history = backend.history
-    candidate = history.candidates[PI_SEED.apply(MARKER).checksum()]
+    candidate = history.candidates[expected_tree.checksum()]
     assert (candidate.origin, candidate.parent, candidate.summary) == (
         "method",
         PI_SEED.checksum(),
@@ -117,15 +120,17 @@ def test_the_cache_reuses_the_head_scores_in_the_next_step(tmp_path: Path) -> No
 
 def test_an_unchanged_tree_skips_the_step_and_commits_the_method_state(tmp_path: Path) -> None:
     seen: list[str] = []
+    notes = {"failure": "the reply holds no usable file"}
 
     def step(workspace, services):
         seen.append((workspace.state / "round.txt").read_text() if (workspace.state / "round.txt").exists() else "")
         (workspace.state / "round.txt").write_text(str(workspace.step))
-        workspace.write_output("waiting")
+        workspace.write_output("nothing to change", notes)
 
     backend, _ = harness_backend(tmp_path, step)
     first = backend_step(backend, data(1), HarnessState().to_json())
     assert first.metrics["skipped"] == UNCHANGED and first.artifact is None
+    assert first.metrics["method_summary"] == "nothing to change" and first.metrics["method_notes"] == notes
     assert state_of(first).method_files == {"round.txt": "1"}
     backend_step(backend, data(2), first.state)
     assert seen == ["", "1"]
@@ -331,19 +336,16 @@ def test_a_method_that_retries_after_a_scorer_error_stays_within_its_run_budget(
 
 
 def test_an_aborted_step_keeps_what_changed_for_the_failed_row(tmp_path: Path) -> None:
-    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER)
+    def step(workspace, services):
+        workspace.write_output("added the marker", {"why": "it scores"})
+        return MARKER
+
+    backend, _ = harness_backend(tmp_path, step)
     prepared = backend.prepare_job(data(1), HarnessState().to_json(), 0, head=head_of(backend))
     backend.abort_job(prepared)
     failed = backend.failed_job_metrics()
     assert failed["failed_stage"] == "evaluating" and failed["patch"] == MARKER.to_json()
-
-
-def test_a_win_names_the_parts_its_patch_changes(tmp_path: Path) -> None:
-    patch = TreePatch({**MARKER.changes, "extensions/notify.ts": "export default function (pi) {}\n"})
-    backend, _ = harness_backend(tmp_path, lambda workspace, services: patch)
-    result = backend_step(backend, data(1), HarnessState().to_json())
-    assert result.metrics["selected"] is True and result.artifact is not None
-    assert set(result.metrics["patch_parts"].values()) == {"rules", "extension"}
+    assert (failed["method_summary"], failed["method_notes"]) == ("added the marker", {"why": "it scores"})
 
 
 def test_the_progress_follows_the_step_through_its_phases(tmp_path: Path) -> None:
@@ -479,17 +481,6 @@ def test_the_method_summary_and_notes_are_recorded_bounded(tmp_path: Path) -> No
     for bad in ({1: "x"}, {"score": float("nan")}, {"path": Path("notes")}):
         with pytest.raises(ValueError, match="notes must be a JSON object"):
             JobOutput(notes=bad)
-
-
-def test_a_skip_keeps_the_method_summary_and_notes(tmp_path: Path) -> None:
-    notes = {"failure": "the reply holds no usable file"}
-    backend, _ = harness_backend(
-        tmp_path, lambda workspace, services: workspace.write_output("nothing to change", notes)
-    )
-    result = backend_step(backend, data(1), HarnessState().to_json())
-    # The summary and notes ride the skip, so the pages can show why the method changed nothing.
-    assert result.metrics["skipped"] == UNCHANGED and result.artifact is None
-    assert result.metrics["method_summary"] == "nothing to change" and result.metrics["method_notes"] == notes
 
 
 def test_the_requires_a_method_adds_join_the_persons_in_the_commit(tmp_path: Path) -> None:
