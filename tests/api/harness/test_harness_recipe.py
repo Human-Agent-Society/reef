@@ -1098,23 +1098,25 @@ def task_order_score(task, result):
     return float(task == "task two")
 
 
-def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
-    """With more than one worker, evaluation runs of the candidate and the current tree run at once and
-    still report in task order."""
+def test_two_evaluation_workers_are_processes_that_run_both_sides_at_once(tmp_path: Path, caplog) -> None:
+    """With more than one worker, a run of the candidate and a run of the current tree run at once, and the scores
+    still come in task order. One worker runs in this process."""
     barrier = tmp_path / "barrier"
     barrier.mkdir()
     binary = tmp_path / "fake-pi-barrier"
+    # Each run names its side and waits until the other side runs too.
     binary.write_text(
-        "#!/usr/bin/env python3\nimport os,time\nfrom pathlib import Path\n"
-        f"barrier=Path({str(barrier)!r})\n"
-        "(barrier / str(os.getpid())).touch()\n"
-        "deadline=time.monotonic()+10\n"
-        "while len(list(barrier.iterdir())) < 4:\n"
-        "    if time.monotonic() > deadline: raise RuntimeError('workers did not overlap')\n"
-        "    time.sleep(0.01)\n"
-        "session=Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
-        "session.mkdir(parents=True,exist_ok=True)\n"
-        "(session/'session.jsonl').write_text('{\"type\":\"agent_end\"}\\n')\n"
+        PI_FAKE.replace(
+            "session_dir.mkdir(parents=True, exist_ok=True)",
+            "session_dir.mkdir(parents=True, exist_ok=True)\n"
+            "import time\n"
+            f"barrier = Path({str(barrier)!r})\n"
+            "(barrier / ('candidate' if 'marker' in (package / 'rules.md').read_text() else 'current')).touch()\n"
+            "deadline = time.monotonic() + 30\n"
+            "while len(list(barrier.iterdir())) < 2:\n"
+            "    if time.monotonic() > deadline: raise RuntimeError('the two sides did not overlap')\n"
+            "    time.sleep(0.01)\n",
+        )
     )
     binary.chmod(0o755)
     recipe, live = harness_recipe(
@@ -1124,30 +1126,19 @@ def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
         score=task_order_score,
         tasks=("task one", "task two"),
     )
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=4)))
+    with closing(backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=1)))) as single:
+        assert single.evaluator.worker_pool.selection.settings.backend == "uni"
+    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=2)))
     prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
     try:
-        evaluation = backend.evaluate(prepared.candidate)
-        assert len(list(barrier.iterdir())) == 4
+        assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
+        with caplog.at_level("INFO"):
+            evaluation = backend.evaluate(prepared.candidate)
+        assert "executor=mp" in caplog.text
         assert flat(evaluation.metrics["candidate_scores"]) == [0.0, 1.0]
         assert flat(evaluation.metrics["current_scores"]) == [0.0, 1.0]
     finally:
         backend.close()
-
-
-@pytest.mark.parametrize("workers, expected", [(1, "uni"), (2, "mp")])
-def test_real_runs_run_on_the_selected_worker_backend(tmp_path, workers, expected, caplog):
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: MARKER, tasks=("task one", "task two"))
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers)))
-    assert backend.evaluator.worker_pool.selection.settings.backend == expected
-    assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
-    prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
-    with caplog.at_level("INFO"):
-        result = backend.evaluate(prepared.candidate)
-    assert flat(result.metrics["candidate_scores"]) == [1.0, 1.0]
-    assert flat(result.metrics["current_scores"]) == [0.0, 0.0]
-    assert f"executor={expected}" in caplog.text
-    backend.close()
 
 
 def run_worker_for(adapter: str, scorer) -> TaskEvaluationWorker:

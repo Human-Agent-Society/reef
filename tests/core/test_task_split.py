@@ -39,45 +39,45 @@ def test_incremental_splits_keep_existing_placements_and_follow_shared_sources()
 
 
 @pytest.mark.unit
-def test_incremental_split_refuses_a_train_eval_bridge_without_changing_placements() -> None:
+@pytest.mark.parametrize(
+    "sources",
+    [
+        {"bridge": ("train-source", "eval-source")},
+        {"first": ("train-source", "shared"), "second": ("shared", "eval-source")},
+    ],
+    ids=["direct", "transitive"],
+)
+def test_incremental_split_refuses_a_train_eval_bridge_without_changing_placements(
+    sources: dict[str, tuple[str, ...]],
+) -> None:
     previous = TaskSplit(train=("train-task",), eval=("eval-task",), seed=7, eval_fraction=0.5)
     previous_sources = {"train-task": ("train-source",), "eval-task": ("eval-source",)}
     with pytest.raises(TaskSplitConflictError, match="split conflict"):
-        extend_split_by_source(
-            previous=previous,
-            previous_sources=previous_sources,
-            sources={"bridge": ("train-source", "eval-source")},
-        )
-    assert previous.train == ("train-task",)
-    assert previous.eval == ("eval-task",)
-    assert set(previous_sources) == {"train-task", "eval-task"}
+        extend_split_by_source(previous=previous, previous_sources=previous_sources, sources=sources)
+    assert (previous.train, previous.eval) == (("train-task",), ("eval-task",))
+    assert previous_sources == {"train-task": ("train-source",), "eval-task": ("eval-source",)}
 
 
 @pytest.mark.unit
-def test_incremental_split_detects_a_transitive_bridge() -> None:
-    previous = TaskSplit(train=("train-task",), eval=("eval-task",), seed=7, eval_fraction=0.5)
-    with pytest.raises(TaskSplitConflictError, match="split conflict"):
-        extend_split_by_source(
-            previous=previous,
-            previous_sources={"train-task": ("train-source",), "eval-task": ("eval-source",)},
-            sources={"first": ("train-source", "shared"), "second": ("shared", "eval-source")},
-        )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("fraction", [0.0, 0.5, 1.0])
-def test_incremental_split_is_repeatable_and_respects_the_fraction_extremes(fraction: float) -> None:
-    previous = TaskSplit(train=(), eval=(), seed=7, eval_fraction=fraction)
+@pytest.mark.parametrize(
+    ("fraction", "seed", "train", "evaluation"),
+    [
+        (0.0, 7, ("a", "b", "c"), ()),
+        (0.5, 7, ("c",), ("a", "b")),
+        (0.5, 0, ("a", "b"), ("c",)),
+        (1.0, 7, (), ("a", "b", "c")),
+    ],
+)
+def test_incremental_split_repeats_the_placement_for_a_seed(
+    fraction: float, seed: int, train: tuple[str, ...], evaluation: tuple[str, ...]
+) -> None:
+    previous = TaskSplit(train=(), eval=(), seed=seed, eval_fraction=fraction)
     sources = {"a": ("one",), "b": ("one",), "c": ("two",)}
     first = extend_split_by_source(previous=previous, previous_sources={}, sources=sources)
     assert first == extend_split_by_source(
         previous=previous, previous_sources={}, sources=dict(reversed(list(sources.items())))
     )
-    assert ("a" in first.eval) == ("b" in first.eval)
-    if fraction == 0.0:
-        assert first.eval == ()
-    if fraction == 1.0:
-        assert first.train == ()
+    assert (first.train, first.eval) == (train, evaluation)
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,6 @@ def test_incremental_split_is_repeatable_and_respects_the_fraction_extremes(frac
         ({"": ["r"]}, "non-empty task names"),
         ({"t": "r1"}, "sequence of non-empty record ids"),
         ({"t": None}, "sequence of non-empty record ids"),
-        ({"t": 3}, "sequence of non-empty record ids"),
         ({"t": [""]}, "sequence of non-empty record ids"),
         ({"t": [1]}, "sequence of non-empty record ids"),
     ],
@@ -103,16 +102,13 @@ def test_tasks_that_share_a_record_in_any_iterable_get_one_split() -> None:
     assert sorted(split.train + split.eval) == ["a", "b", "c", "d"]
 
 
-def test_a_task_in_both_splits_is_refused() -> None:
-    with pytest.raises(TaskSplitError, match="both the train split and the eval split"):
-        TaskSplit(("a",), ("a",), 0, 0.5)
-
-
 def test_a_split_normalizes_and_checks_itself() -> None:
-    split = TaskSplit(["b", "a"], ["c"], 3, 1)  # type: ignore[arg-type]
+    split = TaskSplit(iter(["b", "a"]), ["c"], 3, 1)  # type: ignore[arg-type]
     assert split.train == ("a", "b") and split.eval == ("c",) and split.eval_fraction == 1.0
     for train, eval_, seed, fraction, message in (
+        (("a",), ("a",), 0, 0.5, "both the train split and the eval split"),
         (("a", "a"), (), 0, 0.5, "twice"),
+        (3, (), 0, 0.5, "sequence of task names"),
         (("",), (), 0, 0.5, "sequence of task names"),
         ("ab", (), 0, 0.5, "sequence of task names"),
         ((), (), "0", 0.5, "seed must be"),
@@ -139,6 +135,13 @@ def test_the_manifest_round_trips(tmp_path: Path) -> None:
     [
         ("not json", "cannot read"),
         ('{"version": 2}', "not a version 1"),
+        ('{"version": 1.0, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
+        ('{"version": true, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
+        ('{"version": "1", "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}', "not a version 1"),
+        (
+            '{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": [], "holdout": ["a"]}',
+            "keys reef did not write: holdout",
+        ),
         ('{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": "a", "eval": []}', "list of task names"),
         ('{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": ["a", "a"], "eval": []}', "twice"),
         ('{"version": 1, "seed": "0", "eval_fraction": 0.5, "train": [], "eval": []}', "seed must be"),
@@ -155,36 +158,6 @@ def test_a_bad_manifest_is_refused(tmp_path: Path, text: str, message: str) -> N
 def test_a_missing_manifest_is_refused(tmp_path: Path) -> None:
     with pytest.raises(TaskSplitError, match="cannot read"):
         read_split_manifest(tmp_path / "missing.json")
-
-
-# ----------------------------------------------------------------------------------------------- round two
-
-
-def test_a_split_built_from_one_shot_iterators_keeps_every_name() -> None:
-    split = TaskSplit(iter(["b", "a"]), (x for x in ["c"]), 0, 0.5)  # type: ignore[arg-type]
-    assert split.train == ("a", "b") and split.eval == ("c",)
-
-
-def test_a_split_side_that_is_not_iterable_is_refused() -> None:
-    with pytest.raises(TaskSplitError, match="sequence of task names"):
-        TaskSplit(3, (), 0, 0.5)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("version", ["1.0", "true", '"1"'])
-def test_a_manifest_version_that_is_not_the_integer_is_refused(tmp_path: Path, version: str) -> None:
-    (tmp_path / "split.json").write_text(
-        f'{{"version": {version}, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": []}}'
-    )
-    with pytest.raises(TaskSplitError, match="not a version 1"):
-        read_split_manifest(tmp_path / "split.json")
-
-
-def test_a_manifest_with_keys_reef_did_not_write_is_refused(tmp_path: Path) -> None:
-    (tmp_path / "split.json").write_text(
-        '{"version": 1, "seed": 0, "eval_fraction": 0.5, "train": [], "eval": [], "holdout": ["a"]}'
-    )
-    with pytest.raises(TaskSplitError, match="keys reef did not write: holdout"):
-        read_split_manifest(tmp_path / "split.json")
 
 
 # ----------------------------------------------------------------------------------------------- manifest to gate

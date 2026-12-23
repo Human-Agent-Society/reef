@@ -132,6 +132,22 @@ def test_the_block_becomes_a_user_message_after_a_tool_result() -> None:
     assert teacher["tools"] is None
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("teacher_context", ["", " \n"])
+def test_a_report_without_a_demonstration_is_left_out_and_the_next_report_trains(
+    caplog: pytest.LogCaptureFixture, teacher_context: str
+) -> None:
+    processor = sdft_pipeline()
+    processor.push(inference_record("bad"))
+    processor.push(teacher_context_report("r-bad", ("bad",), teacher_context))
+    question = [{"role": "user", "content": "Another question?"}]
+
+    batch = one_job_data(processor, inference_record("good", messages=question), "The answer.")
+
+    assert [source_record_id(sample) for sample in batch.samples] == ["good"]
+    assert "report r-bad does not train" in caplog.text and "no demonstration" in caplog.text
+
+
 # --- recipe -----------------------------------------------------------------
 
 

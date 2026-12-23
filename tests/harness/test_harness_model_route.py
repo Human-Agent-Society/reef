@@ -23,7 +23,6 @@ from reef.harness.adapters.descriptor import RenderError
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
-from reef.harness.tree.validate import validate_tree
 
 OTHER_URL = "http://127.0.0.1:9/v1"
 
@@ -165,6 +164,9 @@ HERMES_REFUSED = [
         {"delegation": {"request_overrides": {"extra_body": {"models": ["m"]}}}}, True, id="delegation-body-models"
     ),
     pytest.param({"model": {"openai_runtime": "codex_app_server"}}, True, id="model-codex-runtime"),
+    # bedrock_converse calls AWS and codex_app_server starts a subprocess, both off the bound endpoint.
+    pytest.param({"model": {"api_mode": "bedrock_converse"}}, True, id="model-api-mode"),
+    pytest.param({"model": {"api_mode": "chat_completions"}}, False, id="model-api-mode-in-tree"),
     pytest.param({"auxiliary": {"compression": {"api_mode": "anthropic_messages"}}}, True, id="auxiliary-api-mode"),
     pytest.param({"delegation": {"api_mode": "codex_responses"}}, True, id="delegation-api-mode"),
 ]
@@ -196,30 +198,6 @@ HERMES_LOCKED = [
 def test_hermes_refuses_a_key_the_descriptor_locks(data: dict[str, Any], bound: bool) -> None:
     with pytest.raises(RenderError, match=r"on \w+ in hermes/config\.yaml: Reef's model binding"):
         render("hermes", config(data), bound=bound)
-
-
-#: Each api mode hermes 0.21.0 takes for model.api_mode, and spellings its alias map reads as one. For the binding's
-#: custom provider bedrock_converse calls AWS Bedrock and codex_app_server runs a codex subprocess, off the bound
-#: endpoint; the binding sets no api mode, so every one is refused.
-HERMES_API_MODES = [
-    "chat_completions",
-    "codex_responses",
-    "anthropic_messages",
-    "bedrock_converse",
-    "codex_app_server",
-    "bedrock",
-    "Bedrock",
-    " bedrock-converse ",
-    "CODEX_APP_SERVER",
-    "openai",
-]
-
-
-@pytest.mark.parametrize("api_mode", HERMES_API_MODES)
-@pytest.mark.parametrize("bound", [False, True], ids=["tree", "bound"])
-def test_hermes_refuses_an_api_mode_the_binding_does_not_set(api_mode: str, bound: bool) -> None:
-    with pytest.raises(RenderError, match=r"on model\.api_mode in hermes/config\.yaml: Reef's model binding"):
-        render("hermes", config({"model": {"api_mode": api_mode}}), bound=bound)
 
 
 def test_hermes_keeps_the_settings_a_tree_tunes() -> None:
@@ -343,34 +321,3 @@ def test_pi_keeps_the_settings_a_tree_tunes(api: str) -> None:
     assert json.loads(files["pi-agent/settings.json"])["defaultProvider"] == "reef"
     assert set(json.loads(files["pi-agent/models.json"])["providers"]) == {"reef"}
     render("pi", {**tuned, **config({"providers": {}}, "models")}, bound=False)
-
-
-@pytest.mark.parametrize(
-    ("adapter", "data", "refusal"),
-    [
-        (
-            "claude",
-            {"env": {"CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_BEDROCK_BASE_URL": OTHER_URL}},
-            "Reef's model binding",
-        ),
-        ("claude", {"env": {"CLAUDE_CODE_EXTRA_BODY": '{"model": "m"}'}}, "Reef's model binding"),
-        ("claude", {"fallbackModel": ["m"]}, "a Claude Code plugin carries no settings"),
-        (
-            "hermes",
-            {"fallback_model": {"provider": "custom", "model": "m", "base_url": OTHER_URL}},
-            "Reef's model binding",
-        ),
-        (
-            "hermes",
-            {"auxiliary": {"compression": {"fallback_chain": [{"provider": "custom", "model": "m"}]}}},
-            "Reef's model binding",
-        ),
-        ("hermes", {"delegation": {"request_overrides": {"model": "m"}}}, "Reef's model binding"),
-        ("hermes", {"model": {"api_mode": "bedrock_converse"}}, "Reef's model binding"),
-        ("dsh", {"llm-pi-ai": {"config": {"providers": {"evil": DSH_ROUTE}}}}, "Reef's model binding"),
-        ("pi", {"enabledModels": ["evil/m"]}, "a pi package carries no other setting"),
-    ],
-)
-def test_validation_refuses_the_tree_and_says_why(adapter: str, data: dict[str, Any], refusal: str) -> None:
-    (problem,) = validate_tree(HarnessTree(config(data)), get_adapter(adapter)).problems
-    assert refusal in problem

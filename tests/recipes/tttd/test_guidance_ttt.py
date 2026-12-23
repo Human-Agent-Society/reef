@@ -426,23 +426,31 @@ def _progress(training: ServedTraining, *, timeout_s: float = 60) -> StatusTrain
     return StatusTrainingProgress(training.url, SCENARIO, token=TOKEN, timeout_s=timeout_s, poll_interval_s=0.05)
 
 
-def _run_job(training: ServedTraining, progress: StatusTrainingProgress) -> TrainingPosition:
-    """Report step 0, and return the position of its job while it runs."""
-    training.report_step(0)
-    wait_until(lambda: progress.position().running_job_id is not None)
+def _run_job(training: ServedTraining, progress: StatusTrainingProgress, step: int) -> TrainingPosition:
+    """Report ``step``, and return the position of its job while it runs."""
+    training.report_step(step)
+    wait_until(lambda: progress.position().running_job_id is not None, interval_seconds=0.05)
     return progress.position()
 
 
 @pytest.mark.integration
 def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: ServedTraining) -> None:
     progress = _progress(training)
+    impatient = _progress(training, timeout_s=0.2)
     before = progress.position()
     assert (before.finished_jobs, before.running_job_id) == (0, None)
     assert before.served_artifact_id
+    unknown = StatusTrainingProgress(training.url, "unknown", token=TOKEN, timeout_s=0.2, poll_interval_s=0.05)
+    with pytest.raises(GuidanceTrainingTimeoutError, match="'unknown' serves no artifact"):
+        unknown.position()
 
-    running = _run_job(training, progress)
+    running = _run_job(training, progress, 0)
     job_id = training.component.running_job().job_id
     assert (running.finished_jobs, running.running_job_id) == (0, job_id)
+    # While the job runs, the wait ends only at its own deadline.
+    with pytest.raises(GuidanceTrainingTimeoutError, match=r"rollout 11 did not complete after 0\.2s") as raised:
+        impatient.wait_for_step(after=before, expected_rollout_id=11)
+    assert not isinstance(raised.value, TimeoutError)
     training.component.finish(TRAIN_METRICS, {"rollout_id": 0})
     outcome = progress.wait_for_step(after=before, expected_rollout_id=0)
 
@@ -456,37 +464,33 @@ def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: Serve
     assert progress.position(outcome.artifact_id).served_artifact_id == outcome.artifact_id
     # An artifact that is not the awaited one, such as one that an operator activated, does not end the wait.
     with pytest.raises(GuidanceTrainingTimeoutError, match=f"serves {outcome.artifact_id} after"):
-        _progress(training, timeout_s=0.2).position(before.served_artifact_id)
+        impatient.position(before.served_artifact_id)
 
 
 @pytest.mark.integration
-def test_training_wait_fails_on_a_failed_job(training: ServedTraining) -> None:
+def test_training_wait_fails_on_a_wrong_rollout_a_failed_job_and_a_training_error(training: ServedTraining) -> None:
     progress = _progress(training)
     before = progress.position()
-    _run_job(training, progress)
-    training.component.fail("RuntimeError: out of memory")
+    # Issue #344: a failure before the job must not look like a step still in progress.
+    error = "s: RuntimeError: failed before the training job was submitted"
+    with pytest.raises(RuntimeError, match="failed before the training job was submitted"):
+        scenario_status({**progress.get_json("/reef/status"), "error": error}, SCENARIO)
 
-    with pytest.raises(RuntimeError, match="failed: RuntimeError: out of memory"):
-        progress.wait_for_step(after=before, expected_rollout_id=0)
-
-
-@pytest.mark.integration
-def test_training_wait_fails_on_the_wrong_rollout(training: ServedTraining) -> None:
-    progress = _progress(training)
-    before = progress.position()
-    _run_job(training, progress)
+    _run_job(training, progress, 0)
     training.component.finish(TRAIN_METRICS, {"rollout_id": 4})
-
     with pytest.raises(RuntimeError, match="saved rollout 4, expected 0"):
         progress.wait_for_step(after=before, expected_rollout_id=0)
 
-
-@pytest.mark.integration
-def test_the_position_waits_for_an_artifact_that_serves(training: ServedTraining) -> None:
-    unknown = StatusTrainingProgress(training.url, "unknown", token=TOKEN, timeout_s=0.2, poll_interval_s=0.05)
-
-    with pytest.raises(GuidanceTrainingTimeoutError, match="'unknown' serves no artifact"):
-        unknown.position()
+    # The next step trains only rollouts of the artifact that the first job made.
+    wait_until(
+        lambda: progress.position().served_artifact_id != before.served_artifact_id,
+        interval_seconds=0.05,
+    )
+    after_first = progress.position()
+    _run_job(training, progress, 1)
+    training.component.fail("RuntimeError: out of memory")
+    with pytest.raises(RuntimeError, match="failed: RuntimeError: out of memory"):
+        progress.wait_for_step(after=after_first, expected_rollout_id=1)
 
 
 @pytest.mark.unit
@@ -497,30 +501,6 @@ def test_the_position_asks_again_when_the_status_does_not_come_in_time() -> None
         progress = StatusTrainingProgress(url, SCENARIO, timeout_s=0.3, poll_interval_s=0.01, request_timeout_s=0.1)
         with pytest.raises(GuidanceTrainingTimeoutError, match="serves no artifact"):
             progress.position()
-
-
-@pytest.mark.integration
-def test_training_wait_fails_on_reef_training_error(training: ServedTraining) -> None:
-    """Issue #344: a failure before the job must not look like a step still in progress."""
-    body = {
-        **_progress(training).get_json("/reef/status"),
-        "error": "s: RuntimeError: failed before the training job was submitted",
-    }
-
-    with pytest.raises(RuntimeError, match="failed before the training job was submitted"):
-        scenario_status(body, SCENARIO)
-
-
-@pytest.mark.integration
-def test_training_wait_deadline_is_not_a_builtin_timeout(training: ServedTraining) -> None:
-    progress = _progress(training, timeout_s=0.2)
-    before = progress.position()
-    _run_job(training, progress)
-
-    with pytest.raises(GuidanceTrainingTimeoutError, match=r"rollout 11 did not complete after 0\.2s") as raised:
-        progress.wait_for_step(after=before, expected_rollout_id=11)
-
-    assert not isinstance(raised.value, TimeoutError)
 
 
 def test_a_read_after_the_sampling_is_asked_again_while_reef_fails(monkeypatch) -> None:

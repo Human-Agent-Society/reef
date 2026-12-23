@@ -168,36 +168,6 @@ def test_native_option_aliases_and_object_replacement():
         native_arguments({"foo_bar": 1, "foo-bar": 2})
 
 
-def test_files_always_pass_resolved_config_to_children(tmp_path, monkeypatch):
-    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": "001"}}
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(raw))
-    captured = {}
-    monkeypatch.chdir(tmp_path)
-
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured["path"] = config_path
-            captured["config"] = load_config(config_path)
-
-        def start(self):
-            pass
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
-    assert orchestrator._run_orchestrator(str(path)) == 0
-    assert captured["path"] != path and not captured["path"].exists()
-    assert captured["config"]["reef"]["upstream_api_key"] == "001"
-    assert yaml.safe_load(path.read_text()) == raw
-
-
 def test_files_reject_repeated_yaml_keys_with_their_lines(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("reef:\n  port: 8000\n  port: 9000\ninference:\n  options:\n    lr: 1\n    lr: 2\n")

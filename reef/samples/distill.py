@@ -20,7 +20,7 @@ from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.core.reports.teacher_context import TeacherContextReport
-from reef.core.trajectory.atif import atif_messages, make_trajectory
+from reef.core.trajectory.atif import atif_messages
 from reef.core.trajectory.rendering import (
     TeacherRequest,
     flatten_content,
@@ -28,8 +28,8 @@ from reef.core.trajectory.rendering import (
     trajectory_tools,
 )
 from reef.protocol.samples import TrajectorySample
-from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, last_call_sample
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 @dataclass(frozen=True)
@@ -85,17 +85,12 @@ def student_call(sample: TrajectorySample) -> StudentCall:
     )
 
 
-def student_sample(assembly: SampleAssembly, context: ReportContext, score: float) -> TrajectorySample:
+def student_sample(assembly: SampleAssembly, context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
     """The student's sample: the last call of the report's one trajectory, with ``score`` and the report's metadata.
-
-    ``ValueError``: the report references more than one trajectory.
-    """
-    if len(context.ends) != 1:
-        raise ValueError(
-            f"a teacher sequence covers one recorded request per report; report "
-            f"{context.report.agent_record_id} references {len(context.ends)}"
-        )
-    return assembly.with_report(make_trajectory(context.ends, score), context)
+    ``SkippedReport`` when a teacher cannot score it: the report references several trajectories, or the call has no
+    reply (``last_call_sample``)."""
+    sample = last_call_sample(context, score)
+    return sample if isinstance(sample, SkippedReport) else assembly.with_report(sample, context)
 
 
 class DistillSamples(ReportSamples):
@@ -140,12 +135,14 @@ class DistillSamples(ReportSamples):
         """
         return messages, tools
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         parsed = context.parsed_report
         if not isinstance(parsed, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
         # The teacher's distribution is the signal; a reported score is metadata only.
         sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
+        if isinstance(sample, SkippedReport):
+            return sample
         call = student_call(sample)
         messages, tools = self.teacher_request(call.messages, call.tools, call.reply, parsed.teacher_context)
         teacher = TeacherRequest(messages, tools, max_tokens=self.max_teacher_tokens)
@@ -186,22 +183,27 @@ class DemonstrationSamples(DistillSamples):
     Values: the fields of ``DistillSamples``; ``settings`` is a ``DemonstrationSettings``.
     Purpose: a recipe file names it in ``pipeline.samples``, for the ``sdft`` algorithm. ``make_sample`` returns the
     student's call as a trajectory sample whose metadata holds the teacher's request (``TeacherRequest``): the
-    student's request with the report's ``teacher_context`` in the ``context_template`` block. It raises
-    ``ValueError`` for a report that is no ``TeacherContextReport``, for one that references more than one call, and
-    for a call without a reply. Each report trains by itself and owns its inference records.
+    student's request with the report's ``teacher_context`` in the ``context_template`` block. A report whose
+    ``teacher_context`` is missing or blank, that references more than one call, or whose call has no reply does not
+    train (``SkippedReport``). It raises ``ValueError`` for a report that is no ``TeacherContextReport``, a fault of
+    the recipe file. Each report trains by itself and owns its inference records.
     """
 
     settings_type = DemonstrationSettings
     settings: DemonstrationSettings
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         report = context.parsed_report
         if not isinstance(report, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
+        if not report.teacher_context.strip():
+            return SkippedReport("it has no demonstration in metadata.teacher_context")
 
         # 1. The student's call is the sample: the request that the served model read, and its own reply.
         #    The teacher's distribution is the training signal, so a reported score is metadata only.
         sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
+        if isinstance(sample, SkippedReport):
+            return sample
         call = student_call(sample)
 
         # 2. The teacher's request is the student's request with the demonstration block added. The block goes

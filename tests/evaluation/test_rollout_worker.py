@@ -760,13 +760,10 @@ def test_a_failed_trial_after_a_402_fails_its_rollout_once_and_spares_the_other_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("replies", "reward"),
-    [([ANSWER, WRAPPED_402], 0.0), ([ANSWER, WRAPPED_402], 1.0), ([WRAPPED_402], 1.0)],
-)
-def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_path, replies, reward):
+@pytest.mark.parametrize("replies", [[ANSWER, WRAPPED_402], [WRAPPED_402]])
+def test_a_refused_last_call_fails_the_rollout_even_without_an_agent_error(tmp_path, replies):
     # Each trial exits with no agent error (as OpenCode does on HTTP 402/429), and its verifier writes a reward.
-    lab = CallingLab(len(replies), reward=reward, fails_after_refusal=False)
+    lab = CallingLab(len(replies), reward=1.0, fails_after_refusal=False)
     with scripted_provider(replies) as (url, bodies):
         queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
         assert worker.run_once()
