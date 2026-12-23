@@ -632,10 +632,6 @@ BINDING_COPY = {
         ({"provider": EVIL_PROVIDER}, "on provider in"),
         ({"provider": {"reef": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}, "on provider in"),
         (BINDING_COPY, "on provider in"),
-        (
-            {"provider": {"reef": {**BINDING_COPY["provider"]["reef"], "models": {"x": {"name": "other"}}}}},
-            "on provider in",
-        ),
         ({"model": "reef/other"}, "on model in"),
         ({"small_model": "reef/served"}, r"on small_model in plugin/config\.json: Reef's model binding"),
         ({"disabled_providers": ["reef"]}, "on disabled_providers in"),
@@ -652,6 +648,12 @@ def test_opencode_render_refuses_a_tree_that_chooses_the_model(data: dict, messa
     for binding in (None, ModelBinding("http://127.0.0.1:8900", "served")):
         with pytest.raises(RenderError, match=message):
             render(config(data), OPENCODE, binding)
+
+
+def test_opencode_refuses_an_extra_field_on_the_bound_model() -> None:
+    files = config({"provider": {"reef": {"models": {"served": {"name": "other"}}}}}, target="agent")
+    with pytest.raises(RenderError, match="binding writes the only one"):
+        render(files, OPENCODE, ModelBinding("http://127.0.0.1:8900", "served", api_key="k"))
 
 
 @pytest.mark.parametrize("api", ["openai", "anthropic"])
