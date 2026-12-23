@@ -248,7 +248,8 @@ def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_p
         step(backend)
     # The stop raised out of the method, and the two calls before it are on file.
     record = steps_dir(tmp_path / "greedy") / "1"
-    assert len(read_json(record / "calls.json")) == 2 and list((record / "output").iterdir()) == []
+    assert [call["params"] for call in read_json(record / "calls.json")] == [{}, {}]
+    assert list((record / "output").iterdir()) == []
 
 
 def test_a_rejected_removal_keeps_its_null_in_the_metrics(tmp_path: Path) -> None:
