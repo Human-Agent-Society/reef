@@ -19,6 +19,12 @@ harness:
   # none, which runs the agent unisolated (trusted clients only).
   agent:
     timeout_s: 1800
+  # The gateway for images, embeddings, speech and decisions that the agent's trials reach, for every scenario of
+  # this deployment. Without REEF_MULTIMODAL_API_KEY, Reef uses the upstream's key when the upstream is this gateway;
+  # without either, those routes answer 501. For another gateway, set preset: openai-compatible and its url.
+  multimodal:
+    preset: openrouter
+    api-key: ${REEF_MULTIMODAL_API_KEY}
   # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one
   # directory per scenario. It stays outside the checkout: with sandbox.harness-agent.provider none the agent works
   # in a step's directory, and pi reads every AGENTS.md and CLAUDE.md in the directories above it.

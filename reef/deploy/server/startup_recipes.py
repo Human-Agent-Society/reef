@@ -244,12 +244,13 @@ def with_harness_components(
     ``runs_training``, the process is a training service, and the result also holds a new
     ``HarnessTrainingComponent`` built from the section and those models
     (``HarnessTrainingComponent.from_settings``), whose run workers ``worker_executor`` places; ``environ`` holds
-    the variables that its sandbox and its agent's isolation read. No other process builds the component. For
-    ``harness`` None, the result is ``live``. The served endpoint must be in ``live`` before the call, because the
+    the variables that its sandbox and its agent's isolation read, and the one that
+    ``harness.multimodal.api-key-env`` names. No other process builds the component. For ``harness`` None,
+    the result is ``live``. The served endpoint must be in ``live`` before the call, because the
     models read it once. A deployment that also trains weights names the harness component in the evaluation calls.
 
-    Raise ``ConfigError`` for a ``harness`` section that names no usable executor, agent or model. The training
-    service builds the job objects of each job's harness settings when the job runs
+    Raise ``ConfigError`` for a ``harness`` section that names no usable executor, agent, multimodal gateway or
+    model. The training service builds the job objects of each job's harness settings when the job runs
     (``HarnessTrainingComponent.job_objects``).
     """
     if harness is None:

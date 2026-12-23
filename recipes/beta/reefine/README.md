@@ -97,7 +97,6 @@ Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
 | `recipe.implementation` | string | required | `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in [`recipe.py`](recipe.py) |
 | `recipe.config.training-mode` | string | `manual` | `manual` runs one job per request. `auto` also runs one job per report, which learns one skill from it. The method reads every report as a failure, so report failures only |
 | `recipe.config.evolution.method.config.trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
-| `recipe.config.evolution.method.config.multimodal` | object | none | The gateway for images, speech, embeddings and decisions: `preset`, `url`, and `api_key` or `api_key_env` ([`multimodal.py`](../../../reef/train/harness_backend/methods/reefine/multimodal.py)) |
 | `recipe.config.evolution.evaluation.tasks` | list of strings | required | The tasks of the evaluation; the example names the health task |
 | `recipe.config.evolution.evaluation.policy` | string | `floor` | With your own `tasks` and a `scorer`, set `compare` to require a better score |
 | `recipe.config.evolution.evaluation.scorer` | string | the health task's | The class that scores a task |
@@ -117,6 +116,10 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 - `harness.agent`: the `timeout_s` (1800 s) of the agent, as
   [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads it. `null` answers in text, as
   [`configs/serve-demo.yaml`](examples/configs/serve-demo.yaml) does.
+- `harness.multimodal`: the gateway for images, speech, embeddings and decisions that the agent's trials reach. The
+  operator sets it once for the deployment, and
+  [the multimodal gateway](../../../docs/reference/configuration-harness.rst#the-multimodal-gateway) describes its
+  keys. The example names OpenRouter with the key of `REEF_MULTIMODAL_API_KEY`.
 - `sandbox.harness-agent.provider`: where the agent runs. Unset, it runs in the host's sandbox where the host has one.
 - `harness.state_dir`: with `sandbox.harness-agent.provider: none`, keep it outside every directory with an `AGENTS.md`
   or `CLAUDE.md` above it, because pi reads them.
@@ -156,7 +159,6 @@ reefine/
   trial_driver.mjs     the scripted trial runner on the pi SDK
   pi_extension_api.md  the summary of pi's extension API that the agent reads
   harness_facts/       the facts of each adapter other than pi (<adapter>.yaml)
-  multimodal.py        the image, speech, embedding and decision gateway settings
 ```
 
 The method's tests are in

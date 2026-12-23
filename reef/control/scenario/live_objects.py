@@ -48,6 +48,7 @@ from reef.train.component import (
     component_root,
 )
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
+from reef.train.harness_backend.methods import build_method
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.objectives import check_objective_name
 
@@ -467,6 +468,22 @@ def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
         one.job_settings()
 
 
+def check_method_configs(recipe: Recipe) -> None:
+    """Check that the method of each harness recipe of ``recipe`` (``component_recipes``) builds from its
+    ``evolution.method.config``. Raise ``RecipeConfigError`` otherwise, with the method's message.
+
+    Purpose: a mount (``ScenarioRegistry.check_recipe``) runs it, not each load of a stored recipe. A scenario whose
+    stored recipe has a config that its method now refuses goes on serving, and the training service refuses its jobs
+    with the same message.
+    """
+    for _, one in component_recipes(recipe):
+        if isinstance(one, HarnessEvolutionRecipe):
+            try:
+                build_method(one.evolution.method, setting="evolution.method")
+            except (TypeError, ValueError, ReefError) as exc:
+                raise RecipeConfigError(str(exc)) from exc
+
+
 def check_recipe_components(recipe: Recipe, live: LiveObjects) -> None:
     """Check that the deployment declares each component that ``recipe`` trains (``Recipe.trained_component``) and
     each component that a composite binds: ``weights`` needs a training backend, and ``harness`` a ``harness``
@@ -731,6 +748,7 @@ __all__ = [
     "LiveObjects",
     "ServedEndpoint",
     "check_harness_objects",
+    "check_method_configs",
     "check_recipe_components",
     "check_recipe_objects",
     "check_root_start",

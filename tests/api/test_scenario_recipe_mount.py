@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import AcceptsOnlyRule
 from tests.support.artifact_evaluations import ArtifactRuntime
 from tests.support.harness_jobs import evolution_config
+from tests.support.polling import async_wait_until
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
 from tests.support.training_deployment import LocalServingFactory
@@ -309,6 +310,55 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
             moved = {"implementation": HARNESS, "config": evolution_config(adapter="codex")}
             refused = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": moved})
             assert refused.status == 400, await refused.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_recipe_that_sets_the_multimodal_gateway_does_not_mount_and_a_stored_one_still_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway is the deployment's (``harness.multimodal``). A scenario whose recipe an earlier Reef stored with
+    the key loads and serves its harness. Its training request waits, with the error that names the setting in the
+    training status, until a mount without the key."""
+    settings = harness_deployment(tmp_path, monkeypatch)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    method = {"module": "reefine", "config": {"trial_timeout_s": 30}}
+    (tmp_path / "seed").mkdir()
+    (tmp_path / "seed" / "rules.md").write_text("Answer briefly.\n")
+    config = {**evolution_config(method=method, seed=str(tmp_path / "seed")), "training_mode": "manual"}
+    current = {"implementation": HARNESS, "config": config}
+    former = deep_merge(current, {"config": {"evolution": {"method": {"config": {"multimodal": {"preset": "x"}}}}}})
+    message = "set harness.multimodal in the deployment file"
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        dispatcher.lifecycle.create_scenario("agents", recipe=current)
+        with pytest.raises(ValueError, match=message):
+            dispatcher.settings.set_recipe("agents", former)
+        assert dispatcher.storage.read_settings("agents").recipe == current
+        dispatcher.storage.write_settings("agents", replace(dispatcher.storage.read_settings("agents"), recipe=former))
+
+    app = assembly.build_app(settings, environ={})
+    dispatcher = get_dispatcher(app)
+    headers = {**AUTH, "x-reef-scenario": "agents"}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert dispatcher.lifecycle.registry.get_or_create("agents") is not None
+            assert dispatcher.lifecycle.registry.preload_errors == {}
+            pulled = await client.get("/reef/harness?adapter=pi", headers=headers)
+            assert pulled.status == 200, await pulled.text()
+            body = {"text": "run the tests first", "session": "", "artifact_id": ""}
+            asked = await client.post("/reef/train", headers=headers, json=body)
+            assert asked.status == 200, await asked.text()
+            await async_wait_until(lambda: message in str(dispatcher.training_status.build()["error"]))
+            assert dispatcher.lifecycle.registry.require("agents").training_requests.queued()
+            # A mount without the key repairs the scenario, and the request runs.
+            repaired = await client.post("/reef/scenarios/agents/update", headers=AUTH, json={"recipe": current})
+            assert repaired.status == 200, await repaired.text()
+            await async_wait_until(
+                lambda: not dispatcher.lifecycle.registry.require("agents").training_requests.queued()
+            )
 
     asyncio.run(run())
 

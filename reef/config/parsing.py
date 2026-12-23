@@ -34,6 +34,7 @@ from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import routing_deployment_settings
 from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 from reef.train.harness_backend.agent.settings import agent_program
+from reef.train.harness_backend.multimodal import multimodal_gateway
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 
@@ -132,9 +133,9 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
 
 
 def check_component_sections(settings: ServiceSettings) -> None:
-    """Read the ``observability`` sections, ``inference.models``, and the models and the agent of the ``harness``
-    section, as the services read them when they build their components. Raise ``ValueError`` for a section that its
-    reader refuses.
+    """Read the ``observability`` sections, ``inference.models``, and the models, the agent and the multimodal gateway
+    of the ``harness`` section, as the services read them when they build their components. Raise ``ValueError`` for a
+    section that its reader refuses.
 
     Only a start of the whole deployment calls it, so that a wrong key stops ``reef serve`` before any process starts.
     One service, or a tool that reads the file for another section, does not: the reader of a section checks it. The
@@ -152,6 +153,8 @@ def check_component_sections(settings: ServiceSettings) -> None:
         ModelMetadata.from_config(entry)
     if harness.agent is not None:
         agent_program(harness.agent)
+    if harness.multimodal is not None:
+        multimodal_gateway(harness.multimodal)
 
 
 def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
