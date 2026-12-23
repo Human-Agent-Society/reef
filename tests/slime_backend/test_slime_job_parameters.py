@@ -140,6 +140,10 @@ def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     with pytest.raises(ValueError, match=r"the harbor parameter takes no \['step_deadline_seconds'\]"):
         SlimeJobParameters.from_parameters(parameters)
     assert not jsonschema.Draft202012Validator(slime_parameters_schema("task")).is_valid(parameters)
+    # Null sets nothing.
+    absent = SlimeJobParameters.from_parameters({"objective": "slime_dataset", "harbor": {}})
+    null = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": None}}
+    assert SlimeJobParameters.from_parameters(null) == absent
 
 
 def test_harbor_and_the_objective_are_independent() -> None:

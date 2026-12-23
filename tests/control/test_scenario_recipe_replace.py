@@ -196,6 +196,13 @@ def test_a_recipe_left_by_an_interrupted_creation_is_not_the_recipe_of_the_next_
     # JSON's true and 1 are equal in Python, and still two recipes.
     left, given = ({"implementation": POLICY, "config": {"job_parameters": {"x": value}}} for value in (True, 1))
     dispatcher.storage.write_settings("art", ScenarioSettings(recipe=left))
+    with monkeypatch.context() as patch:
+        # A creation that fails before the registration leaves the settings that it found.
+        patch.setattr(registry.factory, "load_or_create", fail)
+        with pytest.raises(ValueError, match="does not open"):
+            dispatcher.lifecycle.create_scenario("art", recipe=given)
+    found = dispatcher.storage.read_settings("art").recipe
+    assert found is not None and found["config"]["job_parameters"]["x"] is True
     dispatcher.lifecycle.create_scenario("art", recipe=given)
     kept = dispatcher.storage.read_settings("art").recipe
     assert kept is not None and kept["config"]["job_parameters"]["x"] is not True

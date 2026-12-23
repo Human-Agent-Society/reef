@@ -716,8 +716,7 @@ class ScenarioRegistry:
             stored = self.storage.read_settings(scenario)
             # Without a registration, ``stored`` is of a creation that did not finish.
             initial = ScenarioSettings(recipe=recipe, serves=serves, owner=owner) if created else stored
-            # Python finds the recipes of an interrupted creation and of this one equal when they differ in 1 and true, so
-            # a given recipe is always written.
+            # Python finds recipes equal that differ in 1 and true, so a given recipe is always written, here and below.
             if initial != stored or (created and recipe is not None):
                 # Stored before the root, so that the root holds the recipe's default start, and the first load reads
                 # the items of the owner.
@@ -731,7 +730,7 @@ class ScenarioRegistry:
                         kept = replace(initial, recipe=None)
                     else:
                         kept = stored
-                    if kept != initial:
+                    if kept != initial or recipe is not None:
                         self.storage.write_settings(scenario, kept)
                 raise
             if created and current.snapshot_queries.root_source.empty_weights:
