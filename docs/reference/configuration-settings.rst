@@ -204,7 +204,10 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
 
    ``data.url`` : string : unset
-       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback.
+       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback or in data.plain-http-hosts.
+
+   ``data.plain-http-hosts`` : list : []
+       Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or wildcard. The reads then send their token and get their answers over the network in plain text, so name only a host inside a private network that you trust. Empty allows loopback only.
 
    ``data.credentials`` : plugin : unset
        Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.

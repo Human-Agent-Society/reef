@@ -8,8 +8,8 @@ service, not control, and no recipe opens a store.
 
 Each read sends the credential that the deployment's ``DataServiceCredentials`` gives for the read's scenario: the
 deployment's service token by default (``StaticDataServiceCredentials``), or a plugin's (``data.credentials``), such
-as a short credential for that scenario alone. The service URL uses HTTPS unless its host is loopback, so the
-credential never crosses the network in plain text, and the reads ignore proxy settings of the environment.
+as a short credential for that scenario alone. The service URL uses HTTPS unless its host is loopback or one that the
+deployment names (``data.plain-http-hosts``), and the reads ignore proxy settings of the environment.
 """
 
 from __future__ import annotations
@@ -112,18 +112,26 @@ def read_json(
 class ServiceTaskStoreReads(TaskStoreReads):
     """The reads of the task store ``name`` of ``scenario``, which the data service at ``url`` answers.
 
-    Values: ``url`` is the data service's base URL without a trailing slash, with HTTPS unless its host is loopback
-    (``service_url``), ``credentials`` the source of each read's bearer token, and ``scenario`` and ``name`` non-empty
+    Values: ``url`` is the data service's base URL without a trailing slash, with HTTPS unless its host is loopback or
+    one of ``http_hosts`` (``service_url``), ``credentials`` the source of each read's bearer token, and ``scenario`` and ``name`` non-empty
     strings. Each read sends one request with the
     credential of ``scenario``; an answer other than 200, a request that fails, or a source that gives no credential
     raises ``TaskStoreError``.
     Purpose: ``ServiceTaskReads.open`` makes one.
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str, name: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        name: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
         if not scenario or not name:
             raise ValueError("a task store read names the scenario and the store")
-        self.url = service_url(url, "data.url")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
         self.name = name
@@ -156,7 +164,9 @@ class DataServiceReads:
     """Where recipe code in control reads a scenario's stores: the data service.
 
     Values: ``url`` is the service's base URL, kept without surrounding spaces and without a trailing slash: an
-    HTTP(S) origin and literal base path (``service_url``), with HTTPS unless its host is loopback. ``credentials`` gives the bearer token of each read (``DataServiceCredentials``).
+    HTTP(S) origin and literal base path (``service_url``), with HTTPS unless its host is loopback or one of
+    ``http_hosts``, the hosts that the deployment trusts with plain HTTP (``data.plain-http-hosts``). ``credentials``
+    gives the bearer token of each read (``DataServiceCredentials``).
 
     Operations: ``task_reads(scenario)`` opens the data service's reads of the task stores of ``scenario``.
     Purpose: the service assembly makes one for a deployment that sets ``data.url`` and puts it in the process's
@@ -165,19 +175,20 @@ class DataServiceReads:
 
     url: str
     credentials: DataServiceCredentials
+    http_hosts: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.url, str):
             raise ValueError("data.url must be a non-empty URL")
-        object.__setattr__(self, "url", service_url(self.url.strip(), "data.url"))
+        object.__setattr__(self, "url", service_url(self.url.strip(), "data.url", http_hosts=self.http_hosts))
 
     def task_reads(self, scenario: str) -> ServiceTaskReads:
         """The data service's reads of the task stores of ``scenario``."""
-        return ServiceTaskReads(self.url, self.credentials, scenario)
+        return ServiceTaskReads(self.url, self.credentials, scenario, http_hosts=self.http_hosts)
 
     def sample_listing(self, scenario: str) -> ServiceSampleListing:
         """The data service's listing of the samples of ``scenario``."""
-        return ServiceSampleListing(self.url, self.credentials, scenario)
+        return ServiceSampleListing(self.url, self.credentials, scenario, http_hosts=self.http_hosts)
 
 
 class ServiceTaskReads(TaskReads):
@@ -189,15 +200,23 @@ class ServiceTaskReads(TaskReads):
     data service (``data.url``).
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
         if not scenario:
             raise ValueError("a task read names the scenario")
-        self.url = service_url(url, "data.url")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
+        self.http_hosts = http_hosts
 
     def open(self, name: str) -> ServiceTaskStoreReads:
-        return ServiceTaskStoreReads(self.url, self.credentials, self.scenario, name)
+        return ServiceTaskStoreReads(self.url, self.credentials, self.scenario, name, http_hosts=self.http_hosts)
 
 
 class ServiceSampleListing(SampleListing):
@@ -208,10 +227,17 @@ class ServiceSampleListing(SampleListing):
     ``TaskStoreError``. Purpose: ``DataServiceReads.sample_listing`` makes one for the trainers of a scenario.
     """
 
-    def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        credentials: DataServiceCredentials,
+        scenario: str,
+        *,
+        http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
         if not scenario:
             raise ValueError("a sample listing names the scenario")
-        self.url = service_url(url, "data.url")
+        self.url = service_url(url, "data.url", http_hosts=http_hosts)
         self.credentials = credentials
         self.scenario = scenario
 

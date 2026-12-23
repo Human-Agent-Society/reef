@@ -1551,12 +1551,13 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
     assert control.settings.scenario_settings("math")["served"] == {"weights": {}}
 
 
-def deployment(tmp_path, runtime):
+def deployment(tmp_path, runtime, backends=None):
     """Control and an inference worker on the record and coordination files of ``tmp_path``, as one start of the
-    service has them."""
+    service has them. ``backends`` is the artifact store that a start before this one left."""
     recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
-    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    if backends is None:
+        backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     control = assemble_dispatcher(
         backends,
@@ -1586,7 +1587,7 @@ def test_a_restart_of_a_scenario_that_serves_nothing_starts_no_engine(tmp_path):
 
     restarted_runtime = PausedRuntime()
     restarted_runtime.release.set()
-    restarted, restarted_worker = deployment(tmp_path, restarted_runtime)
+    restarted, restarted_worker = deployment(tmp_path, restarted_runtime, worker.backends)
     try:
         routes = restarted.coordination.served_models
         assert not restarted.lifecycle.registry.get_or_create("math").serves

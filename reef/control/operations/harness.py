@@ -293,20 +293,18 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
 def locked_file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Iterator[Scenario]:
     """Hold the existing file-serving scenario ``scenario_name`` at its newest commit under its scenario lock.
 
-    Raise ``ArtifactNotFoundError`` for an unknown scenario or one that serves no files. Never creates a scenario.
+    Raise ``ScenarioNotFoundError`` for an unknown scenario, and ``ArtifactNotFoundError`` for one that serves no
+    files. Never creates a scenario.
     """
     if not dispatcher.scenarios.has(scenario_name):
-        raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
-    try:
-        with dispatcher.lifecycle.access.locked(scenario_name) as scenario:
-            if scenario.components.files_component is None:
-                raise ArtifactNotFoundError(
-                    f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness "
-                    "evolution recipe on a deployment with a harness section."
-                )
-            yield scenario
-    except ScenarioNotFoundError as exc:
-        raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}") from exc
+        raise ScenarioNotFoundError(f"unknown scenario {scenario_name!r}")
+    with dispatcher.lifecycle.access.locked(scenario_name) as scenario:
+        if scenario.components.files_component is None:
+            raise ArtifactNotFoundError(
+                f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness "
+                "evolution recipe on a deployment with a harness section."
+            )
+        yield scenario
 
 
 def files_trainer(scenario: Scenario) -> Trainer:

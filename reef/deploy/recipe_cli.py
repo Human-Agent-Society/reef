@@ -2,10 +2,11 @@
 
 ``reef recipe run SCENARIO DIRECTORY`` checks the directory's ``recipe.yml`` (``read_recipe_directory_manifest``),
 packs the directory as a ``tar.gz`` (``pack_recipe_directory``), puts it at ``PUT /reef/recipe-sources/{sha256}``,
-creates the scenario when it does not exist (``POST /reef/scenarios``, with ``--model`` as a new scenario's model),
-and starts a run of it (``POST /reef/scenarios/{scenario}/recipe-runs``). ``reef recipe status`` reads the runs, and
-``reef recipe stop`` stops one. Each request takes the service token. The Reef server must keep recipe sources
-(``reef.recipe-sources``) and run the rounds (``reef.recipe-api-url`` and an evaluation service with Harbor).
+and sends ``POST /reef/scenarios`` with ``recipe_run``: one request that creates the scenario when it does not exist,
+with ``--model`` as its model, and starts a run. A run that Reef refuses creates no scenario. ``reef recipe status``
+reads the runs, and ``reef recipe stop`` stops one. Each request takes the service token. The Reef server must
+keep recipe sources (``reef.recipe-sources``) and run the rounds (``reef.recipe-api-url`` and an evaluation service
+with Harbor).
 """
 
 from __future__ import annotations
@@ -122,14 +123,13 @@ def run_recipe(
     data = pack_recipe_directory(directory)
     digest = hashlib.sha256(data).hexdigest()
     server.call("PUT", f"/reef/recipe-sources/{digest}", data, "application/gzip")
-    creation: dict[str, Any] = {"name": scenario}
+    recipe_run: dict[str, Any] = {"source": digest}
+    if config:
+        recipe_run["config"] = config
+    creation: dict[str, Any] = {"name": scenario, "recipe_run": recipe_run}
     if model is not None:
         creation["model"] = model
-    server.send("POST", "/reef/scenarios", creation)
-    body: dict[str, Any] = {"source": digest}
-    if config:
-        body["config"] = config
-    return server.send("POST", f"/reef/scenarios/{quote(scenario)}/recipe-runs", body)
+    return server.send("POST", "/reef/scenarios", creation)["recipe_run"]
 
 
 def read_config(value: str) -> dict[str, Any]:

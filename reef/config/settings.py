@@ -598,7 +598,16 @@ class ServiceSettings:
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
             "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
-            "unless its host is loopback."
+            "unless its host is loopback or in data.plain-http-hosts."
+        ),
+    )
+    data_plain_http_hosts: tuple[str, ...] = config_option(
+        (),
+        public_path=("data", "plain_http_hosts"),
+        help=(
+            "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
+            "wildcard. The reads then send their token and get their answers over the network in plain text, so name "
+            "only a host inside a private network that you trust. Empty allows loopback only."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
@@ -896,6 +905,7 @@ class ServiceSettings:
         return DataSection(
             max_task_archive_bytes=self.max_task_archive_bytes,
             data_url=self.data_url,
+            data_plain_http_hosts=self.data_plain_http_hosts,
             data_credentials=self.data_credentials,
             task_import_manifest=self.task_import_manifest,
             task_import_tasks_root=self.task_import_tasks_root,
@@ -1027,6 +1037,7 @@ class ServiceSettings:
             task_file_dir=stg.task_file_dir,
             max_task_archive_bytes=dat.max_task_archive_bytes,
             data_url=dat.data_url,
+            data_plain_http_hosts=dat.data_plain_http_hosts,
             data_credentials=dat.data_credentials,
             recipe_host=srv.recipe_host,
             recipe_sources=srv.recipe_sources,
@@ -1060,10 +1071,11 @@ class ServiceSettings:
             self.storage,
             self.training,
             self.inference,
-            self.data,
             self.teacher,
             self.observability,
         )
+        # The data section also keeps its plain-HTTP hosts without repeats.
+        object.__setattr__(self, "data_plain_http_hosts", self.data.data_plain_http_hosts)
 
     def routed_service(self) -> RoutedServiceSettings:
         """The settings that the controller of a routing deployment reads."""

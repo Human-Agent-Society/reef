@@ -6,7 +6,7 @@ artifact from an item keeps its one artifact ID in each scenario (RFC #1218). A 
 (``ArtifactSources``) opens the files there, and the dispatcher checks them against the component's layout and
 stores a copy, or a reference to a revision that cannot change, in a temporary directory under
 ``ArtifactImports.work_dir`` before it publishes it (``Dispatcher.import_artifact``). A new scenario can also start
-from an artifact item (RFC #1062, RFC #1070): ``ArtifactImports.create_from_item`` reads the item, and the scenario
+from an artifact item (RFC #1062, RFC #1070): ``ArtifactImports.item_start`` reads the item, and the scenario
 factory checks it and writes it as the new scenario's root snapshot. No aiohttp types appear here.
 ``reef.control.api.routes.artifact_imports`` and the create route of ``reef.control.api.routes.scenarios`` adapt it to HTTP.
 """
@@ -22,7 +22,6 @@ from typing import Any
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.registration import ItemStart
-from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.storage.data.items import ItemNotFoundError, StoredItem
@@ -37,7 +36,7 @@ class ArtifactImports:
     directory when it ends. A copied import of a full model needs its size there, and again in the artifact store;
     an import by reference needs neither.
     Purpose: the service builds it from ``storage.artifact_sources`` and ``storage.artifact_cache_dir``. The
-    import route calls ``import_source`` and ``import_item``, and the create route calls ``create_from_item``.
+    import route calls ``import_source`` and ``import_item``, and the create route calls ``item_start``.
     """
 
     sources: ArtifactSources
@@ -99,21 +98,16 @@ class ArtifactImports:
             dispatcher, scenario, component, source_uri_of(item), item=item_identity(dispatcher, item)
         )
 
-    def create_from_item(
-        self, dispatcher: Dispatcher, scenario: str, owner: str, component: str | None, item_id: str, *, serves: bool
-    ) -> tuple[Scenario, bool]:
-        """The scenario ``scenario``, and True exactly when this call created it: a new scenario's root snapshot holds
-        the artifact item ``item_id`` of ``owner`` in ``component``, with the item's identity (``item_identity``,
-        ``DispatcherLifecycle.create_scenario``), and the scenario serves it exactly when ``serves`` is true.
+    def item_start(self, dispatcher: Dispatcher, owner: str, component: str | None, item_id: str) -> ItemStart:
+        """The start of a new scenario from the artifact item ``item_id`` of ``owner`` in ``component``, with the item's
+        identity (``item_identity``). ``DispatcherLifecycle.create_scenario`` checks it and writes it as the root.
 
-        The item is read and its files opened first, so an item that cannot be read registers nothing. Raise as
-        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``DispatcherLifecycle.create_scenario`` does for an item that
-        the component's layout or admission check refuses.
+        It reads the item and opens its files, so an item that cannot be read registers nothing. Raise as
+        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do.
         """
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
-        start = ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
-        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves)
+        return ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
 
 
 def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> StoredItem:

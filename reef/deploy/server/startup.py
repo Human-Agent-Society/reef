@@ -279,9 +279,12 @@ def with_service_connections(
     live = replace(live, recipe_host=recipe_host, recipe_calls=recipe_calls, recipe_sources=recipe_sources)
     if runs_control and settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
-        live = replace(
-            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
+        reads = DataServiceReads(
+            url=settings.data_url,
+            credentials=data_credentials(settings, env),
+            http_hosts=frozenset(settings.data_plain_http_hosts),
         )
+        live = replace(live, data_service=reads)
     return live
 
 
@@ -482,6 +485,7 @@ def add_server_workers(
                 slots=settings.evaluation_max_sandboxes,
                 on_stop=settings.evaluation_on_stop,
                 finish_timeout_s=settings.evaluation_finish_timeout_s,
+                work_directory=Path(settings.artifact_work_dir) / "evaluation-trials",
             )
         )
         # Template preparation has its own slots so waiting for a builder leaves rollout workers available.

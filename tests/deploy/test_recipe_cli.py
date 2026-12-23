@@ -100,6 +100,12 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
             assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == run["run_id"]
             await asyncio.to_thread(cli_main, ["recipe", "stop", "s", run["run_id"], *base])
             assert json.loads(capsys.readouterr().out)["state"] == "stopped"
+            # A run that Reef refuses creates no scenario: this deployment declares no harness.
+            manifest = directory / "recipe.yml"
+            manifest.write_text(MANIFEST.replace("config:", "target: harness\nconfig:").replace("[sft]", "[reefine]"))
+            with pytest.raises(DeployConfigError, match="does not declare"):
+                await asyncio.to_thread(run_recipe, reef, "refused", directory)
+            assert dispatcher.lifecycle.registry.directory.names() == ("s",)
             # A refusal names what Reef said.
             with pytest.raises(DeployConfigError, match="Reef refused"):
                 await asyncio.to_thread(run_recipe, ReefServer(url, "wrong-token"), "s", directory)
