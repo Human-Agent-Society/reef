@@ -2,31 +2,62 @@
 
 SPADE is self play for task generation: one policy writes Harbor tasks as the Environment Designer and learns in them
 as the Reasoning Agent. The task generator follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive
-synthetic executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). The
-SPADE is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
+synthetic executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). SPADE
+is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
 [#482](https://github.com/Human-Agent-Society/reef/issues/482) and
 [#498](https://github.com/Human-Agent-Society/reef/issues/498)).
 
 - **You will:** train `Qwen/Qwen3-8B` on Tinker on shell tasks that the model writes for itself, one generation after
   the other.
 - **You need:**
-  - a Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]' -e ./third_party/reef-client`;
+  - a Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]'`;
   - a Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`;
   - Docker on the host of Reef and on the training host, and the `harbor` command line on the training host.
 
-There are two forms. `recipe/` is the recipe as a recipe directory, whose script decides every round. The example still
-mounts the recipe classes of this directory, with Reef's generator process.
+**Use the recipe directory, `recipe/`**: it runs as it is, and its script decides every round. The older form, the recipe
+classes with a [recipe file](#run-the-older-recipe-file), needs a training algorithm of your own.
 
-## Run the recipe directory
+## Run the example
 
-The deployment needs the two keys that run recipe directories, `reef.recipe-sources` and `reef.recipe-api-url`, as in
-[minimal](../../minimal/README.md). The `serve.yaml` of the example does not set them, so add them to a copy. The
-recipe directory needs no `generator` section. Then start the recipe on a new scenario:
+The recipe directory runs on the example's Tinker deployment, with two more keys. Copy
+[`serve.yaml`](examples/tinker/serve.yaml) to `my-serve.yaml`, remove its `generator` section, and add these keys to its
+`reef` section:
+
+```yaml
+reef:
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_SPADE_STATE_DIR}/recipe-sources
+  # Each round runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
+```
+
+Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags below replace `reef.host`
+and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal` explains them).
+Other machines may then reach Reef, so the first line makes a random token, in a file that only you can read. With
+Docker Desktop, leave out the flags. Start Reef:
 
 ```bash
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
+export TINKER_API_KEY=tml-your-key REEF_SPADE_STATE_DIR="$PWD/work/spade"
+reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+```
+
+When `/healthz` answers, start the recipe on a new scenario in a second terminal:
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run spade recipes/beta/spade/recipe --model Qwen/Qwen3-8B \
   --config @recipes/beta/spade/examples/tinker/config.json
 ```
+
+`reef recipe status spade` shows the runs, `reef recipe status spade RUN_ID` the newest rounds of one, and
+`reef recipe stop spade RUN_ID` stops it.
+
+### How a generation goes
 
 A round goes on until it has to wait, and the next round goes on there. One generation takes these steps:
 
@@ -43,8 +74,8 @@ A round goes on until it has to wait, and the next round goes on there. One gene
 5. **Close.** The script keeps a report in its state. The regret of a task is its mean reward with the hint minus its
    mean reward without it. The Designer's score of a proposal is the regret, at least 0, and 0 for a refused proposal.
    A task without a reward with its hint has no regret and no score: the report holds null for them, and the next
-   prompt says "not measured". A task whose reply has no hint has regret 0. The script also prints each report as JSON, but a round that stops can lose that
-   line.
+   prompt says "not measured". A task whose reply has no hint has regret 0. The script also prints each report as JSON,
+   but a round that stops can lose that line.
 
 After the last generation, the run is `finished`. A new run starts from generation 0, without the results of the run
 before.
@@ -72,16 +103,16 @@ regret also holds what the training changed. With several jobs in a generation, 
 service, the two can be further apart. `artifacts` of each proposal in the report names both versions: the training start
 of the job, and the version that the plays ran on. Null means that Reef does not name the version.
 
-## Run the example
+### Run the older recipe file
 
-The example also needs the `harbor` command line on the host of the generator. The tasks root must
-be under a path that Docker shares with the host (on macOS, under the home directory). It needs a `TinkerAlgorithm`
-with its `prepare_job` in `recipe.config.job_parameters.objective`
+This form runs the tasks through Reef's generator process, which needs the `harbor` command line on its host. The tasks
+root must be under a path that Docker shares with the host (on macOS, under the home directory). The form needs a
+`TinkerAlgorithm` with its `prepare_job` in `recipe.config.job_parameters.objective`
 ([Write an algorithm](../../../docs/developer-guide/write-an-algorithm.rst)). `recipe.yaml` names the placeholder
 `my_methods.tinker:MyAlgorithm`; replace it.
 
 ```bash
-export TINKER_API_KEY=... REEF_TOKEN=reef-local REEF_SPADE_STATE_DIR="$PWD/work/spade"
+export TINKER_API_KEY=tml-your-key REEF_TOKEN=reef-local REEF_SPADE_STATE_DIR="$PWD/work/spade"
 reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
 reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
 ```
@@ -103,10 +134,12 @@ Designer may read, then `validate`.
 
 ## What it trains
 
+The recipe reads no report: the tasks and their rewards come from the rounds.
+
 The served model's weights, on tasks that the served model writes. The two forms train on the same rollouts: those of
 the training job, with the rewards of the task's verifier.
 
-In the example, each round of the generated-task method is one SPADE generation:
+With the recipe file, each round of the generated-task method is one SPADE generation:
 
 1. The Designer writes `count` tasks through the
    [generator](../../../docs/reference/configuration.rst#the-generator-section), and Harbor's oracle and nop agents check
@@ -129,46 +162,51 @@ the failures of live traffic, use [continual environments](../continual_envs/REA
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
 
-- `description` (required): what the tasks are about.
-- `generations` (20): the generations of the run.
-- `count` (8): the Designer's proposals in each generation, 1 to 64.
-- `skills` (none): the skills that the proposals cycle through.
-- `difficulty` (`medium`): `easy`, `medium` or `hard`, the difficulty that the Designer aims for.
-- `turn_limit` (12): the turn limit that the Designer writes for.
-- `grounding` (none): the text of a document that the tasks build on. The prompt holds its first 6000 characters.
-- `model` (`active`), `model_api` (`openai` or `responses`), `model_options` and `model_timeout_seconds` (1800): the
-  Designer's calls. `model_options` holds more fields of each request.
-- `model_url` and `model_api_key_env` (none): a Designer outside Reef.
-- `check_concurrency` (1): the most sandboxes of one check.
-- `eval_fraction` (0) and `split_seed` (0): the accepted tasks that go to the scenario's `eval` split. They do not
-  train, get no play with the hint, and do not go into the prompts.
-- `job_tasks` (4): the most tasks of one job.
-- `objective` (`group_mean_baseline`) and `job_parameters`: the training of each job, such as Tinker's `rollout`.
-- `hint_plays` (2) and `hint_concurrency` (2): the rollouts of each trained task with its hint, 0 to 64, and the most
-  of them at once. An evaluation plays them on the model that the scenario serves, with Reef's `terminus-2` agent.
-- `hint_agent_options` (none): the options of that agent
-  ([what the regret compares](#what-the-regret-compares)).
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `description` | string | required | What the tasks are about |
+| `generations` | integer | 20 | The generations of the run |
+| `count` | integer | 8 | The Designer's proposals in each generation, 1 to 64 |
+| `skills` | list of strings | `[]` | The skills that the proposals cycle through |
+| `difficulty` | string | `medium` | The difficulty that the Designer aims for: `easy`, `medium` or `hard` |
+| `turn_limit` | integer | 12 | The turn limit that the Designer writes for, at least 2 |
+| `grounding` | string | empty | The text of a document that the tasks build on. The prompt holds its first 6000 characters |
+| `model` | string | `active` | The Designer's model; `active` is the model that the scenario serves |
+| `model_api` | string | `openai` | The API of the Designer's calls: `openai` or `responses` |
+| `model_options` | object | `{}` | More fields of each request |
+| `model_timeout_seconds` | number | 1800 | The seconds of one Designer call, at most 3000 |
+| `model_url` | string | empty | The address of a Designer outside Reef, without `/v1` |
+| `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
+| `check_concurrency` | integer | 1 | The most sandboxes of one check |
+| `eval_fraction` | number | 0 | The share of the accepted tasks that goes to the scenario's `eval` split. These tasks do not train, get no play with the hint, and do not go into the prompts |
+| `split_seed` | integer | 0 | The seed of the split. Keep it and `eval_fraction` for the life of a run |
+| `job_tasks` | integer | 4 | The most tasks of one job |
+| `objective` | string | `group_mean_baseline` | The built-in algorithm of each job, which `permissions.objectives` must list |
+| `job_parameters` | object | `{}` | The other parameters of each job, such as Tinker's `rollout` |
+| `hint_plays` | integer | 2 | The rollouts of each trained task with its hint, 0 to 64. They run on the model that the scenario serves, with Reef's `terminus-2` agent |
+| `hint_concurrency` | integer | 2 | The most of these rollouts at once |
+| `hint_agent_options` | object | `{}` | The options of that agent ([what the regret compares](#what-the-regret-compares)) |
 
-The example: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
+The recipe file: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
-Recipe file of the example (`recipe.yaml`,
+Recipe file (`recipe.yaml`,
 [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)), the
 generator's keys in `recipe.samples.generator.config`:
 
-- `generator_url` (required): the generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its
-  default host and port.
-- `count` (8): the Designer's proposals in each generation.
-- `skills` (none): the skills that the proposals cycle through.
-- `difficulty` (`medium`): `easy`, `medium` or `hard`, the difficulty that the Designer aims for.
-- `turn_limit` (12): the turn limit that the Designer writes for.
-- `grounding_path` (none): a text file added to the Designer's prompt.
-- `hint_plays` (2): the rollouts of each task with its hint; 0 turns the hint arm off.
-- `designer_report` (true): report each proposal's regret against the Designer's call.
-- `served_model` (the scenario's model): a model that Reef serves for the scenario, which the Designer and the hint
-  plays ask for.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `generator_url` | string | required | The generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its default host and port |
+| `count` | integer | 8 | The Designer's proposals in each generation |
+| `skills` | list of strings | none | The skills that the proposals cycle through |
+| `difficulty` | string | `medium` | The difficulty that the Designer aims for: `easy`, `medium` or `hard` |
+| `turn_limit` | integer | 12 | The turn limit that the Designer writes for |
+| `grounding_path` | string | none | A text file added to the Designer's prompt |
+| `hint_plays` | integer | 2 | The rollouts of each task with its hint; 0 turns the hint arm off |
+| `designer_report` | boolean | `true` | Report each proposal's regret against the Designer's call |
+| `served_model` | string | the scenario's model | A model that Reef serves for the scenario, which the Designer and the hint plays ask for |
 
 The recipe file also sets:
 
@@ -176,9 +214,10 @@ The recipe file also sets:
 - the split: `eval-fraction` and `split-seed`. Keep both fixed for the life of a scenario;
 - the rollouts, in `recipe.config.job_parameters.rollout`.
 
-Deployment file of the example (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
+Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
 
-- `generator.designer-url` and `generator.designer-model`: send the Designer to another model.
+- `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
+- `generator.designer-url` and `generator.designer-model`: with the recipe file, send the Designer to another model.
 
 ## Results
 

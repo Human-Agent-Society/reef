@@ -1,10 +1,18 @@
 Data Service REST APIs
 ======================
 
-In a split deployment, Control can submit training jobs, evaluation rollouts
-and sample generation requests to Data. Each service has its own REST
-contract on the same Data server. Workers call Data to collect and report
-work. Control can also append and read records synchronously.
+The Data Service REST APIs are the internal HTTP routes that the services of a
+split deployment can use to exchange work. Control submits training jobs,
+evaluation rollouts and sample generation requests to Data. Workers call Data to
+collect and report work. Control can also append and read records synchronously.
+Each resource has its own REST contract on the same Data server.
+
+**Status: implemented.** This page and the
+`training walkthrough <runtime-training.rst>`__ describe the API that the server
+runs. The `proposal <proposal.rst>`__ and its
+`walkthrough <walkthrough.rst>`__, `message catalog <messages.rst>`__ and
+`shared resources <resources.rst>`__ describe a wider design. The server does
+not expose the paths of that design.
 
 The following paths are relative to ``/internal/v1``. Each link opens the
 OpenAPI file for that resource. Keep `common definitions <runtime/common.yaml>`__
@@ -41,7 +49,7 @@ shows complete requests and responses from a running server.
      - Control selects a model through ``/serving/request``. Inference publishes routes with an ownership claim.
    * - `Transfers <runtime/data-transfers.yaml>`__ and `syncs <runtime/data-syncs.yaml>`__
      - ``/data/transfers`` and ``/data/syncs``
-     - Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
+     - Import, export or copy data. Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
    * - `Harness imports <runtime/harness-imports.yaml>`__ and `scenario deletions <runtime/scenario-deletions.yaml>`__
      - ``/harness/imports`` and ``/scenarios/deletions``
      - Look up a harness import or a scenario cleanup by ID.
@@ -184,9 +192,9 @@ the write for seven days. Reuse the key and body after a lost reply.
 Changing the body under that key returns HTTP 409. Reads and empty polls
 reserve no keys. Records use the separate identity rules above.
 
-The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``, ``work_request`` and
-``work_signing_key`` even when HTTP is disabled. Existing work is treated as
-appended, so a later coalescing request can create a separate queued item.
+The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``,
+``work_item.queue_sequence``, ``work_request`` and ``work_signing_key`` even when
+HTTP is disabled. Existing work is treated as appended, so a later coalescing request can create a separate queued item.
 Earlier failures retain their prior classification because their cause cannot be inferred from error text.
 Protect the store and its backups because they contain private inputs and
 the signing key. Drain workers before changing transport across a deployment.

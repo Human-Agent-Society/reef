@@ -82,8 +82,8 @@ module, which imports torch. The class checks the form of each reference when
 Python defines it. The training service checks, without importing it, that the
 module's source file defines each function, when it resolves the algorithm
 (:meth:`SlimeAlgorithm.worker_function_problems`), so a misspelt reference
-fails at ``reef serve`` and not on a GPU. Each worker imports the functions
-when it starts.
+refuses the job when it is submitted, and does not fail on a GPU. Each worker
+imports the functions when it starts.
 
 The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
 module therefore imports the algorithm's module, which imports no torch, Ray or

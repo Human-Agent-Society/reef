@@ -1,9 +1,12 @@
 HTTP API: data uploads
 ======================
 
-These routes create `data items <http-api-data-items.rst>`__ of one owner, replace a task's files, and copy items
-from or to a URI in the background. A create stores all its items or none; an identical retry changes nothing.
-Responses return ``synced`` as on the data items page.
+These routes create `data items <http-api-data-items.rst>`__ of one owner, replace a task's files, and copy items from
+or to a URI in the background. A create stores all its items or none. An identical retry changes nothing.
+
+`Item metadata <http-api-data-items.rst#item-metadata>`__ lists the metadata keys that Reef reads. ``synced`` in a
+response says whether every `sync <http-api-data-items.rst>`__ of the write ended within 30 seconds. The
+headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__.
 
 Upload trajectories
 -------------------
@@ -16,34 +19,56 @@ Upload trajectories
 
 Creates trajectory items from ATIF documents.
 
-**Request:** ``Content-Type: application/x-ndjson`` or ``application/jsonl``, at most 10 MiB:
+**Request:** ``Content-Type: application/x-ndjson`` or ``application/jsonl``. The body has 1 to 1000 ATIF documents, one
+for each nonblank line, and at most 10 MiB. Each document has:
 
 .. container:: config
 
-   body : JSON Lines
-       1 to 1000 ATIF documents, one per nonblank line, each with an ``ATIF-v`` ``schema_version``, an ``agent``
-       object, nonempty ``steps`` and a ``session_id``. ``session_id`` is the item ID, distinct in the request.
+   ``schema_version`` : string : required
+       A version that starts with ``ATIF-v``.
 
-   ``metadata`` : query, JSON object
-       The metadata of every item, ``kind`` ``trajectory``. An assigned scenario has this owner and a recipe that
-       trains on uploaded trajectories.
+   ``session_id`` : string : required
+       The ID of the item, distinct in the request.
 
-**Response:** 201 with ``{owner, items, synced}``; each item is ``{id, sequence, digest, metadata}``. A recipe skips a
-trajectory that it cannot train on, with a warning (`SFT
-<../user-guide/recipes/sft.rst#configuration>`__).
+   ``agent`` : object : required
+       The agent, as ATIF defines it.
 
-**Errors:** Reef stores nothing.
+   ``steps`` : list : required
+       The steps, at least one.
+
+Query parameter:
+
+.. container:: config
+
+   ``metadata`` : JSON object : {}
+       The metadata of every item. Its ``kind`` is ``trajectory``. A scenario in ``scenarios`` must have this owner and
+       a recipe that trains on uploaded trajectories.
+
+**Response:** 201:
+
+.. container:: config
+
+   ``owner`` : string
+       The owner.
+
+   ``items`` : list
+       The items, each ``{id, sequence, digest, metadata}``.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
+
+**Errors:**
 
 .. container:: errors
 
    400
-       An invalid document (the error names the line), metadata or assignment, or an image when the deployment trains
-       weights. A deployment whose training backend trains on images takes a JPEG, PNG, GIF or WebP image as a base64
-       ``data:`` URI in ``source.path``. It refuses an address or a file path.
+       An invalid document (the error names the line), metadata or assignment, or an image that the deployment refuses.
    409
-       An existing ID with other content.
+       An ID exists with other content. Nothing is stored.
    413
-       A body over 10 MiB. 415: another content type.
+       A body over 10 MiB.
+   415
+       Another content type.
 
 **Example:**
 
@@ -58,8 +83,16 @@ trajectory that it cannot train on, with a warning (`SFT
    .. code:: json
 
       {"owner": "my-agent", "synced": true,
-       "items": [{"id": "session-17", "sequence": 42, "digest": "5be0...",
+       "items": [{"id": "session-17", "sequence": 42,
+                  "digest": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                   "metadata": {"kind": "trajectory", "owner": "my-agent"}}]}
+
+**Images.** A deployment that trains weights refuses an image, unless its training backend trains on images. Such a
+deployment takes a JPEG, PNG, GIF or WebP image as a base64 ``data:`` URI in ``source.path``. It refuses an address or a
+file path.
+
+A recipe skips a trajectory that it cannot train on, with a warning
+(`SFT <../user-guide/recipes/sft.rst#configuration>`__).
 
 Upload tasks
 ------------
@@ -70,43 +103,101 @@ Upload tasks
 
    **Served by:** `data <services.rst#data>`__
 
-Creates task items from Harbor task directories. A task name is its item ID and matches
+Creates task items from Harbor task directories. The name of a task is its item ID. It matches
 ``[a-z0-9][a-z0-9._-]{0,99}``.
 
-**Request:** 1 to 1000 tasks in one of two forms:
+**Request:** 1 to 1000 tasks in one of two forms.
+
+*An archive*, with ``Content-Type: application/gzip`` or ``application/x-gzip``: a tar.gz with one task directory for
+each task at its top level. Reef checks each task with Harbor and copies it. The metadata comes in the query:
 
 .. container:: config
 
-   archive : application/gzip
-       A tar.gz with one task directory per task at its top level, at most ``data.max-task-archive-bytes`` (512 MiB
-       by default) and 8 GiB unpacked. A task holds at most 100,000 files, 10,000 entries in one directory and
-       500 GB in one file. Reef checks each task with Harbor and copies it. The ``metadata`` query applies to every
-       task. ``application/x-gzip`` also works.
+   ``metadata`` : query, JSON object : {}
+       The metadata of every task. Its ``kind`` is ``task``.
 
-   reference : application/json
-       ``{"tasks": [{"name", "digest"}], "metadata": {...}}``, at most 10 MiB. Each directory is already complete
-       in the owner's partition of the task file store (``data/<owner>``), under the task's name. ``digest`` is its
-       64-character lowercase hex files digest (``reef.storage.data.local_tasks.TaskDirectoryDigest``). Reef copies no
-       files and runs neither Harbor nor the limits.
+The archive has these limits:
 
-``metadata`` has ``kind`` ``task``. A ``train`` assignment to a scenario that mounts a recipe file needs a
-recipe that trains on imported tasks. ``eval``, and a scenario that mounts none, take any task.
+.. list-table::
+   :header-rows: 1
+   :widths: 60 40
 
-**Response:** 201 with ``{owner, items, synced}``, sorted by name.
+   * - What
+     - Limit
+   * - The archive
+     - ``data.max-task-archive-bytes``, 512 MiB by default
+   * - The archive unpacked
+     - 8 GiB
+   * - The files of one task
+     - 100,000
+   * - The entries of one directory
+     - 10,000
+   * - One file
+     - 500 GB
 
-**Errors:** Reef stores nothing.
+*References*, with ``Content-Type: application/json``, for tasks whose complete files are already in the task file
+store. The body has at most 10 MiB. Reef copies no files, and does not check the tasks with Harbor or against the
+limits:
+
+.. container:: config
+
+   ``tasks`` : list : required
+       Each ``{"name", "digest"}``. The directory with this name is in the partition of the owner (``data/<owner>``).
+       ``digest`` is its files digest, 64 lowercase hex characters
+       (``reef.storage.data.local_tasks.TaskDirectoryDigest``).
+
+   ``metadata`` : object : {}
+       The metadata of every task. Its ``kind`` is ``task``.
+
+**Response:** 201:
+
+.. container:: config
+
+   ``owner`` : string
+       The owner.
+
+   ``items`` : list
+       The items by name, each ``{id, sequence, digest, metadata}``.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
+
+**Errors:**
 
 .. container:: errors
 
    400
-       An invalid body, name, digest, metadata or assignment, a task that Harbor refuses, or an archive with top-level
-       files, links, devices, paths outside a task, or too many bytes, files or tasks.
+       An invalid body, name, digest, metadata or assignment, a task that Harbor refuses, or an archive over the limits.
+       Or an archive with top-level files, links, devices or paths outside a task.
    404
-       A referenced directory that is not in the owner's partition.
+       A referenced directory that is not in the partition of the owner.
    409
-       An existing task with other files; replace them with ``PUT``.
+       A task exists with other files. Nothing is stored. Replace them with `Replace a task's files`_.
    413
-       A body over its limit. 415: another content type.
+       A body over its limit.
+   415
+       Another content type.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      tar -czf tasks.tar.gz sum-391
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/tasks \
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/gzip' \
+        --data-binary @tasks.tar.gz
+
+   .. code:: json
+
+      {"owner": "my-agent", "synced": true,
+       "items": [{"id": "sum-391", "sequence": 1,
+                  "digest": "9c1f0a7b6e5d4c3b2a190f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a",
+                  "metadata": {"kind": "task", "owner": "my-agent"}}]}
+
+A ``train`` assignment to a scenario that mounts a recipe file needs a recipe that trains on imported tasks. ``eval``,
+and a scenario that mounts none, take any task.
 
 Replace a task's files
 ----------------------
@@ -117,23 +208,58 @@ Replace a task's files
 
    **Served by:** `data <services.rst#data>`__
 
-Replaces the files of a task; it keeps its ID, metadata and splits.
+Replaces the files of a task. The task keeps its ID, metadata and splits.
 
-**Request:** a gzip archive with exactly one directory, named ``{item_id}``, or JSON ``{"digest": "<files
-digest>"}`` of that directory in the task file store. The limits of create apply.
+**Request:** one of the two forms of `Upload tasks`_, with its limits:
 
-**Response:** 200 with ``{owner, item, synced}``.
+- an archive with exactly one directory, named ``{item_id}``;
+- JSON ``{"digest": "<files digest>"}`` of that directory in the task file store.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``owner`` : string
+       The owner.
+
+   ``item`` : object
+       The task, ``{id, sequence, digest, metadata}``.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       An invalid archive or reference, another directory name, a task that Harbor refuses, or a non-task item.
+       An invalid archive or reference, another directory name, a task that Harbor refuses, or an item that is not a
+       task.
    404
-       An unknown item or a missing directory.
+       An unknown item, or a directory that is not in the task file store.
+   413
+       A body over its limit.
+   415
+       Another content type.
 
-New evaluation attempts and retries read the new files; running attempts finish with the old ones. With
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/data/tasks/sum-391 \
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/gzip' \
+        --data-binary @sum-391.tar.gz
+
+   .. code:: json
+
+      {"owner": "my-agent", "synced": true,
+       "item": {"id": "sum-391", "sequence": 1,
+                "digest": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
+                "metadata": {"kind": "task", "owner": "my-agent"}}}
+
+New evaluation attempts and retries read the new files. Running attempts finish with the old ones. With
 ``evaluation.pin-task-files``, an evaluation keeps the files that it started with. A trainer reads the task again.
 
 Upload records and artifacts
@@ -147,35 +273,98 @@ Upload records and artifacts
 
 Creates record and artifact items.
 
-**Request:** JSON body ``{"items": [{"id", "content", "metadata"}]}``, 1 to 1000 items, at most 10 MiB:
+**Request:** JSON body of at most 10 MiB:
 
 .. container:: config
 
-   record : kind record
-       ``content`` is exactly ``{agent_record_id, request_type, payload, created_at, references, artifact_id}``,
-       ``request_type`` ``inference`` or ``report``. The ID is ``<scenario>/<agent_record_id>`` and
-       ``metadata.origin`` names that scenario. A scenario's own records are such items; adding another scenario of
-       the owner to ``scenarios`` shares one, and its references then read ``<origin scenario>/<record ID>``.
+   ``items`` : list : required
+       1 to 1000 items, each ``{"id", "content", "metadata"}``. ``metadata.kind`` is ``record`` or ``artifact``.
 
-   artifact : kind artifact
-       ``content`` is ``{source_uri, kind, component}``: the files' directory; ``model``, ``model_adapter``,
-       or ``harness`` (or null); and null. No ``origin``. For a harness tree, set ``metadata.adapter`` to use the
-       item in an evaluation. Reef accepts the old input spelling ``harness_plugin`` and returns ``harness`` for both
-       spellings. The digest covers the stored spelling, which stays compatible with earlier evaluators.
-       An `artifact import
-       <http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__ with ``{"item": "<id>"}`` uses it.
+The content of a **record** has exactly these keys. Its ID is ``<scenario>/<agent_record_id>``, and ``metadata.origin``
+names that scenario:
 
-**Response:** 201 with ``{owner, items, synced}``.
+.. container:: config
+
+   ``agent_record_id`` : string
+       The ID of the record in its scenario.
+
+   ``request_type`` : string
+       ``inference`` or ``report``.
+
+   ``payload`` : object
+       The call with its response, or the report.
+
+   ``created_at`` : number
+       Unix seconds.
+
+   ``references`` : list
+       The records that it names.
+
+   ``artifact_id`` : string or null
+       The artifact that answered.
+
+The content of an **artifact** has exactly these keys. Its metadata has no ``origin``:
+
+.. container:: config
+
+   ``source_uri`` : string
+       The directory of the files.
+
+   ``kind`` : string or null
+       ``model``, ``model_adapter``, ``harness`` or null. Reef also takes ``harness_plugin``, the old name of
+       ``harness``, and returns ``harness``.
+
+   ``component`` : null
+       Always null.
+
+**Response:** 201:
+
+.. container:: config
+
+   ``owner`` : string
+       The owner.
+
+   ``items`` : list
+       The items, each ``{id, sequence, digest, metadata}``.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Another kind, invalid content or ID, or an image when the deployment trains weights. A trajectory can hold
-       an image when the training backend trains on images, as in a trajectory upload.
+       Another kind, invalid content or ID, or a record with an image in a deployment that trains weights.
    409
-       An existing ID with other content.
+       An ID exists with other content. Nothing is stored.
+   413
+       A body over 10 MiB.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"items": [{"id": "pi-tree", "metadata": {"kind": "artifact", "adapter": "pi"},
+                         "content": {"source_uri": "file:///srv/trees/pi", "kind": "harness", "component": null}}]}'
+
+   .. code:: json
+
+      {"owner": "my-agent", "synced": true,
+       "items": [{"id": "pi-tree", "sequence": 43,
+                  "digest": "9c1f0a7b6e5d4c3b2a190f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a",
+                  "metadata": {"kind": "artifact", "adapter": "pi", "owner": "my-agent"}}]}
+
+**Shared records.** The own records of a scenario are such items. To share one, add another scenario of the owner to its
+``scenarios``. Its references then read ``<origin scenario>/<record ID>``.
+
+**Use an artifact item.** An `artifact import <http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__ with
+``{"item": "<id>"}`` adds it to a scenario. For a harness tree, set ``metadata.adapter`` to use the item in an
+evaluation.
 
 Start an import
 ---------------
@@ -186,45 +375,72 @@ Start an import
 
    **Served by:** `data <services.rst#data>`__
 
-Starts a background import of task or trajectory items from a URI.
+Starts a background import of task or trajectory items from a URI. `Read an import`_ gives its state.
 
 **Request:** JSON body:
 
 .. container:: config
 
-   ``uri`` : string
-       ``hf://``, ``s3://``, ``file://`` or a scheme of ``storage.artifact-sources``. For tasks, a root with
-       ``task.toml`` is one task, named after the last segment; else each child directory with ``task.toml`` is one.
-       For trajectories, Reef reads the root's ``*.jsonl`` and ``*.jsonl.gz`` files in name order.
+   ``uri`` : string : required
+       ``hf://``, ``s3://``, ``file://`` or a scheme of ``storage.artifact-sources``.
 
-   ``metadata`` : object
-       The metadata of every item; ``kind`` is ``task`` or ``trajectory``.
+       - Tasks: a root with ``task.toml`` is one task, named after the last segment. Else each child directory with
+         ``task.toml`` is one.
+       - Trajectories: the ``*.jsonl`` and ``*.jsonl.gz`` files of the root, in the order of their names.
 
-**Response:** 202 with the transfer status:
+   ``metadata`` : object : required
+       The metadata of every item. Its ``kind`` is ``task`` or ``trajectory``.
+
+**Response:** 202 with the status of the transfer:
 
 .. container:: config
 
-   ``id``, ``kind`` : string
-       ``data_import:<hex>`` and ``data_import``.
+   ``id`` : string
+       The transfer, ``data_import:<hex>``.
+
+   ``kind`` : string
+       ``data_import``.
 
    ``state`` : string
        ``queued``, ``assigned``, ``running``, ``finished`` or ``failed``.
 
-   ``request``, ``error`` : object, string
-       The body, and why the transfer failed.
+   ``request`` : object
+       The body of the request.
 
-   ``progress``, ``result`` : object or null
-       ``{items}`` stored so far by a trajectory import (a retry goes on from it), and ``{items}`` at the end.
+   ``progress`` : object or null
+       ``{items}``: the items that a trajectory import stored so far.
+
+   ``result`` : object or null
+       ``{items}`` once it finished.
+
+   ``error`` : string or null
+       Why it failed.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, other keys, or another ``kind``. Other problems fail the transfer later.
+       A ``uri`` without ``://``, another key, or another ``kind``. Other problems fail the transfer later.
 
-A trajectory import checks all lines before it writes, then writes in batches; a later failure keeps the written
-batches. An import does not wait for control to sync.
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/imports \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"uri": "hf://my-org/my-tasks", "metadata": {"kind": "task"}}'
+
+   .. code:: json
+
+      {"id": "data_import:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c", "kind": "data_import", "state": "queued",
+       "request": {"uri": "hf://my-org/my-tasks", "metadata": {"kind": "task"}},
+       "progress": null, "result": null, "error": null}
+
+A trajectory import checks all lines before it writes, and then writes in batches. A later failure keeps the written
+batches; a retry skips the items that it finds stored. An import does not wait for control to sync.
 
 Read an import
 --------------
@@ -235,11 +451,11 @@ Read an import
 
    **Served by:** `data <services.rst#data>`__
 
-Reads an import's status.
+Reads the status of an import.
 
 **Request:** no body.
 
-**Response:** 200 with the transfer status and ``Cache-Control: no-store``.
+**Response:** 200 with the fields of `Start an import`_ and ``Cache-Control: no-store``.
 
 **Errors:**
 
@@ -247,6 +463,21 @@ Reads an import's status.
 
    404
        An unknown ID, an export, or another owner's import.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/imports/data_import:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"id": "data_import:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c", "kind": "data_import", "state": "finished",
+       "request": {"uri": "hf://my-org/my-tasks", "metadata": {"kind": "task"}},
+       "progress": null, "result": {"items": 12}, "error": null}
 
 Start an export
 ---------------
@@ -257,33 +488,76 @@ Start an export
 
    **Served by:** `data <services.rst#data>`__
 
-Starts a background export of items to one tar.gz.
+Starts a background export of items to one tar.gz. `Read an export`_ gives its state.
 
-**Request:** JSON body:
+**Request:** JSON body with ``uri``, and either ``ids`` or a filter. Without both, every item:
 
 .. container:: config
 
-   ``uri`` : string
+   ``uri`` : string : required
        ``file:///absolute/path``: a new file on the data machine, in an existing directory. ``s3://bucket/key``: one
        object, with boto3's credentials (``uv pip install 'reef-infra[s3]'``).
 
    ``ids`` : list
-       1 to 1000 item IDs; an unknown ID fails the export.
+       1 to 1000 item IDs. An unknown ID fails the export.
 
-   ``kind``, ``scenario`` : string
-       In place of ``ids``: the items of this kind and scenario. Without any, every item.
+   ``kind`` : string
+       The items of this kind. Not with ``ids``.
 
-**Response:** 202 with the transfer status: ``id`` ``data_export:<hex>``, ``result`` ``{items, bytes}``. The archive
-holds ``manifest.jsonl`` with ``{id, kind, metadata, path}`` per item, content in ``items/<n>.json`` and task files
-in ``items/<n>/``, from ``n`` = 0.
+   ``scenario`` : string
+       The items that this scenario uses. Not with ``ids``.
+
+**Response:** 202 with the status of the transfer:
+
+.. container:: config
+
+   ``id`` : string
+       The transfer, ``data_export:<hex>``.
+
+   ``kind`` : string
+       ``data_export``.
+
+   ``state`` : string
+       ``queued``, ``assigned``, ``running``, ``finished`` or ``failed``.
+
+   ``request`` : object
+       The body of the request.
+
+   ``progress`` : object or null
+       Null.
+
+   ``result`` : object or null
+       ``{items, bytes}`` once it finished.
+
+   ``error`` : string or null
+       Why it failed.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or other keys. Another scheme or an existing
-       file fails the export.
+       A ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or another key. Another scheme or an existing
+       file fails the export later.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/exports \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"uri": "file:///srv/exports/tasks.tar.gz", "kind": "task"}'
+
+   .. code:: json
+
+      {"id": "data_export:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c", "kind": "data_export", "state": "queued",
+       "request": {"uri": "file:///srv/exports/tasks.tar.gz", "kind": "task"},
+       "progress": null, "result": null, "error": null}
+
+The archive holds ``manifest.jsonl`` with one line ``{id, kind, metadata, path}`` for each item. The content of an item
+is in ``items/<n>.json``, and the files of a task are in ``items/<n>/``, with ``n`` from 0.
 
 Read an export
 --------------
@@ -294,11 +568,11 @@ Read an export
 
    **Served by:** `data <services.rst#data>`__
 
-Reads an export's status.
+Reads the status of an export.
 
 **Request:** no body.
 
-**Response:** 200 with the transfer status and ``Cache-Control: no-store``.
+**Response:** 200 with the fields of `Start an export`_ and ``Cache-Control: no-store``.
 
 **Errors:**
 
@@ -306,3 +580,18 @@ Reads an export's status.
 
    404
        An unknown ID, an import, or another owner's export.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/exports/data_export:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"id": "data_export:3f2a9c1e5b7d4a608c1b2d3e4f5a6b7c", "kind": "data_export", "state": "finished",
+       "request": {"uri": "file:///srv/exports/tasks.tar.gz", "kind": "task"},
+       "progress": null, "result": {"items": 12, "bytes": 48213}, "error": null}

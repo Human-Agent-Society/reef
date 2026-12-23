@@ -52,7 +52,7 @@ The Reef server: its address, authentication and scenario limits.
        Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
 
    ``reef.recipe-harbor`` : string : harbor
        The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
@@ -519,7 +519,7 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
 
    ``harness`` : object : unset
-       The harness section as a JSON/YAML object on the command line; its keys are listed below.
+       The harness section as a JSON or YAML object on the command line.
 
 **harness.**
 

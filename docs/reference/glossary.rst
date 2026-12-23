@@ -8,7 +8,7 @@ Activation rule
 ---------------
 
 The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. It does not
-apply to a version that a recipe directory trained: the round decides. See
+apply to a version that a recipe directory trained or imported: its `round <#round>`__ decides. See
 `The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
 
 Agent
@@ -22,8 +22,9 @@ Algorithm
 
 The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
 optimizer step, and a harness evolution method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that
-Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. A recipe file names
-it in ``job-parameters.objective`` or ``evolution.method``, and a recipe class can name it. See `Recipes
+Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. The script of a
+recipe directory names it as the ``objective`` of a training. A recipe file names it in ``job-parameters.objective`` or
+``evolution.method``, and a recipe class can name it. See `Recipes
 <../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
@@ -31,6 +32,12 @@ Artifact
 
 A stored version of a component, identified by ``artifact_id``. Reef never changes an artifact, and keeps every one.
 See `HTTP API: artifacts <http-api-artifacts.rst>`__.
+
+Candidate
+---------
+
+An artifact that a round of a recipe directory proposed to serve: one that a job trained, or a harness that the script
+edited. See `How a round runs <../user-guide/recipes/recipe-directory.rst#how-a-round-runs>`__.
 
 Commit
 ------
@@ -80,7 +87,7 @@ Mount
 -----
 
 To attach a recipe file to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a
-scenario request. See `Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__.
+scenario request. A recipe directory is not mounted: ``reef recipe run`` starts it. See `Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__.
 
 OpenClaw-RL
 -----------
@@ -99,18 +106,19 @@ Receipt
 The ID of a record, which Reef returns in the response header ``x-reef-agent-record-id``. A report names receipts to
 identify the calls it grades. See `POST /reef/report <http-api-records.rst#post-reef-report>`__.
 
-Record
-------
-
-One model call through Reef, stored with its request and response. Reef also stores each report as a record. See
-`HTTP API: records <http-api-records.rst>`__.
-
 Recipe
 ------
 
 How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
-new version serves. A scenario that mounts no recipe keeps its records and trains nothing. See `The recipe file
-<../user-guide/recipes/recipe-file.rst>`__.
+new version serves. A scenario without a recipe keeps its records and trains nothing. A recipe is a `recipe directory
+<#recipe-directory>`__ or, in the older form, a `recipe file <#recipe-file>`__. See `Recipes
+<../user-guide/recipes.rst>`__.
+
+Recipe class
+------------
+
+A Python class that a recipe file names in ``recipe.implementation``. Reef loads it when a scenario mounts the file.
+See `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__.
 
 Recipe directory
 ----------------
@@ -131,6 +139,18 @@ Recipe reference
 The value of ``recipe.implementation``, such as ``reef.plugins.samples:WeightTrainingRecipe``. See `Choose the implementation
 <../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__.
 
+Recipe run
+----------
+
+One run of a recipe directory on a scenario, from ``reef recipe run`` until it finishes, fails or is stopped. It is a
+sequence of rounds, and a scenario has at most one running run. See `HTTP API: recipe runs <http-api-recipe-runs.rst>`__.
+
+Record
+------
+
+One model call through Reef, stored with its request and response. Reef also stores each report as a record. See
+`HTTP API: records <http-api-records.rst>`__.
+
 Report
 ------
 
@@ -142,6 +162,13 @@ Rollout
 
 One run of a task with a model and a harness. A verifier can score the result.
 
+Round
+-----
+
+One step of a recipe run. The script ``src`` runs in a container: it reads records, trains and proposes candidates.
+Then the recipe's tests, when it has them, pick the candidate that serves, or none. See `How a round runs
+<../user-guide/recipes/recipe-directory.rst#how-a-round-runs>`__.
+
 Runtime
 -------
 
@@ -151,7 +178,8 @@ serving <configuration-inference.rst>`__.
 Sample
 ------
 
-One training input: a recorded trajectory or a task to run. ``recipe.jobs.job-samples`` sets how many make one job.
+One training input: a recorded trajectory or a task to run. In a recipe directory, the script decides how many make one
+job. In a recipe file, ``recipe.jobs.job-samples`` does.
 
 SAO
 ---
@@ -181,6 +209,13 @@ Snapshot chain
 
 The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no
 snapshot. See `State model <../concepts/state-model.rst>`__.
+
+Trajectory set
+--------------
+
+Trajectories of a scenario under one name, which a training job reads. The script of a recipe directory makes one from
+records with ``register_set``. See `Register a trajectory set
+<http-api-recipe-runs.rst#register-a-trajectory-set>`__.
 
 TTT-Discover
 ------------

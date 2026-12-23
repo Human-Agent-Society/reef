@@ -3,15 +3,15 @@
 This example runs the personal-agent experiment of [OpenClaw-RL](https://arxiv.org/abs/2603.10165) with the
 [OpenClaw-RL recipe](../../README.md). A simulated student brings GSM8K homework problems to a real Hermes agent,
 one session after another. The student wants solutions that do not look AI-written (natural prose, no bold, no
-lists) but show every step of a correct solution.
-
-It never states this preference, so the agent must learn it from
-the student's reactions.
+lists) but show every step of a correct solution. It never states this preference, so the agent must learn it from the
+student's reactions.
 
 - **You will:** run a stream of 72 sessions, and measure how many sessions the agent needs before its answers match
   the student's taste.
-- **You need:** a single Linux GPU host with seven free GPUs, the Slime GPU environment of
-  [Train model weights](../../../../docs/user-guide/evolve-your-model.rst) on it, Docker, and `uv` (for `uvx`, which
+- **You need:** a single Linux GPU host with seven free GPUs, the
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image)
+  on it, Docker, and `uv` (for `uvx`, which
   runs reef-eval).
 - **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.
 
@@ -143,19 +143,16 @@ The agent is a stock `hermes-agent` install inside each task container. It reads
 config, sends OpenAI-compatible chat requests, and knows nothing about Reef.
 
 The harness drives it through its command line: one quiet `hermes chat -q` turn per student message, with
-`--resume latest` after the first, so the model keeps its own earlier replies in context.
-
-Its home directory is on
-the stream's state mount. The one-shot `hermes -z` cannot do this: it accepts `--resume` but ignores it, so every
+`--resume latest` after the first, so the model keeps its own earlier replies in context. Its home directory is on the
+stream's state mount. The one-shot `hermes -z` cannot do this: it accepts `--resume` but ignores it, so every
 turn would start a new conversation.
 
 The judge service plays the student. `student_server.py` runs the persona of `personas.py`, reacts to each reply, and
 records the session. The reactions come from the Qwen3-32B persona that the stack serves, named by
 `OPENCLAWRL_USER_LLM_URL` and `OPENCLAWRL_USER_LLM_MODEL`.
 
-A scripted line is the fallback when the LLM call fails,
-or when the LLM student starts to dictate the math, which the persona forbids: a styled reply gets the complaint, and
-a clean one gets the request to save the file.
+A scripted line is the fallback when the LLM call fails, or when the LLM student starts to dictate the math, which the
+persona forbids: a styled reply gets the complaint, and a clean one gets the request to save the file.
 
 ### The homework stream
 
@@ -181,7 +178,8 @@ three changes:
    conversation tag, then forwards the request to Reef. The recipe prefers this tag to match a session; without it,
    it matches transcripts.
 2. At position 0, it makes a Reef scenario ID, creates the scenario and starts the recipe directory on it with
-   `reef recipe run`, and writes the ID to `$REEF_EVAL_STATE_DIR`. One stream is one scenario, which is one chain of artifacts in Reef.
+   `reef recipe run`, and writes the ID to `$REEF_EVAL_STATE_DIR`. One stream is one scenario, which is one chain of
+   artifacts in Reef.
 3. At the start of every position, it writes the hermes config, with context compression, reasoning display and the
    tirith scanner off. The reply on stdout must be the answer alone.
 
@@ -193,14 +191,13 @@ reef-eval starts the task container and the judge service for the next session
   -> hermes runs one turn; its model calls go through the shim to Reef
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the harness posts hermes's reply to the student service, and the student reacts
-  -> a round of the recipe reads the new calls, and uses the session tag to bind each call to its following tool result or user reaction
+  -> a round of the recipe reads the new calls, and uses the session tag to find the tool result or user reaction after each call
   -> the PRM judges that next state and may propose a hindsight hint
   -> job_samples judged turns form one job; the training component renders each turn and its hint candidates
   -> the actor computes the student's top-K at the step's start; the top-K select loss trains the policy
   -> Megatron performs one optimizer step; the next round serves the new weights, which synchronizes them to SGLang
   -> the next session runs on the updated weights
 ```
-
 
 ### Configuration ownership
 
@@ -253,7 +250,6 @@ The demo above replays two sessions from this run. In session 1 the student
 rejects a formatted reply, reef keeps the training going, and by session 16
 the first reply passes directly.
 
-
 ## Files
 
 ```text
@@ -266,7 +262,7 @@ harbor-tasks/
       Dockerfile.judge           FROM the shared student service image, plus this session's problem.json
       docker-compose.yaml        main container + judge service
       problem.json               this session's question and gold answer
-    tests/test.sh                copies the judge's /final verdict into the verifier output
+    tests/test.sh                copies the judge's /final result into the verifier output
 harness/
   agent.py                       HermesStreamAgent: the reef-eval agent that runs one session
 user_sim/

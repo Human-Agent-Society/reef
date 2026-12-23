@@ -9,13 +9,28 @@ Slime's built-in `sdpo` algorithm on the first complete step of reports. The ref
 - **You will:** train Qwen3-8B on the Chemistry split of SciKnowEval, 32 questions eight times per step, and score the
   test split every five steps.
 - **You need:**
-  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
-  - Docker and `uv` on the host: the example's stage runs in a task container.
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
+    Slime.
+  - Docker and `uv` on the host: each round of the recipe and the example's stage run in containers.
   - Eight GPUs for the example: four train and four serve.
 
-## Run the recipe directory
+## Run the example
 
-The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories:
+```bash
+hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
+cd recipes/sdpo/examples/sciknoweval
+./run.sh
+```
+
+`run.sh` starts Reef, runs the recipe directory with the example's `config.json`, and starts the rollout. The rollout
+samples the next grid only after the new artifact serves. When the rollout ends, `run.py` prints `rollout ...:` and
+its rewards. To check the stack first, run `SDPO_STEPS=2 ./run.sh`.
+[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) gives the protocol.
+
+### Run it on your own deployment
+
+The deployment needs Docker on the host of Reef for the rounds, and two keys:
 
 ```yaml
 reef:
@@ -28,63 +43,77 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
+On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
+[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
+
 Start the recipe directory on a scenario:
 
 ```bash
 reef recipe run sdpo-chemistry recipes/sdpo/recipe --model ~/models/Qwen3-8B --config @sdpo-config.json
 ```
 
-`sdpo-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, as the example's
-[`config.json`](examples/sciknoweval/config.json) does.
-
-Each round:
-
-1. Reads the reports after the last job, with each report's place in its step's grid, and each attempt's call as the
-   chat template reads it. An attempt that a version older than the serving one sampled is stale
-   (`max_artifact_lag`) and takes no place, so its step does not train.
-2. Once one step holds an attempt at each place, checks that one artifact sampled all of them and that the attempts
-   at each question had one request. A step that fails a check never trains.
-3. Writes each attempt's teacher request: the question, then the reply of the first correct sibling without its
-   `<think>` blocks, in the reference's reprompt template. An attempt without a correct sibling (or, when enabled,
-   environment feedback) has the weight 0, and its teacher reads what the student read.
-4. Registers the step's reports with these requests and weights (`register_set`), and trains `sdpo` on them. The next
-   round proposes the trained artifact, and the recipe, which has no tests, serves it. That round starts no job.
-
-Without a complete step, a round waits for the missing reports. One step is one `register_set` request, so a grid
-holds at most 1000 attempts. `reef recipe status sdpo-chemistry` shows the runs, and
-`reef recipe stop sdpo-chemistry RUN_ID` stops one.
-
-## Run the example
+`sdpo-config.json` holds the keys of the recipe's `config` to change, with Slime's job options, as the example's
+[`config.json`](examples/sciknoweval/config.json) does. Read the runs of the scenario, and stop one:
 
 ```bash
-hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
-cd recipes/sdpo/examples/sciknoweval
-./run.sh
+reef recipe status sdpo-chemistry
+reef recipe stop sdpo-chemistry RUN_ID
 ```
-
-`run.sh` starts Reef, runs the recipe directory with the example's `config.json`, and starts the rollout. Its stage
-samples the next grid only after the new artifact serves. When the rollout ends, `run.py` prints `rollout ...:` and
-its rewards. To check the stack first, run `SDPO_STEPS=2 ./run.sh`.
-[SDPO on SciKnowEval Chemistry](examples/sciknoweval/README.md) gives the protocol.
 
 ## What it trains
 
-The served model's weights, on the student's own tokens. Each report gives an attempt's receipt, its score and its
-place in the step's grid of questions (`group`) and attempts (`rollout`):
+The served model's weights, on the student's own tokens. The teacher is the served model that reads the question with a
+correct sibling's response: a sibling is another attempt at the same question. The student reads the question alone.
+The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket for the rest of the
+vocabulary.
+
+One **step** is a complete grid: `groups_per_step` questions with `rollouts_per_group` attempts each. One step is one
+job and one optimizer step.
+
+### The report
+
+The client sends one report for each attempt, to `POST /reef/report` or with `ReefClient.report`:
 
 ```json
 {"references": ["<inference receipt>"], "score": 1.0, "metadata": {"step": 3, "group": 12, "rollout": 5}}
 ```
 
-The teacher is the served model that reads the question with a correct sibling's response. The student reads the
-question alone. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket
-for the rest of the vocabulary.
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `references` | list of one string | yes | The receipt of the attempt's call. The request must end with the user's question. |
+| `score` | number | yes | The score of the attempt. It is correct from `success_reward_threshold` on. |
+| `metadata.step` | integer | yes | The step of the attempt. All attempts of one step carry the same number. |
+| `metadata.group` | integer | yes | The question, from 0 to `groups_per_step` - 1. All attempts of a group must have the same request. |
+| `metadata.rollout` | integer | yes | The attempt at the question, from 0 to `rollouts_per_group` - 1. |
+| `metadata.teacher_context` | string | no | The environment's feedback on this attempt. Only `include_environment_feedback` uses it. |
 
-One complete grid is one job and one optimizer step. An attempt without a correct
-sibling has weight 0, but stays in the step's mean.
+A report without a required field, or with a value out of the grid, takes no place, so its step does not complete. The
+first report of a place counts. [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the
+whole request and its errors.
 
-The recipe directory's script writes each teacher request itself (`recipe/src/run.py`), and Slime's built-in `sdpo`
-algorithm trains each job.
+### How a round goes
+
+Each round of `recipe/src/run.py` does one of these:
+
+1. When the round before started a training job, and the job finished, it proposes the job's artifact and starts no job.
+   The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
+   the serving one, and reads on.
+2. Else it reads the reports after the last job, and trains the first complete step:
+   - It leaves out each stale attempt: one that none of the last `max_artifact_lag + 1` versions that served sampled.
+     A step with such an attempt does not complete.
+   - It checks that one artifact sampled the whole step, and that the attempts at each question had one request. A
+     step that fails a check never trains.
+   - It writes each attempt's teacher request: the question, then the reply of the first correct sibling, in the
+     reference's reprompt template. Without a correct sibling, or feedback when it is enabled, the teacher reads what
+     the student read. The attempt then has the weight 0, and stays in the step's mean.
+   - It registers the step's reports with these requests and weights, and trains the built-in `sdpo` algorithm on them.
+     The next round opens when the job ends.
+
+Without a complete step, the round starts no job. The next round opens when as many new reports came as the most
+complete step is missing. It then reads all reports since the last job again.
+
+A round that fails runs again, up to three attempts, and repeats the same calls with the same keys. When a job fails,
+its reports do not train again: the next round reads the reports after them.
 
 ## When to use it
 
@@ -97,30 +126,59 @@ Use another algorithm for other feedback:
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+### Recipe config
 
-- `groups_per_step` and `rollouts_per_group`: the grid (32 by 8). The harness must send the same grid, and Slime's
-  `global-batch-size` is groups times rollouts: one step, one optimizer step. The grid holds at most 1000 attempts.
-  Sample the next grid after the new artifact serves.
-- `max_teacher_prompt_tokens` and `max_teacher_tokens`: the teacher's windows. Fit them to the trainer's `seq-length`.
-- `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
-  version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
-  served only between two rounds.
-- `success_reward_threshold`: the score of a correct attempt (0.5). `allow_own_success_as_demonstration`,
-  `remove_thinking_from_demonstration`, `include_environment_feedback` and
-  `environment_feedback_only_without_solution` choose the demonstration and the environment feedback.
-- `job_parameters.options`: Slime's training hyperparameters of each job. Set `attention-dropout: 0` and
-  `hidden-dropout: 0`.
-- `job_parameters.algorithm_options`: the options of the `sdpo` algorithm and its
-  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
-  `sdpo-<name>`. The defaults are the method's
-  ([`SdpoSettings`](../../reef/train/slime_backend/objectives/sdpo/algorithm.py)): `teacher: self` with
-  `top-k-source: student` and `top-k-distribution: tail`. With another value of these, or a `top-k` of 0, the workers
-  run the general hooks of the distillation base.
+The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml):
 
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `groups_per_step` | integer | `32` | The questions of one step. |
+| `rollouts_per_group` | integer | `8` | The attempts at each question. `groups_per_step` times `rollouts_per_group` is at most 1000. |
+| `max_teacher_prompt_tokens` | integer | `10240` | The longest teacher prompt, in tokens; `0` is no limit. Reef cuts a longer prompt at its end. |
+| `max_teacher_tokens` | integer | `18944` | The longest teacher sequence (the prompt and the attempt) that trains, in tokens; `0` is no limit. A longer one does not train. Fit it to the trainer's `seq-length`. |
+| `success_reward_threshold` | number | `0.5` | The lowest score of a correct attempt. |
+| `allow_own_success_as_demonstration` | boolean | `false` | Whether a correct attempt may be its own demonstration. |
+| `remove_thinking_from_demonstration` | boolean | `true` | Whether the demonstration leaves out its `<think>` blocks. |
+| `include_environment_feedback` | boolean | `false` | Whether the teacher reads the report's `teacher_context`. |
+| `environment_feedback_only_without_solution` | boolean | `true` | Whether only an attempt without a correct sibling gets that feedback. |
+| `max_artifact_lag` | integer | `0` | How many versions older than the serving one the version that sampled a step may be. One version samples a whole step at any value. |
+| `job_parameters.options` | object | none | Slime's training hyperparameters of each job. Set `global-batch-size` to groups times rollouts, and `attention-dropout` and `hidden-dropout` to 0. |
+| `job_parameters.algorithm_options` | object | none | The options of the `sdpo` algorithm, in the next table. |
 
-- `training.options.seq-length`: the longest sequence that trains.
+`reef recipe run --config` takes a JSON object, or `@PATH` of a JSON file, and merges it into these keys. Nested
+objects merge key by key too.
+
+The client must send the same grid as the config, and sample the next grid after the new artifact serves.
+
+The versions that a round of this run found serving count for `max_artifact_lag`. A version that served only between two
+rounds does not count.
+
+The keys of `algorithm_options`. Each is the Slime flag `sdpo-<name>`, and
+[`DistillAlgorithmSettings`](../../reef/train/slime_backend/objectives/distill/algorithm.py) describes them all. The
+defaults are the method's ([`SdpoSettings`](../../reef/train/slime_backend/objectives/sdpo/algorithm.py)):
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `teacher` | string | `self` | Who scores the student's response: a copy of the weights that a job starts with. |
+| `teacher-update-rate` | number, 0 to 1 | `0.05` | How far the self-teacher moves toward the student after each step of one job. |
+| `divergence` | string | `jsd` | The loss at each token: the Jensen-Shannon divergence. |
+| `top-k` | integer | `100` | The token IDs of each position that the loss compares. |
+| `top-k-source` | string | `student` | Who selects these IDs. |
+| `top-k-distribution` | string | `tail` | `tail` keeps one bucket for the rest of the vocabulary. |
+| `importance-sampling-cap` | number | `2.0` | The largest importance weight of a token; `0` turns the weights off. |
+
+With another `teacher`, `top-k-source` or `top-k-distribution`, or a `top-k` of 0, the workers run the general
+functions of the distillation base.
+
+### Deployment file
+
+The keys of `serve.yaml` ([the deployment file](../../docs/reference/configuration.rst)) that the recipe needs:
+
+| Key | Meaning |
+| --- | --- |
+| `reef.recipe-sources` | Where Reef keeps the recipe directories that `reef recipe run` uploads. |
+| `reef.recipe-api-url` | The address at which a round's container reaches Reef. |
+| `training.options.seq-length` | The longest sequence that trains, in tokens. |
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the other keys.
 

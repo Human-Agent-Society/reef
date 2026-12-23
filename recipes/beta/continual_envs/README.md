@@ -2,8 +2,10 @@
 
 Continual environments turn the failures of a policy's live traffic into training tasks. The failed sessions go to
 the Reef Platform's generation service, which builds Harbor tasks from them, and the policy trains on those tasks. The
-recipe is a recipe directory, `recipe/`, whose rounds run the whole method. The example still mounts a recipe file with
-the recipe classes of this directory. The recipe is beta: no learning results are published yet.
+recipe is beta: no learning results are published yet.
+
+**Use the recipe directory, `recipe/`**, whose rounds run the whole method. The recipe classes of this directory, with a
+[recipe file](#run-the-older-recipe-file), are the older form of the same method.
 
 - **You will:** serve Qwen3.5-9B on Slime, send it scored traffic, and train it on tasks built from its failed
   sessions.
@@ -19,12 +21,14 @@ the recipe classes of this directory. The recipe is beta: no learning results ar
 - The Platform's generation API with keyed starts (`request_id`), the publications of a run, and the archive of one
   published task revision. The Platform must keep a start's request ID with its run as long as a generation can start
   again.
-- A workspace access token with the scope `generators:write`, in `REEF_ACCESS_TOKEN`.
+- A workspace access token with the scope `generators:write`. The recipe directory reads it from
+  `GENERATION_ACCESS_TOKEN`, and the recipe file from `REEF_ACCESS_TOKEN`.
 - For the example: one Linux node with 8 GPUs of 80 GB in the Reef image ([docker/README.md](../../../docker/README.md)),
   4 for the actor, 3 for Slime's rollout engines and 1 for Reef's serving engine, and a local copy of `Qwen/Qwen3.5-9B`.
-- Docker and the `harbor` command line on the training host, for the training rollouts and the oracle checks.
+- Docker and the `harbor` command line on the training host, for the training rollouts and the checks of the recipe
+  classes.
 
-## Run the recipe directory
+## Run the example
 
 The deployment is the example's [`serve.yaml`](examples/terminalworld/serve.yaml) without its `generator` section, with
 the two keys that run recipe directories. It needs Docker on the host of Reef for the rounds, and an evaluation service
@@ -41,9 +45,9 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-Docker Desktop gives the host this name, and Docker on Linux does not. There, set `reef.host` and `reef.recipe-api-url`
-to addresses that a container reaches, as [Minimal](../../minimal/README.md#run-the-example) explains, and keep
-`reef.tokens`.
+Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags of the start command below
+replace `reef.host` and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal`
+explains them). Keep `reef.tokens`.
 
 Copy the recipe directory and the config of the example:
 
@@ -54,12 +58,45 @@ cp recipes/beta/continual_envs/examples/terminalworld/config.json config.json
 
 In `my-continual-envs/recipe.yml`, add the host of the Platform to `src.egress`, with the host of its signed task
 downloads when it redirects to one. In `config.json`, set `service_url`, `spec` and `generator`. An `http` URL sends the
-access token and the sessions unencrypted: use one only in a network that you trust. Set `GENERATION_ACCESS_TOKEN`, the
-workspace access token, in the environment of Reef. Then start the recipe directory on the scenario of the traffic:
+access token and the sessions unencrypted: use one only in a network that you trust.
+
+Start Reef with `my-serve.yaml`, your copy of the deployment file. With the two flags, other machines may reach Reef, so
+the first line makes a random token, in a file that only you can read. With Docker Desktop, leave out the flags:
 
 ```bash
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token) GENERATION_ACCESS_TOKEN=rft_...
+export REEF_CONTINUAL_ENVS_STATE_DIR="$PWD/work/continual-envs" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+```
+
+In a second terminal, start the recipe directory on the scenario of the traffic, and then
+[send the traffic](#the-traffic):
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_CONTINUAL_ENVS_MODEL_PATH=/models/Qwen3.5-9B
 reef recipe run traffic my-continual-envs --model "$REEF_CONTINUAL_ENVS_MODEL_PATH" --config @config.json
 ```
+
+`reef recipe status traffic` shows the runs, and `reef recipe stop traffic RUN_ID` stops one.
+
+### The traffic
+
+Send the traffic to the scenario `traffic`:
+
+- Each model call of a session has the header `x-reef-tag-source: traffic` (`source_tag`).
+- Each session ends with one `POST /reef/report`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the session's last call. Without it, the report is no session |
+| `score` | number | yes | The score of the session, from 0 to 1. A session at or below `max_score` is a failure. One without a score fills the window, but builds no task |
+| `feedback` | string or object | no | Goes to the generation service with the session. The report's `metadata` does not |
+
+`reef.harness.harbor.rollouts.TaskRolloutRunner` with `labels={"source": "traffic"}` and `is_reporting=False` runs such
+sessions on Harbor tasks. The client then reports its own score with `ReefClient.report`.
+
+### How a round goes
 
 A round is short: it looks at everything that is under way, does what it can, and says when to look again. In order:
 
@@ -89,9 +126,7 @@ tasks, the next attempt downloads their archives again. These tasks wait while t
 archives; the others go on. A service that is down stops only its own steps. A window whose start was refused or
 whose run ended without a task starts again, up to nine times.
 
-`reef recipe status traffic` shows the runs, and `reef recipe stop traffic RUN_ID` stops one.
-
-## Run the example
+### Run the older recipe file
 
 ```bash
 export REEF_TOKEN=reef-local REEF_CONTINUAL_ENVS_STATE_DIR="$PWD/work/continual-envs"
@@ -102,20 +137,17 @@ reef serve -c recipes/beta/continual_envs/examples/terminalworld/serve.yaml
 reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
 ```
 
-Then send the traffic to the scenario `traffic`:
-
-- Each session sends `x-reef-tag-source: traffic` with each model call.
-- Each session ends with a report of its score, from 0 to 1, against its last call.
-- `reef.harness.harbor.rollouts.TaskRolloutRunner` with `labels={"source": "traffic"}` and `is_reporting=False` runs
-  such sessions on Harbor tasks; the client then reports its own score with `ReefClient.report`.
+Then send [the same traffic](#the-traffic).
 
 A round starts when a whole window of 64 sessions waits. The rewards of each task's first rollout are in the state
 document `results/<generation>` of the task store `generated-tasks`.
 
 ## What it trains
 
-The served model's weights, on Harbor tasks built from its own failures. Each traffic session ends with a report of a
-judge's score, with no verifier. Each round of the generated-task method runs these steps:
+The served model's weights, on Harbor tasks built from its own failures. The traffic needs no verifier: each session
+ends with the score of a judge. [How a round goes](#how-a-round-goes) gives the steps of the recipe directory.
+
+With the recipe file, each round of the generated-task method runs these steps:
 
 1. The round takes one window of sessions. It sends the sessions that scored at most `max_score` to a new run of the
    generation service.
@@ -139,36 +171,48 @@ sessions, use [AutoEnvScaling](../autoenvscaling/README.md).
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
 
-- `service_url`, `spec`, `generator` (required), `token_env`, `stage`, `params`, `targets`, `max_score`,
-  `max_source_bytes` and `stall_seconds`: as for the generator below.
-- `source_tag` and `window_sessions`: the tag of each call of a session, and the sessions of one run (64).
-- `poll_seconds` (300): the time between two looks at the runs. Each look is a round, which starts a container.
-- `check_tasks` (true) and `check_concurrency` (8): the check of the candidates, and its most sandboxes at one time.
-  They run in the sandbox provider of `sandbox.tasks.provider`.
-- `job_tasks` (8): the tasks of one job, Slime's `rollout-batch-size`.
-- `pool_capacity` (256) and the `review_*` keys: the training pool.
-- `job_parameters`: the parameters of each job, such as the agent of the rollouts (`harbor`) and Slime's `options`.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `service_url` | string | required | The Platform's URL |
+| `spec` | string | required | The generation spec, `<name>` or `<name>@<version>` |
+| `generator` | string | required | The service's generator, whose tables and stage memory every run of the scenario shares |
+| `token_env` | string | `GENERATION_ACCESS_TOKEN` | The variable of the access token, a name of `src.secrets`. It cannot start with `REEF_` |
+| `stage` | string | `tasks` | The spec's build stage whose published tasks come back |
+| `params` | object | `{}` | The run's parameters, such as `per_failure` |
+| `targets` | object | `{}` | The targets of each stage |
+| `source_tag` | string | `source=traffic` | The tag of each call of a session, `<name>=<value>` of the header `x-reef-tag-<name>` |
+| `window_sessions` | integer | 64 | The sessions of one window |
+| `max_score` | number | 0.5 | The highest score of a failure; 1 sends every scored session |
+| `max_source_bytes` | integer | 15728640 | The most bytes of the session files of one run (15 MiB). A session that does not fit is left out |
+| `stall_seconds` | number | 7200 | A run whose progress stops for this long is cancelled |
+| `poll_seconds` | number | 300 | The seconds between two looks at the runs. Each look is a round, which starts a container |
+| `check_tasks` | boolean | `true` | Check each candidate with the oracle and nop agents, in the sandbox provider of `sandbox.tasks.provider` |
+| `check_concurrency` | integer | 8 | The most sandboxes of one check |
+| `job_tasks` | integer | 8 | The tasks of one job, Slime's `rollout-batch-size` |
+| `pool_capacity` | integer | 256 | A new window starts only while the training pool holds fewer tasks |
+| `review_interval` | integer | 16 | The jobs between two reviews of the pool; 0 for no review |
+| `review_window` | integer | 32 | The last rewards of a task that a review reads |
+| `review_band_low`, `review_band_high` | number | 0.0625, 0.9375 | A review retires a task whose mean reward is outside this band |
+| `review_min_reward_std` | number | 0 | A review also retires a task whose rewards have a lower standard deviation |
+| `job_parameters` | object | `{}` | The parameters of each job, such as the agent of the rollouts (`harbor`) and Slime's `options` |
 
-The recipe file configures the recipe classes. See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
-[settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+The recipe file configures the recipe classes. See
+[generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 The recipe file (`recipe.yaml`,
 [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)) sets the
 generator's keys in `recipe.samples.generator.config`:
 
-- `service_url`, `spec`, `generator` (required): the Platform's URL, the spec (`<name>` or `<name>@<version>`), and
-  the service's generator, whose tables and stage memory every generation of the scenario shares.
-- `token_env` (`REEF_ACCESS_TOKEN`): the variable that holds the access token.
-- `stage` (`tasks`): the spec's build stage whose published tasks come back.
-- `params`, `targets` (`{}`): the run's parameters, such as `per_failure`, and the targets of each stage.
-- `max_score` (0.5): the highest score of a failure; 1 sends every scored session.
-- `max_source_bytes` (15 MiB): the most bytes of the session files of one run; a session that does not fit is left out.
-- `min_tasks` (8): a generation returns once so many new tasks downloaded, or when no run works.
-- `stall_seconds` (7200), `poll_seconds` (30): when a running run with no progress is cancelled, and how often the
-  generator reads the runs. A start refused by the workspace's run limit (429) waits and is tried at each look.
-- `oracle_check` (true), `oracle_environment` (`docker`): Harbor's oracle and nop check of each task on this host.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `service_url`, `spec`, `generator`, `stage`, `params`, `targets`, `max_score`, `max_source_bytes`, `stall_seconds` | | | As for the recipe directory |
+| `token_env` | string | `REEF_ACCESS_TOKEN` | The variable that holds the access token |
+| `min_tasks` | integer | 8 | A generation returns once so many new tasks downloaded, or when no run works |
+| `poll_seconds` | number | 30 | The seconds between two looks at the runs. A start refused by the workspace's run limit (429) waits and is tried at each look |
+| `oracle_check` | boolean | `true` | Harbor's oracle and nop check of each task on this host |
+| `oracle_environment` | string | `docker` | Where this check runs |
 
 The recipe file also sets the stage's keys in `recipe.samples`:
 
