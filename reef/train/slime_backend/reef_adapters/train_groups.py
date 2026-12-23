@@ -297,6 +297,13 @@ def create_train_groups(
     started group.
     """
     actor_args = role_arguments(args, "actor")
+    if args.megatron_config_path is not None:
+        # Slime and the job set no_load_optim for this load only. An override holds for each later load too, also of
+        # a checkpoint that has the optimizer state.
+        without_start_value = copy.copy(args)
+        without_start_value.no_load_optim = False
+        if role_arguments(without_start_value, "actor").no_load_optim:
+            actor_args.reef_load_optimizer_state = False
     actor_group = SlimeTrainGroup(
         args=actor_args,
         num_nodes=args.actor_num_nodes,

@@ -36,9 +36,9 @@ from reef.train.task_rollouts import task_name
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
-#: The SHA-256 of the file of ``--megatron-config-path``, ``{"sha256": <digest>}``, in the directory of a job whose
-#: deployment names one. The component writes it before the job gets a driver.
-ROLE_CONFIG_FILE = "role-config.json"
+#: The component's copy of the deployment's ``--megatron-config-path`` file, in the job's directory. The job's driver
+#: reads the copy, so a later change of the deployment's file does not change the job.
+ROLE_CONFIG_FILE = "role-config.yaml"
 #: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
 #: The output of a job's drivers, in the job's directory.

@@ -47,7 +47,8 @@ class SlimeArguments(Namespace):
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
     ref_load: str | None
-    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint).
+    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint). False for an
+    # actor whose own no_load_optim override keeps the state out of every load (create_train_groups).
     reef_load_optimizer_state: bool | None = None
     megatron_to_hf_mode: str
     use_wandb: bool
@@ -71,7 +72,8 @@ class SlimeArguments(Namespace):
     # Slime's --ref-update-interval: the workers replace the reference model with the trained weights at each interval.
     ref_update_interval: int | None = None
     no_load_rng: bool
-    finetune: bool
+    # Megatron's --finetune: the workers load the weights of a checkpoint without its optimizer state.
+    finetune: bool = False
     ckpt_step: int | None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]

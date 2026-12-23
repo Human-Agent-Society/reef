@@ -60,6 +60,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any
@@ -67,7 +68,7 @@ from typing import IO, Any
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.durable_files import read_json, write_json
+from reef.storage.durable_files import read_json, write_json, write_text
 from reef.train.component import ScenarioRoot
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
@@ -212,6 +213,12 @@ class SlimeTrainingComponent(SlimeJobs):
         #: Protects both fields until the previous driver releases its GPUs. Never acquire it while holding
         #: ``jobs_lock``, which ``stopping`` takes while this lock is held.
         self.idle_driver_lock = threading.RLock()
+        #: Held while ``close`` runs, so two calls do not release the same resource.
+        self.close_lock = threading.Lock()
+        #: The record in ``SERVING_FILE`` that ``close`` found first, None before that or without a session.
+        self.closing_session: dict[str, Any] | None = None
+        #: Whether ``close`` has no session left to dispose.
+        self.is_session_released = False
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
 
@@ -430,10 +437,23 @@ class SlimeTrainingComponent(SlimeJobs):
         reads the arguments that the job's actor workers get. Reef knows what the functions of
         ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm can name these functions or none; with any other function,
         each job needs new workers.
+
+        An override of what the actor loads, such as ``no_load_optim``, applies when workers start, so each job needs
+        new ones. ``write_driver_files`` must run first: the check reads the job's copy of the overrides
+        (``ROLE_CONFIG_FILE``), as the driver does.
         """
+        # Slime applies a custom config after parsing flags. It can replace even the job's role file.
+        if "custom-config-path" in written_flags(self.settings.arguments):
+            return False
         family = objective_loss_family(job.parameters["objective"])
         parameters = SlimeJobParameters.from_parameters(job.parameters)
-        args = role_arguments(self.loss_family_args(family, parameters), "actor")
+        args = copy.copy(self.loss_family_args(family, parameters))
+        if args.megatron_config_path is not None:
+            args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
+        # Slime and the driver set these for the start of each job. Without their values, only an override sets one.
+        args.load, args.ckpt_step = None, None
+        args.no_load_optim, args.no_load_rng, args.finetune = False, False, False
+        args = role_arguments(args, "actor")
         known_functions: set[str | None] = {None}
         for name in CONTINUING_LOSS_FAMILIES:
             built_in = resolve_loss_family(name)
@@ -443,6 +463,9 @@ class SlimeTrainingComponent(SlimeJobs):
             and {family.at_worker_start, family.before_train} <= known_functions
             and not args.keep_old_actor
             and args.ref_update_interval is None
+            and args.load is None
+            and args.ckpt_step is None
+            and not (args.no_load_optim or args.no_load_rng or args.finetune)
         )
 
     def continues_job(self, previous: TrainingJob, job: TrainingJob) -> bool:
@@ -451,9 +474,9 @@ class SlimeTrainingComponent(SlimeJobs):
         ``job`` must not have started a rollout and must name ``previous`` as its previous job and the last checkpoint
         of ``previous`` as its start. Both jobs must have the same scenario, component, parameters and driver settings,
         which name the save root and the model. Only the value of ``dataset`` can differ: the data source reads it for
-        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers. So does a job when
-        the file of ``--megatron-config-path`` changed after ``previous`` started (``ROLE_CONFIG_FILE``): the live
-        workers keep the overrides that they started with.
+        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers. So does a job whose
+        copy of the ``--megatron-config-path`` file (``ROLE_CONFIG_FILE``) differs from the one of ``previous``: the
+        live workers keep the overrides that they started with.
         """
         previous_directory, directory = self.job_directory(previous.job_id), self.job_directory(job.job_id)
         status = self.status(previous.job_id)
@@ -469,9 +492,10 @@ class SlimeTrainingComponent(SlimeJobs):
             and job.start == status.checkpoints[-1].path
             and (job.scenario, job.component) == (previous.scenario, previous.component)
             and parameters == previous_parameters
-            and all(
-                read_json(directory / name) == read_json(previous_directory / name)
-                for name in (DRIVER_FILE, ROLE_CONFIG_FILE)
+            and read_json(directory / DRIVER_FILE) == read_json(previous_directory / DRIVER_FILE)
+            and (
+                self.args.megatron_config_path is None
+                or (directory / ROLE_CONFIG_FILE).read_bytes() == (previous_directory / ROLE_CONFIG_FILE).read_bytes()
             )
             and not (directory / ROLLOUT_FILE).exists()
         )
@@ -531,14 +555,32 @@ class SlimeTrainingComponent(SlimeJobs):
             if self.idle_driver is resources:
                 self.stop_idle_driver()
 
+    def close(self) -> None:
+        """Close the component. A call that cannot release a resource raises, and the next call tries it again."""
+        with self.close_lock:
+            if self.closed:
+                self.close_resources()
+            else:
+                super().close()
+
     def close_resources(self) -> None:
         """Stop the idle driver, and dispose the serving session that a task job's driver left: its engines, router
-        and GPUs."""
-        self.stop_idle_driver()
-        if not (self.root / SERVING_FILE).exists():
-            return
-        with open(self.root / SERVING_LOG, "ab") as log:
-            subprocess.run(self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True)
+        and GPUs. A resource that an earlier call released needs nothing. After the first call, a session with another
+        record belongs to another component of the save root, and stays."""
+        try:
+            self.stop_idle_driver()
+        finally:
+            # The session outlives a driver, so a driver that could not stop must not keep it.
+            if not self.is_session_released:
+                session = read_json(self.root / SERVING_FILE)
+                if self.closing_session is None:
+                    self.closing_session = session
+                if session is not None and session == self.closing_session:
+                    with open(self.root / SERVING_LOG, "ab") as log:
+                        subprocess.run(
+                            self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True
+                        )
+                self.is_session_released = True
 
     def run_job(self, job_id: str) -> None:
         """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time."""
@@ -571,9 +613,12 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
-        if self.args.megatron_config_path is not None:
-            role_config = Path(self.args.megatron_config_path).read_bytes()
-            write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
+        if self.args.megatron_config_path is None or "custom-config-path" in written_flags(self.settings.arguments):
+            # An earlier attempt of the job could have run with a file that the deployment no longer names.
+            (directory / ROLE_CONFIG_FILE).unlink(missing_ok=True)
+        else:
+            role_config = Path(self.args.megatron_config_path).read_text(encoding="utf-8")
+            write_text(directory / ROLE_CONFIG_FILE, role_config)
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
@@ -658,11 +703,14 @@ def stop_driver(driver: subprocess.Popen[bytes]) -> None:
     its standard input afterwards: SIGTERM would interrupt a driver that releases its workers at the end of the input.
     """
     if driver.poll() is None:
-        os.killpg(driver.pid, signal.SIGTERM)
+        # The driver can end just before a signal. ``wait`` then returns at once.
+        with suppress(ProcessLookupError):
+            os.killpg(driver.pid, signal.SIGTERM)
         try:
             driver.wait(timeout=DRIVER_STOP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            os.killpg(driver.pid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                os.killpg(driver.pid, signal.SIGKILL)
             driver.wait()
     if driver.stdin is not None:
         driver.stdin.close()

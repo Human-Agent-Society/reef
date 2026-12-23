@@ -27,7 +27,7 @@ from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
+from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG, TeacherWeights
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
@@ -80,10 +80,13 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     It is None before an actor reports a count or after ``pop_metrics`` consumes it.
     ``training_rollout_id`` is the rollout that the rank trains, None before its first ``train_actor``. An
     algorithm's function that runs before the step reads it.
+    ``self_teacher`` is the teacher that such a function set for this rollout, else None. The rank tells it when
+    every step of the rollout was skipped.
     """
 
     optimizer_updates: int | None = None
     training_rollout_id: int | None = None
+    self_teacher: TeacherWeights | None = None
 
     _get_current_node_ip_and_free_port = staticmethod(reef_node_ip_and_free_port)
 
@@ -156,21 +159,24 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     def train_actor(self, rollout_id, rollout_data, external_data=None):
         self.optimizer_updates = None
         self.training_rollout_id = rollout_id
+        self.self_teacher = None
         pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
         if pre_train_hook is not None:
             pre_train_hook(self, rollout_data)
-        if self.args.reef_learning_rate_schedule_state is not None:
+        has_schedule = self.args.reef_learning_rate_schedule_state is not None
+        if has_schedule:
             APPLIED_LEARNING_RATE.begin_rollout()
-            start_samples = self.opt_param_scheduler.num_steps
-        else:
-            start_samples = None
+        start_samples = self.opt_param_scheduler.num_steps
         result = super().train_actor(rollout_id, rollout_data, external_data=external_data)
-        if start_samples is not None:
-            samples = self.opt_param_scheduler.num_steps
+        samples = self.opt_param_scheduler.num_steps
+        if has_schedule:
             if APPLIED_LEARNING_RATE.step_start_samples is None and samples != start_samples:
                 raise RuntimeError("The actor updated its scheduler without running the recipe schedule hook.")
             APPLIED_LEARNING_RATE.observe(samples)
             self.optimizer_updates = APPLIED_LEARNING_RATE.completed_updates
+        if self.self_teacher is not None and samples == start_samples:
+            # Slime steps the scheduler only with the optimizer. Both skip a step whose gradients are not finite.
+            self.self_teacher.record_skipped_rollout(self)
         if megatron_lora_enabled(self.args):
             record_worker_metrics(collect_lora_train_metrics(self.model))
         return result

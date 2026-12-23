@@ -50,7 +50,8 @@ Each training step:
 - gives the teacher the question with the first correct attempt of another rollout appended. The teacher scores the
   attempt's own tokens. An attempt whose question no other rollout got right stays in the step with weight 0.
 
-The workers initialize the teacher from the student and keep it across jobs. Before each step, the teacher
+The workers initialize the teacher from the student and keep it across jobs. The recorded run predates worker
+reuse, so each one-step job reset the teacher to the student. Before each step, the teacher
 moves 5% toward the student. The loss is the Jensen-Shannon divergence over the student's top 100
 tokens plus one bucket for the rest of the vocabulary, with per-token importance weights capped at 2.
 
@@ -66,7 +67,6 @@ took 100 steps.
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
 The recorded run used 100 steps with seed 42 and separate GPUs for the actor and serving engines.
-It predates worker reuse, so each one-step job reset the teacher to the student.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
 It stays between 72% and 74% from step 40 on and ends at 71.7%.

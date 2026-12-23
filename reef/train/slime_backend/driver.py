@@ -27,6 +27,7 @@ import signal
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import FrameType
 
@@ -34,7 +35,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLE_CONFIG_FILE
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
@@ -63,13 +64,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     if settings_value is None:
         raise SystemExit(f"{directory} holds no {DRIVER_FILE}")
     settings = settings_from_json(settings_value)
+    if (directory / ROLE_CONFIG_FILE).exists():
+        # Slime's parser takes the last value of a flag, so the actor and the critic read the job's copy.
+        role_config = f"--megatron-config-path={directory / ROLE_CONFIG_FILE}"
+        settings = replace(settings, arguments=(*settings.arguments, role_config))
     # A task job and a dataset job roll out on the serving session's engines; another job trains on the
     # session's GPUs while a session holds them, else on GPUs of its own, without engines.
     serving = (
         job.data.kind == "task" or "dataset" in job.parameters or (directory.parent.parent / SERVING_FILE).exists()
     )
     if not serving:
-        settings = settings_from_json({**settings_value, "arguments": [*settings.arguments, NO_ROLLOUT_ENGINES]})
+        settings = replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES))
 
     def stop(signum: int, frame: FrameType | None) -> None:
         raise SystemExit(f"the Slime driver of job {job.job_id} stopped on signal {signum}")

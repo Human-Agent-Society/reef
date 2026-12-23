@@ -25,6 +25,12 @@ START_STATE = "start.json"
 PUBLISHED_START = "reef-slime-start.json"
 
 
+def estimated_samples(args: Any, rollouts: int) -> int:
+    """Slime's estimate of the samples consumed before a weights-only checkpoint at ``rollouts`` completed rollouts."""
+    per_rollout = int(getattr(args, "rollout_batch_size", 0) or 0) * int(getattr(args, "n_samples_per_prompt", 1) or 1)
+    return rollouts * per_rollout
+
+
 def check_objective_state(objective: str | None, algorithm_state: Mapping[str, Any], owner: str) -> None:
     """Raise unless ``algorithm_state`` is a JSON object and ``objective`` names its objective exactly when it is non-empty."""
     if not isinstance(algorithm_state, Mapping):

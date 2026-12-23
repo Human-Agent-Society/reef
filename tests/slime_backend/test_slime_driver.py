@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import time
 import types
@@ -59,8 +61,9 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLLOUT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLE_CONFIG_FILE, ROLLOUT_FILE
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 
@@ -121,6 +124,8 @@ def parsed(tmp_path, monkeypatch):
         args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots)
         args.keep_old_actor = "--keep-old-actor" in arguments
         args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
+        # Slime sets these itself for a save root without a checkpoint, as in the service.
+        args.no_load_optim = args.no_load_rng = args.finetune = True
         for argument in arguments:
             if argument.startswith("--megatron-config-path="):
                 args.megatron_config_path = argument.split("=", 1)[1]
@@ -486,9 +491,10 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
 
 #: ``driver.main`` over a runner that trains nothing. The runner saves one checkpoint for each job, as
 #: ``SlimeJobRunner`` does, and adds a line ``<process ID> <event>`` to ``driver-events`` in the component's save root
-#: when it starts, trains and closes. An empty file in the job's directory, the driver's working directory, changes a
-#: job: ``lost-worker`` fails the check of the workers, ``skipping`` saves no checkpoint, and ``failing`` and
-#: ``hanging`` stop the job after its training started.
+#: when it starts, trains and closes. It copies the file of the last ``--megatron-config-path``, which Slime reads, to
+#: ``parsed-role-config`` in its first job's directory. An empty file in the job's directory, the driver's working
+#: directory, changes a job: ``lost-worker`` fails the check of the workers, ``skipping`` saves no checkpoint, and
+#: ``failing`` and ``hanging`` stop the job after its training started.
 REUSABLE_DRIVER = """
 import os, sys, time, types
 from pathlib import Path
@@ -503,6 +509,9 @@ class Runner:
         self.events = directory.parent.parent / "driver-events"
         held = SlimeStart.read(Path(job.start)).rollout_id
         self.next_rollout_id = 0 if held is None else held + 1
+        role_configs = [a.split("=", 1)[1] for a in settings.arguments if a.startswith("--megatron-config-path=")]
+        if role_configs:
+            (directory / "parsed-role-config").write_text(Path(role_configs[-1]).read_text())
         self.record("start")
 
     def record(self, event):
@@ -1086,6 +1095,21 @@ def role_config(tmp_path, parsed) -> Path:
 
 
 @pytest.mark.unit
+def test_a_custom_config_can_replace_the_actor_overrides_after_flag_parsing(role_config, tmp_path):
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(yaml.safe_dump({"megatron_config_path": str(role_config)}))
+    arguments = (*SETTINGS.arguments, f"--megatron-config-path={role_config}", f"--custom-config-path={custom}")
+    component = Component(replace(SETTINGS, arguments=arguments))
+    job = sft_job(component)
+    directory = component.job_directory(job.job_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    component.write_driver_files(job, directory)
+    write_actor_overrides(role_config, {"no_load_optim": True})
+    assert not component.can_keep_workers(job)
+    assert not (directory / ROLE_CONFIG_FILE).exists()
+
+
+@pytest.mark.unit
 def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = sft_job(component)
@@ -1095,11 +1119,20 @@ def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config
         ({"keep_old_actor": True}, False),
         ({"lr": 1e-6}, True),
         ({"ref_update_interval": 4}, False),
+        # What the actor loads. Slime set the first three to the same values itself, for the startup weights.
+        ({"no_load_optim": True}, False),
+        ({"no_load_rng": True}, False),
+        ({"finetune": True}, False),
+        ({"load": "/models/megatron"}, False),
+        ({"ckpt_step": 3}, False),
+        ({"no_load_optim": False, "no_load_rng": False, "finetune": False}, True),
     ):
         write_actor_overrides(role_config, overrides)
+        component.write_driver_files(job, component.job_directory(job.job_id))
         assert component.can_keep_workers(job) is keeps, overrides
-    # The deployment's own arguments select neither copy.
+    # The deployment's own arguments select neither copy, and they keep what Slime set.
     assert not component.args.keep_old_actor and component.args.ref_update_interval is None
+    assert component.args.no_load_optim and component.args.no_load_rng and component.args.finetune
 
 
 @pytest.mark.unit
@@ -1128,6 +1161,79 @@ def test_an_actors_override_that_changed_in_place_needs_new_workers(role_config)
         ]
     finally:
         component.close()
+
+
+@pytest.mark.unit
+def test_a_driver_and_its_reuse_follow_the_overrides_that_its_job_was_prepared_with(role_config, monkeypatch):
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    component.script = REUSABLE_DRIVER
+    prepared, later = {"lr": 1e-6}, {"lr": 2e-6, "no_load_optim": True}
+    write_actor_overrides(role_config, prepared)
+    prepared_text = role_config.read_text()
+    driver_command = component.driver_command
+
+    def change_then_start(directory):
+        # The deployment's file changes after the component prepared the job and before the driver reads it.
+        write_actor_overrides(role_config, later)
+        return driver_command(directory)
+
+    monkeypatch.setattr(component, "driver_command", change_then_start)
+    try:
+        assert ran(component, sft_job(component)).state == "finished"
+        assert (component.job_directory("job-0") / "parsed-role-config").read_text() == prepared_text
+        # The file changes back, so the live workers have the overrides of the next job.
+        write_actor_overrides(role_config, prepared)
+        assert ran(component, continuing_job(component, "job-0", "job-1")).state == "finished"
+        assert component.idle_driver is not None and component.idle_driver.job.job_id == "job-1"
+        # A job that is prepared with the later overrides gets a driver that trains it alone.
+        write_actor_overrides(role_config, later)
+        assert ran(component, continuing_job(component, "job-1", "job-2")).state == "finished"
+        assert (component.job_directory("job-2") / "parsed-role-config").read_text() == role_config.read_text()
+        assert [event for _, event in driver_events(component)] == [
+            "start",
+            "train job-0",
+            "train job-1",
+            "close",
+            "start",
+            "train job-2",
+            "close",
+        ]
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_the_actor_and_the_critic_read_the_jobs_copy_of_the_overrides(role_config, tmp_path, monkeypatch):
+    def write_rates(actor: float, critic: float) -> str:
+        rates = {"actor": actor, "critic": critic}
+        roles = [{"name": role, "role": role, "overrides": {"lr": rate}} for role, rate in rates.items()]
+        role_config.write_text(yaml.safe_dump({"megatron": roles}))
+        return role_config.read_text()
+
+    write_rates(1e-6, 3e-6)
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    job, directory = sft_job(component), component.job_directory("job-0")
+    component.submit(job)
+    component.write_driver_files(job, directory)
+    changed = write_rates(2e-6, 4e-6)
+
+    calls: dict[str, Any] = {}
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    driver.main([str(directory)])
+
+    # Slime's parser takes the last value of the flag, and Slime reads the file once for each role.
+    flag = "--megatron-config-path="
+    paths = [argument.removeprefix(flag) for argument in calls["settings"].arguments if argument.startswith(flag)]
+    args = worker_args(tmp_path, megatron_config_path=paths[-1])
+    assert [role_arguments(args, role).lr for role in ("actor", "critic")] == [1e-6, 3e-6]
+    # Reef changes neither the deployment's file nor the path in the job's settings.
+    assert role_config.read_text() == changed and paths[0] == str(role_config)
+    # The job runs again after a restart without the option, so its driver must not find the copy.
+    Component(SETTINGS).write_driver_files(job, directory)
+    assert not (directory / ROLE_CONFIG_FILE).exists()
 
 
 @dataclass(frozen=True)
@@ -1184,6 +1290,118 @@ def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(t
     component.close()
     assert not (root / SERVING_FILE).exists()
     assert "disposed" in (root / SERVING_LOG).read_text()
+
+
+#: A disposal of the serving session, which runs in the save root. It adds a line to ``disposals``, and it fails while
+#: the file ``unreachable`` exists.
+DISPOSAL = f"""
+import sys
+from pathlib import Path
+with open("disposals", "a") as disposals:
+    disposals.write("disposal\\n")
+if Path("unreachable").exists():
+    sys.exit("the Ray cluster does not answer")
+Path({SERVING_FILE!r}).unlink()
+"""
+
+
+def refuse_signal(process_group: int, signal_number: int) -> None:
+    """``os.killpg`` for a driver that cannot stop."""
+    raise PermissionError("the driver takes no signal")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing", [("driver",), ("session",), ("driver", "session")])
+def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_rest(stepped, monkeypatch, failing):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
+    write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
+    stepped.dispose_command = lambda: [sys.executable, "-c", DISPOSAL]
+
+    with monkeypatch.context() as patch:
+        if "driver" in failing:
+            patch.setattr(os, "killpg", refuse_signal)
+        if "session" in failing:
+            (stepped.root / "unreachable").touch()
+        expected = subprocess.CalledProcessError if "session" in failing else PermissionError
+        with pytest.raises(expected) as raised:
+            stepped.close()
+
+    # The failure of one resource leaves the other released, and the error of each failure is in the traceback.
+    assert (process.poll() is None) is ("driver" in failing)
+    assert session.exists() is ("session" in failing)
+    if failing == ("driver", "session"):
+        assert isinstance(raised.value.__context__, PermissionError)
+
+    (stepped.root / "unreachable").unlink(missing_ok=True)
+    stepped.close()
+    assert process.poll() is not None and stepped.idle_driver is None and not session.exists()
+    # The released session is not disposed again. A further close has nothing to do, also when a session started since.
+    newer = {"session": "rollout:abc", "lease": "1" * 32}
+    write_json(session, newer)
+    stepped.close()
+    assert read_json(session) == newer
+    assert len((stepped.root / "disposals").read_text().splitlines()) == (2 if "session" in failing else 1)
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("has_session", "failing"),
+    [
+        # The first close finds no session, or disposes the one it finds, and cannot stop the driver.
+        (False, "driver"),
+        (True, "driver"),
+        # The first close cannot dispose the session, which another component then replaces.
+        (True, "session"),
+    ],
+)
+def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypatch, has_session, failing):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
+    disposals = stepped.root / "disposals"
+    disposals.touch()
+    stepped.dispose_command = lambda: [sys.executable, "-c", DISPOSAL]
+    if has_session:
+        write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
+    with monkeypatch.context() as patch:
+        if failing == "driver":
+            patch.setattr(os, "killpg", refuse_signal)
+        else:
+            (stepped.root / "unreachable").touch()
+        with pytest.raises(PermissionError if failing == "driver" else subprocess.CalledProcessError):
+            stepped.close()
+    (stepped.root / "unreachable").unlink(missing_ok=True)
+
+    # The sessions of one save root have the same name, and each has a lease of its own.
+    newer = {"session": "rollout:abc", "lease": "1" * 32}
+    write_json(session, newer)
+    stepped.close()
+    stepped.close()
+
+    assert read_json(session) == newer
+    assert process.poll() is not None and stepped.idle_driver is None
+    # Only the first close disposed a session.
+    assert len(disposals.read_text().splitlines()) == (1 if has_session else 0)
+
+
+@pytest.mark.unit
+def test_a_driver_that_ends_just_before_its_signal_counts_as_stopped(stepped, monkeypatch):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    idle, killpg = stepped.idle_driver, os.killpg
+
+    def end_then_signal(process_group, signal_number):
+        # The driver ends, and its exit status is read, between the component's check and the signal.
+        idle.process.kill()
+        idle.process.wait()
+        with pytest.raises(ProcessLookupError) as missing:
+            killpg(process_group, signal_number)
+        raise missing.value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "killpg", end_then_signal)
+        stepped.close()
+    assert stepped.idle_driver is None and idle.requests.closed
 
 
 class Runner:

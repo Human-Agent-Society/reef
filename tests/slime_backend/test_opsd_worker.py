@@ -32,6 +32,7 @@ from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.opsd import worker
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
 
 TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 OPSD_METRICS = ("opsd_hinted_divergence", "opsd_anchor_divergence", "opsd_anchor_share")
@@ -65,15 +66,30 @@ def fresh_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class JobActor(FakeActor):
     """The actor of one job's worker: it starts from the weights and the count of trained samples of a checkpoint,
-    as a worker that Reef starts for a job does."""
+    as a worker that Reef starts for a job does. ``options`` are other arguments of the worker; by default it loads
+    and saves the optimizer state."""
 
     def __init__(
-        self, weight: float, trained_samples: int, *, loaded_rollout: int | None = None, trains_rollout: int = 0
+        self,
+        weight: float,
+        trained_samples: int,
+        *,
+        loaded_rollout: int | None = None,
+        trains_rollout: int = 0,
+        **options: Any,
     ) -> None:
         super().__init__()
         self.model["w"].fill_(weight)
         self.opt_param_scheduler.num_steps = trained_samples
-        self.args.ckpt_step = loaded_rollout
+        defaults = {
+            "no_load_optim": False,
+            "finetune": False,
+            "no_save_optim": False,
+            "reef_load_optimizer_state": None,
+            "rollout_batch_size": 4,
+            "n_samples_per_prompt": 2,
+        }
+        self.args = Namespace(**{**defaults, **options, "ckpt_step": loaded_rollout})
         self.training_rollout_id = trains_rollout
 
 
@@ -233,11 +249,11 @@ def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -
     assert teacher_weight(worker.KeptCopy(0.5, path), third_job) == 2.25
 
 
-def three_warm_jobs(path: Path) -> list[float]:
+def three_warm_jobs(path: Path, **options: Any) -> list[float]:
     """The self-teacher's weight in each job of one worker, which trains the rollouts 0, 1 and 2, each as a job, from
     the startup weights. The kept copy at ``path`` is then that of rollout 2."""
     copy = worker.KeptCopy(0.5, path)
-    actor = JobActor(weight=1.0, trained_samples=0)
+    actor = JobActor(weight=1.0, trained_samples=0, **options)
     weights = []
     for rollout_id in range(3):
         actor.model["w"].fill_(1.0 + rollout_id)
@@ -245,6 +261,56 @@ def three_warm_jobs(path: Path) -> list[float]:
         actor.training_rollout_id = rollout_id
         weights.append(teacher_weight(copy, actor))
     return weights
+
+
+#: The arguments of a worker that select how a new worker gets its count of trained samples.
+RELOAD_OPTIONS = [
+    {},
+    # Without the optimizer state a new worker estimates 2, 8 or 128 samples for each rollout, which trained 8.
+    {"no_save_optim": True, "rollout_batch_size": 1},
+    {"no_save_optim": True, "rollout_batch_size": 4},
+    {"no_save_optim": True, "rollout_batch_size": 64},
+    {"reef_load_optimizer_state": False, "rollout_batch_size": 1},
+    {"reef_load_optimizer_state": False, "rollout_batch_size": 64},
+]
+
+
+def restarted_actor(loaded_rollout: int | None, *, skipped_rollouts: int = 0, **options: Any) -> JobActor:
+    """The actor of a new worker after jobs such as ``three_warm_jobs``, which loaded the checkpoint of
+    ``loaded_rollout``. Each rollout adds 1.0 to the weight, except the ``skipped_rollouts``, whose steps were skipped.
+
+    The optimizer state restores the count of the samples that trained, 8 for each rollout. Without it, the count is
+    Reef's estimate from the batch sizes in ``options``.
+    """
+    rollouts = 0 if loaded_rollout is None else loaded_rollout + 1
+    no_load_optim = options.get("no_save_optim", False) or options.get("reef_load_optimizer_state") is False
+    actor = JobActor(
+        weight=1.0 + rollouts - skipped_rollouts,
+        trained_samples=0 if no_load_optim else 8 * (rollouts - skipped_rollouts),
+        loaded_rollout=loaded_rollout,
+        trains_rollout=rollouts,
+        no_load_optim=no_load_optim,
+        **options,
+    )
+    scheduler = actor.opt_param_scheduler
+    scheduler.num_steps += scheduler_samples_to_restore(actor.args, rollouts, scheduler)
+    return actor
+
+
+def earlier_version_weight(path: Path, actor: JobActor) -> float:
+    """The self-teacher's weight in the first pass of ``actor`` with the version before ``held_rollout``, whose rules
+    this function repeats. The update rate is 0.5."""
+    kept = torch.load(path, map_location="cpu", weights_only=True)
+    loaded_rollout, trained_samples = actor.args.ckpt_step, actor.opt_param_scheduler.num_steps
+    goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
+    runs_again = (
+        "loaded_rollout" in kept and kept["loaded_rollout"] == loaded_rollout and kept["moved_at"] <= trained_samples
+    )
+    model_weight, copy_weight = float(actor.model["w"][0]), float(kept["weights"]["w"][0])
+    if not goes_on and not runs_again:
+        return model_weight
+    # The copy moves unless it already moved at the worker's count.
+    return copy_weight if kept["moved_at"] == trained_samples else (copy_weight + model_weight) / 2
 
 
 @pytest.mark.unit
@@ -274,61 +340,101 @@ def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
         trained_samples=trained_samples,
         loaded_rollout=loaded_rollout,
         trains_rollout=loaded_rollout + 1,
+        # The optimizer state restores the count of the last worker, which trained 8 samples for each rollout.
+        no_load_optim=trained_samples != 8 * (loaded_rollout + 1),
     )
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("kept", "expected"),
+    ("kept", "no_load_optim", "expected"),
     [
         # The writer trained one rollout after it loaded rollout 1: this worker trains that rollout again.
-        ({"loaded_rollout": 1, "trained_rollout": 2, "moved_at": 16}, 9.0),
+        ({"loaded_rollout": 1, "trained_rollout": 2, "moved_at": 16}, False, 9.0),
         # The writer trained two rollouts, so its copy moved toward weights that this worker does not hold.
-        ({"loaded_rollout": 1, "trained_rollout": 3, "moved_at": 24}, 3.0),
+        ({"loaded_rollout": 1, "trained_rollout": 3, "moved_at": 24}, False, 3.0),
         # This worker goes on after the writer: the copy moves half of the way from 9.0 to 3.0.
-        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 8}, 6.0),
+        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 8}, False, 6.0),
+        # The optimizer state restored the writer's count: every step of rollout 1 was skipped.
+        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 16}, False, 9.0),
+        # The same count is an estimate here, and says nothing about the steps of rollout 1.
+        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 16}, True, 6.0),
     ],
 )
 def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
-    tmp_path, kept: dict[str, int], expected: float
+    tmp_path, kept: dict[str, int], no_load_optim: bool, expected: float
 ) -> None:
     path = tmp_path / "rank-0.pt"
     # The earlier version names the rollout that its worker loaded, also after that worker trained others.
     torch.save({**kept, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
-    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4)
+    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4, no_load_optim=no_load_optim)
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
 @pytest.mark.parametrize(
-    ("loaded_rollout", "trained_samples", "is_taken"),
+    ("loaded_rollout", "expected"),
     [
-        # The third job ended after its pass and before its checkpoint, so it runs again from rollout 1.
-        (1, 16, True),
-        (2, 24, True),
-        # The copy moved toward later weights than those of the start and of rollout 0.
-        (None, 0, False),
-        (0, 8, False),
-        # Another branch, with more samples.
-        (7, 64, False),
+        # The third job ended after its pass and before its checkpoint: the copy does not move a second time.
+        (1, 2.25),
+        # The third job saved rollout 2: the copy moves once, half of the way to 4.0.
+        (2, 3.125),
+        # The copy moved toward later weights than those of the start and of rollout 0, so it starts again.
+        (None, 1.0),
+        (0, 2.0),
+        # Another branch.
+        (7, 9.0),
     ],
 )
-def test_an_earlier_version_reads_the_kept_copy_of_a_worker_that_trained_several_jobs(
-    tmp_path, loaded_rollout: int | None, trained_samples: int, is_taken: bool
+def test_the_kept_copy_continues_after_a_rollback_to_an_earlier_version(
+    tmp_path, options: dict[str, Any], loaded_rollout: int | None, expected: float
 ) -> None:
     path = tmp_path / "rank-0.pt"
-    three_warm_jobs(path)
+    three_warm_jobs(path, **options)
 
-    # The rule of the version before ``held_rollout``, for a worker that loaded ``loaded_rollout``.
-    kept = torch.load(path, map_location="cpu", weights_only=True)
-    goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
-    runs_again = (
-        "loaded_rollout" in kept and kept["loaded_rollout"] == loaded_rollout and kept["moved_at"] <= trained_samples
-    )
-    assert (goes_on or runs_again) is is_taken
-    # That version moves the copy again unless its worker counts the samples of ``moved_at``.
-    assert (kept["moved_at"], float(kept["weights"]["w"][0])) == (16, 2.25)
+    new = restarted_actor(loaded_rollout, **options)
+    assert earlier_version_weight(path, new) == expected
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+    # The job of the new worker is also interrupted, and the earlier version runs it again.
+    assert earlier_version_weight(path, restarted_actor(loaded_rollout, **options)) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
+def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(tmp_path, options: dict[str, Any]) -> None:
+    path = tmp_path / "rank-0.pt"
+    copy, actor = worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options)
+
+    def live_weight(rollout_id: int, weight: float, trained_samples: int) -> float:
+        actor.model["w"].fill_(weight)
+        actor.opt_param_scheduler.num_steps, actor.training_rollout_id = trained_samples, rollout_id
+        return teacher_weight(copy, actor)
+
+    assert [live_weight(0, 1.0, 0), live_weight(1, 2.0, 8)] == [1.0, 1.5]
+    # Every step of rollout 1 is skipped, so its checkpoint holds the same weights. The actor says so before the save.
+    copy.record_skipped_rollout(actor)
+    after_skipped = path.read_bytes()
+
+    # A new worker that loads rollout 1 does not move the copy toward these weights again, whatever its count is.
+    new = restarted_actor(1, skipped_rollouts=1, **options)
+    assert earlier_version_weight(path, new) == 1.5
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 1.5
+    # The job can also stop before it saves rollout 1. A new worker then trains it again from rollout 0.
+    path.write_bytes(after_skipped)
+    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(0, **options)) == 1.5
+    # A copy of another branch still starts again.
+    path.write_bytes(after_skipped)
+    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(7, **options)) == 9.0
+
+    # The live worker does not move the copy either. Rollout 2 then trains, and the copy moves in every worker.
+    path.write_bytes(after_skipped)
+    assert live_weight(2, 2.0, 8) == 1.5
+    new = restarted_actor(2, skipped_rollouts=1, **options)
+    assert earlier_version_weight(path, new) == 2.25
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 2.25
+    assert live_weight(3, 3.0, 16) == 2.25
 
 
 @pytest.mark.unit

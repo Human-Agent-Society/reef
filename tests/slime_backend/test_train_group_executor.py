@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -264,6 +265,50 @@ def test_create_train_groups_releases_actor_when_critic_setup_fails(
     finally:
         for launched in args.launches:
             launched.shutdown()
+
+
+@pytest.mark.unit
+# Slime and the job set no_load_optim for one load, for example of the startup weights.
+@pytest.mark.parametrize("set_for_this_load", [False, True])
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [({"no_load_optim": True}, False), ({"no_load_optim": False}, None), ({"lr": 1e-6}, None)],
+)
+def test_only_an_actors_override_keeps_the_optimizer_state_out_of_later_loads(
+    make_group, tmp_path, set_for_this_load, overrides, expected
+) -> None:
+    pytest.importorskip("ray", reason="requires the optional Ray runtime")
+    from tests.support.slime_component import install_slime_parser_stubs
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    role_config = tmp_path / "megatron.yaml"
+    # Slime reads the file as YAML, which JSON is.
+    role_config.write_text(
+        json.dumps({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}), encoding="utf-8"
+    )
+    args = make_group(
+        megatron_config_path=str(role_config),
+        no_load_optim=set_for_this_load,
+        reef_load_optimizer_state=None,
+        lr=1e-5,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=2,
+        kl_coef=0,
+        use_kl_loss=False,
+        use_opd=False,
+        use_critic=False,
+        start_rollout_id=None,
+    ).args
+
+    group, _ = train_groups.create_train_groups(args, {"actor": "shared-placement"}, actor_cls=_Worker)
+    try:
+        assert group.args.reef_load_optimizer_state is expected
+        assert group.args.no_load_optim is overrides.get("no_load_optim", set_for_this_load)
+        # The critic reads the job's own choice.
+        assert (args.reef_load_optimizer_state, args.no_load_optim) == (None, set_for_this_load)
+    finally:
+        group.release()
 
 
 @pytest.mark.parametrize("invalid", [None, {"dp_size": 99}])

@@ -82,6 +82,14 @@ class TeacherWeights(ABC):
     def switch_out(self, actor: Any) -> None:
         """Put the actor's weights back."""
 
+    def record_skipped_rollout(self, actor: Any) -> None:
+        """Record that no optimizer step updated the weights in the rollout that ``actor`` just trained.
+
+        The actor calls it on its ``self_teacher``, before the rollout is saved. By default there is nothing to
+        record: only a teacher that a new worker reads from a file needs it.
+        """
+        return
+
 
 class CurrentWeights(TeacherWeights):
     """The student's current weights: the pass runs on the model as it is."""

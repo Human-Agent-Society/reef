@@ -27,7 +27,13 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
+from tests.support.slime_component import (
+    FakeTrainGroup,
+    RecordingBatchProcessor,
+    checkpoint_storage,
+    finished,
+    install_slime_parser_stubs,
+)
 from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
 from tests.support.trajectories import policy_trajectory
 
@@ -622,6 +628,25 @@ def test_the_first_job_after_a_load_without_the_optimizer_state_reports_that_ada
     assert first.state == "finished" and first.metrics.get("optimizer_restarted") == reported
     # The next job on the same workers continues the first one's optimizer state.
     assert second.state == "finished" and "optimizer_restarted" not in second.metrics
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("override", ["no_load_optim", "finetune"])
+def test_an_actors_override_that_restarts_adam_is_reported(tmp_path, stacks, override) -> None:
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    role_config = tmp_path / "megatron.yaml"
+    # Slime reads the file as YAML, which JSON is.
+    role_config.write_text(
+        json.dumps({"megatron": [{"name": "actor", "role": "actor", "overrides": {override: True}}]})
+    )
+    # The job's own arguments load the optimizer state of rollout 2.
+    stack = stacks(tmp_path, start_rollout_id=3, no_load_optim=False, megatron_config_path=str(role_config))
+    SlimeStart(2, None, {}, None).write(tmp_path / "reef-starts" / "rollout_2")
+
+    status = stack.run("sft", step=0)
+
+    assert status.state == "finished" and status.metrics["optimizer_restarted"] == 1
 
 
 @pytest.mark.unit

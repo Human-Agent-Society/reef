@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from reef.train.slime_backend.checkpoints import estimated_samples
+
 
 def scheduler_samples_to_restore(args: Any, start_rollout_id: int, scheduler: Any) -> int:
     """Samples to step ``scheduler`` by after a resume; zero when there is nothing to restore."""
@@ -24,8 +26,7 @@ def scheduler_samples_to_restore(args: Any, start_rollout_id: int, scheduler: An
         return 0
     if start_rollout_id <= 0 or getattr(scheduler, "num_steps", 0) != 0:
         return 0
-    per_rollout = int(getattr(args, "rollout_batch_size", 0) or 0) * int(getattr(args, "n_samples_per_prompt", 1) or 1)
-    return start_rollout_id * per_rollout
+    return estimated_samples(args, start_rollout_id)
 
 
 def restore_scheduler_progress(args: Any, start_rollout_id: int, scheduler: Any) -> int:

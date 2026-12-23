@@ -45,6 +45,7 @@ from reef.train.slime_backend.reef_adapters.train_groups import (
     SlimeTrainGroup,
     create_train_groups,
     merge_rank_metrics,
+    role_arguments,
 )
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
@@ -161,8 +162,11 @@ class SlimeJobRunner(SlimeJobs):
         # the rollout that they load, or the startup weights. A job that a restart stopped after Megatron saved that
         # rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
+        actor_args = role_arguments(args, "actor")
         #: Whether the actor loaded that rollout without its optimizer state, until a job reports it in its metrics.
-        self.optimizer_restarted = self.loaded_rollout_id is not None and args.no_load_optim
+        self.optimizer_restarted = self.loaded_rollout_id is not None and (
+            actor_args.no_load_optim or actor_args.finetune
+        )
         super().__init__(args, lora=lora)
         # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
         # two rollouts share an ID.
