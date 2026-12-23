@@ -123,7 +123,7 @@ def test_trace_processor_batches_a_multi_reference_report_as_one_trajectory() ->
     second = {"messages": [{"role": "user", "content": "second"}]}
     processor.push(_inference("inf-1", first))
     processor.push(_inference("inf-2", second))
-    processor.push(_report("rep-1", 0.0, ["inf-1", "inf-2"], feedback="wrong file"))
+    processor.push(_report("rep-1", 0.0, ["inf-1", "inf-2"], feedback={"reason": "wrong file"}))
 
     assert processor.ready(1)
     batch = processor.build_job_data(1)
@@ -131,7 +131,7 @@ def test_trace_processor_batches_a_multi_reference_report_as_one_trajectory() ->
     assert source_record_id(sample) == "inf-2"
     assert recorded_payload(sample)["messages"][-1] == second["messages"][-1]
     assert recorded_payloads(sample) == ({}, {})
-    assert sample.metadata.get("feedback") == "wrong file"
+    assert sample.metadata.get("feedback") == {"reason": "wrong file"}
     assert sample.metadata.get("reward") == 0.0
 
 
