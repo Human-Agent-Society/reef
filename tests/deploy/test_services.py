@@ -188,7 +188,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -1096,6 +1096,59 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
         dispatcher_stack.enter_context(
             assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
         )
+
+
+@pytest.mark.unit
+def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://data.example:8080")
+    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
+    try:
+        assert dispatcher.live.data_service is None
+    finally:
+        dispatcher.close()
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_deployment_names(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://cell-data.reef.svc:8080")
+    named = replace(config, data_plain_http_hosts=["cell-data.reef.svc"])
+    dispatcher = assembly.build_dispatcher(named, environ={}, components=frozenset({"control"}))
+    try:
+        reads = dispatcher.live.data_service
+        assert reads is not None and reads.url == "http://cell-data.reef.svc:8080"
+        assert reads.task_reads("math").open("generated-tasks").url == reads.sample_listing("math").url == reads.url
+    finally:
+        dispatcher.close()
+    other = replace(config, data_plain_http_hosts=["other-data.reef.svc"])
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(other, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "cell-data",
+        ["*"],
+        ["*.svc"],
+        ["http://cell-data"],
+        ["cell-data:80"],
+        ["cell-data/path"],
+        ["user@cell-data"],
+        ["cell-data#frag"],
+        ["cell..svc"],
+        ["cell-.svc"],
+        ["a" * 64],
+        [".".join(["a" * 63] * 4)],
+        [""],
+        [1],
+    ],
+)
+def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
+    with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
+        replace(settings(tmp_path), data_plain_http_hosts=hosts)
 
 
 @pytest.mark.unit

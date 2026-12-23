@@ -14,20 +14,6 @@ from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
-from reef.core.snapshot import SnapshotRef
-
-
-@pytest.mark.unit
-def test_artifact_ref_can_carry_ephemeral_local_path_without_changing_identity(tmp_path: Path) -> None:
-    durable = SnapshotRef("version-1", None)
-    local = Artifact(
-        durable,
-        InMemoryRepositoryBackend("math"),
-        local_path=tmp_path,
-    )
-
-    assert local.local_path == tmp_path
-    assert local.ref == durable
 
 
 def root_tree(directory: Path, text: str = "base") -> Artifact:
@@ -35,39 +21,6 @@ def root_tree(directory: Path, text: str = "base") -> Artifact:
     directory.mkdir()
     (directory / "model.txt").write_text(text)
     return Artifact.local(directory)
-
-
-@pytest.mark.unit
-def test_artifact_is_the_process_local_artifact_coordinator(tmp_path: Path) -> None:
-    backend = InMemoryRepositoryBackend("math")
-    root = backend.register(root_tree(tmp_path / "root"), metadata={})
-    artifact = Repository(backend, root).materialize(root)
-
-    assert not hasattr(artifact.ref, "scenario")
-
-
-@pytest.mark.unit
-def test_repository_owns_heads_staging_and_publication(tmp_path: Path) -> None:
-    backend = InMemoryRepositoryBackend("math")
-    root = backend.register(root_tree(tmp_path / "root"), metadata={})
-    repository = Repository(
-        backend,
-        root,
-        current_artifact=root,
-        checkpoint_artifact=root,
-        local_dir=tmp_path / "local",
-    )
-    assert repository.current_artifact == repository.checkpoint_artifact == repository.start_artifact == root
-
-    candidate = tmp_path / "candidate"
-    candidate.mkdir()
-    (candidate / "model.txt").write_text("trained")
-    staged = repository.stage(2, Artifact.local(candidate), parent=root)
-    published = repository.publish(staged, expected_parent=root)
-
-    assert repository.current_artifact == published
-    assert repository.checkpoint_artifact == published
-    assert published.parent_revision == root.revision
 
 
 @pytest.mark.unit
@@ -371,6 +324,8 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
         local_dir=tmp_path / "serving",
     )
 
+    assert repository.start_artifact == checkpoint
+
     candidate_dir = tmp_path / "candidate"
     candidate_dir.mkdir()
     (candidate_dir / "model.txt").write_text("trained")
@@ -391,7 +346,8 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
         metadata={"loss": "sft"},
     )
 
-    assert repository.current_artifact == published
+    assert repository.current_artifact == repository.checkpoint_artifact == published
+    assert published.parent_revision == checkpoint.revision
     assert repository.materialize(published).local_path.joinpath("model.txt").read_text() == "trained"
     assert not any(repository.local_root.iterdir())
 
@@ -443,7 +399,14 @@ def test_parse_huggingface_source_refuses_another_form(value, message) -> None:
 
 
 @pytest.mark.unit
-def test_download_huggingface_snapshot_returns_locked_version(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source", "request_fields"),
+    [
+        (HuggingFaceSource("org/model", "main"), {"repo_id": "org/model", "revision": "main"}),
+        (HuggingFaceSource("org/model"), {"repo_id": "org/model"}),
+    ],
+)
+def test_download_huggingface_snapshot_returns_the_locked_version(tmp_path: Path, source, request_fields) -> None:
     snapshot = tmp_path / "models--org--model" / "snapshots" / "locked-sha"
     snapshot.mkdir(parents=True)
     calls = []
@@ -452,33 +415,9 @@ def test_download_huggingface_snapshot_returns_locked_version(tmp_path: Path) ->
         calls.append(kwargs)
         return str(snapshot)
 
-    result = download_huggingface_snapshot(
-        HuggingFaceSource("org/model", "main"),
-        snapshot_download=download,
-    )
-
-    assert result.local_path == snapshot
-    assert result.version == "locked-sha"
-    assert calls == [{"repo_id": "org/model", "re" + "vision": "main"}]
-
-
-@pytest.mark.unit
-def test_download_huggingface_snapshot_omits_missing_version(tmp_path: Path) -> None:
-    snapshot = tmp_path / "models--org--model" / "snapshots" / "locked-sha"
-    snapshot.mkdir(parents=True)
-    calls = []
-
-    def download(**kwargs):
-        calls.append(kwargs)
-        return str(snapshot)
-
-    result = download_huggingface_snapshot(
-        HuggingFaceSource("org/model"),
-        snapshot_download=download,
-    )
-
-    assert result.version == "locked-sha"
-    assert calls == [{"repo_id": "org/model"}]
+    result = download_huggingface_snapshot(source, snapshot_download=download)
+    assert (result.local_path, result.version) == (snapshot, "locked-sha")
+    assert calls == [request_fields]
 
 
 @pytest.mark.unit

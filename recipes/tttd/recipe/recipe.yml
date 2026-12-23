@@ -30,3 +30,5 @@ config:
 permissions:
   actions: [register_set, train]
   objectives: [tttd]
+# Reef refuses a report without a score while the recipe runs: it could not train.
+report: report.schema.json

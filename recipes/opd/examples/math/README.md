@@ -76,8 +76,8 @@ These variables change the run:
 | `OPD_EVAL_TOKENS` | `30720` | The most tokens of an evaluation response. |
 | `OPD_EVAL_REPEATS` | `16` | The samples of each evaluation question. |
 | `REEF_SCENARIO` | `opd-math` | The scenario of the run. Use it for this experiment only. |
-| `REEF_PORT` | `8900` | The port at which the script calls Reef. It must equal `reef.port` of `serve.yaml`. |
-| `OPD_RECIPE_API_URL` | `http://host.docker.internal:8900` | The address at which the Docker container of each round reaches Reef. |
+| `REEF_PORT` | `8900` | The port of Reef. It replaces `reef.port` of `serve.yaml`. |
+| `OPD_RECIPE_API_URL` | `http://host.docker.internal:$REEF_PORT` | The address at which the Docker container of each round reaches Reef. |
 
 On Linux, Docker does not give the host the name `host.docker.internal`. Set `OPD_RECIPE_API_URL` to an address of the
 host that the container reaches, such as the address of Docker's bridge, `http://172.17.0.1:8900`.

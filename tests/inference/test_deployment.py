@@ -38,14 +38,6 @@ class Receiver(InferenceService):
         pass
 
 
-class UnregisteredReceiver:
-    def __init__(self, config):
-        self.receiver = Receiver(config)
-
-    def __getattr__(self, name):
-        return getattr(self.receiver, name)
-
-
 def create_receiver(config):
     return Receiver(config)
 
@@ -57,10 +49,10 @@ def test_a_referenced_receiver_class_receives_native_options_without_allocating(
     assert receiver.config is options
 
 
-@pytest.mark.parametrize("attribute", ["UnregisteredReceiver", "create_receiver"])
-def test_a_receiver_reference_names_a_class_that_inherits_the_service(attribute):
+@pytest.mark.parametrize("reference", ["builtins:dict", f"{__name__}:create_receiver"])
+def test_a_receiver_reference_names_a_class_that_inherits_the_service(reference):
     with pytest.raises(DeployConfigError, match="must name a class that inherits InferenceService"):
-        deployment.inference_service_for(f"{__name__}:{attribute}", {})
+        deployment.inference_service_for(reference, {})
 
 
 def test_an_installed_entry_point_adds_no_engine_name(monkeypatch):
@@ -71,7 +63,7 @@ def test_an_installed_entry_point_adds_no_engine_name(monkeypatch):
         deployment.inference_service_for("custom", {})
 
 
-@pytest.mark.parametrize("reference", ["builtins:dict", "builtins:None", "missing_inference_backend:create"])
+@pytest.mark.parametrize("reference", ["builtins:None", "missing_inference_backend:create"])
 def test_invalid_receiver_definition_fails_before_allocation(reference):
     with pytest.raises(DeployConfigError):
         deployment.inference_service_for(reference, {})

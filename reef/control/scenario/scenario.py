@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.artifact.artifact import Artifact
@@ -41,6 +41,20 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.store import ScenarioStore, recipe_sha256
 from reef.train.component import TrainingComponent
 from reef.train.types.results import TrainingCommit
+
+
+@dataclass
+class RunReports:
+    """What the running recipe run of a loaded scenario asks of a report, kept in memory between reports.
+
+    Values: ``is_known`` is false until control read the stored runs, and again after each change of a run.
+    ``schema`` is then None; else it is the running run's JSON Schema, or None when no run runs or its recipe names
+    none. Purpose: ``ScenarioRecipeRuns`` fills and forgets it under the scenario's lock, so that a report reads no
+    store.
+    """
+
+    is_known: bool = False
+    schema: dict[str, JsonValue] | None = None
 
 
 class Scenario:
@@ -101,6 +115,8 @@ class Scenario:
         #: commit number at the last change (``served_artifacts``).
         self.selected_artifacts: list[str] = []
         self.selected_commit_number = 0
+        #: The report schema of the running recipe run, for the checks of reports.
+        self.run_reports = RunReports()
         #: Every trainer of this scenario with the component it evolves, in recipe order.
         self.trainers = validate_component_trainers(trainers, binding.components)
         self._repository = repository

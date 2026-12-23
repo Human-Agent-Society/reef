@@ -77,7 +77,9 @@ class ServedTraining:
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         live = live_objects(self.component, runtime)
         sources = DirectorySources(tmp_path / "recipe-sources")
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=replace(live, recipe_sources=sources))
+        # A run starts only with an address of Reef for its rounds. ``run_rounds`` gives them the real one.
+        live = replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
+        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         self.url = f"http://127.0.0.1:{self.served.port}"
         run_rounds(self.dispatcher, self.url, tmp_path / "rounds", monkeypatch)

@@ -969,7 +969,7 @@ def test_a_malformed_retired_task_is_refused(fields: dict[str, Any], error: type
 @pytest.mark.parametrize(
     ("config", "message"),
     [
-        ({"pool_capacity": True}, "pool_capacity must be a valid int"),
+        ({"pool_capacity": True}, "pool-capacity must be a valid int"),
         ({"refill_tasks": 1, "pool_capacity": 4}, "refill_tasks needs pool_capacity 0"),
     ],
 )

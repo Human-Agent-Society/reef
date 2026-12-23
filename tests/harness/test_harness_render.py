@@ -456,20 +456,51 @@ def test_dsh_command_frontmatter_that_cannot_be_written_again_is_refused(monkeyp
 )
 def test_dsh_binds_both_profiles_in_every_dialect(api, route_api, base_url) -> None:
     """The headless and the web patch each carry the same Reef route and default model, in the dialect bound."""
-    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api)
+    limits = {"context_window": 200000, "max_output_tokens": 4096}
+    binding = ModelBinding(base_url="http://127.0.0.1:9", model="m1", api_key="k-1", api=api, **limits)
     files = render(SOURCES["dsh"], DSH, binding)
     route = {
         "displayName": "Reef",
         "apiKeyEnv": "REEF_API_KEY",
         "api": route_api,
         "baseURL": base_url,
-        "models": [{"id": "m1"}],
+        "models": [{"id": "m1", "contextWindow": 200000, "maxTokens": 4096}],
     }
     for patch_path in (DSH_PATCH, DSH_WEB_PATCH):
         by_id = {row["id"]: row for row in yaml.safe_load(files[patch_path].replace("!!js ", "")) if "id" in row}
         assert by_id["llm-pi-ai"]["config"] == {"providers": {"reef": route}}, patch_path
         assert by_id["agent-default-model"]["config"] == {"provider": "reef", "model": "m1"}, patch_path
     assert files["dsh/.env"] == "REEF_API_KEY=k-1\n"
+
+
+def test_dsh_inserts_a_client_for_each_mcp_server_of_a_task_in_the_headless_profile_alone() -> None:
+    mcp = DSH.task_mcp
+    assert mcp is not None and set(mcp.entries) == {"stdio", "streamable-http"}
+    long_name = "a server name that dsh does not accept"
+    servers = {
+        "files": mcp.entry("stdio", command="!!js x", args=["--root", "/app"], url=""),
+        long_name: mcp.entry("streamable-http", command="", args=[], url="http://search:8000/mcp"),
+    }
+    files = render_tree(HarnessTree({}), DSH, task_overlays=[(mcp.target, {mcp.key: servers})])
+    (renamed, files_client) = yaml.safe_load(files[DSH_PATCH].replace("!!js '", "'"))[-1]["insert"]
+    assert files_client == {
+        "id": "task-mcp-files",
+        "name": "@deepseek-ai/dsh-mcp-client",
+        # The command is text, not a js expression.
+        "config": {
+            "serverName": "files",
+            "transport": "stdio",
+            "command": "!!js x",
+            "args": ["--root", "/app"],
+            "toolCallTimeoutMs": 3600000,
+        },
+    }
+    server_name = renamed["config"]["serverName"]
+    assert re.fullmatch(r"a_server_name_that_dsh_-[0-9a-f]{8}", server_name)
+    assert renamed["id"] == f"task-mcp-{server_name}" and renamed["config"]["url"] == "http://search:8000/mcp"
+    assert "mcp" not in files[DSH_WEB_PATCH]
+    with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
+        render(config({mcp.key: servers}), DSH)
 
 
 def test_dsh_locks_refuse_a_patch_that_breaks_the_run() -> None:

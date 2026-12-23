@@ -87,8 +87,8 @@ number = reef.round.round
 serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add skills to")
-judge = model_of(reef, str(config.get("judge_model", "served")), config)
-extractor = model_of(reef, str(config.get("extract_model", "served")), config)
+judge = model_of(reef, str(config.get("judge_model", "active")), config)
+extractor = model_of(reef, str(config.get("extract_model", "active")), config)
 if judge.timeout_s + extractor.timeout_s > RUN_SECONDS:
     raise SystemExit(
         f"timeout_s of the judge and of the extractor are at most {RUN_SECONDS} together: a run calls both in one round"

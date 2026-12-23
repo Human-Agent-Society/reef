@@ -177,7 +177,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `model` | string | `active` | The Designer's model; `active` is the model that the scenario serves |
 | `model_api` | string | `openai` | The API of the Designer's calls: `openai` or `responses` |
 | `model_options` | object | `{}` | More fields of each request |
-| `model_timeout_seconds` | number | 1800 | The seconds of one Designer call, at most 3000 |
+| `model_timeout_s` | number | 1800 | The seconds of one Designer call, at most 3000 |
 | `model_url` | string | empty | The address of a Designer outside Reef, without `/v1` |
 | `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
 | `check_concurrency` | integer | 1 | The most sandboxes of one check |

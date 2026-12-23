@@ -17,6 +17,7 @@ from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
 from reef.core.recipe_rounds.manifest import RecipeBudget, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema
 from reef.core.recipe_rounds.round_result import read_round_check
 from reef.core.recipe_rounds.round_task import (
     RoundContext,
@@ -25,6 +26,7 @@ from reef.core.recipe_rounds.round_task import (
     RoundTaskError,
     write_round_task,
 )
+from reef.protocol.reports import ReportValidationError
 
 MANIFEST = """\
 schema: reef.recipe/1
@@ -82,6 +84,87 @@ def context(manifest_name: str = "acme/researcher", version: str = "0.4.0") -> R
             RoundSummary(1, "kept", ("art-2",), None, {"improved": False}, {"heldout": 0.55}, "worse on heldout"),
         ),
     )
+
+
+def nested(levels: int) -> str:
+    """A schema of ``levels`` levels, as JSON text."""
+    return '{"items": ' * (levels - 1) + "{}" + "}" * (levels - 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        ('{"$ref": "https://example.com/report.json"}', "the schema has ['$ref'], which Reef does not check"),
+        ('{"properties": {"score": {"minimum": 0}}}', "the schema.properties.score has ['minimum']"),
+        ('{"properties": {"score": true}}', "the schema.properties.score is an object"),
+        ('{"type": "float"}', "the schema.type is one or more of object"),
+        ('{"type": []}', "the schema.type is one or more of object"),
+        ('{"required": "score"}', "the schema.required is a list of strings"),
+        ('{"properties": []}', "the schema.properties is an object"),
+        ('{"items": false}', "the schema.items is an object"),
+        ('{"anyOf": []}', "the schema.anyOf is a list of one or more schemas"),
+        ('{"additionalProperties": {"pattern": "(a+)+$"}}', "the schema.additionalProperties has ['pattern']"),
+        ('{"properties": {"a": {"anyOf": [' + ", ".join(["{}"] * 17) + "]}}}", "17 options, more than 16"),
+        (nested(33), "a schema has at most 32 levels"),
+        ("[" * 30_000, "is nested too deeply"),
+        ('{"default": NaN}', "finite"),
+        ('{"properties": {"score": {"default": 1e999}}}', "finite"),
+        ('{"title": "%s"}' % ("a" * (64 * 1024)), "more than 65536 bytes"),
+        ("{", "is not a JSON file"),
+        ("[]", "the schema is an object"),
+    ],
+)
+def test_a_report_schema_that_reef_cannot_check_in_full_is_refused(tmp_path, schema, message):
+    directory = recipe_directory(tmp_path)
+    manifest = read_recipe_manifest(directory)
+    (directory / "report.schema.json").write_text(schema)
+    with pytest.raises(RecipeManifestError, match=r"report names report\.schema\.json") as error:
+        read_report_schema(directory, manifest)
+    assert message in str(error.value)
+
+
+@pytest.mark.unit
+def test_a_report_schema_reads_every_keyword_and_names_the_wrong_field(tmp_path):
+    directory = recipe_directory(tmp_path)
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "report",
+        "type": "object",
+        "required": ["score", "metadata"],
+        "additionalProperties": False,
+        "properties": {
+            "score": {"type": ["number", "null"], "description": "the check's score", "default": 0},
+            "references": {"type": "array", "items": {"type": "string"}},
+            "metadata": {
+                "required": ["step"],
+                "properties": {"step": {"anyOf": [{"type": "integer"}, {"type": "string"}]}},
+            },
+        },
+    }
+    (directory / "report.schema.json").write_text(json.dumps(schema))
+    assert read_report_schema(directory, read_recipe_manifest(directory)) == schema
+    check_report_body({"score": None, "references": ["r"], "metadata": {"step": 1, "more": True}}, schema)
+    for body, message in (
+        ({"score": 1}, "metadata.step is required"),
+        ({"score": "1", "metadata": {"step": 1}}, "score must be a number or null"),
+        ({"score": 1, "scores": 2, "metadata": {"step": 1}}, "scores is not allowed"),
+        ({"score": 1, "references": [1], "metadata": {"step": 1}}, r"references\[0\] must be a string"),
+        ({"score": 1, "metadata": {"step": None}}, "metadata.step matches no allowed schema"),
+    ):
+        with pytest.raises(ReportValidationError, match=message):
+            check_report_body(body, schema)
+
+
+@pytest.mark.unit
+def test_the_manifest_reads_a_running_runs_report_schema_that_a_start_refuses(tmp_path):
+    # A run that started before Reef checked the keywords reads its directory again in each round.
+    directory = recipe_directory(tmp_path)
+    (directory / "report.schema.json").write_text('{"minimum": 0}')
+    assert read_recipe_manifest(directory).report_schema == PurePosixPath("report.schema.json")
+    (directory / "report.schema.json").write_text("[" * 30_000)
+    with pytest.raises(RecipeManifestError, match="is not a JSON file"):
+        read_recipe_manifest(directory)
 
 
 @pytest.mark.unit

@@ -26,7 +26,7 @@ class AttemptReport:
     scenario: str
     agent_id: str
     commit_hash: str
-    score: float | None
+    score: float
     status: str
     parent_hash: str | None = None
     run_id: str | None = None
@@ -47,10 +47,9 @@ class AttemptReport:
         }
         body: dict[str, Any] = {
             "agent_record_id": deterministic_report_id(self.scenario, self.agent_id, self.commit_hash),
+            "score": float(self.score),
             "metadata": metadata,
         }
-        if self.score is not None:
-            body["score"] = float(self.score)
         if self.feedback is not None:
             body["feedback"] = self.feedback if isinstance(self.feedback, str) else dict(self.feedback)
         if self.references:

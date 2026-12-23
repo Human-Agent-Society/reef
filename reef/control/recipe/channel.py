@@ -396,6 +396,7 @@ class RecipeChannel(RecipeAlgorithm):
                 "stages": stages_json(stages),
                 "context": context_json(context),
                 "data_url": None if reads is None else reads.url,
+                "data_http_hosts": [] if reads is None else sorted(reads.http_hosts),
                 "records": context.records is not None,
                 "source": source_json(source),
             }
