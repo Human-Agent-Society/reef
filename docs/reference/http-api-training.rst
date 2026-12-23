@@ -41,8 +41,9 @@ Queues a training request. A training commit uses it and stores ``training_reque
        can accept a text request without data.
 
        ``repeat`` sets how much of a trajectory set trains, for example ``[{"name": "identity", "repeat": 10}, {"name":
-       "agent-runs"}]``. It is a number above 0 and at most 100; the default is 1.
-       Send a whole number as an integer, 2 and not 2.0. The job trains each trajectory as
+       "agent-runs"}]``. It is a number above 0; the default is 1. Send a whole
+       number as an integer, 2 and not 2.0. Reef sets no upper limit. Each copy is a full row of the job data, so a
+       large value on long trajectories takes much disk space. The job trains each trajectory as
        often as the integer part, and a share of the trajectories one time more, the share that is the fractional part.
        With 2.5, the job trains the set twice and one half of it a third time. With 0.5, it trains one half of the set
        once, and the other half stays untrained. Reef chooses the share at random when it accepts the request, and

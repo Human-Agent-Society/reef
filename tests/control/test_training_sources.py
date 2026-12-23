@@ -115,6 +115,13 @@ def test_a_fraction_above_one_trains_a_share_one_time_more():
         assert replay_selection(request, sets, stored) == saved
 
 
+def test_a_repeat_has_no_upper_limit():
+    samples = trajectory_samples(short="ab")
+    request = TrainingRequest("fit", "", "", id="fit")
+    saved = resolve_selection(request, request_sets([{"name": "short", "repeat": 5000}]), samples)
+    assert saved.repeated_samples == {"a": 5000, "b": 5000}
+
+
 def test_equal_fractions_choose_equal_shares():
     samples = trajectory_samples(long="abcde")
     request = TrainingRequest("fit", "", "", id="fit")
@@ -226,7 +233,7 @@ def test_a_copied_group_never_takes_the_name_of_another_group():
     assert [len(group) for group in trajectory_groups(data)] == [1, 2, 1] * 3
 
 
-@pytest.mark.parametrize("repeat", [0, -1, 101, 100.5, 2.0, 0.0, float("nan"), float("inf"), True, "2", None])
+@pytest.mark.parametrize("repeat", [0, -1, -0.5, 2.0, 0.0, float("nan"), float("inf"), True, "2", None])
 def test_a_repeat_outside_its_range_is_refused(repeat):
     with pytest.raises(MessageError, match="repeat must be"):
         request_sets([{"name": "a", "repeat": repeat}])
