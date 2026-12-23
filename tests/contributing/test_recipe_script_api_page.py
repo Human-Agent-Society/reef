@@ -138,16 +138,24 @@ class ExampleRound(script_api.Reef):
 
 
 class RunOfRounds(ExampleRound):
-    """The rounds of one run in which one more report passed before each round. A key keeps its first request, as in
+    """The rounds of one run in which one more report passed before each attempt. A key keeps its first request, as in
     Reef: the same key with another body is refused."""
 
     keys: dict[tuple[str, str], dict]
     proposed: list[str]
+    resumed: list[dict]
+    kept: dict[str, object]
+    passed: list[int]
 
     def request(self, method: str, path: str, body=None) -> dict:
-        number = self.round.round
+        if path.startswith("/state/"):
+            self.__dict__["kept"] = type(self).kept
+            return super().request(method, path, body)
         if path.startswith("/records"):
-            return {"records": [{"sequence": n, "agent_record_id": f"rec-{n}", "score": 1.0} for n in range(number)]}
+            return {"records": [{"sequence": n, "agent_record_id": f"rec-{n}", "score": 1.0} for n in self.passed]}
+        if path == "/resume":
+            self.resumed.append(body)
+            return {}
         if path.startswith("/train/"):
             return {"request_id": "r", "state": "finished", "artifact_id": f"artifact:{path.split('/')[-1]}"}
         if path == "/propose":
@@ -155,24 +163,27 @@ class RunOfRounds(ExampleRound):
             return {"candidates": self.proposed}
         if self.keys.setdefault((path, body["key"]), body) != body:
             raise script_api.ReefClientError(409, "action_conflict")
-        return {"set": f"demo-{body['key']}", "records": number, "trajectory_count": number, "skipped": []}
+        return {"set": f"demo-{body['key']}", "records": 1, "trajectory_count": 1, "skipped": []}
 
 
 @pytest.mark.unit
 def test_the_whole_round_at_the_top_runs_in_each_round_of_a_run(monkeypatch, tmp_path: Path) -> None:
     example = code_blocks(PAGE.read_text(encoding="utf-8"), "python")[0]
-    monkeypatch.setattr(RunOfRounds, "keys", {}, raising=False)
-    monkeypatch.setattr(RunOfRounds, "proposed", [], raising=False)
+    for name, empty in {"keys": {}, "proposed": [], "resumed": [], "kept": {}, "passed": []}.items():
+        monkeypatch.setattr(RunOfRounds, name, empty, raising=False)
     monkeypatch.setattr(script_api, "Reef", RunOfRounds)
     monkeypatch.setenv("REEF_RECIPE_API_URL", "http://reef.example")
     monkeypatch.setenv("REEF_RECIPE_TOKEN", "token")
     monkeypatch.setenv("REEF_ROUND_FILE", str(tmp_path / "round.json"))
-    for number in (1, 2):
-        context = {"recipe": {"name": "my-recipe", "version": "1"}, "round": number, "attempt": 1}
+    # No run passed before round 0. Round 1 runs twice, as after a script that stopped.
+    for number, attempt in ((0, 1), (1, 1), (1, 2), (2, 1)):
+        context = {"recipe": {"name": "my-recipe", "version": "1"}, "round": number, "attempt": attempt}
         context |= {"serving_artifact": "artifact:base", "config": {}}
         (tmp_path / "round.json").write_text(json.dumps(context))
         exec(compile(example, f"{PAGE.name}: round {number}", "exec"), {})
-    assert RunOfRounds.proposed == ["artifact:job-1", "artifact:job-2"]
+        RunOfRounds.passed.append(len(RunOfRounds.passed))
+    assert [condition["new_records"] for condition in RunOfRounds.resumed] == [1]
+    assert RunOfRounds.proposed == ["artifact:job-1", "artifact:job-1", "artifact:job-2"]
 
 
 @pytest.mark.unit

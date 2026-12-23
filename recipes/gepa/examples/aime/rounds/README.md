@@ -32,8 +32,8 @@ the token opens the whole API. So use a long random token in place of `reef-loca
 can read. A second start uses the same file. In place of the last command above:
 
 ```bash
-[ -s ~/.reef-gepa-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-gepa-token)
-chmod 600 ~/.reef-gepa-token
+touch ~/.reef-gepa-token && chmod 600 ~/.reef-gepa-token
+[ -s ~/.reef-gepa-token ] || openssl rand -hex 32 > ~/.reef-gepa-token
 export REEF_TOKEN=$(cat ~/.reef-gepa-token)
 sed -e 's/host: 127.0.0.1/host: 0.0.0.0/' -e 's/host.docker.internal/172.17.0.1/' \
   recipes/gepa/examples/aime/rounds/serve.yaml > recipes/gepa/work/serve.yaml

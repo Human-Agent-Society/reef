@@ -14,15 +14,23 @@ method below calls one of them.
 
    reef = Reef.from_env()
    number = reef.round.round
-   reports = [row for row in reef.records(request_type="report") if row["score"] == 1.0]
-   runs = reef.register_set(reports, key=f"runs-{number}")
-   reef.train(key=f"job-{number}", sets=[runs], objective="sft")
-   training = reef.wait(f"job-{number}")
-   if training.state == "finished" and training.artifact_id:
-       reef.propose(training.artifact_id)
+   chosen = reef.state.get(f"runs-{number}")
+   if chosen is None:
+       reports = reef.records(request_type="report")
+       chosen = [row["agent_record_id"] for row in reports if row["score"] == 1.0][-1000:]
+       reef.state.set(f"runs-{number}", chosen or None)
+   if not chosen:
+       reef.resume_when(new_records=1, request_type="report")
+   else:
+       runs = reef.register_set(chosen, key=f"runs-{number}")
+       reef.train(key=f"job-{number}", sets=[runs], objective="sft")
+       training = reef.wait(f"job-{number}")
+       if training.state == "finished" and training.artifact_id:
+           reef.propose(training.artifact_id)
 
-These lines are a whole round: pick the runs that passed, train on them, and propose the result. The number of the round
-is in each key, so the next round trains again. The `script of the minimal recipe
+These lines are a whole round: pick the newest runs that passed, train on them, and propose the result. Without such a
+run, the next round opens after a new report. The state keeps the chosen runs, so an attempt that runs again sends the
+same ones. The number of the round is in each key, so the next round trains again. The `script of the minimal recipe
 <../../recipes/minimal/recipe/src/run.py>`__ also waits for runs, and trains on each run once.
 
 Install the package in the recipe's image with ``pip install "reef-client>=0.18"``. It has no dependencies.

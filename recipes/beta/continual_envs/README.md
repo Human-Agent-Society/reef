@@ -61,10 +61,11 @@ downloads when it redirects to one. In `config.json`, set `service_url`, `spec` 
 access token and the sessions unencrypted: use one only in a network that you trust.
 
 Start Reef with `my-serve.yaml`, your copy of the deployment file. With the two flags, other machines may reach Reef, so
-the first line makes a random token, in a file that only you can read. With Docker Desktop, leave out the flags:
+the first lines make a random token, in a file that only you can read. With Docker Desktop, leave out the flags:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token) GENERATION_ACCESS_TOKEN=rft_...
 export REEF_CONTINUAL_ENVS_STATE_DIR="$PWD/work/continual-envs" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900

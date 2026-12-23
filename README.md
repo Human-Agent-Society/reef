@@ -207,7 +207,8 @@ Reef with the deployment file [`examples/slime/serve.yaml`](recipes/minimal/exam
 `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
 reef serve -c recipes/minimal/examples/slime/serve.yaml \
@@ -216,7 +217,7 @@ reef serve -c recipes/minimal/examples/slime/serve.yaml \
 
 The two flags are for Linux, where the container of a round does not reach a Reef that listens on `127.0.0.1`: the
 second address is that of Docker's bridge. Other machines may then reach Reef, and the token opens every route. So the
-first line makes a random token, in a file that only you can read. With Docker Desktop, leave out the two flags.
+first lines make a random token, in a file that only you can read. With Docker Desktop, leave out the two flags.
 
 In a second terminal, when `/healthz` answers, run the recipe on the scenario `demo`, which serves and trains the
 model of `--model`:
