@@ -15,10 +15,10 @@ a scenario.
   far, to the progress of its work item. It checks and stores the items as an upload does. A check that only the
   store makes, such as a conflict with a stored item, stops pass 2 and keeps the items of its earlier transactions.
   The import asks control to sync the scenarios without waiting.
-- An export (``data_export``) writes the items that the request names, or that match its ``kind`` and ``scenario``,
-  to a tar.gz at a URI (``ArchiveWriters``). The archive holds ``manifest.jsonl``, one line ``{id, kind, metadata,
-  path}`` for each item, and each item at its ``path``: ``items/<n>.json`` for the content of a trajectory or a
-  record, ``items/<n>/`` for the files of a task.
+- An export (``data_export``) writes the items that the request names, those in its ``set``, or those that match its
+  ``kind`` and ``scenario``, to a tar.gz at a URI (``ArchiveWriters``). The archive holds ``manifest.jsonl``, one line
+  ``{id, kind, metadata, path}`` for each item, and each item at its ``path``: ``items/<n>.json`` for the content of a
+  trajectory or a record, ``items/<n>/`` for the files of a task.
 - The archive of one item (``item_archive``) is the tar.gz of a task's files, or the JSON content of another item.
 """
 
@@ -74,7 +74,7 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
-    An import body is ``{uri, metadata}`` (``DataImportRequest``); an export body is ``{uri}`` with either ``ids``
+    An import body is ``{uri, metadata}`` (``DataImportRequest``); an export body is ``{uri}`` with ``ids``, ``set``,
     or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for another owner
     name or body.
     """
@@ -221,8 +221,13 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
                 raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
             items.append(item)
     else:
+        if request.set is None:
+            exported = ItemFilter(kind=request.kind, scenario=request.scenario)
+        elif request.set.kind == "benchmark":
+            exported = ItemFilter(benchmark=request.set.name)
+        else:
+            exported = ItemFilter(trajectory_set=request.set.name)
         after = 0
-        exported = ItemFilter(kind=request.kind, scenario=request.scenario)
         while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
             items.extend(page)
             after = page[-1].sequence

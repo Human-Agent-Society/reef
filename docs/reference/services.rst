@@ -758,7 +758,7 @@ Import the files at a URI as task or trajectory items of one owner; each progres
 ``data_export`` items
 ^^^^^^^^^^^^^^^^^^^^^
 
-Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at a URI.
+Write items of one owner, by ID, by set, or by kind and scenario, to a tar.gz archive at a URI.
 
 **Payload**
 
@@ -771,9 +771,11 @@ Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at 
    ``ids`` : list of string or null
        the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left out when null, except that a null that the request gave stays.
    ``kind`` : string or null
-       without ``ids``, write only the items of this kind, one of ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
+       without ``ids`` or ``set``, write only the items of this kind, one of ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
    ``scenario`` : string or null
-       without ``ids``, write only the items that this scenario uses. Left out when null, except that a null that the request gave stays.
+       without ``ids`` or ``set``, write only the items that this scenario uses. Left out when null, except that a null that the request gave stays.
+   ``set`` : object or null
+       without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left out when null, except that a null that the request gave stays.
 
 **Result**
 

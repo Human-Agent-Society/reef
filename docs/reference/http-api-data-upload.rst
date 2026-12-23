@@ -269,7 +269,11 @@ Starts a background export of items to one tar.gz.
        1 to 1000 item IDs; an unknown ID fails the export.
 
    ``kind``, ``scenario`` : string
-       In place of ``ids``: the items of this kind and scenario. Without any, every item.
+       In place of ``ids`` or ``set``: the items of this kind and scenario. Without any, every item.
+
+   ``set`` : object
+       In place of ``ids``, ``kind``, and ``scenario``: ``{"kind": "benchmark", "name": "<name>"}`` or
+       ``{"kind": "trajectory_set", "name": "<name>"}`` to export every item in that set.
 
 **Response:** 202 with the transfer status: ``id`` ``data_export:<hex>``, ``result`` ``{items, bytes}``. The archive
 holds ``manifest.jsonl`` with ``{id, kind, metadata, path}`` per item, content in ``items/<n>.json`` and task files
@@ -280,8 +284,8 @@ in ``items/<n>/``, from ``n`` = 0.
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or other keys. Another scheme or an existing
-       file fails the export.
+       A ``uri`` without ``://``, ``ids`` with ``kind``, ``scenario``, or ``set``, ``set`` with ``ids``, ``kind``,
+       or ``scenario``, an invalid ``set``, or other keys. Another scheme or an existing file fails the export.
 
 Read an export
 --------------
