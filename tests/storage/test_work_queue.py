@@ -516,7 +516,7 @@ def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
         queue.append(job("a"))
         taken = queue.take("jobs", "w1", ["training_job:tinker"])
         with LeaseExtender(queue, taken, "w1") as extender:
-            wait_until(lambda: queue.success_count >= 1, timeout_seconds=5)
+            wait_until(lambda: queue.success_count >= 1)
             refreshed = queue.read("jobs", "a")
             assert not extender.lease_lost.is_set()
             assert queue.call_count >= 2
@@ -778,12 +778,10 @@ def test_a_worker_runs_at_most_its_slots_of_items_at_once(tmp_path):
         worker = WaitingWorker(queue, slots=3)
         worker.start()
         try:
-            wait_until(lambda: len(worker.running) == 3, timeout_seconds=5)
+            wait_until(lambda: len(worker.running) == 3)
             assert [queue.read("jobs", item_id).state for item_id in "de"] == ["queued", "queued"]
             worker.release.set()
-            wait_until(
-                lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"), timeout_seconds=5
-            )
+            wait_until(lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"))
         finally:
             worker.stop()
         assert worker.most_running == 3
@@ -797,7 +795,7 @@ def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
             queue.append(job(item_id, serial_key=None))
         worker = WaitingWorker(queue, slots=2)
         worker.start()
-        wait_until(lambda: len(worker.running) == 2, timeout_seconds=5)
+        wait_until(lambda: len(worker.running) == 2)
         worker.stop()
         assert worker.item_threads == []
         assert [queue.read("jobs", item_id).state for item_id in "ab"] == ["queued", "queued"]
