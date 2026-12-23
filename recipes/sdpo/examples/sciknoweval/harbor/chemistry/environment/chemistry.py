@@ -157,13 +157,13 @@ def evaluate(client: ReefClient, rows: Sequence[dict[str, Any]], *, n: int, conc
     }
 
 
-def serving_status() -> dict[str, Any] | None:
-    """What the scenario serves: its ``artifact_id`` and ``state``; ``None`` while the service is busy.
+def read_scenario(path: str) -> dict[str, Any] | None:
+    """The answer of the scenario's route ``path``; ``None`` while the service is busy.
 
     ``RuntimeError`` when the service is gone or refuses the request: waiting cannot help.
     """
     request = urllib.request.Request(
-        f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/inference/status", headers={"Authorization": f"Bearer {TOKEN}"}
+        f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/{path}", headers={"Authorization": f"Bearer {TOKEN}"}
     )
     gone = f"the Reef service at {SERVICE_URL} is gone or rejects scenario {SCENARIO}"
     try:
@@ -179,10 +179,32 @@ def serving_status() -> dict[str, Any] | None:
         return None
 
 
+def serving_status() -> dict[str, Any] | None:
+    """What the scenario serves: its ``artifact_id`` and ``state``; ``None`` while the service is busy."""
+    return read_scenario("inference/status")
+
+
+def check_recipe_run() -> None:
+    """``RuntimeError`` when no recipe run trains the scenario, or when a job of the run failed: the step's artifact
+    never comes."""
+    listed = read_scenario("recipe-runs")
+    if listed is None:
+        return
+    running = [run for run in listed["runs"] if run["state"] == "running"]
+    if not running:
+        raise RuntimeError(f"no recipe run trains {SCENARIO}")
+    run = read_scenario(f"recipe-runs/{running[0]['run_id']}")
+    for played in [] if run is None else run["rounds"]:
+        training = played["training"]
+        if training is not None and training["state"] == "failed":
+            raise RuntimeError(f"training failed: {training['error']}")
+
+
 def wait_for_artifact(previous: str | None, timeout_s: float) -> str:
     """Block until the scenario serves another artifact than ``previous``; return its ID.
 
     ``None`` as ``previous`` waits for the first artifact. The recipe serves the artifact of each training step.
+    ``RuntimeError`` when the recipe no longer runs or its training failed.
     """
     deadline = time.time() + timeout_s
     while True:
@@ -191,4 +213,6 @@ def wait_for_artifact(previous: str | None, timeout_s: float) -> str:
             return status["artifact_id"]
         if time.time() > deadline:
             raise TimeoutError(f"no artifact after {previous} serves within {timeout_s:.0f}s (seen: {status})")
+        if previous is not None:
+            check_recipe_run()
         time.sleep(5.0)

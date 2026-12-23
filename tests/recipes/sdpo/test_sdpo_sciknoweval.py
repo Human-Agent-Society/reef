@@ -174,3 +174,24 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(
     monkeypatch.setattr(chemistry, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
     with pytest.raises(TimeoutError, match="no artifact after v1"):
         chemistry.wait_for_artifact("v1", -1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("state", "training", "message"),
+    [
+        ("stopped", None, "no recipe run trains"),
+        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full"),
+    ],
+)
+def test_waiting_ends_when_the_step_cannot_train(
+    chemistry, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str
+) -> None:
+    answers = {
+        "inference/status": {"state": "ready", "artifact_id": "v1"},
+        "recipe-runs": {"runs": [{"run_id": "r", "state": state}]},
+        "recipe-runs/r": {"rounds": [{"training": None}, {"training": training}]},
+    }
+    monkeypatch.setattr(chemistry, "read_scenario", answers.__getitem__)
+    with pytest.raises(RuntimeError, match=message):
+        chemistry.wait_for_artifact("v1", 60)
