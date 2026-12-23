@@ -6,7 +6,7 @@ import pytest
 from harbor.models.trajectories import Trajectory
 
 from reef.core.trajectory import atif as trajectories
-from reef.core.trajectory.atif import has_image_content, make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
     folded_steps,
@@ -18,6 +18,7 @@ from reef.core.trajectory.index import atif_form
 from reef.core.trajectory.payloads import patch_of, patched
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",

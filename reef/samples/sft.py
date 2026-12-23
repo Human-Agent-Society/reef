@@ -91,9 +91,11 @@ class SFTSamples(ReportSamples):
         """An uploaded ATIF conversation, which trains with every agent turn that is not copied context and whose
         call did not end abnormally (``trained_turns``).
 
-        ``ValueError``: the trajectory has no turn that trains (``trained_turns``).
+        An image stays in the sample: the format of the job's data tells the training backend of it.
+
+        ``ValueError``: the trajectory has no turn that trains, or an image that cannot train (``trained_turns``).
         """
-        trained_turns(trajectory.trajectory)
+        trained_turns(trajectory.trajectory, keep_images=True)
         return self.limited(trajectory)
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:

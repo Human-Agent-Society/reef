@@ -13,7 +13,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from reef.protocol.samples import Sample, SampleKind, TaskSample, TrajectorySample, sample_from_dict, sample_to_dict
+from reef.protocol.training.images import has_image_content
 from reef.protocol.training.requests import TrainingRequest
+
+
+def holds_image(sample: Sample) -> bool:
+    """Whether ``sample`` is a trajectory that holds an image (``has_image_content``)."""
+    return isinstance(sample, TrajectorySample) and has_image_content(sample.trajectory)
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,12 @@ class JobData:
         if len(kinds) > 1:
             raise ValueError(f"job data {self.data_id!r} holds both trajectories and tasks")
         return next(iter(kinds), None)
+
+    @property
+    def holds_images(self) -> bool:
+        """Whether a trajectory of the job holds an image (``reef.protocol.training.images``). Such a job runs only
+        where its images train."""
+        return any(holds_image(sample) for sample in self.samples)
 
     def to_dict(self) -> dict[str, Any]:
         """The value as JSON values; ``from_dict`` reads them back to an equal value.
@@ -206,4 +218,4 @@ class JobOutcome:
         return cls(value["job_id"], value["backend"], value["event"], value["metrics"], value.get("error"))
 
 
-__all__ = ["JobData", "JobOutcome", "trajectories", "trajectory_groups"]
+__all__ = ["JobData", "JobOutcome", "holds_image", "trajectories", "trajectory_groups"]
