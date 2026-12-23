@@ -47,7 +47,7 @@ DATA_SYNC_KIND = "data_sync"
 #: The item kinds that an import creates.
 IMPORT_ITEM_KINDS = ("task", "trajectory")
 #: The keys of an export request that can be missing or null.
-EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario", "set")
+EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario")
 
 URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
 IMPORT_KEYS_ERROR = "an import holds only 'uri' and 'metadata', an object"
@@ -233,9 +233,9 @@ class DataExportRequest(Message):
       ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
     - ``scenario`` (string or null): without ``ids`` or ``set``, write only the items that this scenario uses. Left
       out when null, except that a null that the request gave stays.
-    - ``set`` (object or null): without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or
+    - ``set`` (object): without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or
       trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left
-      out when null, except that a null that the request gave stays.
+      out when absent; explicit null is rejected.
 
     Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataExport``
     runs it, and the transfer status route (``transfer_json``) shows its body.
@@ -272,7 +272,7 @@ class DataExportRequest(Message):
             or self.kind is not None
             or self.scenario is not None
             or self.set is not None
-            or {"kind", "scenario", "set"} & set(self.null_keys)
+            or {"kind", "scenario"} & set(self.null_keys)
         ):
             raise MessageError(EXPORT_IDS_ERROR)
         if self.kind is not None and self.kind not in ITEM_KINDS:
@@ -280,10 +280,7 @@ class DataExportRequest(Message):
         if self.scenario is not None and not isinstance(self.scenario, str):
             raise MessageError(EXPORT_SCENARIO_ERROR)
         if self.set is not None and (
-            self.ids is not None
-            or self.kind is not None
-            or self.scenario is not None
-            or {"ids", "kind", "scenario"} & set(self.null_keys)
+            self.ids is not None or self.kind is not None or self.scenario is not None or bool(self.null_keys)
         ):
             raise MessageError(EXPORT_SET_CONFLICT_ERROR)
 
@@ -293,13 +290,14 @@ class DataExportRequest(Message):
             "ids": None if self.ids is None else list(self.ids),
             "kind": self.kind,
             "scenario": self.scenario,
-            "set": None if self.set is None else self.set.to_json(),
         }
 
     def to_json(self) -> dict[str, JsonValue]:
         optional = {
             key: value for key, value in self.optional_values().items() if value is not None or key in self.null_keys
         }
+        if self.set is not None:
+            optional["set"] = self.set.to_json()
         return {"owner": self.owner, "uri": self.uri, **optional}
 
     def body(self) -> dict[str, JsonValue]:
@@ -319,7 +317,7 @@ class DataExportRequest(Message):
                 the first check that fails: the ``uri``, the keys, ``ids``, ``kind``, ``scenario``, then ``set``.
         """
         uri = transfer_uri(body)
-        if not body.keys() <= {"uri", *EXPORT_OPTIONAL_KEYS}:
+        if not body.keys() <= {"uri", *EXPORT_OPTIONAL_KEYS, "set"}:
             raise MessageError(EXPORT_KEYS_ERROR)
         listed = body.get("ids")
         ids: tuple[str, ...] | None = None
@@ -340,11 +338,11 @@ class DataExportRequest(Message):
         scenario = body.get("scenario")
         if scenario is not None and not isinstance(scenario, str):
             raise MessageError(EXPORT_SCENARIO_ERROR)
-        raw_set = body.get("set")
         export_set: ExportSet | None = None
-        if raw_set is not None:
+        if "set" in body:
             if body.keys() & {"ids", "kind", "scenario"}:
                 raise MessageError(EXPORT_SET_CONFLICT_ERROR)
+            raw_set = body["set"]
             if not isinstance(raw_set, Mapping):
                 raise MessageError(EXPORT_SET_ERROR)
             export_set = ExportSet.from_json(raw_set)

@@ -210,21 +210,24 @@ def test_an_export_set_and_request_round_trip(kind: str, name: str) -> None:
 
 
 @pytest.mark.unit
-def test_an_export_request_keeps_null_set_and_backwards_compatibility() -> None:
+def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() -> None:
     without_set = {"owner": "acme", "uri": URI, "kind": "task", "scenario": "math"}
     parsed = DataExportRequest.from_json(without_set)
     assert parsed.set is None and parsed.null_keys == ()
+    assert "set" not in parsed.to_json()
     assert parsed.to_json() == without_set
 
-    with_null_set = {"uri": URI, "set": None}
-    parsed_null = DataExportRequest.of_body("acme", with_null_set)
-    assert parsed_null.set is None and parsed_null.null_keys == ("set",)
-    assert parsed_null.body() == with_null_set
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest.of_body("acme", {"uri": URI, "set": None})
 
-    with_null_and_kind = {"uri": URI, "set": None, "kind": "task"}
-    parsed_combo = DataExportRequest.of_body("acme", with_null_and_kind)
-    assert parsed_combo.set is None and parsed_combo.kind == "task" and parsed_combo.null_keys == ("set",)
-    assert parsed_combo.body() == with_null_and_kind
+    with pytest.raises(MessageError, match="an export's set cannot be combined"):
+        DataExportRequest.of_body("acme", {"uri": URI, "set": None, "kind": "task"})
+
+    with pytest.raises(MessageError, match="null_keys are sorted keys"):
+        DataExportRequest("acme", URI, null_keys=("set",))
+
+    with pytest.raises(MessageError, match="an export's set cannot be combined"):
+        DataExportRequest("acme", URI, set=ExportSet("benchmark", "math"), null_keys=("kind",))
 
 
 @pytest.mark.unit
@@ -285,7 +288,7 @@ def test_direct_export_request_refuses_set_combined_with_other_selectors() -> No
     export_set = ExportSet("benchmark", "bench-a")
     with pytest.raises(MessageError, match="without query fields or 'set'"):
         DataExportRequest("acme", URI, ids=("t1",), set=export_set)
-    with pytest.raises(MessageError, match="without query fields or 'set'"):
+    with pytest.raises(MessageError, match="null_keys are sorted keys among ids, kind, scenario"):
         DataExportRequest("acme", URI, ids=("t1",), null_keys=("set",))
     with pytest.raises(MessageError, match="cannot be combined"):
         DataExportRequest("acme", URI, kind="task", set=export_set)
@@ -294,7 +297,7 @@ def test_direct_export_request_refuses_set_combined_with_other_selectors() -> No
     for key in ("ids", "kind", "scenario"):
         with pytest.raises(MessageError, match="cannot be combined"):
             DataExportRequest("acme", URI, null_keys=(key,), set=export_set)
-    with pytest.raises(MessageError, match="the fields of null_keys are None"):
+    with pytest.raises(MessageError, match="null_keys are sorted keys among ids, kind, scenario"):
         DataExportRequest("acme", URI, null_keys=("set",), set=export_set)
     with pytest.raises(MessageError, match="an export's set is an object"):
         DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "b"}, null_keys=("scenario",))  # type: ignore[arg-type]

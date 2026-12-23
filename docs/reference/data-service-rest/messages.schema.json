@@ -2181,6 +2181,27 @@
       "description": "The enclosing scenario holds owner for a transfer. URI scheme allowlists and accessible destinations are service policy, not implied by the current :// parser.",
       "x-source": "reef/core/work/data.py#L100"
     },
+    "ExportSet": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "benchmark",
+            "trajectory_set"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "additionalProperties": false,
+      "x-source": "reef/core/work/data.py#L162"
+    },
     "DataExportRequest": {
       "type": "object",
       "properties": {
@@ -2226,6 +2247,9 @@
               "type": "null"
             }
           ]
+        },
+        "set": {
+          "$ref": "#/$defs/ExportSet"
         }
       },
       "required": [
@@ -2257,14 +2281,47 @@
                   "required": [
                     "scenario"
                   ]
+                },
+                {
+                  "required": [
+                    "set"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "set"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "ids"
+                  ]
+                },
+                {
+                  "required": [
+                    "kind"
+                  ]
+                },
+                {
+                  "required": [
+                    "scenario"
+                  ]
                 }
               ]
             }
           }
         }
       ],
-      "description": "Non-null ids exclude kind and scenario even when those keys would be null. Otherwise query fields can be absent or null. Explicit null optional keys are preserved. Duplicate IDs are not forbidden by the source.",
-      "x-source": "reef/core/work/data.py#L162"
+      "description": "Non-null ids exclude kind, scenario, and set even when those keys would be null. set excludes ids, kind, and scenario even when those keys would be null, and rejects explicit null. Otherwise query fields can be absent or null. Explicit null optional keys (ids, kind, scenario) are preserved. Duplicate IDs are not forbidden by the source.",
+      "x-source": "reef/core/work/data.py#L210"
     },
     "ExportResult": {
       "type": "object",

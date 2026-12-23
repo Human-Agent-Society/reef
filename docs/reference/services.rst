@@ -774,8 +774,8 @@ Write items of one owner, by ID, by set, or by kind and scenario, to a tar.gz ar
        without ``ids`` or ``set``, write only the items of this kind, one of ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
    ``scenario`` : string or null
        without ``ids`` or ``set``, write only the items that this scenario uses. Left out when null, except that a null that the request gave stays.
-   ``set`` : object or null
-       without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left out when null, except that a null that the request gave stays.
+   ``set`` : object
+       without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left out when absent; explicit null is rejected.
 
 **Result**
 

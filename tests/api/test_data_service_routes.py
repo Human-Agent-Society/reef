@@ -230,6 +230,7 @@ def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_ite
             {"uri": empty_export.as_uri(), "ids": ["t1"], "set": {"kind": "trajectory_set", "name": "day/1"}},
             {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}, "kind": "task"},
             {"uri": empty_export.as_uri(), "set": {"kind": "unknown", "name": "bench-a"}},
+            {"uri": empty_export.as_uri(), "set": None},
         ):
             assert (await client.post(f"{DATA}/exports", headers=AUTH, json=bad_body)).status == 400, bad_body
 

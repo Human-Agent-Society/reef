@@ -460,6 +460,7 @@ components:
           ids: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/ids}
           kind: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/kind}
           scenario: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/scenario}
+          set: {$ref: ../messages.schema.json#/$defs/DataExportRequest/properties/set}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
           available_at: {$ref: common.yaml#/components/schemas/UtcTime}
@@ -469,6 +470,7 @@ components:
         additionalProperties: false
         allOf:
         - {$ref: ../messages.schema.json#/$defs/DataExportRequest/allOf/0}
+        - {$ref: ../messages.schema.json#/$defs/DataExportRequest/allOf/1}
       - type: object
         properties:
           scenario: {$ref: common.yaml#/components/schemas/Identifier}
