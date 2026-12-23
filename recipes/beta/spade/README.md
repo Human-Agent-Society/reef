@@ -83,7 +83,9 @@ before.
 
 To use a Designer outside Reef, give the model a name under `inference.models` in the
 [deployment file](../../../docs/reference/configuration.rst). Its `api` is `openai`
-(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call:
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
+`reef.routing-manifest` serves none of these models. For example:
 
 ```yaml
 inference:

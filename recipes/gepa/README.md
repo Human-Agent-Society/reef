@@ -81,7 +81,9 @@ Deployment file ([`serve.yaml`](examples/aime/rounds/serve.yaml),
 
 To use a model outside Reef, give it a name under `inference.models` in the
 [deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
-(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call:
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
+`reef.routing-manifest` serves none of these models. For example:
 
 ```yaml
 inference:
@@ -172,7 +174,7 @@ with the same error.
    | `evolution.method.config.max_metric_calls` | the same name; the default is 150, not no limit |
    | `evolution.method.config.trainset_size` | no setting: the search always follows the order of the training benchmark |
    | `evolution.method.config.feedback`, a `Feedback` class | the function `feedback` of `src/feedback.py` |
-   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, and `model_timeout_s` |
+   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` |
    | the runs that a client reports | `train_benchmark`: Reef runs each parent itself |
    | `evolution.evaluation.tasks` and `scorer` | `validation_benchmark` |
    | `evolution.evaluation.repeats` | `validation_rollouts` |

@@ -28,7 +28,8 @@ Upload the Harbor tasks as a benchmark
 
 The proposer is a model outside Reef. Its `api` is `openai` (the default), `responses` or `anthropic`: the recipe always
 sends Chat Completions to Reef, which converts the call. Give the model a name under `inference.models` in the deployment
-file:
+file. A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
+`reef.routing-manifest` serves none of these models. For example:
 
 ```yaml
 inference:
@@ -166,7 +167,7 @@ for the upgrade, fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.mode`, `components`, `max_files`, `max_runs`, `run_chars` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, and `model_timeout_s` (at most 3000) |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` (at most 3000) |
    | `evolution.evaluation.tasks`, `scorer` | `benchmark`: Harbor tasks with their own verifiers |
    | `evolution.evaluation.repeats` | `rollouts_per_task` |
    | `evolution.evaluation.policy: compare` with `statistic: mean` | no setting: the script always compares means |

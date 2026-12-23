@@ -892,12 +892,13 @@ class InferenceReplica:
                         break
                 if relay.terminal is None:
                     await relay.finish()
-            if relay.error is not None:
-                error = relay.error
-            elif relay.terminal is None:
-                error = "the stream ended without a terminal event"
-            else:
-                await response.write(relay.terminal)
+                if relay.error is not None:
+                    error = relay.error
+                elif relay.terminal is None:
+                    error = "the stream ended without a terminal event"
+                else:
+                    # A client that stops reading holds this write.
+                    await response.write(relay.terminal)
         except ConnectionResetError:
             error = CLIENT_DISCONNECT_ERROR
         except TimeoutError:

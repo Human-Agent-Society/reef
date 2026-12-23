@@ -123,7 +123,9 @@ Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../.
 
 To use a model outside Reef, give it a name under `inference.models` in the
 [deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
-(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call:
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name has letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with
+`reef.routing-manifest` serves none of these models. For example:
 
 ```yaml
 inference:
@@ -199,7 +201,7 @@ method that waited for the upgrade, fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.success_score`, `max_items_per_trace`, `max_items`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.judge_model`, `extract_model`, and their `harness.models` entries | `judge_model`, `extract_model`, the same entries under `inference.models` of the deployment file, and `model_timeout_s` |
+   | `evolution.method.config.judge_model`, `extract_model`, and their `harness.models` entries | `judge_model`, `extract_model`, the same entries under `inference.models` of the deployment file, with names that are valid there, and `model_timeout_s` |
    | `recipe.jobs.job-samples` | `job_samples` |
    | `pipeline.samples.module: reef.plugins.samples:FinishedRunSamples` | `runs: finished`, the default |
    | the default samples class, `ReportSamples` | `runs: reported` |

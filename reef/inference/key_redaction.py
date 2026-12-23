@@ -66,14 +66,16 @@ class KeyRedaction:
         return LEFT_OUT
 
     def value(self, value: Any) -> Any:
-        """The decoded JSON ``value`` with each of its texts, also the names of its fields, as ``text`` gives it."""
+        """The decoded JSON ``value`` with each of its texts, also the names of its fields, as ``text`` gives it, and
+        ``HIDDEN_KEY`` for a number that holds the key."""
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
             return [self.value(entry) for entry in value]
         if isinstance(value, dict):
             return {self.text(name): self.value(entry) for name, entry in value.items()}
-        return value
+        # A key of digits can come back as a number.
+        return HIDDEN_KEY if self.api_key is not None and self.api_key in json.dumps(value) else value
 
     def message(self, body: str) -> str:
         """The message of the error ``body``, at most ``MESSAGE_CHARACTERS`` long: the text in the place where a

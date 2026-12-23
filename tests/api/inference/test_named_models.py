@@ -648,6 +648,28 @@ def test_a_provider_that_does_not_answer_in_time_is_a_timeout(tmp_path: Path, st
 
 
 @pytest.mark.integration
+def test_a_client_that_does_not_read_the_last_event_is_cut_at_the_limit(tmp_path: Path, monkeypatch) -> None:
+    write = web.StreamResponse.write
+
+    async def held(response: web.StreamResponse, data: bytes) -> None:
+        # The answer of the service, not the one of the provider's stand-in: a full connection holds its write.
+        if b"[DONE]" in data and "X-Account" not in response.headers:
+            await asyncio.sleep(30)
+        await write(response, data)
+
+    monkeypatch.setattr(web.StreamResponse, "write", held)
+
+    async def calls(client: TestClient, provider: Provider) -> None:
+        started = time.monotonic()
+        answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json={**CHAT, "stream": True})
+        with pytest.raises(aiohttp.ClientError):
+            await answer.read()
+        assert time.monotonic() - started < 10
+
+    run_calls(tmp_path, provider_of(stream), calls, **{"timeout-s": 1})
+
+
+@pytest.mark.integration
 def test_a_provider_that_no_one_answers_at_is_a_bad_gateway(tmp_path: Path) -> None:
     async def calls(client: TestClient, provider: Provider) -> None:
         answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json=CHAT)
