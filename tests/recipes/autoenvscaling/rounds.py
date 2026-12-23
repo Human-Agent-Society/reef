@@ -12,13 +12,15 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactRuntime
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.script_process import run_script
+from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
 from tests.support.task_service_stubs import DOCUMENT
 from tests.support.trajectory_uploads import dispatcher_for
@@ -40,7 +42,6 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
-from reef.execution.workers import QueueWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.data.items import NewItem
 from reef.storage.data.training_job import TrainingJob
@@ -50,30 +51,6 @@ RECIPE = REPO_ROOT / "recipes" / "beta" / "autoenvscaling" / "recipe"
 SCENARIO = "s"
 SEEDS = "tmax-seeds"
 TOKEN = "service-token"
-#: Runs the script ``argv[1]``. The file ``argv[4]`` counts down the calls ``argv[2]`` of a round route that starts
-#: with ``argv[3]``, over the attempts of a run: the script stops with an error right after the call that brings it
-#: to 0.
-STOPPED_SCRIPT = """\
-import runpy, sys
-from pathlib import Path
-from reef_client.recipe import Reef
-
-script, method, prefix, counter = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
-send = Reef.request
-
-def request(self, called, path, body=None):
-    answer = send(self, called, path, body)
-    if called == method and path.startswith(prefix):
-        left = int(counter.read_text()) - 1
-        counter.write_text(str(left))
-        if left == 0:
-            raise SystemExit("stopped after " + path)
-    return answer
-
-Reef.request = request
-sys.path.insert(0, str(Path(script).parent))
-runpy.run_path(script, run_name="__main__")
-"""
 
 
 class ScoringLab(TaskLab):
@@ -129,7 +106,8 @@ class Designers:
         (self.programs / "agent.py").write_text(agent)
         (self.programs / "document.json").write_text(json.dumps(DOCUMENT))
         (home / "template").touch()
-        self.set(failures={}, stops=[])
+        # As in a sandbox of E2B, a run has 20 seconds to start: on a machine under load, Python can take several.
+        self.set(failures={}, stops=[], start_looks=100)
 
     def set(self, **files: object) -> None:
         for name, value in files.items():
@@ -224,9 +202,7 @@ class Rounds:
         self.output = ""
         self.work = tmp_path
         self.recipe = recipe
-        #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
-        self.stop_call: list[str] = []
-        self.stops = 0
+        self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints")
         self.runtime = ArtifactRuntime()
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
@@ -240,10 +216,6 @@ class Rounds:
                 lab=lab,
             )
         )
-        for worker in self.dispatcher.workers.snapshot():
-            if isinstance(worker, QueueWorker):
-                # A test ends many jobs and evaluations, and a deployment looks at each once in half a second.
-                worker.poll_seconds = 0.02
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         current = self.dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         assert current is not None
@@ -289,12 +261,16 @@ class Rounds:
         self.store.join_set(SCENARIO, "benchmark", "held-out", list(seeds))
         self.store.holds.hold(SCENARIO, SCENARIO, "benchmark", "held-out", "eval")
 
+    @property
+    def stops(self) -> int:
+        """The attempts that stopped."""
+        return self.script_stops.count
+
     def stop_after(self, method: str, prefix: str, count: int = 1) -> None:
-        """Stop an attempt with an error, as a container that is killed does, right after the call number ``count``
-        from now on of ``method`` on a round route that starts with ``prefix``."""
-        counter = self.work / "calls-left"
-        counter.write_text(str(count))
-        self.stop_call = [method, prefix, str(counter)]
+        """Stop an attempt with an error right after the call number ``count`` from now on of ``method`` on a round route
+        that starts with ``prefix``, in place of a stop that waits."""
+        self.script_stops.waiting.clear()
+        self.script_stops.add(Stop(method, prefix, count))
 
     def step(self, *, is_failing: bool = False) -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The attempt
@@ -318,11 +294,10 @@ class Rounds:
             "REEF_ROUND_FILE": str(round_file),
             **({} if self.designers is None else self.designers.environ),
         }
-        script = str(self.recipe / "src" / "run.py")
-        command = [sys.executable, *(["-c", STOPPED_SCRIPT] if self.stop_call else []), script, *self.stop_call]
+        script = self.recipe / "src" / "run.py"
         self.lab.is_open.clear()
         try:
-            finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
         finally:
             self.lab.is_open.set()
         self.output += finished.stdout + finished.stderr
@@ -334,20 +309,25 @@ class Rounds:
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
         )
-        if "stopped after" in finished.stderr:
-            self.stops += 1
-        else:
-            assert (finished.returncode != 0) == is_failing, finished.stderr
+        assert self.script_stops.took(finished) or (finished.returncode != 0) == is_failing, finished.stderr
         self.step_loop()
         return finished
 
     def step_loop(self) -> None:
-        """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop
-        decides the round again at its next step."""
+        """One step of the round loop, which decides a round again at its next step while a commit is pending."""
+        self.once_committed(lambda: self.loop.step_scenario(SCENARIO))
+
+    def activate(self, artifact_id: str) -> None:
+        """Activate the weights ``artifact_id`` as a person does, who tries again while a commit is pending."""
+        self.once_committed(lambda: self.dispatcher.serving.activate(SCENARIO, artifact_id, "weights"))
+
+    def once_committed(self, change: Callable[[], object]) -> None:
+        """Call ``change`` until Reef takes it. Reef refuses it while the trainer commits a job, such as one that the
+        last round started."""
         deadline = time.monotonic() + 30
         while True:
             try:
-                self.loop.step_scenario(SCENARIO)
+                change()
                 return
             except CommitPendingError:
                 assert time.monotonic() < deadline, "the trainer did not commit its result"

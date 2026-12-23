@@ -22,15 +22,20 @@ import pytest
 import yaml
 from aiohttp import web
 from tests.recipes.spade.rounds import RECIPE, SCENARIO, Rounds, ScoringLab, reply, task_name
+from tests.support.polling import wait_until
+from tests.support.script_stops import Stop
 from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import StandInGenerator, generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.control.operations import recipe_evaluations, recipe_tasks
+from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
+from reef.inference.startup import StartupFailedError
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks import generation as generation_module
 from reef.samples.generated_tasks.generation import (
@@ -640,6 +645,109 @@ def test_a_task_without_a_reward_with_its_hint_is_not_measured(
     assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
 
 
+@pytest.mark.integration
+def test_the_plays_with_the_hint_wait_until_the_new_version_serves(start: Callable[..., Rounds]) -> None:
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.settle()
+    rounds.runtime.loads.clear()
+    rounds.step()
+    second = rounds.serving()
+    assert second != first
+    # Reef's own refusal, since the first version still answers.
+    waits = rounds.step()
+    assert f"model_not_ready: scenario 'spade' does not serve its active artifact {second} yet" in waits.stdout
+    since = rounds.progress()["play"]["first_wait"]
+    for _ in range(3):
+        rounds.step()
+    play = rounds.progress()["play"]
+    # Waits are no attempts, however many there are.
+    assert (play["attempt"], play["first_wait"]) == (1, since) and "at" in (rounds.resume() or {})
+    assert [arm for arm, _ in rounds.lab.rollouts].count("hint") == 0
+    rounds.runtime.loads.set()
+    rounds.play()
+    report = rounds.report(0)
+    assert [entry["score"] for entry in report["proposals"]] == [0.5, 0.5] and report["error"] == ""
+    assert [entry["artifacts"] for entry in report["proposals"]] == [[first, second]] * 2
+    # Each play ran on the new version.
+    assert rounds.designer.artifact_ids[-2:] == [second, second]
+
+
+@pytest.mark.integration
+def test_the_report_names_the_version_that_a_person_activated_before_the_plays(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluate = recipe_evaluations.evaluate
+
+    def activating(dispatcher, evaluations, credential, body):
+        if body["key"].startswith("hint-") and rounds.serving() != first:
+            # After the round opened, and before its evaluation starts.
+            dispatcher.serving.activate(SCENARIO, first)
+            wait_for_serving(dispatcher, SCENARIO)
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", activating)
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.play()
+    assert rounds.serving() == first
+    assert [entry["artifacts"] for entry in rounds.report(0)["proposals"]] == [[first, first]] * 2
+    assert rounds.designer.artifact_ids[-2:] == [first, first]
+
+
+@pytest.mark.integration
+def test_a_version_that_does_not_load_ends_the_plays_with_the_hint_with_its_reason(
+    start: Callable[..., Rounds],
+) -> None:
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.settle()
+    rounds.runtime.load_error = StartupFailedError("the weights are broken")
+    rounds.step()
+    failed = rounds.dispatcher.coordination.serving_requests.current_request
+    wait_until(lambda: failed(SCENARIO).state == "failed")
+    # The test does not wait for the version (``settle``).
+    rounds.runtime.loads.clear()
+    rounds.step()
+    play = rounds.progress()["play"]
+    # The round before the limit waits, and the one at the limit goes on.
+    rounds.change_progress(play={**play, "first_wait": play["first_wait"] - 57})
+    rounds.step()
+    assert "at" in (rounds.resume() or {}) and rounds.progress()["step"] == "hint"
+    rounds.step()
+    report = rounds.report(0)
+    assert "the active version did not load in 60 rounds: model_not_ready:" in report["error"]
+    assert [entry["score"] for entry in report["proposals"]] == [None, None]
+    assert "the weights are broken" in report["error"]
+
+
+@pytest.mark.integration
+def test_another_conflict_of_the_plays_with_the_hint_fails_the_round(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluate = recipe_evaluations.evaluate
+
+    def refusing(dispatcher, evaluations, credential, body):
+        if body["key"].startswith("hint-"):
+            raise ActionConflictError("src used the key for another evaluate request")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.step()
+    rounds.step(error="action_conflict")
+
+
 class LateLab(ScoringLab):
     """A lab whose first play of ``FIRST`` with its hint gives no reward, as when the served model changes."""
 
@@ -859,7 +967,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
 #: then fails.
 TWO_ADDRESSES = """\
-import socket, time
+import select, socket
 
 look_up = socket.getaddrinfo
 
@@ -873,7 +981,7 @@ def getaddrinfo(host, port, *arguments, **named):
 class Socket(socket.socket):
     def connect(self, address):
         if address[0].startswith("192.0.2."):
-            time.sleep(5)
+            select.select([], [], [], 5)
             raise OSError("no route to the host")
         return super().connect(address)
 
@@ -954,33 +1062,72 @@ def test_a_model_that_stops_answering_is_waited_for_without_a_usable_task(start:
 # --------------------------------------------------------------------------------------------- attempts after a stop
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("call", "count"),
-    [
-        *((("PUT", "/state/src/progress"), count) for count in range(1, 14)),
-        *((("PUT", "/state/src/reply"), count) for count in (1, 2)),
-        (("PUT", "/state/src/report"), 1),
-        *((("DELETE", "/state/src/reply"), count) for count in (1, 2)),
-        # The tasks of the two replies, the check, the job, the eval split, the two hint tasks and their benchmark.
-        *((("POST", "/tasks"), count) for count in range(1, 10)),
-        *((("POST", "/evaluations"), count) for count in (1, 3, 5)),
-        *((("POST", "/train"), count) for count in (1, 2)),
-        (("POST", "/propose"), 1),
-        *((("POST", "/resume"), count) for count in (1, 3, 4)),
-        (("POST", "/finish"), 1),
-    ],
+PROGRESS = "/state/src/progress"
+#: The stops of one run of a generation of three tasks, in turn. Together the runs stop after each kind of write in each
+#: step.
+RUNS_WITH_STOPS = (
+    (
+        Stop("PUT", "/state/src/reply-00000-000"),
+        Stop("POST", "/tasks", key="check-"),
+        Stop("PUT", PROGRESS),
+        Stop("PUT", PROGRESS),
+        Stop("POST", "/train"),
+        Stop("PUT", PROGRESS),
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/finish"),
+    ),
+    (
+        Stop("POST", "/tasks", key="task-00000-000"),
+        Stop("POST", "/evaluations", key="oracle-"),
+        Stop("POST", "/tasks", key="eval-"),
+        Stop("POST", "/resume"),
+        Stop("POST", "/propose"),
+        Stop("POST", "/evaluations", key="hint-"),
+        Stop("PUT", PROGRESS, 2),
+    ),
+    (
+        Stop("PUT", PROGRESS),
+        Stop("POST", "/resume"),
+        Stop("PUT", PROGRESS, 3),
+        Stop("POST", "/tasks", key="job-0-tasks"),
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/resume"),
+        Stop("PUT", "/state/src/report-"),
+    ),
+    (
+        Stop("PUT", "/state/src/reply-00000-001"),
+        Stop("PUT", PROGRESS, 3),
+        Stop("PUT", PROGRESS, 4),
+        Stop("POST", "/tasks", key="hint-00000-000"),
+        Stop("DELETE", "/state/src/reply-00000-000"),
+        Stop("PUT", PROGRESS),
+    ),
+    (
+        Stop("POST", "/tasks", key="task-00000-001"),
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/evaluations", key="nop-"),
+        Stop("DELETE", "/state/src/reply-00000-001"),
+    ),
+    (
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/tasks", key="task-00000-002"),
+        Stop("POST", "/resume", 2),
+    ),
 )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("stops", RUNS_WITH_STOPS)
 def test_an_attempt_after_a_stop_makes_each_task_job_and_evaluation_once(
-    start: Callable[..., Rounds], call: tuple[str, str], count: int
+    start: Callable[..., Rounds], stops: tuple[Stop, ...]
 ) -> None:
     # With this seed, the third task alone is held out.
     rounds = start(count=3, eval_fraction=0.5, split_seed=28)
-    rounds.stop_after(*call, count)
+    rounds.script_stops.add(*stops)
     rounds.play({FIRST: (0.0, 0.5)})
-    if call[1] == "/finish" or rounds.run_state()[0] == "running":
+    while rounds.run_state()[0] == "running":
         rounds.step()
-    assert rounds.stops == 1 and rounds.run_state() == ("finished", "1 generations ended")
+    assert rounds.stops == len(stops) and rounds.run_state() == ("finished", "1 generations ended")
     assert len(rounds.designer.prompts) == 3
     assert len(rounds.component.submitted) == 1
     assert sorted(rounds.lab.rollouts) == sorted(

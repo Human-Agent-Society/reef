@@ -811,11 +811,11 @@ def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:
     )
     assert runtime.api == "openai"
     assert runtime.apis == ("openai", "responses", "anthropic")
-    assert select_runtime_api(runtime, get_adapter("pi")) == "openai"
-    assert select_runtime_api(runtime, get_adapter("opencode")) == "openai"
-    assert select_runtime_api(runtime, get_adapter("hermes")) == "openai"
-    assert select_runtime_api(runtime, get_adapter("claude")) == "anthropic"
-    assert select_runtime_api(runtime, get_adapter("codex")) == "responses"
+    assert select_runtime_api(runtime.apis, get_adapter("pi")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("opencode")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("hermes")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("claude")) == "anthropic"
+    assert select_runtime_api(runtime.apis, get_adapter("codex")) == "responses"
 
     claude_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("claude"))
     codex_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("codex"))
@@ -911,3 +911,19 @@ def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
     model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
     env = get_adapter("opencode").env
     assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576
+
+
+def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:
+    from reef.core.errors import ConfigError
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai",))
+    through_reef = HarnessModels(runtime=runtime, adapter="claude", service_url="http://reef", service_token="t")
+    binding = through_reef.served("s")
+    assert (binding.api, binding.base_url) == ("anthropic", "http://reef/reef/scenarios/s/evaluation")
+    # The engine's own endpoint converts nothing.
+    direct = HarnessModels(runtime=runtime, adapter="claude").served("s")
+    assert (direct.api, direct.base_url) == ("openai", "http://engine")
+    with pytest.raises(ConfigError, match="declares no model_binding"):
+        both = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai", "responses"))
+        HarnessModels(runtime=both, adapter="claude").served("s")

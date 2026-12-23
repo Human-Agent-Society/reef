@@ -12,7 +12,6 @@ pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import config as sglang_config
-from reef.inference.engines.sglang.launch import engine_environment
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.engines.sglang.service import SGLangInferenceService
 from reef.inference.engines.vllm.config import VLLMSettings
@@ -64,7 +63,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
     assert "enable_lora" not in config.options
     # An in-place pause keeps in-flight KV across a load, so no prefix is shared.
     assert config.pause_mode == "in_place" and config.options["disable_radix_cache"] is True
-    environment = engine_environment(config)
+    environment = config.engine_environment()
     assert environment[REEF_SGLANG_PLUGIN_ENV] == "1"
     assert environment["SGLANG_PLUGINS"] == "telemetry,reef"
     assert os.environ["SGLANG_PLUGINS"] == "telemetry"
@@ -72,7 +71,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
 
 def test_sglang_input_enables_reefs_plugin_without_other_plugins(monkeypatch):
     monkeypatch.delenv("SGLANG_PLUGINS", raising=False)
-    assert engine_environment(SGLangInferenceService.from_config(engine_input()).config)["SGLANG_PLUGINS"] == "reef"
+    assert SGLangInferenceService.from_config(engine_input()).config.engine_environment()["SGLANG_PLUGINS"] == "reef"
     assert "SGLANG_PLUGINS" not in os.environ
 
 

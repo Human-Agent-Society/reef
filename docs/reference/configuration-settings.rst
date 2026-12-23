@@ -279,7 +279,7 @@ Request providers and engines that serve trained weights.
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
 
    ``inference.upstream-apis`` : list : []
-       Supported provider API dialects as a JSON/YAML list (openai, responses, anthropic).
+       Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). With openai in the list, Reef converts calls in the other dialects to it.
 
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.

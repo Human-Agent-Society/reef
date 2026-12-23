@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -8,16 +9,20 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
+from tests.support.polling import became_true
 
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
+    ArtifactError,
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
@@ -28,7 +33,14 @@ from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
-from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
+from reef.artifact.git_lfs_workspace import (
+    HUB_REFS,
+    GitWorkspace,
+    LocalLFSObjects,
+    encoded_scenario,
+    local_directory,
+    same_file,
+)
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
@@ -547,6 +559,199 @@ def test_archiving_a_scenario_renames_its_ref_and_drops_its_work_clone(
     assert fresh.metadata() is None
     again = fresh.register(root_tree(tmp_path / "again-root"), metadata={})
     assert again.parent_revision is None and again.revision != doomed_ref.revision
+
+
+#: A Git service program that waits for the file ``go`` beside it, once it wrote the file ``held``.
+HELD_SERVICE = """\
+#!/bin/sh
+touch "{directory}/held"
+while [ ! -e "{directory}/go" ]; do sleep 0.02; done
+exec git {service} "$@"
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("delete", ["archive_registration", "forget_local_state"])
+@pytest.mark.parametrize("command", ["fetch", "push"])
+def test_a_delete_ends_while_git_runs_in_the_clone(
+    tmp_path: Path, fake_git_lfs: None, command: str, delete: str
+) -> None:
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    backend = factory("demo")
+    head = backend.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
+    trained = root_tree(tmp_path / "trained", {"rules.md": "new\n"})
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    setting, service = ("uploadpack", "upload-pack") if command == "fetch" else ("receivepack", "receive-pack")
+    program = tmp_path / "held-service"
+    program.write_text(HELD_SERVICE.format(directory=tmp_path, service=service))
+    program.chmod(0o755)
+    run_git("config", f"remote.origin.{setting}", str(program), cwd=clone)
+
+    def operation() -> None:
+        with contextlib.suppress(ArtifactError):
+            if command == "fetch":
+                backend.snapshot_metadata(head)
+            else:
+                backend.publish(trained, expected_parent=head)
+
+    running = threading.Thread(target=operation)
+    deleter = threading.Thread(target=lambda: getattr(factory, delete)("demo"), daemon=True)
+    running.start()
+    try:
+        assert became_true(lambda: (tmp_path / "held").exists(), timeout_seconds=60)
+        deleter.start()
+        deleter.join(60)
+        assert not deleter.is_alive() and running.is_alive()
+        # The clone left its name, also while Git still runs in it.
+        assert not clone.exists()
+    finally:
+        (tmp_path / "go").touch()
+        running.join(60)
+    # An operation that comes later fails, and makes no clone again.
+    with pytest.raises(ArtifactPublicationError, match="git fetch"):
+        backend.snapshot_metadata(head)
+    assert not clone.exists()
+    # A cleanup opens the scenario, and leaves nothing of it.
+    factory.build_backend("demo").contents.discard_all()
+    factory.forget_local_state("demo")
+    assert not clone.parent.exists()
+    if delete == "archive_registration":
+        assert factory.list_registrations() == ()
+
+
+@pytest.mark.integration
+def test_an_operation_on_a_half_clone_uses_no_repository_above_it(tmp_path: Path, fake_git_lfs: None) -> None:
+    """The Git LFS program of a push makes the directory of its files again after a delete removed the clone. The
+    work directory is in a repository of a person here."""
+    run_git("init", "--quiet", str(tmp_path / "checkout"))
+    work = tmp_path / "checkout" / "work"
+    factory = GitLFSRepositoryBackend.factory(tmp_path / "artifacts.git", work_dir=work, cache_dir=tmp_path / "cache")
+    backend = factory("demo")
+    backend.register(root_tree(tmp_path / "root"), metadata={})
+    factory.archive_registration("demo")
+    (work / encoded_scenario("demo") / "repository" / ".git" / "lfs" / "tmp").mkdir(parents=True)
+    with pytest.raises(ArtifactPublicationError, match="not a git repository"):
+        backend._workspace.client.git("rev-parse", "--git-dir")
+
+
+@pytest.mark.integration
+def test_a_directory_that_git_does_not_read_as_a_clone_is_cloned_again(tmp_path: Path, fake_git_lfs: None) -> None:
+    """A fetch that ran while a delete removed the clone left only ``FETCH_HEAD``. The work directory is in a
+    repository of a person here, which Git would find in place of the clone."""
+    outer = tmp_path / "checkout"
+    run_git("init", "--quiet", str(outer))
+    config = (outer / ".git" / "config").read_text()
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=outer / "work", cache_dir=outer / "cache"
+    )
+    factory("demo").register(root_tree(tmp_path / "root"), metadata={})
+    factory.archive_registration("demo")
+    clone = outer / "work" / encoded_scenario("demo") / "repository"
+    (clone / ".git").mkdir(parents=True)
+    (clone / ".git" / "FETCH_HEAD").touch()
+
+    factory("demo").contents.discard_all()
+
+    assert run_git("--git-dir", str(clone / ".git"), "remote", "get-url", "origin") == str(tmp_path / "artifacts.git")
+    assert [path.name for path in clone.parent.iterdir()] == ["repository"]
+    assert (outer / ".git" / "config").read_text() == config
+
+
+@pytest.mark.integration
+def test_a_clone_that_was_interrupted_is_made_again(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    run = GitClient.run
+    with monkeypatch.context() as patched:
+
+        def killed_clone(client: GitClient, command: Sequence[str], **options: Any) -> str:
+            if command[1] != "clone":
+                return run(client, command, **options)
+            # What a killed ``git clone`` can leave.
+            (Path(command[-1]) / ".git").mkdir(parents=True)
+            (Path(command[-1]) / ".git" / "config.lock").touch()
+            # The process ends here, so it removes nothing.
+            patched.setattr(shutil, "rmtree", lambda *_, **__: None)
+            raise SystemExit("killed")
+
+        patched.setattr(GitClient, "run", killed_clone)
+        with pytest.raises(SystemExit):
+            factory("demo")
+    backend = factory("demo")
+    head = backend.register(root_tree(tmp_path / "root"), metadata={})
+    assert backend.current() == head
+    # What the killed clone left goes with the scenario.
+    factory.archive_registration("demo")
+    assert not (tmp_path / "work" / encoded_scenario("demo")).exists()
+
+
+@pytest.mark.integration
+def test_a_clone_that_another_process_finished_first_stays(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    run = GitClient.run
+
+    def second_clone(client: GitClient, command: Sequence[str], **options: Any) -> str:
+        if command[1] == "clone":
+            run(client, (*command[:-1], str(clone)))
+            (clone / "first").touch()
+        return run(client, command, **options)
+
+    monkeypatch.setattr(GitClient, "run", second_clone)
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    factory("demo")
+    assert (clone / "first").exists()
+    assert [path.name for path in clone.parent.iterdir()] == ["repository"]
+
+
+@pytest.mark.integration
+def test_a_clone_stays_when_git_cannot_check_it(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    factory("demo").register(root_tree(tmp_path / "root"), metadata={})
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    (clone / "here").touch()
+    start = subprocess.run
+
+    def no_process(command: Sequence[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        if "--git-dir" in command:
+            raise OSError("too many open files")
+        return start(command, **options)
+
+    monkeypatch.setattr(subprocess, "run", no_process)
+    with pytest.raises(ArtifactPublicationError, match="too many open files"):
+        factory.build_backend("demo")
+    assert (clone / "here").exists()
+
+
+@pytest.mark.integration
+def test_a_clone_stays_when_git_can_make_no_new_one(tmp_path: Path, fake_git_lfs: None) -> None:
+    def backend(git_config: dict[str, str]) -> GitLFSRepositoryBackend:
+        return GitLFSRepositoryBackend(
+            "demo",
+            tmp_path / "artifacts.git",
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            git_config=git_config,
+        )
+
+    backend({}).register(root_tree(tmp_path / "root"), metadata={})
+    (tmp_path / "work" / "repository" / "here").touch()
+    # Git reads no repository with a setting that has no section.
+    with pytest.raises(ArtifactPublicationError):
+        backend({"invalid": "value"})
+    assert (tmp_path / "work" / "repository" / "here").exists()
 
 
 @pytest.mark.unit

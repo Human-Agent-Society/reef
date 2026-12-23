@@ -140,6 +140,10 @@ class StoredEvaluation:
     and for an evaluation that an older Reef stored. ``recipe_call`` is the
     call of the recipe that started the evaluation, or None for an evaluation
     that a client or the scenario's automatic evaluation started.
+    ``served_artifact_id`` is the artifact whose weights the scenario served at
+    the start, for an evaluation that calls the served model; None for every
+    other one, for a model without weights in the scenario, such as a
+    provider's, and for an evaluation that an older Reef stored.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -155,6 +159,7 @@ class StoredEvaluation:
     error: str | None = None
     recipe_call: EvaluationRecipeCall | None = None
     stop_reason: str | None = None
+    served_artifact_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
@@ -189,6 +194,20 @@ class StoredEvaluation:
             raise ValueError(
                 f"a stored evaluation's stop_reason is one of {EVALUATION_STOP_REASONS}, and only when it failed"
             )
+        if self.served_artifact_id is not None and (
+            not isinstance(self.served_artifact_id, str) or not self.served_artifact_id or self.request.model is None
+        ):
+            raise ValueError(
+                "a stored evaluation's served_artifact_id is a non-empty string, and only when it calls the served model"
+            )
+
+    @property
+    def model_artifact_id(self) -> str | None:
+        """The artifact whose weights answer the model calls: the evaluated model artifact, or
+        ``served_artifact_id``."""
+        if self.request.harness is not None and self.request.artifact_id is not None:
+            return self.request.artifact_id
+        return self.served_artifact_id
 
     @property
     def mean_score(self) -> float | None:
@@ -204,7 +223,7 @@ class StoredEvaluation:
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
         a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
-        no ``stop_reason``.
+        no ``stop_reason`` and no ``served_artifact_id``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -255,8 +274,10 @@ class EvaluationStore(ABC):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
+        served_artifact_id: str | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        ``served_artifact_id`` is as in ``StoredEvaluation``.
         Raise ValueError for a duplicate evaluation ID."""
 
     @abstractmethod
@@ -375,9 +396,11 @@ class KeyedEvaluationStore(EvaluationStore):
         created_at: float,
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
+        served_artifact_id: str | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
+        ``served_artifact_id`` is as in ``StoredEvaluation``.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.
