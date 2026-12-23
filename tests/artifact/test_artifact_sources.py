@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import stat
 import sys
@@ -173,8 +174,10 @@ class FakeS3Client:
 
     def get_object(self, **request: str) -> dict[str, Any]:
         # boto3 names the request's fields Bucket and Key.
+        if self.fail:
+            raise self.error("access denied")
         self.downloads.append(request["Key"])
-        return {"Body": types.SimpleNamespace(read=lambda: self.objects[request["Key"]])}
+        return {"Body": io.BytesIO(self.objects[request["Key"]])}
 
     def download_file(self, bucket: str, key: str, filename: str) -> None:
         if self.fail:
@@ -309,6 +312,82 @@ def test_an_s3_uri_refuses_folder_names_that_one_filesystem_stores_as_one(
         S3Reader.from_config({}).open("s3://bucket/models/a")
     assert names in str(refused.value)
     assert client.downloads == []
+
+
+@pytest.mark.unit
+def test_an_s3_uri_streams_sha256_without_unbounded_read(tmp_path: Path, s3) -> None:
+    client, _ = s3
+    payload = b"a" * 512 + b"b" * 700 + b"c" * 333
+    client.objects = {"models/a/weights.safetensors": payload}
+
+    class ChunkedBody:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.chunks = chunks
+            self.chunk_sizes: list[int] = []
+            self.closed = False
+
+        def iter_chunks(self, chunk_size: int = 1024):
+            self.chunk_sizes.append(chunk_size)
+            yield from self.chunks
+
+        def read(self, amt: int | None = None) -> bytes:
+            raise AssertionError(f"unbounded read({amt!r}) must not be called when iter_chunks is available")
+
+        def close(self) -> None:
+            self.closed = True
+
+    class BoundedReadBody:
+        def __init__(self, chunks: list[bytes], *, fail_exc: Exception | None = None) -> None:
+            self.chunks = list(chunks)
+            self.read_sizes: list[int] = []
+            self.fail_exc = fail_exc
+            self.closed = False
+
+        def read(self, amt: int | None = None) -> bytes:
+            if amt is None:
+                raise AssertionError("unbounded read() must not be called")
+            self.read_sizes.append(amt)
+            if self.fail_exc is not None and len(self.chunks) == 1:
+                raise self.fail_exc
+            return self.chunks.pop(0) if self.chunks else b""
+
+        def close(self) -> None:
+            self.closed = True
+
+    files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    expected = hashlib.sha256(payload).hexdigest()
+
+    # 1. Primary StreamingBody path via iter_chunks(1 MiB)
+    chunked = ChunkedBody([payload[:512], payload[512:1212], payload[1212:]])
+    client.get_object = lambda **request: {"Body": chunked}  # type: ignore[method-assign]
+    assert files.sha256("weights.safetensors") == expected
+    assert chunked.chunk_sizes == [1 << 20]
+    assert chunked.closed
+
+    # End-to-end ArtifactFiles.checksum() matches local DirectoryFiles via streaming sha256
+    chunked_for_checksum = ChunkedBody([payload[:512], payload[512:1212], payload[1212:]])
+    client.get_object = lambda **request: {"Body": chunked_for_checksum}  # type: ignore[method-assign]
+    expected_dir = write_tree(tmp_path / "expected", {"weights.safetensors": payload})
+    assert files.checksum() == directory_checksum(expected_dir)
+    assert chunked_for_checksum.closed
+
+    # 2. Fallback path via bounded read(1 MiB) when iter_chunks is absent
+    bounded = BoundedReadBody([payload[:512], payload[512:1212], payload[1212:]])
+    client.get_object = lambda **request: {"Body": bounded}  # type: ignore[method-assign]
+    assert files.sha256("weights.safetensors") == expected
+    assert bounded.read_sizes and all(size == (1 << 20) for size in bounded.read_sizes)
+    assert bounded.closed
+
+    # 3. Mid-stream client error wraps into ArtifactSourceError and still closes the body
+    failing = BoundedReadBody([payload[:512], payload[512:]], fail_exc=client.error("stream reset"))
+    client.get_object = lambda **request: {"Body": failing}  # type: ignore[method-assign]
+    with pytest.raises(ArtifactSourceError, match="stream reset"):
+        files.sha256("weights.safetensors")
+    assert failing.closed
+
+    # 4. Missing path still raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        files.sha256("missing.safetensors")
 
 
 @pytest.mark.unit

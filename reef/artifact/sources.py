@@ -8,6 +8,7 @@ revision that cannot change (``REFERENCE_FILE``, which ``read_reference`` reads 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ from reef.core.plugins import ConfiguredPlugin, PluginSettings
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
 REFERENCE_FILE = "hf-reference.json"
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+_S3_SHA256_CHUNK_SIZE = 1 << 20
 
 
 class SourceFiles(ArtifactFiles):
@@ -110,7 +112,8 @@ class S3PrefixFiles(SourceFiles):
     ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
     ``paths()``.
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
-    ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` hashes ``read_bytes(path)``.
+    ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object in fixed-size chunks
+    to compute its SHA-256 digest without buffering the full object in memory.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory.
     """
 
@@ -175,12 +178,27 @@ class S3PrefixFiles(SourceFiles):
         return self.listed
 
     def sha256(self, path: str) -> str:
-        return hashlib.sha256(self.read_bytes(path)).hexdigest()
+        key = self.key(path)
+        digest = hashlib.sha256()
+        try:
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body) if hasattr(body, "close") else contextlib.nullcontext(body):
+                if hasattr(body, "iter_chunks"):
+                    for chunk in body.iter_chunks(_S3_SHA256_CHUNK_SIZE):
+                        digest.update(chunk)
+                else:
+                    while chunk := body.read(_S3_SHA256_CHUNK_SIZE):
+                        digest.update(chunk)
+        except self.client_errors as exc:
+            raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        return digest.hexdigest()
 
     def read_bytes(self, path: str) -> bytes:
         key = self.key(path)
         try:
-            return cast(bytes, self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read())
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body) if hasattr(body, "close") else contextlib.nullcontext(body):
+                return cast(bytes, body.read())
         except self.client_errors as exc:
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
