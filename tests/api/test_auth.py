@@ -246,6 +246,7 @@ def test_a_page_key_opens_the_two_pages_of_its_scenario_and_nothing_else() -> No
 
 def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
     from aiohttp.test_utils import make_mocked_request
+    from multidict import CIMultiDict
 
     from reef.core.http.auth import page_key_opens
 
@@ -253,6 +254,13 @@ def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
     key = page_key_for_digest(digest, "mine")
     request = make_mocked_request("GET", f"/reef/harness/requests/req%7B1%7D/page?scenario=mine&key={key}")
     assert page_key_opens(request, (digest,)) is True
+    # Repeated scenario headers must all name the key's scenario.
+    mixed = CIMultiDict([("x-reef-scenario", "mine"), ("X-Reef-Scenario", "mine"), ("x-reef-scenario", "other")])
+    forged = make_mocked_request("GET", f"/reef/harness/requests/r1/page?scenario=mine&key={key}", headers=mixed)
+    assert page_key_opens(forged, (digest,)) is False
+    same = CIMultiDict([("x-reef-scenario", "mine"), ("X-Reef-Scenario", "mine")])
+    allowed = make_mocked_request("GET", f"/reef/harness/requests/r1/page?scenario=mine&key={key}", headers=same)
+    assert page_key_opens(allowed, (digest,)) is True
     # An encoded slash stays inside one segment instead of matching a nested path.
     slash = make_mocked_request("GET", f"/reef/harness/requests/a/b/page?scenario=mine&key={key}")
     assert page_key_opens(slash, (digest,)) is False

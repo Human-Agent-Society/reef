@@ -320,9 +320,9 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
     scenario = request.query.get("scenario", "").strip()
     if not key or not scenario:
         return False
-    # The page renders the header's scenario when both are present: a key opens only the scenario it names.
-    header = request.headers.get("x-reef-scenario")
-    if header is not None and header.strip() != scenario:
+    # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
+    # scenario, so repeated headers cannot bypass the page key's scenario check.
+    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
