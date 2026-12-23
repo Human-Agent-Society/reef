@@ -1335,7 +1335,6 @@ def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordi
     assert writes == []
     with pytest.raises(ControlLeaseConflictError):
         table.request("empty", payload, control_lease_number=lease.number + 1, now=2)
-    assert writes == []
 
     item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=3)
     queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=4)

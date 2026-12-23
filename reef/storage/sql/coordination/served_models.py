@@ -97,7 +97,6 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         payload_json = canonical_json(payload.to_json())
         if payload.redeploy is None:
             with self.database.read() as connection:
-                self.checked(connection, control_lease_number)
                 current = self.request_in(connection, scenario)
                 if (
                     current is not None
@@ -105,6 +104,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     == payload_json
                     and not (retry_failed and current.state == "failed")
                 ):
+                    self.checked(connection, control_lease_number)
                     return current
         table = self.tables.work_item
         with (
