@@ -235,6 +235,8 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | 开放式发现 | 对一个问题的已评分尝试组成一个分组网格。一个完整的网格就是一个 job。 | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | 从使用中在线学习 | 一个评判模型根据每一轮之后发生的内容为该轮打分。每个已评判的轮次就是一个样本。 | `openclawrl` |
 | [Meta-Harness](recipes/meta_harness/README.md) | 有已知答案的离线任务 | 一个用于 harness 的 recipe 目录。一个模型阅读整个搜索过程，写出一个新的 harness tree，包括代码。如果它在你的任务上的平均分更高，这个 tree 就上线。 | 无：由其脚本执行搜索 |
+| [ACE](recipes/ace/README.md) | 从使用中在线学习 | 一个用于 harness 的 recipe 目录。每一轮把已报告会话中的经验写入 harness 规则中的经验手册（playbook）。 | 无：由其脚本执行学习 |
+| [ReasoningBank](recipes/reasoning_bank/README.md) | 从使用中在线学习 | 一个用于 harness 的 recipe 目录。每一轮从已结束的运行中写出记忆条目，以 harness 技能的形式提供。 | 无：由其脚本执行学习 |
 
 **算法**
 
@@ -248,8 +250,6 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 | `opd` | Slime | 有已知答案的离线任务 | 权重 | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/)：[AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | 从使用中在线学习 | 权重 | [OpenClaw-RL](recipes/openclawrl/README.md)：[GSM8K 与模拟学生用户](recipes/openclawrl/examples/openclawrl/README.md#results) |
 | `gepa` | Harness | 有已知答案的离线任务 | Harness 文本：规则、技能和 agent 命令 | [GEPA](recipes/gepa/README.md)：[AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
-| `ace` | Harness | 从使用中在线学习 | harness 规则中的经验手册（playbook） | [ACE](recipes/ace/README.md) |
-| `reasoning_bank` | Harness | 从使用中在线学习 | 记忆条目，以 harness 技能的形式提供 | [ReasoningBank](recipes/reasoning_bank/README.md) |
 
 任务类型：
 

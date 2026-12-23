@@ -253,6 +253,8 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | Open-ended discovery | The scored attempts at one problem form a grid of groups. One complete grid is one job. | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | Online learning from usage | A judge model scores each turn from what follows it. Each judged turn is one sample. | `openclawrl` |
 | [Meta-Harness](recipes/meta_harness/README.md) | Offline tasks with a known answer | A recipe directory for a harness. A model reads the whole search and writes one new harness tree, code included. The tree serves when its mean score on your tasks is higher. | None: its script runs the search |
+| [ACE](recipes/ace/README.md) | Online learning from usage | A recipe directory for a harness. Each round writes lessons from reported sessions into a playbook in the harness rules. | None: its script learns |
+| [ReasoningBank](recipes/reasoning_bank/README.md) | Online learning from usage | A recipe directory for a harness. Each round writes memory items from finished runs, served as harness skills. | None: its script learns |
 
 **Algorithms**
 
@@ -266,8 +268,6 @@ names one: `job-parameters.objective` for weights, and `evolution.method` for a 
 | `opd` | Slime | Offline tasks with a known answer | Weights | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/): [AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | Online learning from usage | Weights | [OpenClaw-RL](recipes/openclawrl/README.md): [GSM8K with a simulated student user](recipes/openclawrl/examples/openclawrl/README.md#results) |
 | `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands | [GEPA](recipes/gepa/README.md): [AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
-| `ace` | Harness | Online learning from usage | A playbook of lessons in the harness rules | [ACE](recipes/ace/README.md) |
-| `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](recipes/reasoning_bank/README.md) |
 
 The task types:
 

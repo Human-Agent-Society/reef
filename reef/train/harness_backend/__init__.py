@@ -24,8 +24,7 @@ the ``Services``); ``workspace`` is the job's directory (``Workspace``,
 (``write_output``). ``agent`` runs the deployment's coding agent for a method
 (``harness.agent``) and holds ``AgentMethod``, a method that is a folder of
 prompts. ``methods`` holds the built-in methods, which a recipe names by
-their names (``BUILTIN_METHODS``): ``ace``, ``gepa``, ``reasoning_bank`` and
-``reefine``.
+their names (``BUILTIN_METHODS``): ``gepa`` and ``reefine``.
 
 The rest supports a job: ``services`` implements the services of a job, ``calls``
 its model budget, ``state`` the committed algorithm state, and ``records`` the

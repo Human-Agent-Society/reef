@@ -650,8 +650,7 @@ starts one job. So a harness method often needs no recipe class of its own: a re
 ``recipe.config.evolution.method`` with ``reef.plugins.recipe_host:HarnessEvolutionRecipe``, a built-in method by
 its name, such as ``gepa``, or your class by its ``package.module:ClassName``. A new method that Reef ships is a
 built-in of the harness backend, in ``reef/train/harness_backend/methods/``. `Evolve a harness
-<../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
-<../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
+<../user-guide/evolve-your-harness.rst>`__ writes GEPA in full. The rules of ``run`` are in `Recipe classes
 <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
 
 Where to go next

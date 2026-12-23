@@ -38,7 +38,7 @@ Add the algorithm to its backend as a built-in, with its tests beside the backen
 - Harness: `reef/train/harness_backend/methods/<name>/`, registered in `BUILTIN_METHODS` of
   `reef/train/harness_backend/methods/__init__.py`.
 
-Name a built-in in `snake_case`, such as `slime_dataset` or `reasoning_bank`. Then add `recipes/<name>/` with
+Name a built-in in `snake_case`, such as `slime_dataset` or `group_mean_baseline`. Then add `recipes/<name>/` with
 `README.md` and `examples/`. Each example's recipe file names Reef's generic recipe and the algorithm:
 `reef.plugins.samples:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
 `reef.plugins.recipe_host:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that

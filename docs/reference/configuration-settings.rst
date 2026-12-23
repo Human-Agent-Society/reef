@@ -934,7 +934,7 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
+       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (gepa or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
        The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
@@ -1019,25 +1019,6 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
    ``recipe.config.evolution.method.config.model`` : string : served
        The model the agent runs on: served, or an harness.models name.
 
-**recipe.config.evolution.method.config.** With the built-in ``method.module: ace``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.model`` : string : served
-       The model binding of the Reflector and the Curator.
-
-   ``recipe.config.evolution.method.config.sections`` : list : ["Strategies and insights", "Code and commands", "Common mistakes to avoid", "Others"]
-       The playbook's sections; each new bullet goes in one.
-
-   ``recipe.config.evolution.method.config.max-bullets`` : integer : 100
-       The most bullets that the playbook keeps.
-
-   ``recipe.config.evolution.method.config.prune-margin`` : integer : 2
-       Remove a bullet when its harmful count exceeds its helpful count by this many or more.
-
-   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
-       The most runs (traces with a score or a reply) that one job reads. 0 sets no limit.
-
 **recipe.config.evolution.method.config.** With the built-in ``method.module: gepa``.
 
 .. container:: config
@@ -1068,25 +1049,3 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 
    ``recipe.config.evolution.method.config.feedback`` : plugin : unset
        The Feedback that explains each example to the reflection model. None restates the score.
-
-**recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.judge-model`` : string : served
-       The model that labels a run without a score.
-
-   ``recipe.config.evolution.method.config.extract-model`` : string : served
-       The model that writes the memory items of a run.
-
-   ``recipe.config.evolution.method.config.success-score`` : number : 1
-       A run scored at least this is a success, and a run with a lower score is a failure.
-
-   ``recipe.config.evolution.method.config.max-items-per-trace`` : integer : 3
-       The most memory items that one run adds.
-
-   ``recipe.config.evolution.method.config.max-items`` : integer : 50
-       The most items the bank keeps; the oldest go first. 0 sets no limit.
-
-   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
-       The most runs that one job learns from, in trace order. 0 sets no limit.
