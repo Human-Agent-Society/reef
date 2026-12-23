@@ -85,6 +85,8 @@ class RemoteControl:
         with self.http_lock:
             client, self.http_client = self.http_client, None
         if client is not None:
+            # The exit hook would keep the closed pool alive until the process ends.
+            atexit.unregister(client.close)
             client.close()
 
     def call(
@@ -374,5 +376,8 @@ class RemoteInferenceService(InferenceService):
         if self.closed:
             return
         self.closed = True
-        if self.started:
-            self.control.call(*remote.STOP, timeout_s=HEALTH_TIMEOUT_S)
+        try:
+            if self.started:
+                self.control.call(*remote.STOP, timeout_s=HEALTH_TIMEOUT_S)
+        finally:
+            self.control.close()

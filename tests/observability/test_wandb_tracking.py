@@ -655,15 +655,27 @@ def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchange
     tracker = _tracker(client)
     slow_thread = threading.Thread(target=tracker.record, args=(_event(scenario="slow"),))
     slow_thread.start()
-    try:
-        assert init_started.wait(timeout=5.0)
-        fast_event = _event(scenario="fast")
+    fast_event = _event(scenario="fast")
+
+    def record_fast() -> None:
         tracker.record(fast_event)
         tracker.record(_event(scenario="fast", commit_number=8, run_step=1))
+
+    fast_thread = threading.Thread(target=record_fast)
+    try:
+        assert init_started.wait(timeout=5.0)
+        # The fast scenario's records end while the slow scenario's initialization still waits.
+        fast_thread.start()
+        fast_thread.join(timeout=5.0)
+        assert not fast_thread.is_alive(), "the slow scenario's initialization blocked another scenario"
         assert tracker.experiment_run(fast_event.context) is not None
     finally:
         release_init.set()
         slow_thread.join(timeout=5.0)
+        fast_thread.join(timeout=5.0)
+    assert not slow_thread.is_alive()
+    groups = [call["group"] for call in client.init_calls]
+    assert sorted(groups) == ["pg/fast", "pg/slow"], "the slow scenario's run started too"
     fast_run = next(
         run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
     )

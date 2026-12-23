@@ -2594,3 +2594,17 @@ def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
                 assert default_group(server).pins.uncertain is True
                 with pytest.raises(RuntimeError, match="binding recovery"):
                     service.check_health()
+
+
+def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
+    from reef.inference.remote import service as service_module
+
+    registered: list[object] = []
+    unregistered: list[object] = []
+    monkeypatch.setattr(service_module.atexit, "register", registered.append)
+    monkeypatch.setattr(service_module.atexit, "unregister", unregistered.append)
+    control = RemoteControl("http://127.0.0.1:9", CONTROL_TOKEN)
+    pool = control.client()
+    control.close()
+    # The process can turn over many temporary controls: a closed one leaves nothing behind until the exit.
+    assert registered == unregistered == [pool.close]

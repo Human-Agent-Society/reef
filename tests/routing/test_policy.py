@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import socket
 import stat
 import threading
 import time
@@ -1550,3 +1551,41 @@ def test_a_management_client_needs_a_port_a_header_safe_token_and_a_bounded_time
 ) -> None:
     with pytest.raises(ValueError):
         RouterManagementClient(port, token, timeout_seconds)
+
+
+@contextlib.contextmanager
+def raw_management_reply(reply: bytes, *, body_after_headers: bytes = b"") -> Iterator[int]:
+    """A loopback port whose one connection gets ``reply``, then, after a pause, ``body_after_headers``, then EOF."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(reply)
+            if body_after_headers:
+                time.sleep(0.05)
+                connection.sendall(body_after_headers)
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        thread.join(timeout=5)
+        listener.close()
+
+
+@pytest.mark.unit
+def test_a_management_reply_that_closes_its_connection_still_gives_its_body() -> None:
+    # http.client closes a connection that the reply ends right after its headers; its reader still reads the body.
+    with raw_management_reply(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n", body_after_headers=b"{}") as port:
+        status, body, _ = RouterManagementClient(port, "token").call("GET", "/ready")
+    assert (status, body) == (200, {})
+
+
+@pytest.mark.unit
+def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
+    with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
+        RouterManagementClient(port, "token").call("GET", "/ready")

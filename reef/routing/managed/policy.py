@@ -37,30 +37,39 @@ MAX_IDLE_MANAGEMENT_CONNECTIONS = 4
 class DeadlineRawIO(io.RawIOBase):
     """Socket reader that bounds every read to one monotonic wall-clock deadline.
 
-    Values: ``sock`` is the open connected socket and ``deadline`` is a ``time.monotonic`` timestamp in seconds.
+    Values: ``owner`` is the ``DeadlineSocket`` whose socket it reads, until its deadline, a ``time.monotonic``
+    timestamp in seconds.
     Purpose: ``DeadlineSocket.makefile`` wraps the socket in this reader so ``http.client`` enforces one deadline
-    across status line, headers, and body reads without creating an asyncio event loop.
+    across status line, headers, and body reads without creating an asyncio event loop. Its ``close`` releases
+    the owner's socket, as the reader of ``socket.makefile`` does.
     """
 
-    def __init__(self, sock: socket.socket, deadline: float) -> None:
-        self.sock = sock
-        self.deadline = deadline
+    def __init__(self, owner: DeadlineSocket) -> None:
+        self.owner = owner
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, buffer: Any) -> int:
-        remaining = self.deadline - time.monotonic()
+        remaining = self.owner.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("router management deadline passed")
-        self.sock.settimeout(remaining)
-        return self.sock.recv_into(buffer)
+        self.owner.sock.settimeout(remaining)
+        return self.owner.sock.recv_into(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self.owner.release_reader()
 
 
 class DeadlineSocket:
     """Thin socket wrapper returning deadline-bounded readers for ``http.client``.
 
     Values: ``sock`` is the underlying connected TCP socket and ``deadline`` is a ``time.monotonic`` timestamp.
+    ``readers`` counts the open readers of ``makefile``, and ``closing`` is true once ``close`` was called. As with
+    ``socket.makefile``, the socket closes when both hold: ``http.client`` closes a connection whose reply ends it
+    after the headers, and its reader still reads the body.
     Purpose: ``DeadlineHTTPConnection`` stores it as ``self.sock`` so ``http.client.HTTPResponse`` reads through
     ``DeadlineRawIO``.
     """
@@ -68,9 +77,17 @@ class DeadlineSocket:
     def __init__(self, sock: socket.socket, deadline: float) -> None:
         self.sock = sock
         self.deadline = deadline
+        self.readers = 0
+        self.closing = False
 
     def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
-        return io.BufferedReader(DeadlineRawIO(self.sock, self.deadline))
+        self.readers += 1
+        return io.BufferedReader(DeadlineRawIO(self))
+
+    def release_reader(self) -> None:
+        self.readers -= 1
+        if self.closing and self.readers == 0:
+            self.sock.close()
 
     def sendall(self, data: bytes) -> None:
         remaining = self.deadline - time.monotonic()
@@ -83,7 +100,9 @@ class DeadlineSocket:
         self.sock.settimeout(value)
 
     def close(self) -> None:
-        self.sock.close()
+        self.closing = True
+        if self.readers == 0:
+            self.sock.close()
 
 
 class DeadlineHTTPConnection(http.client.HTTPConnection):
@@ -272,6 +291,7 @@ class RouterManagementClient:
                 raise RouterPolicyError(f"router management {method} was not sent: its deadline has passed")
             connection, reused = self.take_connection(end, allow_reuse=allow_reuse and attempt == 0)
             reusable = False
+            response: http.client.HTTPResponse | None = None
             try:
                 connection.request(method, path, body=data, headers=headers)
                 response = connection.getresponse()
@@ -279,6 +299,9 @@ class RouterManagementClient:
                 while len(raw) < MANAGEMENT_REPLY_LIMIT_BYTES:
                     chunk = response.read(MANAGEMENT_REPLY_LIMIT_BYTES - len(raw))
                     if not chunk:
+                        # ``read`` gives b"" at an early end of a Content-Length body too: that reply is lost.
+                        if response.length:
+                            raise http.client.IncompleteRead(bytes(raw), response.length)
                         break
                     raw += chunk
                 etag = response.getheader("ETag") or ""
@@ -299,6 +322,9 @@ class RouterManagementClient:
                 if reusable:
                     self.return_connection(connection)
                 else:
+                    # The response's reader holds the socket open until it closes too.
+                    if response is not None:
+                        response.close()
                     connection.close()
         raise RouterPolicyError(f"router management {method} failed")
 
