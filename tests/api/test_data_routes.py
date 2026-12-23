@@ -429,6 +429,61 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
     served(dispatcher, check)
 
 
+def test_saving_a_collection_checks_train_task_capability_of_holders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.control import dispatcher_settings
+    from reef.control.operations.collections import add_to_scenario
+    from reef.storage.data.task_collections import CollectionNotFoundError
+
+    recipe = UploadRecipe()
+    dispatcher = dispatcher_for(tmp_path, recipe)
+    stored = "/reef/namespaces/acme/collections"
+    held = "/reef/namespaces/acme/scenarios/math/collections"
+    original_check_use = dispatcher_settings.DispatcherSettings.check_use
+
+    def refuse_train_tasks(self, scenario: str, trajectory: bool, train_task: bool) -> None:
+        if train_task:
+            raise ValueError(f"scenario {scenario!r} cannot train imported tasks")
+        original_check_use(self, scenario, trajectory, train_task)
+
+    async def check(client: TestClient) -> None:
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "train"})).status == 200
+        # Refuse adding a new benchmark when the holding scenario cannot train imported tasks.
+        monkeypatch.setattr(dispatcher_settings.DispatcherSettings, "check_use", refuse_train_tasks)
+        refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})
+        assert refused.status == 400
+        assert "cannot train imported tasks" in await refused.text()
+        current = await (await client.get(f"{stored}/base", headers=AUTH)).json()
+        assert current["benchmarks"] == ["lite"]
+        # Removing a benchmark still succeeds.
+        removed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": []})
+        assert removed.status == 200, await removed.text()
+        # Eval-only holds still allow adding benchmarks.
+        assert (await client.delete(f"{held}/base?split=train", headers=AUTH)).status == 200
+        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "eval"})).status == 200
+        allowed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["full"]})
+        assert allowed.status == 200, await allowed.text()
+
+        # A concurrent release and delete after hold() commits must not fail add_to_scenario with not-found.
+        assert dispatcher.data.store is not None
+        original_read_all = dispatcher.data.store.task_collections.read_all
+
+        def raise_missing(owner: str):
+            raise CollectionNotFoundError("deleted after hold")
+
+        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", raise_missing)
+        try:
+            result = add_to_scenario(dispatcher.data, "acme", "base", {"scenario": "math", "split": "eval"})
+        finally:
+            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
+        assert result["holds"] == [] and result["synced"] is True
+
+    served(dispatcher, check)
+
+
 def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 

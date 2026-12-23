@@ -64,6 +64,24 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         raise ValueError("the path gives the name of a collection, not the body")
     collection = TaskCollection.from_json({**body, "name": name})
     store = data.require_store()
+    existing = {other.name: other for other in store.task_collections.read_all(owner)}
+    changed = {**existing, name: collection}
+    # Validate missing child collections and cycles before checking the scenarios that hold this collection.
+    after_benchmarks = set(collection_benchmarks(changed, name))
+    before_benchmarks = set(collection_benchmarks(existing, name)) if name in existing else set()
+    if after_benchmarks - before_benchmarks:
+        affected = set(containing_collections(changed, name))
+        holders = store.holds.holders(owner, "collection", sorted(affected))
+        train_uses = {
+            scenario: [Use(False, True)]
+            for scenario in holders
+            if any(
+                hold.kind == "collection" and hold.name in affected and hold.split == "train"
+                for hold in store.holds.of_scenario(owner, scenario)
+            )
+        }
+        if train_uses:
+            check_uses(data, owner, train_uses)
     store.task_collections.write(owner, collection)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
     scenarios = store.holds.holders(owner, "collection", containing_collections(stored, name))
@@ -213,7 +231,11 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     held = store.holds.hold(owner, scenario, "collection", name, split)
     # The benchmark holds are read after the hold. ``task_count`` comes from the hold, which counted the tasks
     # under the lock that kept the collection from changing.
-    _, tasks = collection_tasks(store, owner, name)
+    # A concurrent release and delete can remove the collection after the hold commits; still sync the scenario.
+    try:
+        _, tasks = collection_tasks(store, owner, name)
+    except CollectionNotFoundError:
+        tasks = {}
     holds = [
         ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids)) for benchmark, item_ids in tasks.items()
     ]
