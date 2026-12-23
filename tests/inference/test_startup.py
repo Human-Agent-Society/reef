@@ -427,6 +427,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
                 assert await asyncio.wait_for(work, 5)
 
             assert control.coordination.served_models.read_scenario("math") == {}
+            assert control.serving.published_routes("math") is None
             assert (await client.get(STATUS)).status == 404
 
     asyncio.run(run())
@@ -435,8 +436,9 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
 @pytest.mark.unit
 def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_ready(startup):
     control, worker, runtime, inference_app = startup
+    assert control.serving.published_routes("math") is None
     control.lifecycle.create_scenario("math")
-    assert control.coordination.served_models.read_scenario("math") == {}
+    assert control.serving.published_routes("math") == ()
     queue = control.coordination.work_queue
     previous_owner = take_inference_owner(queue, "previous-process")
     abandoned = queue.take(SERVING_QUEUE, "previous-process", [SERVING_KIND])
@@ -459,7 +461,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
             assert ready["state"] == "ready"
             completed = control.coordination.serving_requests.current_request("math")
             assert completed.id == abandoned.id and completed.attempt_count == 2
-            assert completed.result and control.coordination.served_models.read_scenario("math")
+            assert completed.result and control.serving.published_routes("math")
             with pytest.raises(WorkLeaseLostError):
                 control.coordination.serving_requests.complete_request(
                     abandoned, "previous-process", {}, owner=previous_owner, serving_config={}, stop_delay_seconds=0

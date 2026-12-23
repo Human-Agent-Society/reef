@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from typing import Any
 
@@ -15,6 +16,7 @@ from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSum
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
+    agent_calls_kept,
     item_position,
     rollout_item_id,
     rollout_of,
@@ -33,6 +35,11 @@ from reef.storage.scenario.record_items import (
     evaluation_trajectory_items,
     stored_evaluation_call,
 )
+
+#: The seconds after the end of a rollout item after which a reader takes its kept calls as complete, though the store
+#: misses some (``EvaluationCallReads.rollout_calls_kept``): a worker keeps its calls within seconds, so a call
+#: that is still missing then was lost.
+CALLS_SETTLE_SECONDS = 1800.0
 
 
 def verifier_files(
@@ -140,6 +147,20 @@ class EvaluationCallReads:
         owner = self.source.scenario_owner(scenario)
         data = self.store
         return None if data is None or owner is None else (data, owner)
+
+    def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
+        """Whether a reader of the ended rollout item ``item`` of evaluation ``evaluation_id`` can take its kept calls
+        as complete at the time ``now``: the store keeps each agent call that its attempts counted
+        (``agent_calls_kept``), or ``CALLS_SETTLE_SECONDS`` passed since the item ended. A call that is missing then
+        is lost, for example when its process was killed before the store kept it; the reader goes on without it.
+        An item that has not ended is not complete."""
+        if item.ended_at is None:
+            return False
+        if now - item.ended_at >= CALLS_SETTLE_SECONDS:
+            return True
+        task_index, repeat = item_position(item.id)[1:]
+        calls = rollout_call_metadata(self.call_store(scenario), scenario, evaluation_id, task_index, repeat, "agent")
+        return agent_calls_kept(item, Counter(summary.attempt for _, summary in calls))
 
     def rollout_calls(
         self,
@@ -262,5 +283,6 @@ class EvaluationCallReads:
 
 
 __all__ = [
+    "CALLS_SETTLE_SECONDS",
     "EvaluationCallReads",
 ]
