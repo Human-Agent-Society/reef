@@ -2,26 +2,41 @@
 
 vLLM returns the sampled token ids and one log probability per token. vLLM
 returns no decoded text on this route, so the handler decodes the ids with its
-own tokenizer for the client. Streaming is served from the buffered result.
+own tokenizer for the client. Streaming relays vLLM's incremental SSE token
+deltas and records the completed sample once the stream finishes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import threading
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from reef.core.errors import UpstreamStatusError
+from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
+    ANTHROPIC_MESSAGES_PATH,
+    CHAT_COMPLETIONS_PATH,
     CapturedGeneration,
+    ChatCall,
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
     integer_tokens,
     normalize_finish_reason,
     positive_max_tokens,
+    stream_ids,
 )
-from reef.inference.contracts import EngineAnswerError
-from reef.inference.http import UpstreamRequestHeaders
+from reef.inference.chat_streaming import (
+    ChatStreamRelay,
+    StreamedToolCall,
+    StreamingToolParser,
+    sse_json_events,
+    stream_error_frame,
+)
+from reef.inference.contracts import EngineAnswerError, InferenceArtifact, InferenceStream
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
 
@@ -192,8 +207,188 @@ class VLLMToolCallParser:
         return extracted.content or "", calls
 
 
+class DeferredStreamingToolParser(StreamingToolParser):
+    """Defer text and tool-call emission to ``reconcile`` for buffered vLLM tool parsers.
+
+    Values: stateless.
+    Purpose: ``VLLMInferenceHandler`` passes one to ``ChatStreamRelay`` when a request carries a tool parser,
+    because ``VLLMToolCallParser`` implements buffered extraction only. ``parse_stream_chunk`` always returns
+    ``("", [])`` so raw tool-call tags are never emitted as visible assistant text.
+    """
+
+    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
+        return "", []
+
+
+class IncrementalTokenDecoder:
+    """Decode appended token IDs incrementally without splitting UTF-8 sequences.
+
+    Values: ``tokenizer`` supplies ``decode(ids, skip_special_tokens=True)``. ``lock`` serializes calls to
+    ``tokenizer.decode``. ``token_ids`` holds every token ID passed to ``push`` so far. ``prefix_offset`` is an
+    index into ``token_ids`` with ``0 <= prefix_offset <= len(token_ids)``; ``prefix_text`` is the already-emitted
+    decoded text of ``token_ids[prefix_offset:]`` up to the last complete character boundary.
+
+    ``push`` appends ``new_ids`` and returns the newly completed text suffix, or ``""`` when ``new_ids`` is empty,
+    when the decoded window ends with the UTF-8 replacement character ``\\ufffd``, or when the decoded window does
+    not start with ``prefix_text``. It advances ``prefix_offset`` to the newest token only when that token decodes
+    on its own to non-whitespace text without ``\\ufffd``, keeping a stable anchor for SentencePiece-style leading
+    spaces and skipped special tokens.
+    Purpose: ``VLLMInferenceHandler`` creates one for each stream to feed decoded deltas to
+    ``ReasoningStreamSplitter``.
+    """
+
+    def __init__(self, tokenizer: Any, lock: threading.Lock) -> None:
+        self.tokenizer = tokenizer
+        self.lock = lock
+        self.token_ids: list[int] = []
+        self.prefix_offset = 0
+        self.prefix_text = ""
+
+    def push(self, new_ids: Sequence[int]) -> str:
+        """Append ``new_ids`` and return the newly completed text delta."""
+        if not new_ids:
+            return ""
+        self.token_ids.extend(new_ids)
+        with self.lock:
+            window = self.tokenizer.decode(self.token_ids[self.prefix_offset :], skip_special_tokens=True)
+            if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
+                return ""
+            delta = window[len(self.prefix_text) :]
+            last_index = len(self.token_ids) - 1
+            if last_index > self.prefix_offset:
+                anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
+                if anchor.strip() and "\ufffd" not in anchor:
+                    self.prefix_offset = last_index
+                    self.prefix_text = anchor
+                else:
+                    self.prefix_text = window
+            else:
+                self.prefix_text = window
+        return delta
+
+
+class VLLMStreamCapture:
+    """Accumulate the incremental SSE events of one vLLM ``/inference/v1/generate`` stream.
+
+    Values: ``output_ids`` holds every sampled token ID received so far, in arrival order. ``logprob_entries``
+    holds one validated log-probability mapping per token ID in ``output_ids``. ``finish_reason`` is None until a
+    terminal choice event supplies a non-None finish reason; once set, no further choice event is accepted.
+    ``request_id`` holds the latest non-None top-level ``request_id`` seen, or None. ``usage`` holds the latest
+    non-None top-level ``usage`` seen, or None. ``seen`` is true after at least one choice event arrives.
+
+    ``accept`` validates and appends one decoded SSE JSON event. It ignores usage-only events with
+    ``choices == []``. For a single-choice event, it returns the new token IDs and their finite log-probability
+    values in arrival order. It raises ``ValueError`` for malformed choices, events after a finish reason,
+    non-integer token IDs, or log-probability entries that do not match the chunk's token IDs.
+    ``response`` returns the assembled response dictionary for ``VLLMGenerateClient.parse``. It raises
+    ``ValueError`` if no choice event arrived or no event carried a finish reason.
+    Purpose: ``VLLMInferenceHandler`` makes one for each stream.
+    """
+
+    def __init__(self) -> None:
+        self.output_ids: list[int] = []
+        self.logprob_entries: list[dict[str, Any]] = []
+        self.finish_reason: Any = None
+        self.request_id: Any = None
+        self.usage: Any = None
+        self.seen = False
+
+    def accept(self, event: Mapping[str, Any]) -> tuple[list[int], list[float]]:
+        """Validate one streamed vLLM event and return its new token IDs and log-probs."""
+        request_id = event.get("request_id")
+        if request_id is not None:
+            self.request_id = request_id
+        usage = event.get("usage")
+        if usage is not None:
+            self.usage = usage
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            raise ValueError("vLLM stream event choices must be a list")
+        if not choices:
+            return [], []
+        if len(choices) != 1 or not isinstance(choices[0], Mapping):
+            raise ValueError("vLLM stream event must carry at most one choice")
+        if self.finish_reason is not None:
+            raise ValueError("vLLM stream event carried a choice after finish_reason")
+        self.seen = True
+        choice = choices[0]
+        finish = choice.get("finish_reason")
+        raw_ids = choice.get("token_ids")
+        if raw_ids is None:
+            if finish is not None:
+                new_ids: list[int] = []
+            else:
+                raise ValueError("vLLM stream choice token_ids must be a list")
+        elif not isinstance(raw_ids, list) or any(
+            not isinstance(token, int) or isinstance(token, bool) for token in raw_ids
+        ):
+            raise ValueError("vLLM stream choice token_ids must be an integer list")
+        else:
+            new_ids = list(raw_ids)
+
+        logprobs = choice.get("logprobs")
+        if logprobs is None:
+            entries: list[Any] = []
+        elif isinstance(logprobs, Mapping):
+            raw_entries = logprobs.get("content")
+            if raw_entries is None:
+                entries = []
+            elif isinstance(raw_entries, list):
+                entries = raw_entries
+            else:
+                raise ValueError("vLLM stream choice logprobs.content must be a list")
+        else:
+            raise ValueError("vLLM stream choice logprobs must be an object or null")
+        if len(entries) != len(new_ids):
+            raise ValueError("vLLM stream event lacks one log probability per sampled token")
+
+        new_logprobs: list[float] = []
+        copied_entries: list[dict[str, Any]] = []
+        base_index = len(self.output_ids)
+        for offset, entry in enumerate(entries):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"vLLM logprob at index {base_index + offset} must be an object")
+            new_logprobs.append(finite_log_prob(entry.get("logprob"), f"vLLM logprob at index {base_index + offset}"))
+            copied_entries.append(dict(entry))
+
+        self.output_ids.extend(new_ids)
+        self.logprob_entries.extend(copied_entries)
+        if finish is not None:
+            self.finish_reason = finish
+        return new_ids, new_logprobs
+
+    def response(self) -> dict[str, Any]:
+        """Assemble the buffered-shape vLLM response from accumulated events."""
+        if not self.seen:
+            raise ValueError("vLLM stream completed without a generation event")
+        if self.finish_reason is None:
+            raise ValueError("vLLM stream ended without a finish reason")
+        result: dict[str, Any] = {
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": list(self.output_ids),
+                    "logprobs": {"content": list(self.logprob_entries)},
+                    "finish_reason": self.finish_reason,
+                }
+            ]
+        }
+        if self.request_id is not None:
+            result["request_id"] = self.request_id
+        if self.usage is not None:
+            result["usage"] = self.usage
+        return result
+
+
 class VLLMInferenceHandler(TokenNativeChatHandler):
-    """Serve OpenAI or Anthropic chat over vLLM with buffered exact capture."""
+    """Serve OpenAI or Anthropic chat over vLLM, streaming its incremental output.
+
+    Values: same configuration as ``TokenNativeChatHandler`` with ``VLLMGenerateClient`` as the default client.
+    Purpose: stream incremental token deltas from ``/inference/v1/generate`` through ``IncrementalTokenDecoder``,
+    ``ReasoningStreamSplitter``, and ``ChatStreamRelay``. When a request uses a tool parser, text and tool emission
+    defer to ``reconcile`` through ``DeferredStreamingToolParser``. A stream failure or missing finish reason emits
+    an SSE error frame, raises ``ValueError``, and records no response.
+    """
 
     def __init__(
         self,
@@ -222,10 +417,92 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             request_headers=request_headers,
         )
 
+    async def inference_stream(
+        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
+    ) -> InferenceStream:
+        self._validate_stream_path(path)
+        call = self._chat_call(path, payload)
+        native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
+        upstream = await HttpInferenceHandler.inference_stream(
+            self, artifact, self.client.generate_path, native_payload
+        )
+        chat_id, message_id, created = stream_ids()
+        parser = DeferredStreamingToolParser() if call.tool_parser is not None else None
+        relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), parser)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            # ``stream`` is bound below, before the first chunk is pulled; the
+            # relay records the completed response on it.
+            async for frame in self.relay_stream(stream, upstream, relay, call, chat_id, message_id, created):
+                yield frame
+
+        stream = InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=chunks(),
+            close=upstream.close,
+            record_response_pending=True,
+        )
+        return stream
+
+    async def relay_stream(
+        self,
+        stream: InferenceStream,
+        upstream: InferenceStream,
+        relay: ChatStreamRelay,
+        call: ChatCall,
+        chat_id: str,
+        message_id: str,
+        created: int,
+    ) -> AsyncIterator[bytes]:
+        """Forward vLLM's incremental token events as client frames, then record the exact sample."""
+        capture = VLLMStreamCapture()
+        decoder = IncrementalTokenDecoder(self._require_tokenizer(), self.tokenizer_lock)
+        reasoning = ReasoningStreamSplitter(
+            enabled=self.SPLIT_REASONING, force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids)
+        )
+        wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
+        path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
+        try:
+            for frame in relay.writer.start():
+                yield frame
+            async for native_event in sse_json_events(upstream.chunks):
+                new_ids, new_logprobs = capture.accept(native_event)
+                delta = decoder.push(new_ids)
+                for kind, value in reasoning.feed(delta):
+                    for frame in relay.piece(kind, value):
+                        yield frame
+                if wants_logprobs and new_ids:
+                    for frame in relay.writer.logprobs(self._openai_logprobs(new_ids, new_logprobs)):
+                        yield frame
+            for kind, value in reasoning.finish():
+                for frame in relay.piece(kind, value):
+                    yield frame
+
+            captured = self.client.parse(capture.response())
+            response = self._response_from_capture(call, captured, call.tool_parser)
+            provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
+            stream.record_response = provider_response
+            for frame in frames:
+                yield frame
+        except UpstreamStatusError as exc:
+            # Emit an explicit SSE error event after start(), then raise ValueError so the inference replica records
+            # the failure message instead of letting UpstreamStatusError escape after HTTP 200 headers went out.
+            yield stream_error_frame(path, str(exc))
+            raise ValueError(str(exc)) from exc
+        except ValueError as exc:
+            yield stream_error_frame(path, str(exc))
+            raise
+        finally:
+            await upstream.close()
+
 
 __all__ = [
     "VLLM_GENERATE_PATH",
+    "DeferredStreamingToolParser",
+    "IncrementalTokenDecoder",
     "VLLMGenerateClient",
     "VLLMInferenceHandler",
+    "VLLMStreamCapture",
     "VLLMToolCallParser",
 ]
