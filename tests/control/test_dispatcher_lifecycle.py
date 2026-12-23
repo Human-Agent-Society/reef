@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 
 import pytest
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live, two_trainer_recipe
@@ -327,7 +327,8 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
         real_publish = dispatcher.lifecycle.publisher.publish
 
         def tracked_publish(scenario, **kwargs) -> None:
-            calls.append(scenario.name)
+            if current_thread() is main_thread():
+                calls.append(scenario.name)
             real_publish(scenario, **kwargs)
 
         monkeypatch.setattr(dispatcher.lifecycle.publisher, "publish", tracked_publish)

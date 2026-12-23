@@ -128,7 +128,6 @@ class ServedModelsPublisher(IntervalWorker):
         self.instance = instance
         self.instance_id = instance_id
         self.lease: ControlLeaseState | None = None
-        self.lease_renewed_at: float | None = None
         self.wait_for_control = wait_for_control
         self.stop_delay_seconds = stop_delay_seconds
         self.scenario_locks: dict[str, threading.Lock] = {}
@@ -157,7 +156,6 @@ class ServedModelsPublisher(IntervalWorker):
         lease = self.coordination.control_lease
         if self.wait_for_control:
             self.lease = wait_for_control_lease(lease, self.instance_id)
-            self.lease_renewed_at = time.time()
         else:
             self.lease = lease.acquire(self.instance_id, now=now)
             if self.lease is None:
@@ -165,7 +163,6 @@ class ServedModelsPublisher(IntervalWorker):
                 raise ReefError(
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
-            self.lease_renewed_at = clock(now)
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""
@@ -189,7 +186,6 @@ class ServedModelsPublisher(IntervalWorker):
         if self.held:
             self.coordination.control_lease.release(self.instance_id)
             self.lease = None
-            self.lease_renewed_at = None
 
     def run_round(self) -> None:
         """One round of the thread: ``run_once`` at the current time."""
@@ -306,29 +302,26 @@ class ServedModelsPublisher(IntervalWorker):
         failed requests that are due; return whether this instance holds the lease. The call does not wait for a
         publish.
 
-        Renewal runs when ``lease_renewed_at`` is absent, when ``now`` precedes ``lease_renewed_at``, or when at
-        least ``lease_seconds / 3`` elapsed since the last acquisition or renewal.
+        Renewal runs when ``now`` precedes ``lease.expires_at - lease_seconds``, or when the remaining lease time is
+        no greater than ``max(lease_seconds * 2 / 3, interval_seconds)``. This derives the deadline from the stored
+        expiry so delayed acquisitions and long polling intervals renew before expiry.
         """
         moment = time.time() if now is None else now
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
-        renew_interval = self.coordination.control_lease.lease_seconds / 3
-        if (
-            self.lease_renewed_at is None
-            or moment < self.lease_renewed_at
-            or moment - self.lease_renewed_at >= renew_interval
-        ):
+        lease_seconds = self.coordination.control_lease.lease_seconds
+        granted_at = self.lease.expires_at - lease_seconds
+        renew_margin = max(lease_seconds * (2 / 3), self.interval_seconds)
+        if moment < granted_at or self.lease.expires_at - moment <= renew_margin:
             state = self.coordination.control_lease.extend(self.instance_id, now=moment)
             if state is None or state.number != self.lease.number:
                 self.lease = None
-                self.lease_renewed_at = None
                 self.stopped.set()
                 logger.error("control instance %s lost the control lease", self.instance_id)
                 self.instance.control_lease_lost()
                 return False
             self.lease = state
-            self.lease_renewed_at = moment
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         for current in self.registry.loaded_scenarios():
             if current.name not in self.publishing:
