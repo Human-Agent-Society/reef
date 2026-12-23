@@ -377,6 +377,30 @@ def test_open_closes_the_session_of_new_session_when_forwarding_fails(monkeypatc
     sandbox.kill.assert_called_once()
 
 
+@pytest.mark.parametrize("recovered", [False, True], ids=["created", "recovered"])
+@pytest.mark.parametrize("kill_fails", [False, True], ids=["kill-ok", "kill-fails"])
+def test_open_kills_sandbox_when_new_session_raises(monkeypatch, e2b_sdk, recovered, kill_fails):
+    e2b = e2b_sdk.module
+    sandbox = Mock()
+    if kill_fails:
+        sandbox.kill.side_effect = RuntimeError("kill failed")
+    if recovered:
+        unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
+        fake = fake_sandbox_class([unknown], sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
+    else:
+        fake = fake_sandbox_class([sandbox])
+
+    class FailingSessionExecutor(E2BExecutor):
+        def new_session(self, created):
+            assert created is sandbox
+            raise RuntimeError("session setup failed")
+
+    monkeypatch.setattr(e2b, "Sandbox", fake)
+    with pytest.raises(RuntimeError, match="session setup failed"):
+        FailingSessionExecutor(api_key="test-key", template="custom").open()
+    sandbox.kill.assert_called_once()
+
+
 @pytest.mark.parametrize("name", ["metadata", "idempotency_key"])
 def test_open_refuses_sandbox_options_that_it_sets_itself(monkeypatch, e2b_sdk, name):
     fake = fake_sandbox_class([Mock()])

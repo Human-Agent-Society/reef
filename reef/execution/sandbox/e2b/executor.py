@@ -282,9 +282,10 @@ class E2BExecutor(RemoteExecutor):
     def new_session(self, sandbox: Any) -> E2BSession:
         """Return the session of ``sandbox``, a sandbox that :meth:`check_sandbox` accepted.
 
-        :meth:`open` calls it once for each sandbox, then forwards the ports to the session, and closes the session
-        when the forwarding fails. Override it to return a subclass of :class:`E2BSession`, such as one that reads
-        files or reaches ports in another way. The default is ``E2BSession(sandbox, env=self.env)``.
+        :meth:`open` calls it once for each sandbox, then forwards the ports to the session. It kills the sandbox when
+        :meth:`new_session` raises, and closes the session when forwarding fails. Override it to return a subclass of
+        :class:`E2BSession`, such as one that reads files or reaches ports in another way. The default is
+        ``E2BSession(sandbox, env=self.env)``.
         """
         return E2BSession(sandbox, env=self.env)
 
@@ -334,13 +335,13 @@ class E2BExecutor(RemoteExecutor):
             sandbox.connection_config.request_timeout = request_timeout
         try:
             self.check_sandbox(sandbox)
+            session = self.new_session(sandbox)
         except BaseException:
             try:
                 sandbox.kill()
             except Exception:
-                logger.exception("failed to kill refused E2B sandbox")
+                logger.exception("failed to kill E2B sandbox")
             raise
-        session = self.new_session(sandbox)
         try:
             for index, port in enumerate(self.forward_ports):
                 session.forward(port, TUNNEL_PORT_BASE + index)
