@@ -321,6 +321,8 @@ class GepaRounds:
         self.source = source_digest(data)
         self.loop = RoundLoop(self.registry, self.queue, sources, self.dispatcher.serving)
         self.rounds = 0
+        #: Whether no evaluation runs while a script runs, so that a slow script finds none that ended already.
+        self.holds_runs = False
         self.run = self.start(**config)
 
     def set_constant(self, module: str, line: str, changed: str) -> None:
@@ -427,6 +429,8 @@ class GepaRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
+        if self.holds_runs:
+            self.lab.open.clear()
         self.output = run_script(
             [str(self.recipe / self.manifest.src.entry)],
             env={
@@ -440,6 +444,8 @@ class GepaRounds:
             },
             timeout=300,
         )
+        if self.holds_runs:
+            self.lab.open.set()
         self.rounds += 1
         error = None if self.output.returncode == 0 else "src failed"
         self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
@@ -604,17 +610,57 @@ Reef.request = request
 """
 
 
+#: Adds each write of the script to the file ``WRITES``: the ``PHASE`` of the round, the path and the key, without their
+#: numbers. With ``STOPS``, it ends the script, as a lost sandbox does, after the first write that the file does not hold.
+CRASH_AT_NEW_WRITE = """
+import os
+import re
+from pathlib import Path
+
+from reef_client.recipe import Reef
+
+asked = Reef.request
+writes = Path(os.environ["WRITES"])
+
+
+def request(self, method, path, body=None):
+    answer = asked(self, method, path, body)
+    if method != "GET":
+        key = body.get("key", "") if isinstance(body, dict) else ""
+        write = re.sub("[0-9a-f]{8,}|[0-9]+", "N", f"{os.environ['PHASE']} {path} {key}")
+        if write not in writes.read_text().splitlines():
+            with writes.open("a") as lines:
+                print(write, file=lines)
+            if os.environ["STOPS"] == "True":
+                os._exit(9)
+    return answer
+
+
+Reef.request = request
+"""
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("evaluations_end", [False, True])
 def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
-    model: SearchModel, tmp_path: Path, evaluations_end: bool
+    model: SearchModel, tmp_path: Path
 ) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH_AT_NEW_WRITE)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+
+    def next_round(run: GepaRounds, writes: Path, *, stops: bool) -> RoundRecord | None:
+        phase = ((run.state() or {}).get("step") or {}).get("phase", "plan")
+        return run.round(environ={"PYTHONPATH": path, "WRITES": str(writes), "PHASE": phase, "STOPS": str(stops)})
+
+    every_write = tmp_path / "writes"
+    every_write.touch()
     with contextlib.closing(GepaRounds(tmp_path / "whole", model, max_metric_calls=30)) as run:
         small_search(run)
+        run.holds_runs = True
         served = []
         for _ in range(11):
             served.append(run.rules())
-            run.passed()
+            assert next_round(run, every_write, stops=False) is not None and run.output.returncode == 0
+            run.idle()
         # Round 0 gives the harness its base rules. The first iteration takes rounds 1 to 4: the parent, the child, the
         # validation and the proposal. Its child serves, so round 5 plans the next one. That one takes rounds 5 to 7:
         # the child loses, so round 7 also plans the third one, whose child joins the archive and does not serve in
@@ -630,26 +676,30 @@ def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_no
         assert len(model.prompts) == 3
         whole_search = result_of(run)
 
-    (tmp_path / "sitecustomize.py").write_text(CRASH)
-    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    for after in (1, 3, 5, 7):
-        with contextlib.closing(GepaRounds(tmp_path / f"after-{after}", model, max_metric_calls=30)) as run:
-            small_search(run)
-            crashes = attempt = 0
-            # In each round, the first attempt ends after ``after`` writes, the second after one more, and the third runs
-            # through. When an evaluation of a lost attempt ended before the next attempt, that round goes on with its
-            # scores. So the search can take fewer rounds, and only its end is compared.
-            while (
-                run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None
-            ):
-                assert run.output.returncode in (0, 9), run.output.stderr
-                attempt = attempt + 1 if run.output.returncode else 0
-                crashes += run.output.returncode == 9
-                if evaluations_end:
-                    run.idle()
-            # No evaluation ran twice, and the search is the same.
-            assert result_of(run) == whole_search, after
-            assert crashes
+    # The evaluations of a lost attempt can still run when the next attempt starts, or ended before it.
+    for evaluations_end in (False, True):
+        stopped = tmp_path / f"stopped-{evaluations_end}"
+        stopped.touch()
+        searches = 0
+        # Reef gives a round three attempts, and the third one runs through. So a stop after each write takes some
+        # searches.
+        while not set(every_write.read_text().splitlines()) <= set(stopped.read_text().splitlines()):
+            searches += 1
+            assert searches <= 5, "a write of the search never came before a stop"
+            with contextlib.closing(
+                GepaRounds(tmp_path / f"{evaluations_end}-{searches}", model, max_metric_calls=30)
+            ) as run:
+                small_search(run)
+                run.holds_runs = True
+                attempt = 0
+                while next_round(run, stopped, stops=attempt < 2) is not None:
+                    assert run.output.returncode in (0, 9), run.output.stderr
+                    attempt = attempt + 1 if run.output.returncode else 0
+                    if evaluations_end:
+                        run.idle()
+                # No evaluation ran twice, and the search is the same. It can take fewer rounds: when an evaluation of a
+                # lost attempt ended before the next attempt, that round goes on with its scores.
+                assert result_of(run) == whole_search
 
 
 @pytest.mark.integration
