@@ -321,24 +321,24 @@ class DataStore(ABC):
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
 
-    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
-        """Map each requested benchmark to the IDs of its current task items.
+    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Map each requested benchmark to the IDs of its current task items, in the order of their sequences.
 
-        A benchmark without any task items maps to an empty set. The owner must satisfy ``check_owner``,
+        A benchmark without any task items maps to an empty tuple. The owner must satisfy ``check_owner``,
         including when no benchmarks were requested.
         """
         check_owner(owner)
-        found: dict[str, set[str]] = {benchmark: set() for benchmark in benchmarks}
+        found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
         if not found:
-            return found
+            return {}
         after = 0
         while page := self.query(owner, kind="task", after=after, limit=MAX_QUERY_LIMIT, content=False):
             for item in page:
                 for benchmark in (held_sets(item.metadata) or ("", ()))[1]:
                     if benchmark in found:
-                        found[benchmark].add(item.item_id)
+                        found[benchmark].append(item.item_id)
             after = page[-1].sequence
-        return found
+        return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
     def groups(
         self,
