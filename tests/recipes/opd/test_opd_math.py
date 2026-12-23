@@ -108,6 +108,8 @@ class CampaignService:
         self.unserved_reads = 0
         self.job_state = "finished"
         self.inference_calls = 0
+        #: The reads of the status until the engines of a new scenario answer; they refuse calls before.
+        self.starting_reads = 2
 
     def fail_once(self, point):
         if self.failure == point:
@@ -123,6 +125,8 @@ class CampaignService:
             return {"scenario": payload["name"]}, {}
         if scenario not in self.created_scenarios:
             raise ReefClientError(404, "No scenario")
+        if self.starting_reads:
+            raise ReefClientError(503, "The inference engine is starting.")
         evaluation = payload["max_tokens"] == 4
         if evaluation:
             assert "return_token_ids" not in payload
@@ -156,6 +160,9 @@ class CampaignService:
             ]
             return {"artifacts": list(reversed(rows))}
         if path.endswith("/inference/status"):
+            if self.starting_reads:
+                self.starting_reads -= 1
+                return {"artifact_id": f"r{self.updates}", "state": "starting"}
             return {"artifact_id": f"r{self.updates}", "state": "ready"}
         if path.endswith("/recipe-runs"):
             return {"runs": [{"run_id": "run", "state": "running"}]}
@@ -286,6 +293,7 @@ def test_partial_collection_recovers_only_missing_samples_and_torn_last_line(mon
     from recipes.opd.examples.math import run
 
     service = CampaignService()
+    service.starting_reads = 0
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     # The inference routes answer only a scenario that exists; ``run`` creates it before the first sample.
     service.post("/reef/scenarios", campaign_args.scenario, {"name": campaign_args.scenario})

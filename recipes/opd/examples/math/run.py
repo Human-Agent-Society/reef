@@ -170,6 +170,15 @@ class Campaign:
             time.sleep(2)
         raise TimeoutError(f"No publication after training step {before}")
 
+    def wait_until_serving(self) -> None:
+        """Return once the engines answer the scenario: they start after the scenario exists, and refuse calls before.
+        ``TimeoutError`` when they do not within the timeout."""
+        deadline = time.monotonic() + self.args.timeout
+        while not self.serving():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{self.args.scenario} does not serve")
+            time.sleep(2)
+
     def sample(self, work: tuple[Question, int, bool]) -> dict[str, Any]:
         question, seed, evaluation = work
         prompt = question.prompt
@@ -424,6 +433,7 @@ class Campaign:
         if not history:
             # The inference routes serve only a scenario that exists: create it at its initial snapshot.
             self.client.post("/reef/scenarios", self.args.scenario, {"name": self.args.scenario})
+        self.wait_until_serving()
         evaluation = load_questions(self.args.eval_data)
         training = load_questions(self.args.train_data) if self.args.steps else []
         if self.args.steps * self.args.prompts_per_step > len(training):
