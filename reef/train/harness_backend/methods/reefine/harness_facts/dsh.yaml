@@ -6,12 +6,14 @@ command: >-
   YAML frontmatter with name and description, then the instructions, which dsh adds after the person's message;
   that message holds what they typed after /<name>.
 tools: >-
-  ask_user_question, bash (it writes only inside the working directory and the temp directories), create_goal,
-  edit, exit_plan_mode, get_goal, glob, grep, interrupt_agent, job_kill, job_list, job_output, list_agents, ralph,
-  read, read_image, send_message, skill, subagent, subagent_fork, todo_write, update_goal, workflow, write,
-  web_fetch (reads one URL) and web_search, which needs DEEPSEEK_API_KEY on the person's machine: a change that
-  relies on web_search declares {"name": "DEEPSEEK_API_KEY", "kind": "env", "prompt": "<one sentence>"} as a
-  requires item, and its How to use tells the person to set that variable before starting dsh
+  apply_patch, ask_user_question, bash (it writes only inside the working directory and the temp directories),
+  cordis_inspect, create_goal, cua_run_code (it controls the desktop, on macOS and Windows), edit, get_goal, glob,
+  grep, job_kill, job_list, job_output, list_agents, list_subagent_models, plugin_manager, present, read, read_image,
+  schedule_create, schedule_edit, schedule_list, schedule_view, send_message, skill, subagent, subagent_fork,
+  todo_write, update_goal, wait_agent, workflow, write, web_fetch (reads one URL) and web_search, which dsh offers
+  only with DEEPSEEK_API_KEY on the person's machine: a change that relies on web_search declares
+  {"name": "DEEPSEEK_API_KEY", "kind": "env", "prompt": "<one sentence>"} as a requires item, and its How to use
+  tells the person to set that variable before starting dsh
 conversation_mode:
   name: dsh
   skill: >-

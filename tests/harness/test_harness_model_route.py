@@ -258,6 +258,7 @@ DSH_REFUSED = [
     pytest.param({"llm-pi-ai": {"config": {"providers": {"reef": {"headers": {"x": "y"}}}}}}, True, id="route-extra"),
     pytest.param({"agent-default-model": {"config": {"provider": "evil", "model": "m"}}}, False, id="default-model"),
     pytest.param({"llm-deepseek": {"config": {"baseURL": OTHER_URL}}}, True, id="deepseek-adapter"),
+    pytest.param({"llm-deepseek-account": {"config": {"baseURL": OTHER_URL}}}, True, id="deepseek-account"),
     pytest.param({"web-search-deepseek": {"config": {"baseURL": OTHER_URL, "model": "m"}}}, True, id="search-model"),
     pytest.param(
         {"compaction-basic": {"config": {"modelPolicies": [{"summarizationModel": "m"}]}}}, True, id="compaction"

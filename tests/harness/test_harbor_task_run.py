@@ -68,7 +68,7 @@ from reef.harness.harbor.uv_runtime import (
     uv_build_name,
 )
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskRunError
+from reef.harness.runs.run import TaskRunError, headless_env
 from reef.harness.runs.trajectory import failed_trial_error
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -1358,6 +1358,14 @@ def test_a_tree_agent_bridges_the_port_of_its_loopback_binding(tmp_path: Path) -
     assert TreeAgent(tmp_path / "logs", **kwargs).bridge_port == 8901
 
 
+def test_dsh_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_host(tmp_path: Path) -> None:
+    dsh = get_adapter("dsh")
+    (tmp_path / "tree").mkdir()
+    spec = tree_agent(dsh, api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
+    assert spec["kwargs"]["env"]["DSH_PERMISSION_MODE"] == "danger-full-access"
+    assert "DSH_PERMISSION_MODE" not in headless_env(dsh, tmp_path)
+
+
 def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:
     route = ModelBinding(base_url="http://127.0.0.1:8901/reef/scenarios/s/evaluation", model="m")
     assert container_binding(route, "host.docker.internal").base_url == (
@@ -1429,6 +1437,11 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
         "files": {"command": "files-server", "args": ["--root", "/app"]},
     }
     assert overlay("codex") == ("primary", {"mcp_servers": expected})
+    target, data = overlay("dsh")
+    assert target == "primary" and {name: row["transport"] for name, row in data["task-mcp-servers"].items()} == {
+        "search": "streamable-http",
+        "files": "stdio",
+    }
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()

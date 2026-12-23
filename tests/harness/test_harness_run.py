@@ -485,6 +485,41 @@ def test_real_dsh_and_opencode_sessions_convert_to_atif_with_their_tool_call() -
     assert steps[1][2:] == (["bash"], ["reef-tool-ok\n"]) and steps[2] == ("agent", "READY", [], [])
 
 
+def test_a_dsh_compaction_starts_a_document_and_the_messages_it_rewrites_are_not_repeated(tmp_path: Path) -> None:
+    def message(role: str, text: str, **more: object) -> dict[str, object]:
+        return {"message": {"role": role, "content": [{"type": "text", "text": text}], **more}}
+
+    user = {"role": "user", "content": [{"type": "text", "text": "Count."}]}
+    call = {"role": "assistant", "content": [{"type": "tool-call", "id": "c1", "name": "bash", "arguments": "{}"}]}
+    replaced = {"surfaceOp": {"op": "replace", "startSeq": 4, "endSeq": 4}}
+    write_jsonl(
+        tmp_path / "session.v4.jsonl",
+        [
+            native_event("system/message", **message("system", "Be brief.")),
+            native_event("user/message", **user),
+            native_event("request/header", header={"config": {"model": "m"}}),
+            native_event("assistant/message", message=call),
+            native_event("tool/result", **message("tool", "1 2 3", toolCallId="c1")),
+            {**native_event("tool/result", **message("tool", "1 [cut]", toolCallId="c1")), **replaced},
+            native_event("compaction/summary", summary=[{"type": "text", "text": "Counted to 3."}]),
+            {**native_event("user/message", **user), **replaced},
+            native_event("assistant/message", **message("assistant", "3")),
+        ],
+    )
+    before, after = reader_for("deepseek-session-jsonl").to_atif(tmp_path)
+    assert before["agent"]["model_name"] == "m"
+    assert atif_steps(before) == [
+        ("system", "Be brief.", [], []),
+        ("user", "Count.", [], []),
+        ("agent", "", ["bash"], ["1 2 3"]),
+    ]
+    assert atif_steps(after) == [
+        ("system", "Be brief.", [], []),
+        ("user", "Summary of the earlier steps:\nCounted to 3.", [], []),
+        ("agent", "3", [], []),
+    ]
+
+
 def native_event(type_: str, **data: object) -> dict[str, object]:
     return {"type": type_, "seq": 0, "time": 0, "data": data}
 
