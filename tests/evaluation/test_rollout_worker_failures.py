@@ -377,6 +377,24 @@ def test_a_trial_whose_verifier_gave_no_finite_reward_fails_as_a_failed_verifier
 
 
 @pytest.mark.unit
+def test_a_verifier_without_a_primary_reward_fails_as_verifier_failed_without_retry(tmp_path):
+    class MultiRewardLab(CallingLab):
+        async def run(self, task_path, agent, *, key, tags, overrides):
+            row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+            return replace(row, rewards={"correctness": 1.0, "style": 1.0})
+
+    lab = MultiRewardLab(1, reward=1.0)
+    with scripted_provider([ANSWER]) as (url, _):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.attempt_count, item.result) == ("failed", 1, None)
+    assert item.error == "the verifier wrote correctness, style and no reward entry"
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "verifier_failed"}
+    assert lab.runs == 1
+
+
+@pytest.mark.unit
 def test_a_rate_limited_call_is_sent_again_in_the_same_sandbox_and_the_rollout_scores(tmp_path, monkeypatch):
     monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
     busy = (429, {"error": {"message": "No deployments available for selected model"}}, {"Retry-After": "0"})

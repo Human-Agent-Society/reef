@@ -246,8 +246,8 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
         # A refusal for want of capacity at a sandbox's start, in Reef's name. The rollout waits, and the attempt
         # does not count.
         ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
-        # A sandbox request that the service refused: a failed start, which another attempt can pass.
-        ("SandboxRequestError", "queued", "ReefError: the sandbox service refused the sandbox: {reason}", 0),
+        # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
+        ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
         # ordinary failed attempt, retried as any other.
         ("ResourceExhaustedError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
@@ -402,8 +402,8 @@ def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short
     [
         # It waits for capacity outside the queue, and runs again.
         ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
-        # A refused sandbox request is a failed start, which another attempt can pass.
-        ("SandboxRequestError", "queued", "ReefError: the sandbox service refused the sandbox: {reason}", 0),
+        # A refused sandbox request fails the rollout at once, without retrying.
+        ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
     ],
     ids=["no-capacity", "invalid-request"],
 )
