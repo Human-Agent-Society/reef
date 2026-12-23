@@ -47,6 +47,7 @@ from reef.storage.data.items import (
 )
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
+from reef.storage.data.metadata import ListChange
 from reef.storage.data.sets import ScenarioHold
 from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
@@ -2584,6 +2585,83 @@ def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
         names = [f"set-{index}" for index in range(16)]
         list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
         assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
+
+
+def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "old", "eval")
+    changes = {"benchmarks": ListChange(added=("full", "lite"), removed=("old",)), "tags": ListChange(added=("a",))}
+    (changed,) = store.update_lists("acme", ["add"], changes)
+    assert changed.metadata["benchmarks"] == ["lite", "full"]
+    assert (changed.metadata["tags"], changed.metadata["note"]) == (["a"], "keep")
+    # The same change again changes nothing.
+    assert store.update_lists("acme", ["add"], changes) == (changed,)
+    assert store.read("acme", "add").metadata == changed.metadata
+    # The sets and the uses that the holds give follow the change.
+    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add"]
+    assert store.query("acme", benchmark="old") == ()
+    assert uses_of(store, "coding") == [("add", "train", "full")]
+    # A removal of a value that the list does not have, from a key that the item does not have, adds no key.
+    (unchanged,) = store.update_lists("acme", ["t0"], {"labels": ListChange(removed=("x",))})
+    assert "labels" not in unchanged.metadata
+
+
+def test_a_list_change_refuses_a_value_that_is_no_list_and_changes_nothing(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", note="text"), trajectory("t0")])
+    before = store.read("acme", "add").metadata
+    add = ListChange(added=("x",))
+    for item_ids, changes, error, message in (
+        (["add"], {"note": add}, ValueError, "metadata.note is not a list"),
+        (["add"], {"scenarios": add}, ValueError, "metadata.scenarios is not a list"),
+        (["add"], {"kind": add}, ValueError, "metadata.kind is not a list"),
+        (["add"], {"origin": add}, ValueError, "metadata.origin is set at creation"),
+        (["add", "t0"], {"benchmarks": add}, ValueError, "only a task item"),
+        (["add"], {}, ValueError, "at least one key"),
+        (["add", "missing"], {"benchmarks": add}, ItemNotFoundError, "missing"),
+    ):
+        with pytest.raises(error, match=message):
+            store.update_lists("acme", item_ids, changes)
+    assert store.read("acme", "add").metadata == before
+    for added, removed, message in (
+        (("x", "x"), (), "distinct"),
+        (("",), (), "non-empty"),
+        (("x",), ("x",), "adds and removes 'x'"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ListChange(added, removed)
+    # A change keeps its own tuple: a later change of the caller's list does not change it.
+    values = ["x"]
+    change = ListChange(added=values)  # type: ignore[arg-type]
+    values.append("x")
+    assert (change.added, change.applied([])) == (("x",), ["x"])
+    # Non-string and unhashable entries stay in place in their original order.
+    mixed = [{"k": 1}, "old", 3, "keep", "old"]
+    assert ListChange(added=("new", "keep"), removed=("old",)).applied(mixed) == [{"k": 1}, 3, "keep", "new"]
+    # Empty item IDs return () for update, update_lists and join_set, while keeping owner and change validation.
+    assert store.update("acme", [], {"note": "x"}) == ()
+    assert store.update_lists("acme", [], {"tags": add}) == ()
+    assert store.join_set("acme", "benchmark", "full", []) == ()
+    with pytest.raises(ValueError, match="owner"):
+        store.update_lists("a/b", [], {"tags": add})
+    with pytest.raises(ValueError, match="at least one key"):
+        store.update_lists("acme", [], {})
+
+
+def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add", "old-0", "old-1", tags=["old-0", "old-1"])])
+        names = [f"set-{index}" for index in range(16)]
+
+        def change(index: int) -> None:
+            # Each writer adds its own value; two writers also remove the values that the item started with.
+            removed = (f"old-{index}",) if index < 2 else ()
+            change = ListChange(added=(names[index],), removed=removed)
+            store.update_lists("acme", ["add"], {"benchmarks": change, "tags": change})
+
+        list(pool.map(change, range(len(names))))
+        metadata = store.read("acme", "add").metadata
+        assert sorted(metadata["benchmarks"]) == sorted(metadata["tags"]) == sorted(names)
 
 
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):

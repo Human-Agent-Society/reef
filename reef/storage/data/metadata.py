@@ -1,7 +1,8 @@
 """The rules of an item's metadata in the data store.
 
-``created_metadata`` checks the metadata that an item is created with, and ``patched_metadata`` checks a patch. The
-other functions check one part of the metadata, or read a value from it.
+``created_metadata`` checks the metadata that an item is created with, and ``patched_metadata`` checks a patch.
+``ListChange`` adds values to a list of the metadata and removes values from it (RFC #1843). The other functions
+check one part of the metadata, or read a value from it.
 """
 
 from __future__ import annotations
@@ -9,8 +10,8 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import fields
-from typing import Any
+from dataclasses import dataclass, fields
+from typing import Any, Self
 
 from reef.core.evaluation.calls import Caller, EvaluationCallSummary, EvaluationCallTotals
 from reef.core.model_calls import CallSummary
@@ -378,6 +379,71 @@ def patched_metadata(metadata: Mapping[str, Any], patch: Mapping[str, Any]) -> d
         if record_source(metadata) != INFERENCE_SOURCE and patched["scenarios"]:
             raise ValueError("a call of a run is the data of no scenario, so metadata.scenarios stays empty")
     return patched
+
+
+@dataclass(frozen=True)
+class ListChange:
+    """The values to add to one list of an item's metadata, and the values to remove from it (RFC #1843).
+
+    Values: ``added`` and ``removed`` are tuples of distinct non-empty strings, and no string is in both. Either can
+    be empty.
+
+    Purpose: a client builds it (``from_json``) to change one list of many items, such as a task's ``benchmarks``,
+    without a read and a replace of the whole list. ``DataStore.update_lists`` applies it (``changed_lists``) to
+    each item in one transaction, so that two writers that change one list keep each other's change.
+
+    Operations: ``applied(values)`` is ``values`` without each string of ``removed``, then each string of ``added``
+    that ``values`` does not have, in the order of ``added``. The other entries keep their order. A second
+    ``applied`` of the result gives the same list.
+    """
+
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # The fields hold tuples, so that a caller's later change of its list does not change the value.
+        object.__setattr__(self, "added", check_names(self.added, "the added values"))
+        object.__setattr__(self, "removed", check_names(self.removed, "the removed values"))
+        both = set(self.added) & set(self.removed)
+        if both:
+            raise ValueError(f"a list change adds and removes {sorted(both)[0]!r}")
+
+    def applied(self, values: list[Any]) -> list[Any]:
+        removed = set(self.removed)
+        kept = [value for value in values if not isinstance(value, str) or value not in removed]
+        present = {value for value in kept if isinstance(value, str)}
+        return kept + [value for value in self.added if value not in present]
+
+    @classmethod
+    def from_json(cls, value: object) -> Self:
+        """The change of the JSON object ``{add, remove}``: ``add`` gives ``added`` and ``remove`` gives
+        ``removed``, each an array of strings. Each key can be absent, but not both. ``ValueError`` for another
+        value."""
+        if not isinstance(value, Mapping) or not value or not set(value) <= {"add", "remove"}:
+            raise ValueError("a list change is an object of add, remove or both")
+        added, removed = value.get("add", []), value.get("remove", [])
+        if not isinstance(added, list) or not isinstance(removed, list):
+            raise ValueError("add and remove of a list change are arrays of strings")
+        return cls(tuple(added), tuple(removed))
+
+
+def changed_lists(metadata: Mapping[str, Any], changes: Mapping[str, ListChange]) -> dict[str, Any]:
+    """The JSON merge patch that applies ``changes`` to ``metadata``: for each key of ``changes``, the list under the
+    key with ``ListChange.applied``. A missing key is an empty list, and stays missing when the change leaves it
+    empty. Raise ``ValueError`` when ``changes`` is empty, or a key holds a value that is not a list.
+    ``patched_metadata`` then checks the result, so a key of ``FIXED_KEYS``, or a set key on an item of another kind,
+    is refused."""
+    if not changes:
+        raise ValueError("a change of lists names at least one key")
+    patch: dict[str, Any] = {}
+    for key, change in changes.items():
+        values = metadata.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f"metadata.{key} is not a list")
+        changed = change.applied(values)
+        if changed or key in metadata:
+            patch[key] = changed
+    return patch
 
 
 def group_value(metadata: Mapping[str, Any], key: str) -> str | None:

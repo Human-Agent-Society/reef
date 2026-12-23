@@ -37,6 +37,7 @@ ROUTES = MappingProxyType(
         "data.post_create_tasks": Route("POST", DATA + "/tasks"),
         "data.put_replace_task": Route("PUT", DATA + "/tasks/{item_id}"),
         "data.post_update": Route("POST", DATA + "/metadata"),
+        "data.post_update_lists": Route("POST", DATA + "/metadata/lists"),
         "data.post_start": Route("POST", TRANSFER),
         "data.get_transfer": Route("GET", TRANSFER + "/{transfer_id}"),
         "data.get_groups": Route("GET", DATA + "/groups/{key}"),
