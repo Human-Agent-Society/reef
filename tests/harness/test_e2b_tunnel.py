@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import http.client
 import io
@@ -1155,6 +1156,41 @@ def test_a_relay_that_stops_reading_a_reply_ends_the_reply_post_and_the_caller_g
         assert len(stalled) == 1
     finally:
         finished.set()
+
+
+@pytest.mark.unit
+def test_a_relay_that_stops_reading_at_the_last_chunk_still_ends_the_reply_post(monkeypatch) -> None:
+    import aiohttp.http_writer
+
+    monkeypatch.setattr(remote_module, "REPLY_WRITE_TIMEOUT_S", 0.5)
+    stalled: list[bool] = []
+    write_eof = aiohttp.http_writer.StreamWriter.write_eof
+
+    async def stalled_write_eof(writer: aiohttp.http_writer.StreamWriter, chunk: bytes = b"") -> None:
+        # The first chunked reply waits in its final flush as a transport that the relay stopped reading does.
+        if writer.chunked and not stalled:
+            stalled.append(True)
+            await asyncio.Event().wait()
+        await write_eof(writer, chunk)
+
+    monkeypatch.setattr(aiohttp.http_writer.StreamWriter, "write_eof", stalled_write_eof)
+    served = threading.Event()
+    serve_request = TunnelPump.serve
+
+    async def noted_serve(pump: TunnelPump, *args: Any) -> bool:
+        try:
+            return await serve_request(pump, *args)
+        finally:
+            served.set()
+
+    monkeypatch.setattr(TunnelPump, "serve", noted_serve)
+    relay = Relay("test-secret")
+    with connected(relay, relay.tunnel_handler()) as (_, local_url):
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            urllib.request.urlopen(post(f"{local_url}/echo", {"a": 1}), timeout=20).close()
+        # The poller gives the stalled POST up after the write deadline, instead of waiting in the flush.
+        assert served.wait(10), "the reply POST stayed open in its final flush"
+    assert stalled == [True]
 
 
 @pytest.mark.unit

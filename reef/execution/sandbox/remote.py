@@ -735,6 +735,9 @@ class TunnelPump:
                     except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError):
                         upstream_failed = True
                         raise
+                    # The upstream ended. aiohttp still writes the last chunk and waits for it to drain, so the
+                    # deadline stays armed until the POST ends.
+                    handing(True)
                     stream_finished = True
 
                 for attempt in range(3):
