@@ -149,7 +149,7 @@ class RegisteredScenarios(KnownScenarios):
     artifacts: ArtifactBackend
 
     def has(self, scenario: str) -> bool:
-        return self.artifacts.has_registration(scenario)
+        return self.artifacts.has_registration(scenario, fresh=True)
 
 
 @dataclass
@@ -239,7 +239,9 @@ class InferenceReplica:
             store.close()
         return item.agent_record_id
 
-    def startup_status(self, scenario: str, model: str = ACTIVE) -> dict[str, JsonValue]:
+    def startup_status(
+        self, scenario: str, model: str = ACTIVE, *, check_scenario: bool = True
+    ) -> dict[str, JsonValue]:
         """Read the current serving work's artifact, state, and safe error without changing it, and for a ready
         artifact its engine's state (``engine_state``, RFC #1269).
 
@@ -265,18 +267,23 @@ class InferenceReplica:
         except MessageError as exc:
             logger.warning("The serving request of %s is not valid: %s", scenario, exc)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        try:
-            route = self.cache.read(scenario, model)
-        except (NotServedError, StaleServedModelsError, LookupError):
-            route = None
-        served_artifact_id = None if route is None else route.artifact_id
         if item is None or request is None:
-            if self.scenarios is not None and not self.scenarios.has(scenario):
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            if check_scenario and self.scenarios is not None:
+                try:
+                    known = self.scenarios.has(scenario)
+                except (ReefError, OSError) as exc:
+                    logger.warning("Could not check scenario registration for %s: %s", scenario, type(exc).__name__)
+                    raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+                if not known:
+                    raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            try:
+                route = self.cache.read_named(scenario, model)
+            except (NotServedError, StaleServedModelsError, LookupError):
+                route = None
             return {
                 "artifact_id": None,
                 "requested_artifact_id": None,
-                "served_artifact_id": served_artifact_id,
+                "served_artifact_id": None if route is None else route.artifact_id,
                 "generation": None if item is None else item.created_sequence,
                 "state": "not_serving",
                 "error": None,
@@ -290,6 +297,17 @@ class InferenceReplica:
             if model not in request.beside:
                 raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
+        try:
+            route = self.cache.read_named(scenario, model)
+        except (NotServedError, StaleServedModelsError, LookupError):
+            if model == request.artifact_id:
+                try:
+                    route = self.cache.read_named(scenario, ACTIVE)
+                except (NotServedError, StaleServedModelsError, LookupError):
+                    route = None
+            else:
+                route = None
+        served_artifact_id = None if route is None else route.artifact_id
         if item.state == "finished" or (route is not None and route.artifact_id == artifact_id):
             # A published route serves the artifact already: the request that starts another artifact beside it, or
             # its failure, does not change this artifact's state.
@@ -357,10 +375,9 @@ class InferenceReplica:
         except NotServedError as exc:
             # A model call to a scenario that serves nothing, or to no scenario, answers 404 as it always has.
             unserved = f"scenario {scenario!r} has no inference startup request"
-            try:
-                status = await asyncio.to_thread(self.startup_status, scenario, ACTIVE if name is None else name)
-            except ScenarioNotFoundError as missing:
-                raise web.HTTPNotFound(text=unserved) from missing
+            status = await asyncio.to_thread(
+                self.startup_status, scenario, ACTIVE if name is None else name, check_scenario=False
+            )
             if status["state"] == "not_serving":
                 raise web.HTTPNotFound(text=unserved) from exc
             if status["state"] in ("pending", "starting"):

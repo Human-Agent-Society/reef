@@ -1137,3 +1137,75 @@ def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400
             await server.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.artifact.artifact import Artifact, ArtifactSourceError
+    from reef.artifact.memory import InMemoryRepositoryBackend
+    from reef.inference.api.service import RegisteredScenarios
+
+    class FlakyScenarios(KnownScenarios):
+        def has(self, scenario: str) -> bool:
+            raise ArtifactSourceError("git ls-remote ssh://secret-host failed: permission denied")
+
+    async def run() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control")
+        # 1. Cached negative miss in ArtifactBackend does not cause a 404 after registration.
+        artifacts = InMemoryRepositoryBackend.factory()
+        assert artifacts.has_registration("math") is False
+        # Simulate another process persisting a registration while this factory still caches the miss.
+        backend = artifacts.build_backend("math")
+        backend.register(Artifact.local(tmp_path), metadata={})
+        original_has_persisted = artifacts.has_persisted_registration
+        monkeypatch.setattr(
+            artifacts,
+            "has_persisted_registration",
+            lambda scenario: scenario == "math" or original_has_persisted(scenario),
+        )
+        registered_app = build_inference_app(
+            coordination, storage, Engines(), tokens=TOKEN, scenarios=RegisteredScenarios(artifacts)
+        )
+        async with TestClient(TestServer(registered_app)) as client:
+            status = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
+            assert status.status == 200
+            assert (await status.json())["state"] == "not_serving"
+
+        # 2. A failing registration check returns a sanitized 503 on status, and still 404 on model fallback.
+        flaky_app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN, scenarios=FlakyScenarios())
+        async with TestClient(TestServer(flaky_app)) as client:
+            status = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
+            assert status.status == 503
+            body = await status.text()
+            assert "Inference startup status is unavailable." in body and "secret-host" not in body
+            model = await client.post(
+                "/v1/chat/completions", headers=HEADERS, json={"model": "any", "messages": [{"role": "user"}]}
+            )
+            assert model.status == 404
+            assert "has no inference startup request" in await model.text()
+
+        # 3. A side artifact with no published route does not report the active artifact as served_artifact_id.
+        coordination.served_models.write(
+            ScenarioModel("math", ACTIVE),
+            ServedArtifact("artifact-1", "http://127.0.0.1:1", "math-v1"),
+            control_lease_number=lease.number,
+        )
+        coordination.serving_requests.request(
+            "math", serve_payload("artifact-1", beside=("artifact-2",)), control_lease_number=lease.number
+        )
+        async with TestClient(
+            TestServer(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
+        ) as client:
+            side = await client.get("/reef/scenarios/math/inference/status?model=artifact-2", headers=HEADERS)
+            assert side.status == 200
+            payload = await side.json()
+            assert payload["requested_artifact_id"] == "artifact-2"
+            assert payload["served_artifact_id"] is None
+        coordination.close()
+        storage.close()
+
+    asyncio.run(run())

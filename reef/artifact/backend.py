@@ -392,18 +392,20 @@ class ArtifactBackend(Plugin, ABC):
             self._registration_misses.pop(scenario, None)
             return backend
 
-    def has_registration(self, scenario: str) -> bool:
+    def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
         """Whether the store holds the registration of ``scenario``, which ``RepositoryBackend.register`` writes,
-        found without making the scenario's backend. A miss is remembered for a few seconds."""
+        found without making the scenario's backend. A miss is remembered for a few seconds unless ``fresh`` is
+        true."""
         now = monotonic()
         with self._lock:
             backend = self._backends.get(scenario)
-            miss_expires_at = self._registration_misses.get(scenario)
-            if miss_expires_at is not None:
-                if miss_expires_at > now:
-                    self._registration_misses.move_to_end(scenario)
-                    return False
-                self._registration_misses.pop(scenario, None)
+            if not fresh:
+                miss_expires_at = self._registration_misses.get(scenario)
+                if miss_expires_at is not None:
+                    if miss_expires_at > now:
+                        self._registration_misses.move_to_end(scenario)
+                        return False
+                    self._registration_misses.pop(scenario, None)
 
         registered = (
             backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
