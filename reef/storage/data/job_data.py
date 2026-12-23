@@ -20,7 +20,7 @@ whose lines all train once has format 2. A reader of format 2 refuses format 3, 
 an error. ``job_data_rows`` gives each line once with its count, for a component that repeats by index.
 ``job_data_samples`` and ``read_job_data`` give a sample as often as it trains.
 
-Format 4 is the format of a job with a trajectory that holds an image (``has_image_content``). ``job.json`` always has
+Format 4 is the format of a job with a trajectory that holds an image (``JobData.holds_images``). ``job.json`` always has
 ``line_count``, and a line can have ``repeat``, as in format 3. A reader of an earlier format refuses format 4, so a
 training image that drops images cannot train on the text that remains. A reader of format 4 trains on each image, or
 refuses the job or the trajectory.
@@ -59,7 +59,6 @@ from threading import Condition
 from typing import IO, Any
 
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.atif import has_image_content
 from reef.protocol.samples import (
     FILES_DIGEST_PATTERN,
     SAMPLE_KINDS,
@@ -71,7 +70,7 @@ from reef.protocol.samples import (
     sample_from_dict,
     sample_to_dict,
 )
-from reef.protocol.training.job_data import JobData
+from reef.protocol.training.job_data import JobData, holds_image
 
 JOB_DATA_FORMAT = 2
 #: The format of a directory with a trajectory that trains more than once.
@@ -209,11 +208,6 @@ def sample_line(sample: Sample) -> dict[str, Any]:
         entry = {key: value for key, value in entry.items() if key != "task_path"}
         entry["files"] = {**entry["files"], "name": sample.task_path.name}
     return entry
-
-
-def holds_image(sample: Sample) -> bool:
-    """Whether ``sample`` is a trajectory that holds an image (``has_image_content``)."""
-    return isinstance(sample, TrajectorySample) and has_image_content(sample.trajectory)
 
 
 def sample_lines(data: JobData) -> Iterator[dict[str, Any]]:
@@ -767,7 +761,8 @@ class JobDataRef:
     Values: ``uri`` is the URI that the store gives the directory. ``key`` is the directory's ``job_data_key``, by
     which the store records the directory's use. ``data_id`` is the ``JobData.data_id`` of the job's data,
     ``sample_count`` its number of samples, and ``kind`` the kind of its samples, or None without samples.
-    ``reader`` gives the local copies; two references that differ only in it are equal.
+    ``holds_images`` is ``JobData.holds_images``: a component refuses a job whose images it does not train on, before
+    it reads the data. ``reader`` gives the local copies; two references that differ only in it are equal.
 
     Operations: a value copies nothing when it is made. ``path`` is a local directory with the files of the
     directory, from ``reader.job_directory(uri)``. ``task_paths`` holds the local directory of each task of the
@@ -784,6 +779,7 @@ class JobDataRef:
     sample_count: int
     kind: SampleKind | None
     reader: JobDataReader = field(compare=False, repr=False)
+    holds_images: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.uri, str) or not self.uri:
@@ -798,6 +794,8 @@ class JobDataRef:
             raise ValueError("JobDataRef.sample_count must be a non-negative int")
         if self.kind is not None and self.kind not in SAMPLE_KINDS:
             raise ValueError("JobDataRef.kind must be trajectory, task or None")
+        if type(self.holds_images) is not bool or (self.holds_images and self.kind != "trajectory"):
+            raise ValueError("JobDataRef.holds_images is a bool, and only trajectories hold images")
 
     @property
     def path(self) -> Path:
@@ -815,20 +813,30 @@ class JobDataRef:
         return read_job_data(path, self.reader.job_task_paths(path), self.data_id)
 
     def to_dict(self) -> dict[str, Any]:
-        """``{data_id, uri, key, sample_count, kind}``: the reference without its reader."""
+        """``{data_id, uri, key, sample_count, kind}``, and ``holds_images`` when it is true: the reference without
+        its reader."""
         return {
             "data_id": self.data_id,
             "uri": self.uri,
             "key": self.key,
             "sample_count": self.sample_count,
             "kind": self.kind,
+            **({"holds_images": True} if self.holds_images else {}),
         }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any], reader: JobDataReader) -> JobDataRef:
         """The reference that ``to_dict`` wrote, with ``reader``; ``ValueError`` for another value."""
         try:
-            return cls(value["uri"], value["key"], value["data_id"], value["sample_count"], value["kind"], reader)
+            return cls(
+                value["uri"],
+                value["key"],
+                value["data_id"],
+                value["sample_count"],
+                value["kind"],
+                reader,
+                holds_images=value.get("holds_images", False),
+            )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"malformed job data reference: {exc!r}") from exc
 

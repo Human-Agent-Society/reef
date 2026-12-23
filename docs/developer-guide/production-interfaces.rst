@@ -599,8 +599,12 @@ A job with a trajectory that holds an image has format 4. ``job.json`` has the i
 ``line_count``, and a line can have ``repeat`` as in format 3. Each image that trains is a base64 ``data:`` URI in the
 ``source.path`` of its ATIF part. A component must train on the images of a trajectory, leave the trajectory out, or
 refuse the job. It must not train on the text without the image. ``trained_turns`` raises ``ValueError`` for a
-trajectory with an image, unless the caller sets ``keep_images``. A backend whose jobs can train on images states
-``trains_images = True`` in its ``TrainingBackendFacts``. Control then accepts trajectory items with images.
+trajectory with an image, unless the caller sets ``keep_images``. The protocol of the training job defines the images:
+``reef.protocol.training.images`` says which image parts exist and which can train, and ``TrainingJob.data.holds_images``
+says whether a job has one. A backend whose jobs can train on images states ``trains_images = True`` in its
+``TrainingBackendFacts``. Control then accepts trajectory items with images. For another backend, Reef refuses a job that
+holds images before the backend gets it. A backend whose jobs name a training image refuses, in ``check_job``, a job with
+images for an image that does not train on them.
 
 ``reef.plugins.training_backend`` reads the format without a data store:
 

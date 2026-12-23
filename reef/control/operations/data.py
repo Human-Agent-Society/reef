@@ -30,10 +30,10 @@ from harbor.models.task.task import Task as HarborTaskLoader
 from reef.control.data_access import DataAccess
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.trajectory.atif import check_training_image, has_image_content, image_parts
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.images import check_training_image, has_image_content, image_parts
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import (

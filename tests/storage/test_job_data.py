@@ -528,3 +528,16 @@ def test_a_job_with_an_image_can_repeat_a_trajectory(tmp_path):
     assert (written.format, written.sample_count, written.line_count) == (4, 3, 1)
     assert verify_job_data(tmp_path / "job") == written
     assert len(read_job_data(tmp_path / "job", ()).samples) == 3
+
+
+def test_the_reference_of_a_job_says_whether_it_holds_images(tmp_path):
+    reader = LocalJobData(tmp_path)
+    assert JobData("d", (image_trajectory([IMAGE]),)).holds_images
+    assert not JobData("d", (image_trajectory("text"),)).holds_images
+    text = JobDataRef("file:///job", "key", "d", 1, "trajectory", reader)
+    # The value of a job without images is the one that an earlier release wrote and reads.
+    assert "holds_images" not in text.to_dict() and JobDataRef.from_dict(text.to_dict(), reader) == text
+    images = replace(text, holds_images=True)
+    assert JobDataRef.from_dict(images.to_dict(), reader) == images != text
+    with pytest.raises(ValueError, match="only trajectories hold images"):
+        replace(images, kind="task")

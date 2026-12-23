@@ -206,10 +206,10 @@ class TrainingBackendFacts(ABC):
       backend runs, or None, the default, for a backend that runs only its built-in algorithms.
     - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
       (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
-    - ``trains_images``: whether a job of the backend can train on the images of a trajectory. A backend that states
-      True refuses a job whose data holds an image that the job cannot train on
-      (``reef.storage.data.job_data.IMAGE_JOB_DATA_FORMAT``); it never trains on the text without the image. With
-      False, the default, control refuses an imported record or data item that holds an image.
+    - ``trains_images``: whether a job of the backend can train on images (``reef.protocol.training.images``). With
+      False, the default, control refuses a trajectory with an image at its upload, and the component refuses a job
+      that holds one (``TrainingComponent.check_images``). A backend whose jobs name a training image states True
+      when an image can, and refuses in ``check_job`` a job with images for an image that does not.
 
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
     holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
@@ -497,6 +497,12 @@ class TrainingComponent(ABC):
         ``TaskSample`` values here.
         """
         return
+
+    def check_images(self, job: TrainingJob) -> None:
+        """Raise ``ValueError`` for a job that holds images when the backend trains on text only. Reef calls it
+        before ``check_job``."""
+        if job.data.holds_images and not self.facts.trains_images:
+            raise ValueError(f"the job's trajectories hold images, and the {self.facts.name} backend trains on text")
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
