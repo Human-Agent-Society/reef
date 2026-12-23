@@ -15,6 +15,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
     RunCallStore,
@@ -110,7 +111,7 @@ def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_c
             assert used_records(data, "acme", "code", after_sequence=cursor) == (cursor, ()), "nothing new"
             assert used_record(data, "acme", "code", "math/r1").references == ("math/i1",)
             assert session.records.read("code", "math/r1") is None, "the scenario stores no copy"
-            assert [item.item_id for item in data.query("acme")] == ["math/i1", "math/r1"]
+            assert [item.item_id for item in data.query("acme", ItemFilter())] == ["math/i1", "math/r1"]
 
             # A scenario does not read its own items as records of another scenario.
             assert used_records(data, "acme", "math")[1] == ()
@@ -236,7 +237,7 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
     failed = CallSummary(1, "/v1/chat/completions", 502, 11.0, 0.1)
     session.append(failed, dict(conversation("unused", 2).payload))
     assert session.item_id(1) == "math/generation:r1:s1:1"
-    kept = data.query("acme", kind="record", id_prefix="math/generation:r1:s1:")
+    kept = data.query("acme", ItemFilter(kind="record", id_prefix="math/generation:r1:s1:"))
     assert [item.item_id for item in kept] == [session.item_id(0), session.item_id(1)]
     assert [item.content["created_at"] for item in kept] == [10.0, 11.0]
     assert kept[1].content["payload"] == conversation("unused", 2).payload

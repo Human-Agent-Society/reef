@@ -13,6 +13,7 @@ from threading import Event
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support import trainers
+from tests.support.component_trainers import advance_job
 from tests.support.harness_jobs import (
     COMPONENT,
     UNCHANGED,
@@ -89,7 +90,7 @@ def commit_running_job(trainer):
     """Commit the end of the job whose submission ``trainer`` committed, when one runs: a ``RecordingComponent`` job
     ends in ``submit``, so its end is the trainer's next result."""
     while trainer.job_running:
-        ended = trainer.jobs.advance_job()
+        ended = advance_job(trainer.jobs)
         assert ended is not None, "the running job has its end to commit"
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
@@ -165,7 +166,9 @@ def stored_samples_of(dispatcher, *receipts):
     """Wait until scenario "s" stores one sample of each record of ``receipts``; return their IDs in store order."""
 
     def stored_ids():
-        stored = dispatcher.records.stored_samples("s", after_sequence=0, limit=1000)
+        with dispatcher.lifecycle.access.locked("s") as current:
+            store = dispatcher.lifecycle.registry.storage.sample_store("s", current.store)
+            stored = () if store is None else store.page(after_sequence=0, limit=1000)
         return tuple(item.sample_id for item in stored if source_record_id(item.sample) in receipts)
 
     assert became_true(lambda: len(stored_ids()) == len(receipts)), stored_ids()
@@ -268,7 +271,7 @@ def test_manual_waits_for_a_request_and_trains_the_samples_that_it_names_whateve
     )
     # Stored samples start no job in manual, however many there are, and the pipeline keeps none of them in memory.
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     assert not trainer.job_data_ready()
     assert not trainer.pipeline.untrained.held
     held = [source_record_id(stored.sample) for stored in trainer.pipeline.store.page()]
@@ -277,7 +280,7 @@ def test_manual_waits_for_a_request_and_trains_the_samples_that_it_names_whateve
     chosen = held[-2:]
     file(training_requests, "request-1", sample_ids_of(trainer.pipeline, *chosen))
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     batch = backend.batches[0]
     assert batch.request_id == "request-1"
@@ -292,11 +295,11 @@ def test_manual_waits_for_a_request_and_trains_the_samples_that_it_names_whateve
     assert not trainer.pipeline.untrained.held
     assert records.read("s", "turn-1") is not None
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     # A retry of the request returns its queue item and does not train again.
     assert file(training_requests, "request-1", sample_ids_of(trainer.pipeline, *chosen)).final
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
 
 
 def test_auto_keeps_recipe_batching(records, build):
@@ -304,10 +307,10 @@ def test_auto_keeps_recipe_batching(records, build):
     trainer = build(backend, mode="auto", job_samples=2)
     records.append(inference("a"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     records.append(inference("b"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     assert [source_record_id(sample) for sample in backend.batches[0].samples] == ["a", "b"]
     assert backend.batches[0].request_id is None
 
@@ -319,7 +322,7 @@ def test_manual_recovery_replays_pending_requests_but_not_committed_ones(tmp_pat
     records.append(inference("a"))
     file(training_requests, "committed")
     make_samples(first)
-    result = first.jobs.advance_job()
+    result = advance_job(first.jobs)
     prepared = first.jobs.prepare_commit(result)
     first.jobs.settle_commit(prepared)
     # Simulate a crash after the commit history landed but before compaction.
@@ -331,7 +334,7 @@ def test_manual_recovery_replays_pending_requests_but_not_committed_ones(tmp_pat
     recovered = build(backend, store=records)
     recovered.data.restore_consumed_records(prepared.consumed_ids)
     make_samples(recovered)
-    assert recovered.jobs.advance_job() is not None
+    assert advance_job(recovered.jobs) is not None
     assert [batch.request_id for batch in backend.batches] == ["committed", "pending"]
     recovered.close()
     data.close()
@@ -414,7 +417,7 @@ def test_manual_runs_the_request_of_a_stage_that_reads_requests(records, build, 
     trainer = build(backend, request_pipeline)
     file(training_requests, "change")
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     # The job of the request has the request's data ID; with nothing held it has no samples.
     assert backend.batches[0].data_id == "s:request:change"
     assert backend.batches[0].request_id == "change"
@@ -556,15 +559,15 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     trainer = build(backend, trajectory_pipeline, mode=mode, job_samples=2)
     records.append(inference("first"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     records.append(inference("second"))
     if mode == "manual":
         # The job samples are held, and manual still waits for a request.
         make_samples(trainer)
-        assert trainer.jobs.advance_job() is None
+        assert advance_job(trainer.jobs) is None
         file(training_requests, "use-the-trajectory", sample_ids_of(trainer.pipeline, "first", "second"))
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     # The same hook shapes the job data of both modes.
     assert [source_record_id(sample) for sample in backend.batches[0].samples] == ["first", "second"]
     assert (backend.batches[0].request_id is None) == (mode == "auto")
@@ -579,7 +582,7 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
     trainer.jobs.settle_commit(prepared)
     commit_running_job(trainer)
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
 
 
 def test_factory_cannot_silently_change_the_processor_mode(build):
@@ -598,7 +601,7 @@ def test_switch_during_reserved_batch_keeps_original_acknowledgement(records, bu
     else:
         file(training_requests, "first")
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     original = trainer.pending_job_data
     target = "manual" if mode == "auto" else "auto"
     processor = trainer.pipeline
@@ -615,7 +618,7 @@ def test_switch_during_reserved_batch_keeps_original_acknowledgement(records, bu
     else:
         records.append(inference("next"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     following = trainer.pending_job_data
     assert (following.request is not None) == (target == "manual")
 
@@ -625,21 +628,21 @@ def test_a_request_trains_in_auto_before_the_waiting_samples_and_leaves_them(rec
     trainer = build(backend, mode="auto", job_samples=2)
     records.append(inference("a"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     # One sample waits, fewer than a job's samples. A request trains at once, in auto too.
     file(training_requests, "change")
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert backend.batches[-1].request_id == "change"
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(result))
     commit_running_job(trainer)
     make_samples(trainer)
     assert training_requests.get("change").final
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     # The waiting sample still trains in the automatic job, once a second one arrives.
     records.append(inference("b"))
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert [source_record_id(item) for item in backend.batches[-1].samples] == ["a", "b"]
     assert backend.batches[-1].request_id is None
 
@@ -1437,15 +1440,15 @@ def test_a_job_trainer_skips_a_failed_request_instead_of_submitting_it_again(tmp
     )
     failure(records, "a")
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     file(training_requests, "one", sample_ids_of(trainer.pipeline, "a"))
     with pytest.raises(RuntimeError, match="submit failed"):
         make_samples(trainer)
-        trainer.jobs.advance_job()
+        advance_job(trainer.jobs)
     # What the dispatcher does when a request's step raises.
     assert trainer.fail_pending_request("RuntimeError: submit failed")
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result.metrics["skipped"] == "request failed"
     assert result.metrics["error"] == "RuntimeError: submit failed"
     prepared = trainer.jobs.prepare_commit(result)
@@ -1455,7 +1458,7 @@ def test_a_job_trainer_skips_a_failed_request_instead_of_submitting_it_again(tmp
     # The skipped request trained no sample, so the next request can name it.
     file(training_requests, "two", sample_ids_of(trainer.pipeline, "a"))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     assert component.submit_texts == ["one", "two"]
     assert [source_record_id(sample) for sample in component.submitted[-1].data.read().samples] == ["a"]
     trainer.close()
@@ -1482,7 +1485,7 @@ def test_a_request_runs_past_the_step_budget_and_the_failure_streak(tmp_path, re
     assert [row["training_request"]["text"] for row in rows] == ["one", "two"]
     assert [row["skipped"] for row in rows] == [UNCHANGED, UNCHANGED]
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
 
     # An automatic step past the budget skips; the two requests above ran past it.
     backend = job_backend(trainer)
@@ -1523,14 +1526,14 @@ def test_manual_traffic_is_available_to_auto_without_a_replay(records, build, pr
                 )
             )
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     original = trainer.pipeline
-    offset = trainer.data_offset
+    offset = trainer._data_offset
     trainer.set_training_mode("auto")
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     assert trainer.pipeline is original
-    assert trainer.data_offset == offset
+    assert trainer._data_offset == offset
     assert [source_record_id(sample) for sample in backend.batches[-1].samples] == ["a", "b"]
 
 
@@ -1552,10 +1555,10 @@ def test_manual_runs_a_harness_request_alone_when_no_units_are_held(records, bui
     backend = RecordingComponent()
     trainer = build(backend, processor, job_samples=2)
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     file(training_requests, "alone")
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     batch = backend.batches[0]
     assert batch.data_id == "s:request:alone"
@@ -1569,7 +1572,7 @@ def test_manual_runs_a_harness_request_alone_when_no_units_are_held(records, bui
     make_samples(trainer)
     assert training_requests.get("alone").final
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     assert trainer.pipeline.context.training_mode == "manual"
 
 
@@ -1595,7 +1598,7 @@ def test_manual_gives_each_request_the_failures_that_it_names(records, build, tr
 
     def step():
         make_samples(trainer)
-        result = trainer.jobs.advance_job()
+        result = advance_job(trainer.jobs)
         if result is None:
             return None
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(result))

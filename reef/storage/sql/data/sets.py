@@ -110,12 +110,13 @@ class ItemSets(ScenarioHolds):
             wanted = sorted(set(names))
             if not wanted:
                 continue
-            for row in connection.execute(
-                select(holds.c.name, holds.c.scenario, holds.c.split).where(
-                    holds.c.owner == owner, holds.c.kind == kind, holds.c.name.in_(wanted)
-                )
-            ):
-                found.setdefault((kind, row.name), set()).add((row.scenario, row.split))
+            for chunk in batches(wanted):
+                for row in connection.execute(
+                    select(holds.c.name, holds.c.scenario, holds.c.split).where(
+                        holds.c.owner == owner, holds.c.kind == kind, holds.c.name.in_(chunk)
+                    )
+                ):
+                    found.setdefault((kind, row.name), set()).add((row.scenario, row.split))
         benchmarks = set(sets.get("benchmark", ()))
         if benchmarks:
             # A scenario that holds a collection holds each of its benchmarks.

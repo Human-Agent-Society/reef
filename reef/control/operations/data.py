@@ -19,8 +19,9 @@ from __future__ import annotations
 import json
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,18 +32,42 @@ from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_arch
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
-from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
-from reef.storage.data.sets import SetNotFoundError, held_sets
+from reef.storage.data.metadata import (
+    ListChange,
+    changed_lists,
+    check_item_id,
+    check_scenarios,
+    created_metadata,
+    patched_metadata,
+)
+from reef.storage.data.queries import ItemFilter
+from reef.storage.data.sets import SET_KEYS, SetNotFoundError, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
+from reef.storage.data.tasks import SPLIT_NAMES, SplitName
 
 #: The most items in one create call: the most trajectories of one upload before RFC #1028.
 MAX_ITEMS_PER_CREATE = 1000
 #: The item kinds by name, so that a query parameter becomes an ``ItemKind``.
 KINDS: dict[str, ItemKind] = {kind: kind for kind in ITEM_KINDS}
+#: The splits by name, so that a query parameter becomes a ``SplitName``.
+SPLITS: dict[str, SplitName] = {split: split for split in SPLIT_NAMES}
+#: The fields of the filter of a data request (``requested_filter``).
+FILTER_FIELDS = (
+    "kind",
+    "scenario",
+    "split",
+    "request_type",
+    "group_key",
+    "group_value",
+    "benchmark",
+    "trajectory_set",
+    "id_prefix",
+)
 #: The longest time a write waits for control to sync the scenarios that it touched.
 SYNC_WAIT_SECONDS = 30.0
 #: The wait between two looks at the sync items.
@@ -378,50 +403,106 @@ def store_task_items(
     return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}
 
 
+def requested_filter(fields: Mapping[str, object]) -> ItemFilter:
+    """The ``ItemFilter`` of the filter fields of a data request: the query of ``GET data`` or the body of
+    ``POST data/count``. Each key of ``FILTER_FIELDS`` is optional, and every other key of ``fields`` is a
+    ``ValueError``.
+
+    ``kind``, ``scenario``, ``split``, ``request_type``, ``benchmark``, ``trajectory_set`` and ``id_prefix`` are
+    strings, the fields of the same name; empty strings for those fields are omitted. ``group_key`` and ``group_value``
+    are kept as given and give ``group``: ``(group_key, group_value)``, with None when ``group_value`` is left out or
+    null. Raise ``ValueError`` for a value that is not a string, ``group_value`` without ``group_key``, and a filter
+    that ``ItemFilter`` refuses.
+    """
+    unknown = sorted(set(fields) - set(FILTER_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown filter fields {unknown}; a filter has {', '.join(FILTER_FIELDS)}")
+    for key, value in fields.items():
+        if not isinstance(value, str) and not (key == "group_value" and value is None):
+            raise ValueError(f"{key} must be a string")
+    values = {
+        key: value
+        for key, value in fields.items()
+        if isinstance(value, str) and (value or key in ("group_key", "group_value"))
+    }
+    kind, split = values.get("kind"), values.get("split")
+    if kind is not None and kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
+    if split is not None and split not in SPLITS:
+        raise ValueError(f"split must be one of {', '.join(SPLIT_NAMES)}, got {split!r}")
+    group_key = values.get("group_key")
+    if group_key is None and "group_value" in fields:
+        raise ValueError("group_value needs group_key")
+    return ItemFilter(
+        kind=None if kind is None else KINDS[kind],
+        scenario=values.get("scenario"),
+        split=None if split is None else SPLITS[split],
+        request_type=values.get("request_type"),
+        group=None if group_key is None else (group_key, values.get("group_value")),
+        benchmark=values.get("benchmark"),
+        trajectory_set=values.get("trajectory_set"),
+        id_prefix=values.get("id_prefix"),
+    )
+
+
 def query_items(
     data: DataAccess,
     owner: str,
+    item_filter: ItemFilter,
     *,
-    kind: str | None,
-    scenario: str | None,
     after: int,
     limit: int,
     content: bool,
-    group: tuple[str, str | None] | None = None,
-    benchmark: str | None = None,
-    trajectory_set: str | None = None,
-    id_prefix: str | None = None,
     before: int | None = None,
 ) -> dict[str, Any]:
-    """The items of ``owner`` after ``after``, at most ``limit``: ``{owner, items, next}``, each item with its
-    content when ``content`` (``item_json``), else without. ``group`` keeps only the items of one group,
-    ``benchmark`` only the task items of one benchmark, ``trajectory_set`` only the trajectory items of one
-    trajectory set, and ``id_prefix`` only the items whose ID starts with it (``DataStore.query``). With
+    """The items of ``owner`` in ``item_filter`` after ``after``, at most ``limit`` (``DataStore.query``):
+    ``{owner, items, next}``, each item with its content when ``content`` (``item_json``), else without. With
     ``before``, the items come newest first, from the one just before ``before``.
 
     ``next`` is the ``after`` of the next page, or with ``before`` the ``before`` of the next page: the sequence of
     the page's last item. It is null after the last item.
     """
-    if kind is not None and kind not in KINDS:
-        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    checked_kind = None if kind is None else KINDS[kind]
-    found = data.require_store().query(
-        owner,
-        kind=checked_kind,
-        scenario=scenario,
-        after=after,
-        limit=limit,
-        content=content,
-        group=group,
-        benchmark=benchmark,
-        trajectory_set=trajectory_set,
-        id_prefix=id_prefix,
-        before=before,
-    )
+    found = data.require_store().query(owner, item_filter, after=after, limit=limit, content=content, before=before)
     return {
         "owner": owner,
         "items": [item_json(item, content=content) for item in found],
         "next": found[-1].sequence if len(found) == limit else None,
+    }
+
+
+def count_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """The number of items of ``owner`` in the filter of ``body`` (``requested_filter``): ``{owner, count}``. It is
+    the number of items that a reader gets when it pages through ``GET data`` with the same filter to the end
+    (``DataStore.count``)."""
+    check_owner(owner)
+    return {"owner": owner, "count": data.require_store().count(owner, requested_filter(body))}
+
+
+def read_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """The items of ``owner`` that ``{"ids": [...], "content": false}`` names: ``{owner, items, missing}``.
+
+    ``ids`` holds 1 to ``MAX_QUERY_LIMIT`` distinct item IDs, each a non-empty string. ``content``, a boolean that is
+    false when left out, adds each item's content (``item_json``). ``items`` has each stored item once, in the order
+    of ``ids``. ``missing`` has the IDs that name no item of ``owner``, in the order of ``ids``. So each ID is in
+    exactly one of the two lists. Raise ``ValueError`` for another body.
+    """
+    check_owner(owner)
+    ids, content = body.get("ids"), body.get("content", False)
+    if not body.keys() <= {"ids", "content"} or not isinstance(ids, list) or not isinstance(content, bool):
+        raise ValueError("the body holds 'ids', an array of item IDs, and optionally 'content', a boolean")
+    if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
+        raise ValueError(f"a read names 1 to {MAX_QUERY_LIMIT} items")
+    if any(not isinstance(item_id, str) or not item_id for item_id in ids):
+        raise ValueError("each item ID is a non-empty string")
+    repeated = sorted(item_id for item_id, count in Counter(ids).items() if count > 1)
+    if repeated:
+        raise ValueError(f"a read names each item once; repeated: {repeated}")
+    found = data.require_store().read_many(owner, ids, content=content)
+    stored = {item.item_id for item in found}
+    return {
+        "owner": owner,
+        "items": [item_json(item, content=content) for item in found],
+        "missing": [item_id for item_id in ids if item_id not in stored],
     }
 
 
@@ -536,34 +617,140 @@ def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
 
 
 def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply ``{"ids": [...], "patch": {...}}``, one JSON merge patch on each item's metadata; return the items.
+    """Apply ``{"ids": [...], "patch": {...}, "wait": bool}``, one JSON merge patch on each item's metadata; return
+    the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
 
-    The scenarios that the patch adds to an item, or moves to another split, are checked first. Raise
-    ``ItemNotFoundError`` for an unknown ID and ``ValueError`` for a patch that ``patched_metadata`` refuses.
+    The scenarios that the patch adds to an item, or moves to another split, are checked first. Each scenario named in
+    ``patch["scenarios"]``, each scenario whose use of an item changes, and each scenario that holds a set named in
+    ``patch`` or that an item joins or leaves syncs (``changed_use_scenarios``). Raise ``ItemNotFoundError`` for an
+    unknown ID and ``ValueError`` for another body or for a patch that ``patched_metadata`` refuses.
     """
     check_owner(owner)
-    ids, patch = body.get("ids"), body.get("patch")
-    if body.keys() != {"ids", "patch"} or not isinstance(ids, list) or not isinstance(patch, Mapping):
-        raise ValueError("the body holds only 'ids', an array of item IDs, and 'patch', a JSON merge patch")
+    ids, patch, wait = body.get("ids"), body.get("patch"), body.get("wait", True)
+    if (
+        body.keys() - {"wait"} != {"ids", "patch"}
+        or not isinstance(ids, list)
+        or not isinstance(patch, Mapping)
+        or not isinstance(wait, bool)
+    ):
+        raise ValueError(
+            "the body holds only 'ids', an array of item IDs, 'patch', a JSON merge patch, and an optional 'wait', "
+            "a boolean"
+        )
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
     store = data.require_store()
     current = touched_items(store, owner, ids)
     uses: dict[str, list[Use]] = {}
-    changed: list[Mapping[str, Any]] = []
+    preview: list[StoredItem] = []
     for item in current:
         patched = patched_metadata(item.metadata, patch)
+        preview.append(replace(item, metadata=patched))
         after = patched["scenarios"]
-        changed += [item.metadata, patched]
         for scenario, split in after.items():
             if item.scenarios.get(scenario) != split:
                 uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
-    # The holds are read before the write: a task that leaves a benchmark leaves the scenarios that hold it.
-    touched = using_scenarios(store, owner, changed)
+    # Validate named scenarios before writing so an invalid key cannot commit metadata without syncing.
+    scenarios_patch = patch.get("scenarios")
+    named_scenarios = (
+        {require_text(scenario, "scenario") for scenario in scenarios_patch}
+        if isinstance(scenarios_patch, Mapping)
+        else set()
+    )
+    named_sets = {
+        set_kind: {name for name in values if isinstance(name, str)}
+        for set_kind, key in SET_KEYS.items()
+        if isinstance(values := patch.get(key), list)
+    }
+    # Look up holders before writing so a lookup failure leaves the write unapplied, and union any extra transition
+    # observed in the committed rows.
+    touched = changed_use_scenarios(store, owner, current, preview, named_sets, named_scenarios)
     updated = store.update(owner, ids, patch)
-    synced = sync_touched(data, owner, touched)
+    written = {item.item_id: item for item in updated}
+    if any(
+        item.scenarios != written[item.item_id].scenarios
+        or held_sets(item.metadata) != held_sets(written[item.item_id].metadata)
+        for item in preview
+    ):
+        touched |= changed_use_scenarios(store, owner, preview, updated)
+    synced = sync_touched(data, owner, touched, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+
+
+def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply ``{"ids": [...], "lists": {key: {add, remove}}, "wait": bool}``: add values to the list under each key
+    of each item's metadata, and remove values from it, in one transaction (``DataStore.update_lists``, RFC #1843);
+    return the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
+
+    Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Only
+    the scenarios whose uses the write changes sync (``changed_use_scenarios``), as after ``update_items``. Raise
+    ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key whose value is not a list,
+    or for a list that ``patched_metadata`` refuses.
+    """
+    check_owner(owner)
+    ids, lists, wait = body.get("ids"), body.get("lists"), body.get("wait", True)
+    if (
+        body.keys() - {"wait"} != {"ids", "lists"}
+        or not isinstance(ids, list)
+        or not isinstance(lists, Mapping)
+        or not lists
+        or not isinstance(wait, bool)
+    ):
+        raise ValueError(
+            "the body holds only 'ids', an array of item IDs, 'lists', an object from metadata key to {add, remove}, "
+            "and an optional 'wait', a boolean"
+        )
+    if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
+        raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
+    changes = {key: ListChange.from_json(change) for key, change in lists.items()}
+    store = data.require_store()
+    current = touched_items(store, owner, ids)
+    for item in current:
+        # Refuse a change that gives metadata that a change may not give before the write.
+        patched_metadata(item.metadata, changed_lists(item.metadata, changes))
+    # Each named set counts as changed, so that its holders sync also when another writer changes the item between
+    # the read above and the write.
+    named = {
+        set_kind: {*changes[key].added, *changes[key].removed} for set_kind, key in SET_KEYS.items() if key in changes
+    }
+    updated = store.update_lists(owner, ids, changes)
+    touched = changed_use_scenarios(store, owner, current, updated, named)
+    synced = sync_touched(data, owner, touched, wait=wait)
+    return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+
+
+def changed_use_scenarios(
+    store: DataStore,
+    owner: str,
+    before: Sequence[StoredItem],
+    after: Sequence[StoredItem],
+    named: Mapping[str, Iterable[str]] | None = None,
+    named_scenarios: Iterable[str] = (),
+) -> set[str]:
+    """The scenarios whose uses a metadata change of items of ``owner`` changes, from each item in ``before``, read
+    before the write, and the same item in ``after``, as the write returns it. ``after`` holds each item of
+    ``before``. ``named`` maps a set kind (a key of ``SET_KEYS``) to more sets that count as changed, and
+    ``named_scenarios`` holds more scenarios that always sync.
+
+    A scenario is in the result when it is in ``named_scenarios``, when an item gets or loses its entry in
+    ``scenarios``, or moves to another split, when it holds a set that an item joins or leaves (``held_sets``), and
+    when it holds a set of ``named``. A scenario that only keeps its uses of the items is not in the result.
+    """
+    written = {item.item_id: item for item in after}
+    scenarios: set[str] = set(named_scenarios)
+    sets: dict[str, set[str]] = {set_kind: set(names) for set_kind, names in (named or {}).items()}
+    for item in before:
+        new = written[item.item_id]
+        changed_splits = item.scenarios.items() ^ new.scenarios.items()
+        scenarios.update(scenario for scenario, _ in changed_splits)
+        kind, old_names = held_sets(item.metadata) or ("", ())
+        _, new_names = held_sets(new.metadata) or ("", ())
+        sets.setdefault(kind, set()).update(set(old_names) ^ set(new_names))
+    for set_kind, set_names in sorted(sets.items()):
+        if set_names:
+            scenarios.update(store.holds.holders(owner, set_kind, sorted(set_names)))
+    return scenarios
 
 
 def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
@@ -660,11 +847,11 @@ def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
 def touched_items(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
     """The stored items of ``ids``, without content, each once, in the order given, from one read; ``ValueError``
     for a bad ID, ``ItemNotFoundError`` if unknown."""
-    item_ids: list[str] = []
-    for item_id in dict.fromkeys(ids):
-        if not isinstance(item_id, str) or not item_id:
-            raise ValueError("an item ID is a non-empty string")
-        item_ids.append(item_id)
+    # The check comes before the removal of repeated IDs, which hashes each ID.
+    item_ids = [item_id for item_id in ids if isinstance(item_id, str) and item_id]
+    if len(item_ids) != len(ids):
+        raise ValueError("an item ID is a non-empty string")
+    item_ids = list(dict.fromkeys(item_ids))
     found = {item.item_id: item for item in store.read_many(owner, item_ids, content=False)}
     missing = [item_id for item_id in item_ids if item_id not in found]
     if missing:
@@ -686,9 +873,11 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
 
 
 __all__ = [
+    "FILTER_FIELDS",
     "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
     "check_task_directories",
+    "count_items",
     "create_items",
     "create_stored_set",
     "create_task_directories",
@@ -704,13 +893,16 @@ __all__ = [
     "purge_item",
     "query_items",
     "read_item",
+    "read_items",
     "read_stored_set",
     "replace_task_files",
     "replace_task_item",
     "replace_task_reference",
+    "requested_filter",
     "restore_items",
     "set_listing",
     "store_items",
+    "update_item_lists",
     "update_items",
     "update_stored_set",
 ]

@@ -239,6 +239,44 @@ def test_a_message_call_can_turn_thinking_off(kind):
     assert backend.bodies[0]["reasoning_effort"] == "none"
 
 
+class StrictModel(ChatBackend):
+    """A backend whose model refuses the reasoning effort ``high`` and a system message after the first message, as the
+    chat template of Qwen3.8 does."""
+
+    def take(self, path: str, payload: dict[str, Any]) -> None:
+        super().take(path, payload)
+        if payload.get("reasoning_effort") == "high":
+            raise UpstreamStatusError("Unexpected reasoning effort high.", status=400)
+        if any(message["role"] == "system" for message in payload["messages"][1:]):
+            raise UpstreamStatusError("System message must be at the beginning.", status=400)
+
+
+@BOTH
+@pytest.mark.parametrize("streams", [False, True])
+def test_an_effort_that_the_model_refuses_is_left_out(path, streams):
+    model = StrictModel()
+    effort = {"output_config": {"effort": "high"}} if path == MESSAGES_PATH else {"reasoning": {"effort": "high"}}
+    (stream if streams else send)(model, path, **effort)
+    assert [body.get("reasoning_effort") for body in model.bodies] == ["high", None]
+    # Another refusal is not a reason to send the call again.
+    model = ChatBackend(refusal=UpstreamStatusError("the context is too long", status=400))
+    with pytest.raises(UpstreamStatusError, match="too long"):
+        send(model, path, **effort)
+    assert len(model.bodies) == 1
+
+
+def test_system_messages_are_one_at_the_start():
+    model = StrictModel()
+    developer = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use skills."}]}
+    later = {**developer, "content": [{"type": "input_text", "text": "Network is off."}]}
+    send(model, RESPONSES_PATH, instructions="Be brief.", input=[developer, *RESPONSES_BODY["input"], later])
+    assert model.bodies[0]["messages"] == [
+        {"role": "system", "content": "Be brief.\n\nUse skills."},
+        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "[System message, not from the user]\nNetwork is off."},
+    ]
+
+
 @BOTH
 def test_a_body_that_the_handler_refuses_is_a_400(path):
     backend = ChatBackend()

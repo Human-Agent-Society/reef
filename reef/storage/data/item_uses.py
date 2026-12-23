@@ -55,7 +55,8 @@ class ItemUses(ABC):
     @abstractmethod
     def record_watermarks(self, owner: str) -> dict[str, int]:
         """Map each scenario that uses a record item of ``owner`` to the largest item ``sequence`` of the record items
-        that it uses: the ``DataStore.last_sequence(owner, kind="record", scenario=...)`` of each, in one read.
+        that it uses: the ``DataStore.last_sequence(owner, ItemFilter(kind="record", scenario=...))`` of each, in one
+        read.
 
         A durable reader of record items keeps one cursor for each scenario, because a ``sequence`` orders the items
         of one scenario and not those of several (RFC #1219). It queries only the scenarios whose watermark is past

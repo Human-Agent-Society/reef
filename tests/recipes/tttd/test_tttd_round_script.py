@@ -16,15 +16,6 @@ from reef.core.trajectory.atif import trajectory_reward
 GRID = {"groups_per_step": 2, "rollouts_per_group": 3}
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path)
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def accept_step(
     reef: ServedReef,
     step: int,
