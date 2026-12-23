@@ -298,9 +298,13 @@ lists every key.
 Your recipe
 ~~~~~~~~~~~
 
-Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. Most recipes
-are recipe directories: run them with ``reef recipe run``, as in step 1. When the example has a ``recipe.yaml``
-instead, mount it with ``reef scenario mount demo recipe.yaml`` (`The recipe file <recipes/recipe-file.rst>`__). A running job finishes, and the next job uses the new recipe.
+Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. First stop the
+run of step 1 with ``reef recipe stop demo RUN_ID``; ``reef recipe status demo`` lists the run IDs. A scenario runs one
+recipe directory at a time, and a run goes on when you mount a recipe file. A training job that already started finishes.
+
+Most recipes are recipe directories: run them with ``reef recipe run``, as in step 1. When the example has a
+``recipe.yaml`` instead, mount it with ``reef scenario mount demo recipe.yaml`` (`The recipe file
+<recipes/recipe-file.rst>`__).
 
 .. list-table::
    :header-rows: 1
