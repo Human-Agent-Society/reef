@@ -59,15 +59,14 @@ starts Reef and waits until it answers. Then `run.sh` runs the 72-session stream
 creates the stream's scenario and starts the recipe directory on it (`reef recipe run`, with `config.json`).
 
 The stack keeps running after the stream ends. The same command again continues the stream where the lab stopped,
-and reuses the healthy stack. Reef's log is `~/reef-run/reef.log`. To stop the whole example, run in this directory:
+and reuses the healthy stack. Reef's log is `~/reef-run/reef.log`. To stop the whole example:
 
 ```bash
-kill "$(cat ~/reef-run/reef.pid)"
-docker compose down
+bash recipes/openclawrl/examples/openclawrl/run.sh stop
 ```
 
-`reef.pid` names the Reef that `run.sh` started. If you [started Reef by hand](#run-reef-by-hand), stop it in its own
-terminal instead of with the `kill` command.
+This stops the two models and the Reef that `run.sh` started. If you [started Reef by hand](#run-reef-by-hand), stop
+it in its own terminal.
 
 Each round of the recipe is a container that calls Reef and the PRM at the host's IP. `reef recipe status SCENARIO`
 with `--url http://<host-ip>:28900` and the token of `~/reef-run/token` shows the rounds.
@@ -78,8 +77,6 @@ These settings come from the environment:
 - `OPENCLAWRL_USER_LLM_URL` and `OPENCLAWRL_USER_LLM_MODEL` name the student model that the stack serves on port
   30001. Both are required: when either is unset, reef-eval rejects every task. Use the host's address, not
   localhost, because the student service calls it from inside a container.
-- Reef gets the environment of `run.sh` without the variables whose names are those of credentials, such as
-  `HF_TOKEN`: a recipe that runs on this Reef can ask for its variables by name.
 - `WANDB_API_KEY=...` goes to Reef for live training curves (also set `observability.wandb.enabled: true` in
   `serve.yaml`). It also starts `results/learning_curve.py`, which logs the result of each session into the same
   W&B group.

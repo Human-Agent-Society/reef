@@ -348,8 +348,10 @@ class TestHarness:
             return {"runs": runs[scenario]} if path.endswith("/recipe-runs") else {"state": "ready"}
 
         stops = [stopped]
+        started = []
 
         def start(scenario):
+            started.append(scenario)
             if stops and stops[0] == "before the start":
                 raise ConnectionError(stops.pop())
             runs[scenario] = [{"run_id": "r1", "state": "running", "reason": None}]
@@ -366,6 +368,7 @@ class TestHarness:
         # The next attempt goes on with that scenario, and so does each later session.
         assert [asyncio.run(agent._ensure_scenario(LocalEnvironment())) for _ in range(2)] == [kept, kept]
         assert list(runs) == [kept]
+        assert started == ([kept, kept] if stopped == "before the start" else [kept])
 
     def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
         from types import SimpleNamespace
