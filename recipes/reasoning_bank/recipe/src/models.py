@@ -142,15 +142,19 @@ class Model:
 
 def model_of(reef: Reef, name: str, config: Mapping[str, Any]) -> Model:
     """The model ``name`` of ``judge_model`` or ``extract_model``: the scenario's model for ``active``, else the entry
-    of ``config``'s ``models``. ``SystemExit`` names what is missing."""
+    of ``config``'s ``models``. ``SystemExit`` names what is missing, or an entry with a name that means the scenario's
+    model, now or in an older version: the runs would go to another model than the config seems to say."""
+    models = config.get("models") or {}
+    if name == "served" or models.keys() & {"active", "served"}:
+        raise SystemExit(
+            "active names the model that the scenario serves, and served is its old name: give an entry of models "
+            "another name"
+        )
     if name == "active":
         if reef.model_url is None:
             raise SystemExit("the scenario serves no model: name another one in models, judge_model and extract_model")
         return Model(reef.model_url, name, reef.model_token, str(config.get("served_api", "openai")))
-    if name == "served":
-        # The old name of active. An entry of models with this name would send the runs to another model in silence.
-        raise SystemExit("served is no name of a model: active names the model that the scenario serves")
-    entry = (config.get("models") or {}).get(name)
+    entry = models.get(name)
     if not isinstance(entry, dict) or not entry.get("url") or not entry.get("model"):
         raise SystemExit(
             f"models has no entry {name!r} with a url and a model (active names the model that the scenario serves)"

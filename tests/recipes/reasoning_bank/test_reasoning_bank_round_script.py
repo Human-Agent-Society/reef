@@ -888,12 +888,16 @@ def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedMod
 
 
 @pytest.mark.integration
-def test_active_alone_names_the_model_that_the_scenario_serves(start: Any, model: ScriptedModel) -> None:
-    # An older config can hold an entry with the old name, which must not get the runs now.
-    rounds = start({"judge_model": "served", "models": {"served": {"url": model.url, "model": "big-model"}}})
+@pytest.mark.parametrize(("judge", "entry"), [("served", None), ("served", "served"), ("active", "active")])
+def test_active_alone_names_the_model_that_the_scenario_serves(
+    start: Any, model: ScriptedModel, judge: str, entry: str | None
+) -> None:
+    # In an older version, active could be the name of an entry, and served was the scenario's model.
+    outside = {"url": model.url, "model": "big-model"}
+    rounds = start({"judge_model": judge, "models": {} if entry is None else {entry: outside}})
     rounds.accept(recorded_call("i1", "one"))
     stderr = rounds.step().stderr
-    assert "served is no name of a model: active names the model that the scenario serves" in stderr
+    assert "active names the model that the scenario serves, and served is its old name" in stderr
     assert model.prompts == []
 
 

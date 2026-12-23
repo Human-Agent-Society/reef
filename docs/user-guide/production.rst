@@ -319,13 +319,14 @@ A file that named the SQLite store by its class (``module: ...SQLiteDataStore``)
 start Reef with ``data-store: sqlite``.
 
 A recipe host now reads the uploaded recipe code from ``reef.recipe-sources``. It reads its own
-``reef.recipe-host.config.sources`` only when ``reef.recipe-sources`` is not set. If a deployment file names a different
-store in each, do this before you start this version:
+``reef.recipe-host.config.sources`` only when ``reef.recipe-sources`` is not set. The older version
+reads only ``reef.recipe-host.config.sources``. If a deployment file names a different store in each, do this before
+you start this version:
 
 #. Copy the sources of the host's store to the store of ``reef.recipe-sources``. For two directories, copy the
    ``<sha256>.tar.gz`` files.
-#. Set ``reef.recipe-host.config.sources`` to the same store. If you go back to the older version, it then also finds
-   the sources that were uploaded after the upgrade.
+#. Set ``reef.recipe-host.config.sources`` to the same store. Keep it as long as you can go back to the older version,
+   which then also finds the sources that were uploaded after the upgrade.
 
 A mounted recipe whose source is missing stops its whole scenario: control does not load the scenario. The scenario
 does not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the
@@ -334,8 +335,9 @@ the scenario without a restart:
 
 #. Upload the original archive, whose SHA-256 is the digest of the error (`Keep a recipe source
    <../reference/http-api-scenarios.rst#keep-a-recipe-source>`__). An archive that you build again can have another
-   digest. If the original is lost, upload the new archive and mount the recipe again with the new digest. That also
-   loads the scenario.
+   digest. If the original is lost, upload the new archive. Then send the recipe with the new digest in
+   `POST /reef/scenarios/{scenario}/update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__,
+   which also loads the scenario. ``reef scenario mount`` loads the old recipe first, so it fails here.
 #. Send ``GET /reef/scenarios/{scenario}/recipe-runs``, which makes control load the scenario. The upload alone does
    not.
 
