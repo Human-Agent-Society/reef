@@ -28,14 +28,22 @@ logger = logging.getLogger(__name__)
 
 #: The seconds between two writes of the kept lines.
 FLUSH_SECONDS = 2.0
+#: The maximum number of retries after a transient failure to write a batch of log lines.
+MAX_FLUSH_RETRIES = 5
+#: The initial backoff delay in seconds after the first transient failure.
+FLUSH_RETRY_BASE_SECONDS = 2.0
+#: The maximum backoff delay in seconds between transient retry attempts.
+FLUSH_RETRY_MAX_SECONDS = 60.0
 
 
 class AttemptLog:
-    """The log lines of one attempt of one work item, until the queue keeps them.
+    """The log lines of one attempt of one work item, until the queue keeps or drops them.
 
     Values: ``queue`` keeps the lines of attempt ``item.attempt_count`` of ``item``; ``pending`` holds the lines that
     it does not keep yet, in number order; ``count`` is the number of lines so far, at most ``MAX_LOG_LINES``, plus
-    one for the line that says that the log was cut.
+    one for the line that says that the log was cut; ``retry_count`` is the number of consecutive transient flush
+    failures for the current batch (0 to ``MAX_FLUSH_RETRIES``); ``next_flush_at`` is the monotonic time in seconds
+    before which ``flush`` waits, or ``None`` when ready.
 
     Purpose: ``capture_log`` makes one for each attempt; ``WorkLogHandler`` adds lines, and the flusher and the end
     of the attempt write them.
@@ -46,6 +54,8 @@ class AttemptLog:
         self.item = item
         self.pending: list[WorkLogLine] = []
         self.count = 0
+        self.retry_count = 0
+        self.next_flush_at: float | None = None
         self.lock = threading.Lock()
 
     def add(self, record: logging.LogRecord) -> None:
@@ -63,11 +73,22 @@ class AttemptLog:
         FLUSHER.hold(self)
 
     def flush(self) -> None:
-        """Write the pending lines; a failed write is logged and keeps them for the next flush."""
+        """Write the pending lines to the queue.
+
+        Permanent failures drop the batch after logging once. Transient errors in ``queue.unavailable_errors`` retry
+        with exponential backoff up to ``MAX_FLUSH_RETRIES`` times, then drop the batch and log an error.
+        """
         with self.lock:
+            if self.next_flush_at is not None and time.monotonic() < self.next_flush_at:
+                if self.pending:
+                    FLUSHER.hold(self)
+                return
             lines, self.pending = self.pending, []
-        if not lines:
-            return
+            if not lines:
+                self.retry_count = 0
+                self.next_flush_at = None
+                FLUSHER.discard(self)
+                return
         try:
             self.queue.logs.append(
                 self.item.queue,
@@ -76,11 +97,64 @@ class AttemptLog:
                 lines,
                 created_sequence=self.item.created_sequence,
             )
-        except Exception:
-            logger.exception("could not keep the log of %s", self.item.id)
+        except self.queue.unavailable_errors as error:
             with self.lock:
-                self.pending = lines + self.pending
-            FLUSHER.hold(self)
+                if self.retry_count >= MAX_FLUSH_RETRIES:
+                    retries = self.retry_count
+                    self.retry_count = 0
+                    self.next_flush_at = None
+                    retry_delay_seconds: float | None = None
+                    if not self.pending:
+                        FLUSHER.discard(self)
+                else:
+                    self.retry_count += 1
+                    retries = self.retry_count
+                    retry_delay_seconds = min(
+                        FLUSH_RETRY_MAX_SECONDS,
+                        FLUSH_RETRY_BASE_SECONDS * (2 ** (retries - 1)),
+                    )
+                    self.next_flush_at = time.monotonic() + retry_delay_seconds
+                    self.pending = lines + self.pending
+                    FLUSHER.hold(self)
+            if retry_delay_seconds is None:
+                logger.error(
+                    "dropped %d log lines of %s after %d retries (%s): %s",
+                    len(lines),
+                    self.item.id,
+                    retries,
+                    type(error).__name__,
+                    error,
+                )
+            else:
+                logger.warning(
+                    "could not keep %d log lines of %s; retrying in %.1fs (%d/%d) (%s): %s",
+                    len(lines),
+                    self.item.id,
+                    retry_delay_seconds,
+                    retries,
+                    MAX_FLUSH_RETRIES,
+                    type(error).__name__,
+                    error,
+                )
+        except Exception as error:
+            with self.lock:
+                self.retry_count = 0
+                self.next_flush_at = None
+                if not self.pending:
+                    FLUSHER.discard(self)
+            logger.warning(
+                "dropped %d log lines of %s after permanent error (%s): %s",
+                len(lines),
+                self.item.id,
+                type(error).__name__,
+                error,
+            )
+        else:
+            with self.lock:
+                self.retry_count = 0
+                self.next_flush_at = None
+                if not self.pending:
+                    FLUSHER.discard(self)
 
 
 class Flusher:
@@ -103,6 +177,11 @@ class Flusher:
             if self.thread is None:
                 self.thread = threading.Thread(target=self.run, name="reef-work-logs", daemon=True)
                 self.thread.start()
+
+    def discard(self, log: AttemptLog) -> None:
+        """Remove ``log`` from ``held`` if present."""
+        with self.lock:
+            self.held.discard(log)
 
     def flush(self) -> None:
         """Write the pending lines of every held log."""
@@ -169,7 +248,10 @@ def capture_log(queue: WorkQueue, item: WorkItem) -> Iterator[None]:
 __all__ = [
     "CURRENT_LOG",
     "FLUSHER",
+    "FLUSH_RETRY_BASE_SECONDS",
+    "FLUSH_RETRY_MAX_SECONDS",
     "FLUSH_SECONDS",
+    "MAX_FLUSH_RETRIES",
     "AttemptLog",
     "Flusher",
     "WorkLogHandler",
