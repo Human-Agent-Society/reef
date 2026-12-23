@@ -261,7 +261,9 @@ def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
     same = CIMultiDict([("x-reef-scenario", "mine"), ("X-Reef-Scenario", "mine")])
     allowed = make_mocked_request("GET", f"/reef/harness/requests/r1/page?scenario=mine&key={key}", headers=same)
     assert page_key_opens(allowed, (digest,)) is True
-    # An encoded slash stays inside one segment instead of matching a nested path.
+    # An encoded slash stays inside one segment; a literal slash does not match a nested path.
+    encoded_slash = make_mocked_request("GET", f"/reef/harness/requests/a%2Fb/page?scenario=mine&key={key}")
+    assert page_key_opens(encoded_slash, (digest,)) is True
     slash = make_mocked_request("GET", f"/reef/harness/requests/a/b/page?scenario=mine&key={key}")
     assert page_key_opens(slash, (digest,)) is False
 

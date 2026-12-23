@@ -453,7 +453,9 @@ class InferenceReplica:
         """Answer one model request; see the module rules. ``scenario`` overrides the scenario header (a route
         names it), ``name`` the row; ``record`` keeps a record; ``rollout`` marks a call of Reef's own rollouts, which
         does not stream."""
-        headers = dict(request.headers) if scenario is None else {**dict(request.headers), "x-reef-scenario": scenario}
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        if scenario is not None:
+            headers["x-reef-scenario"] = scenario
         try:
             parsed = parse_request_headers(headers, RequestType.INFERENCE)
         except HeaderError as exc:
