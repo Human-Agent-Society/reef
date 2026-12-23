@@ -346,7 +346,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if not database.exists():
                 self.evict_settings_database(key)
                 return ScenarioSettings()
-            opened = self.cached_settings_database(key, database, create=False)
+            opened = self.cached_settings_database(key, database)
             if opened is None:
                 return ScenarioSettings()
             try:
@@ -381,7 +381,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if not database.exists():
                 self.evict_settings_database(key)
                 return None
-            opened = self.cached_settings_database(key, database, create=False)
+            opened = self.cached_settings_database(key, database)
             if opened is None:
                 return None
             try:
@@ -392,48 +392,38 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                     return None
                 raise
 
-    def cached_settings_database(self, key: str, database: Path, *, create: bool) -> SQLiteScenarioDatabase | None:
-        """Return a cached settings database for ``key`` matching ``database``'s ``(st_dev, st_ino)``.
+    def cached_settings_database(self, key: str, database: Path) -> SQLiteScenarioDatabase | None:
+        """Return a cached settings database for ``key`` matching ``database``'s pre-open ``(st_dev, st_ino)``.
 
-        Caller holds ``self._lock``. Returns ``None`` when ``create`` is false and the file is absent or removed
-        during open. Calls ``ensure_current()`` on a cache hit so in-place schema changes are still detected; evicts
-        and closes the cached handle if ``ensure_current()`` raises or the file identity changes.
+        Caller holds ``self._lock``. Only opens existing files (``create=False``) and returns ``None`` when the file
+        is absent or removed during open. Calls ``ensure_current()`` on a cache hit so in-place schema changes are
+        still detected; evicts and closes the cached handle if ``ensure_current()`` raises or the file identity
+        changes.
         """
-        identity: tuple[int, int] | None = None
         try:
             current_stat = database.stat()
         except FileNotFoundError:
             self.evict_settings_database(key)
-            if not create:
-                return None
-            opened = SQLiteScenarioDatabase(database, create=True)
-        else:
-            identity = (current_stat.st_dev, current_stat.st_ino)
-            cached = self.settings_databases.get(key)
-            if cached is not None and cached[0] == identity:
-                opened = cached[1]
-                try:
-                    opened.ensure_current()
-                except BaseException:
-                    self.evict_settings_database(key)
-                    raise
-                self.settings_databases.move_to_end(key)
-                return opened
-            if cached is not None:
-                self.evict_settings_database(key)
+            return None
+        identity = (current_stat.st_dev, current_stat.st_ino)
+        cached = self.settings_databases.get(key)
+        if cached is not None and cached[0] == identity:
+            opened = cached[1]
             try:
-                opened = SQLiteScenarioDatabase(database, create=create)
-            except OperationalError:
-                if not create and not database.exists():
-                    return None
-                raise
-        if identity is None:
-            try:
-                opened_stat = database.stat()
+                opened.ensure_current()
             except BaseException:
-                opened.close()
+                self.evict_settings_database(key)
                 raise
-            identity = (opened_stat.st_dev, opened_stat.st_ino)
+            self.settings_databases.move_to_end(key)
+            return opened
+        if cached is not None:
+            self.evict_settings_database(key)
+        try:
+            opened = SQLiteScenarioDatabase(database, create=False)
+        except OperationalError:
+            if not database.exists():
+                return None
+            raise
         self.settings_databases[key] = (identity, opened)
         self.settings_databases.move_to_end(key)
         while len(self.settings_databases) > MAX_CACHED_SETTINGS_DATABASES:
@@ -576,10 +566,13 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
 
     def _write_database_settings(self, key: str, database: Path, settings: ScenarioSettings) -> None:
         """Write settings into a scenario database, and give the database and its WAL files the owner-only mode."""
-        opened = self.cached_settings_database(key, database, create=True)
-        if opened is None:
-            raise RuntimeError(f"failed to open scenario settings database {database}")
-        opened.write_settings(settings)
+        opened = self.cached_settings_database(key, database)
+        if opened is not None:
+            opened.write_settings(settings)
+        else:
+            # Close the creation handle immediately so only handles with a pre-open file identity enter the cache.
+            with SQLiteScenarioDatabase(database, create=True) as created:
+                created.write_settings(settings)
         for path in (database, database.with_name(f"{database.name}-wal"), database.with_name(f"{database.name}-shm")):
             if path.exists():
                 path.chmod(0o600)

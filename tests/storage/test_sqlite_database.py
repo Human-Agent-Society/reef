@@ -452,14 +452,20 @@ def test_cached_settings_database_lru_eviction_and_close_closes_all(
     try:
         storage.write_settings("alpha", ScenarioSettings(owner="a"))
         storage.write_settings("beta", ScenarioSettings(owner="b"))
+        storage.write_settings("gamma", ScenarioSettings(owner="c"))
         alpha_path = str(storage.state_paths("alpha")[0])
         beta_path = str(storage.state_paths("beta")[0])
         gamma_path = str(storage.state_paths("gamma")[0])
+        assert storage.settings_databases == {}
+        closed_paths.clear()
+
+        assert storage.read_settings("alpha") == ScenarioSettings(owner="a")
+        assert storage.read_settings("beta") == ScenarioSettings(owner="b")
         assert closed_paths == []
 
         # Refresh alpha so beta becomes least recently used.
         assert storage.read_settings("alpha") == ScenarioSettings(owner="a")
-        storage.write_settings("gamma", ScenarioSettings(owner="c"))
+        assert storage.read_settings("gamma") == ScenarioSettings(owner="c")
         assert closed_paths == [beta_path]
         assert len(storage.settings_databases) == 2
     finally:
