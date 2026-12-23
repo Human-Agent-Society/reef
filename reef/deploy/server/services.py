@@ -102,7 +102,7 @@ class InferenceApp(ServiceApp):
             coordination = open_service_coordination(settings)
             resources.callback(coordination.close)
             configure_queue_transport(coordination, environ, components=frozenset({"inference"}))
-            backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
+            backends = build_artifact_backend(settings)
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
             storage, data_store = open_scenario_storage(settings)
@@ -124,7 +124,7 @@ class InferenceApp(ServiceApp):
                     inference_timeout_s=settings.inference_timeout_s,
                     for_codex=deployment_adapter(settings) == "codex",
                     connection_limit=settings.inference_connection_limit,
-                    scenarios=None if backends is None else RegisteredScenarios(backends),
+                    scenarios=RegisteredScenarios(backends),
                 ),
             )
             if settings.routing_manifest is not None:
@@ -139,7 +139,7 @@ class InferenceApp(ServiceApp):
                     for_codex=harness_adapter(live) == "codex",
                     environ=environ,
                 )
-            if backends is not None:
+            if runtime is not None and runtime.serves_requests:
                 worker = ServingWorker(
                     live,
                     backends,
