@@ -33,9 +33,6 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sdpo.jobs import SiblingDemonstrationJobData
-from recipes.sdpo.report import GridRolloutReport
-from recipes.sdpo.samples import GridSamples
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
@@ -106,9 +103,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "group": item.group_id,
         "reward": json_value(metadata.get("reward")),
         "training": described,
-        "recipe": {
-            name: json_value(metadata[name]) for name in ("tttd", "grid", "task", "teacher") if name in metadata
-        },
+        "recipe": {name: json_value(metadata[name]) for name in ("tttd", "task", "teacher") if name in metadata},
     }
 
 
@@ -303,7 +298,6 @@ THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
 SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
 ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
-GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
@@ -491,49 +485,6 @@ def distill_steps() -> list[Step]:
     ]
 
 
-def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What is 2+2?") -> list[AgentRecord]:
-    name = f"s{step}r{rollout}"
-    record = AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=name,
-        payload={
-            "messages": [{"role": "user", "content": question}],
-            "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "tokens": [5, 6, 7, 1, 2, 3],
-            "loss_mask": [1, 1, 1],
-            "rollout_log_probs": [-0.1, -0.2, -0.3],
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer from {name}"}}]},
-        },
-        artifact_id="slime-v3",
-    )
-    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
-        references=(name,)
-    )
-    return [
-        record,
-        AgentRecord.create(
-            scenario="s",
-            request_type=RequestType.REPORT,
-            agent_record_id=f"report-{name}",
-            references=(name,),
-            payload=body,
-        ),
-    ]
-
-
-def sdpo_steps() -> list[Step]:
-    return [
-        *sdpo_records(0, 0, score=1.0),
-        *sdpo_records(0, 1, score=0.0),
-        # Siblings asked different questions: the step is discarded.
-        *sdpo_records(1, 0, score=1.0),
-        *sdpo_records(1, 1, score=0.0, question="What is 3+3?"),
-        *sdpo_records(2, 1, score=0.0),
-        *sdpo_records(2, 0, score=1.0),
-    ]
-
-
 def computed_steps() -> list[Step]:
     return [
         Serve("e:1"),
@@ -569,13 +520,6 @@ def trace_steps(mode_requests: bool) -> list[Step]:
 def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
     grid = {"groups_per_step": 2, "rollouts_per_group": 3}
-    sdpo = stage_configs(
-        samples={
-            "groups_per_step": 1,
-            "rollouts_per_group": 2,
-            "max_teacher_tokens": 18432,
-        },
-    )
     distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
@@ -593,7 +537,6 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             tttd_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
             StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),

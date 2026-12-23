@@ -15,7 +15,6 @@ import pytest
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 
-from recipes.sdpo.report import GridRolloutReport
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -287,9 +286,6 @@ SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "TeacherContextReport": {"score": 0.5, "metadata": {"teacher_context": "demo"}},
     "TTTDGroupedRolloutReport": TTTDGroupedRolloutReport(
         score=1.0, step=0, group=1, rollout=2, groups_per_step=2, rollouts_per_group=3
-    ).to_dict(),
-    "GridRolloutReport": GridRolloutReport(
-        teacher_context="feedback", score=0.5, step=0, group=1, rollout=2
     ).to_dict(),
 }
 

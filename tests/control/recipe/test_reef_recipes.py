@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import tests
 from tests.support.grouped_pg import PgAlgorithm
-from tests.support.recipe_files import OPD_MOUNT, SDPO_MOUNT, load_recipe_config, mounted_recipe
+from tests.support.recipe_files import SDFT_MOUNT, load_recipe_config, mounted_recipe
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -441,7 +441,7 @@ def test_mount_refuses_an_algorithm_name_that_the_training_backend_does_not_have
     built = (
         build_recipe(recipe, {})
         if recipe is not None
-        else mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
+        else mounted_recipe(SDFT_MOUNT, {"data": {"job_parameters": {"objective": objective}}})
     )
     live = LiveObjects(runtime=StubInferenceRuntime(), training=facts)
     if message is None:
@@ -456,7 +456,7 @@ def test_mount_checks_no_name_on_a_backend_that_checks_each_jobs_objective(objec
     # A backend whose names depend on each job, such as one whose jobs each name a training image, states no names:
     # it checks the objective when it admits the job.
     live = live_objects(StubTrainingComponent(algorithm_backend=None, builtin_algorithms=None))
-    check_recipe_objects(mounted_recipe(SDPO_MOUNT, {"data": {"job_parameters": {"objective": objective}}}), live)
+    check_recipe_objects(mounted_recipe(SDFT_MOUNT, {"data": {"job_parameters": {"objective": objective}}}), live)
 
 
 def test_recipe_config_routes_sections_to_their_consumers() -> None:
@@ -563,7 +563,7 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
     assert checked == {"OpenClawRLRecipe", "TTTDRecipe"}
 
 
-def test_opd_recipe_file_uses_configured_runtime() -> None:
-    recipe = mounted_recipe(OPD_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
+def test_a_recipe_file_uses_the_configured_job_size() -> None:
+    recipe = mounted_recipe(SDFT_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

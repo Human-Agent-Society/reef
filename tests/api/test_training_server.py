@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import os
 import signal
 import subprocess
@@ -948,27 +949,23 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
 def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, config_path) -> None:
     from tests.support.config_helpers import load_deployment
 
-    from reef.deploy.scenario_cli import recipe_object
     from reef.execution.executor.arguments import native_arguments
 
     monkeypatch.setenv("OPD_MODEL_PATH", "/models/qwen3-8b-sft")
     monkeypatch.setenv("OPD_TEACHER_PATH", "/models/qwen3-32b")
     monkeypatch.setenv("OPD_RUN_DIR", "/tmp/opd-test")
-    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.setenv("OPD_RECIPE_API_URL", "http://host.docker.internal:8900")
+    # The stack binds every address, so it needs a token to start.
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
     config = load_deployment(PROJECT_ROOT / config_path)
     args = service_config_from_mapping(config)
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
-    # The campaign's scenario mounts the recipe file beside the deployment file.
-    recipe = recipe_object((PROJECT_ROOT / config_path).with_name("recipe.yaml"))
-    mounted = mounted_recipe_settings(recipe)
-    assert mounted.recipe == "reef.plugins.samples:WeightTrainingRecipe"
-    parameters = recipe["config"]["job-parameters"]
-    assert parameters["objective"] == "opd"
-    objective = parameters["algorithm_options"]
-    assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
-    assert "teacher-checkpoint" not in objective
+    # The recipe's run gets the config beside the deployment file. The teacher engine takes the place of the option
+    # teacher-checkpoint, so the config names no algorithm option.
+    parameters = json.loads((PROJECT_ROOT / config_path).with_name("config.json").read_text())["job_parameters"]
+    assert set(parameters) == {"options"}
     # Each job carries the training hyperparameters; the deployment sets the adapter.
-    assert native_arguments(recipe["config"]["job-parameters"]["options"]).count("--rollout-temperature=1.0") == 1
+    assert native_arguments(parameters["options"]).count("--rollout-temperature=1.0") == 1
     assert "--megatron-lora-rank=128" in flags

@@ -17,8 +17,9 @@ The recipe packages and the examples do not ship in the Reef wheel: run them fro
 Each example directory holds two files, and optionally a launcher:
 
 - `serve.yaml`: the deployment file, which `reef serve` reads.
-- `recipe.yaml`: the recipe file, which the example's scenario mounts.
-- `run.sh` (optional): starts Reef from `serve.yaml`, mounts `recipe.yaml` on the scenario, and runs the loop
+- `recipe.yaml`: the recipe file, which the example's scenario mounts. An example of a recipe directory, such as
+  OPD's, has `config.json` instead: the config of its run, for `reef recipe run`.
+- `run.sh` (optional): starts Reef from `serve.yaml`, starts the recipe on the scenario, and runs the loop
   (`run.py`). An example without one, such as `minimal/`, has a client script or a README that gives the commands.
 
 Set up an example that has a `run.sh` once, then run it:
@@ -36,7 +37,11 @@ To run the two files by hand:
 
 ```bash
 reef serve -c recipes/<directory>/examples/<example>/serve.yaml
+# With a recipe file:
 reef scenario mount <scenario> recipes/<directory>/examples/<example>/recipe.yaml
+# With a recipe directory:
+reef recipe run <scenario> recipes/<directory>/recipe --model <model> \
+  --config @recipes/<directory>/examples/<example>/config.json
 ```
 
 ## The catalog

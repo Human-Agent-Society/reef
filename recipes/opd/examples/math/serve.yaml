@@ -1,13 +1,20 @@
 # A Qwen3-8B-Base OpenThoughts3 SFT student with a fresh rank/alpha 128 adapter, distilled from the
 # Qwen3-32B teacher engine on eight GPUs: the TP2 actor on two, four single-GPU rollout engines on
 # four, and the TP2 teacher engine on the other two. Mount model and experiment directories at
-# /work. See README.md. run.sh starts it, and then mounts recipe.yaml, the recipe file of the opd algorithm, on the
-# campaign's scenario (reef scenario mount opd-math recipe.yaml).
+# /work. See README.md. run.sh starts it, and then runs the recipe directory recipes/opd/recipe on the campaign's
+# scenario, with the config of config.json.
 reef:
   ready-timeout: 3600
-  host: 127.0.0.1
+  host: 0.0.0.0                        # the container of each round reaches Reef at recipe-api-url
   port: 8900
   run-dir: ${OPD_RUN_DIR:?}/runtime
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${OPD_RUN_DIR:?}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: ${OPD_RECIPE_API_URL:?}
   tokens: ["${REEF_TOKEN}"]
 inference:
   # A 30720-token evaluation response can wait over an hour behind the other requests when the KV
@@ -46,7 +53,7 @@ training:
       max_storage_fraction: 0.8
       min_free_space: 100GB
       policy: latest
-    global_batch_size: 256             # run.py checks it: global-batch-size of recipe.yaml, one batch, one step
+    global_batch_size: 256             # run.py checks it: global-batch-size of config.json, one batch, one step
   options:
     reef-checkpoint-max-storage: ${training.config.checkpoint_retention.max_storage}
     reef-checkpoint-max-storage-fraction: ${training.config.checkpoint_retention.max_storage_fraction}

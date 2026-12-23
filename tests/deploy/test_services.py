@@ -21,7 +21,7 @@ from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
-from tests.support.recipe_files import SDPO_MOUNT
+from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -676,11 +676,11 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
         unknown = "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are group_mean_baseline, sft"
         with pytest.raises(RecipeConfigError, match="OpenClawRLRecipe " + unknown.format("openclawrl")):
             check_recipe_objects(recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"}), live)
-        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdpo")):
-            check_recipe_objects(recipes.load(SDPO_MOUNT), live)
+        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
+            check_recipe_objects(recipes.load(SDFT_MOUNT), live)
         check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
         reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
-        check_recipe_objects(recipes.load({**SDPO_MOUNT, "config": reference}), live)
+        check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.

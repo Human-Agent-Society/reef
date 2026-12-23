@@ -14,6 +14,7 @@ import os
 import shutil
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from tests.support.records import inference, report
@@ -156,11 +157,13 @@ def recipe_with_small_sets(tmp_path: Path, recipe: str, set_records: int) -> Pat
     return directory
 
 
-def accept_reports(dispatcher, count: int, **payload: object) -> None:
-    """``count`` calls of the served model, each with a report of ``payload``, such as its ``metadata``."""
+def accept_reports(dispatcher, count: int, *, artifact_id: str | None = None, **payload: object) -> None:
+    """``count`` calls that the version ``artifact_id`` of the served model answered, each with a report of
+    ``payload``, such as its ``metadata``."""
     for number in range(count):
         messages = [{"role": "user", "content": f"What is {number} + 4?"}]
-        dispatcher.records.accept_record(inference(f"i{number}", scenario="s", messages=messages, response=REPLY))
+        called = inference(f"i{number}", scenario="s", messages=messages, response=REPLY)
+        dispatcher.records.accept_record(replace(called, artifact_id=artifact_id))
         dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", **payload))
 
 
