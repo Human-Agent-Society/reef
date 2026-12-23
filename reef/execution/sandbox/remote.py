@@ -50,7 +50,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
-from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientConnectionError,
+    ClientPayloadError,
+    ClientResponse,
+    ClientResponseError,
+    ClientSession,
+    ClientTimeout,
+)
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.process import (
@@ -61,6 +68,7 @@ from reef.execution.sandbox.process import (
     SandboxProgram,
     SandboxUnavailableError,
 )
+from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -524,9 +532,11 @@ class TunnelPump:
     ``tunnel_headers`` and the relay's ``secret`` in :data:`RELAY_SECRET_HEADER`. In ``tunnel_headers``, each name
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
-    names a header and never its value. ``active`` holds the IDs currently being answered, and ``completed`` tracks
-    recently finished IDs (bounded by ``COMPLETED_RETENTION_S`` and ``MAX_COMPLETED_REQUESTS``) so reoffered requests
-    are answered once without leaking memory.
+    names a header and never its value. ``active`` holds the IDs currently being answered, and ``completed`` maps
+    each finished ID to when it may be forgotten, so a reoffered request is answered once without leaking memory: an
+    ID whose reply the relay took is kept ``COMPLETED_RETENTION_S``, one whose reply was lost as long as the relay
+    can offer it again (``UNANSWERED_RETENTION_S``), and never more than ``MAX_COMPLETED_REQUESTS`` IDs. A reply
+    upload that the relay stops reading for ``UPLOAD_STALL_S`` fails, so it cannot hold a poller.
     Purpose: :meth:`RemoteSession.forward` makes one for each forwarded port. Each request to the relay (``/ready``,
     ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
     header reaches another address. A request to the local port carries only the headers that the sandbox's process
@@ -535,7 +545,10 @@ class TunnelPump:
 
     STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
     COMPLETED_RETENTION_S = 120.0
+    #: The relay gives a request out again until its process gives up on the answer.
+    UNANSWERED_RETENTION_S = ANSWER_SECONDS + REOFFER_SECONDS
     MAX_COMPLETED_REQUESTS = 4096
+    UPLOAD_STALL_S = 60.0
 
     def __init__(
         self,
@@ -573,8 +586,7 @@ class TunnelPump:
     def evict_completed(self) -> None:
         now = self.loop.time()
         while self.completed and (
-            len(self.completed) > self.MAX_COMPLETED_REQUESTS
-            or now - next(iter(self.completed.values())) >= self.COMPLETED_RETENTION_S
+            len(self.completed) > self.MAX_COMPLETED_REQUESTS or next(iter(self.completed.values())) <= now
         ):
             self.completed.popitem(last=False)
 
@@ -643,15 +655,18 @@ class TunnelPump:
             if request_id in self.active or request_id in self.completed:
                 continue
             self.active.add(request_id)
+            answered = False
             try:
-                await self.serve(tunnel, local, request)
+                answered = await self.serve(tunnel, local, request)
             finally:
                 self.active.discard(request_id)
-                self.completed[request_id] = self.loop.time()
+                retention = self.COMPLETED_RETENTION_S if answered else self.UNANSWERED_RETENTION_S
+                self.completed[request_id] = self.loop.time() + retention
                 self.completed.move_to_end(request_id)
                 self.evict_completed()
 
-    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> None:
+    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> bool:
+        """Answer ``request`` on the relay: whether the relay took an answer for it, a reply or an abort."""
         reply = f"{self.url}/reply/{request['id']}"
         stream_headers = {**self.headers, "Content-Type": self.STREAM_CONTENT_TYPE}
 
@@ -659,18 +674,42 @@ class TunnelPump:
             return tag + struct.pack("!I", len(payload)) + payload
 
         async def post_stream(body_stream: AsyncIterator[bytes]) -> None:
+            # aiohttp asks for the next frame only once it wrote the last one: a frame that stays unwritten for
+            # UPLOAD_STALL_S means that the relay stopped reading, which no read timeout notices.
+            written_since: list[float | None] = [None]
+
+            async def watched_body() -> AsyncIterator[bytes]:
+                async for frame in body_stream:
+                    written_since[0] = self.loop.time()
+                    yield frame
+                    written_since[0] = None
+
+            async def send() -> ClientResponse:
+                try:
+                    return await tunnel.post(
+                        reply,
+                        data=watched_body(),
+                        headers=stream_headers,
+                        allow_redirects=False,
+                        timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
+                    )
+                except AttributeError as exc:
+                    # When the relay closes the connection while the body still streams, aiohttp can drop the
+                    # connection's protocol before it reads the answer, and raise AttributeError: the reply failed.
+                    raise ClientConnectionError("the relay closed the reply connection") from exc
+
+            upload = asyncio.ensure_future(send())
             try:
-                response = await tunnel.post(
-                    reply,
-                    data=body_stream,
-                    headers=stream_headers,
-                    allow_redirects=False,
-                    timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
-                )
-            except AttributeError as exc:
-                # When the relay closes the connection while the body still streams, aiohttp can drop the
-                # connection's protocol before it reads the answer, and raise AttributeError: the reply failed.
-                raise ClientConnectionError("the relay closed the reply connection") from exc
+                while not upload.done():
+                    await asyncio.wait({upload}, timeout=min(1.0, self.UPLOAD_STALL_S))
+                    since = written_since[0]
+                    if not upload.done() and since is not None and self.loop.time() - since >= self.UPLOAD_STALL_S:
+                        raise TimeoutError(f"the relay read none of the reply for {self.UPLOAD_STALL_S:g} seconds")
+            finally:
+                if not upload.done():
+                    upload.cancel()
+                    await asyncio.gather(upload, return_exceptions=True)
+            response = upload.result()
             async with response:
                 if response.status == 410:
                     return
@@ -693,22 +732,23 @@ class TunnelPump:
         async def abort_reply() -> AsyncIterator[bytes]:
             yield pack_frame(b"X", b"")
 
-        async def try_abort() -> None:
+        async def try_abort() -> bool:
             # The abort follows a reply that failed, often on a connection that the relay closed: try it on a new
             # connection again, as a lost abort would leave the process waiting for an answer that never comes.
             for attempt in range(3):
                 try:
                     await post_stream(abort_reply())
-                    return
+                    return True
                 except ClientResponseError as failure:
                     if (failure.status < 500 and failure.status != 429) or attempt == 2:
                         logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
-                        return
+                        return False
                 except (ClientConnectionError, ClientPayloadError, TimeoutError) as failure:
                     if attempt == 2:
                         logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
-                        return
+                        return False
                 await asyncio.sleep(0.25 * (attempt + 1))
+            return False
 
         headers = {
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
@@ -719,7 +759,7 @@ class TunnelPump:
                 url = loopback_url(self.port, request.get("path") or "/")
             except ValueError as refused:
                 await post_stream(static_reply(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8")))
-                return
+                return True
             try:
                 async with local.request(
                     str(request.get("method") or "GET"),
@@ -749,7 +789,8 @@ class TunnelPump:
                         await post_stream(relay_body())
                     except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
                         logger.warning("the sandbox tunnel reply failed: %s", exc)
-                        await try_abort()
+                        return await try_abort()
+                    return True
             except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
                 logger.warning("the sandbox tunnel response was interrupted: %s", exc)
                 await post_stream(
@@ -759,10 +800,12 @@ class TunnelPump:
                         f"the Reef host did not answer: {exc}".encode(),
                     )
                 )
+                return True
         except asyncio.CancelledError:
             raise
         except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
             logger.debug("the sandbox tunnel lost a reply: %s", failure)
+            return False
 
 
 __all__ = [
