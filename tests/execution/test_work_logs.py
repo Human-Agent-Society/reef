@@ -16,7 +16,7 @@ from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import ReefError
-from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkLogLine
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -449,6 +449,7 @@ def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored
 @pytest.mark.unit
 def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, monkeypatch):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
+    monkeypatch.setattr(work_logs.FLUSHER, "hold", lambda log: None)
     item = queue.take("jobs", "w", ["job"])
     assert item is not None
     log = work_logs.AttemptLog(queue, item)
@@ -469,6 +470,50 @@ def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, mon
         log.add(make_log_record(f"after-rewind-{idx}"))
     assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
     assert log.pending[-1].message == "the log was cut after 4 lines"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("via_conflict", [False, True])
+def test_rebase_at_max_log_lines_writes_cut_marker(queue, monkeypatch, via_conflict):
+    monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 2)
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    queue.logs.append(
+        "jobs",
+        item.id,
+        item.attempt_count,
+        [
+            WorkLogLine(0, 1.0, "INFO", "test", "line-0"),
+            WorkLogLine(1, 2.0, "INFO", "test", "line-1"),
+        ],
+        created_sequence=item.created_sequence,
+    )
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("line-2"))
+    if via_conflict:
+        real_append = queue.logs.append
+        calls = 0
+
+        def conflict_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise WorkConflictError("row already committed")
+            return real_append(*args, **kwargs)
+
+        monkeypatch.setattr(queue.logs, "append", conflict_once)
+    else:
+        log.needs_resync = True
+    log.flush(force=True)
+    stored = queue.logs.read("jobs", item.id, item.attempt_count, after=-1, limit=10)
+    assert [(line.number, line.message) for line in stored] == [
+        (0, "line-0"),
+        (1, "line-1"),
+        (2, "the log was cut after 2 lines"),
+    ]
+    assert log.count == 3
 
 
 @pytest.mark.unit

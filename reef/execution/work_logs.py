@@ -37,6 +37,32 @@ FLUSH_RETRY_BASE_SECONDS = 2.0
 FLUSH_RETRY_MAX_SECONDS = 60.0
 
 
+def cut_marker_line(created: float) -> WorkLogLine:
+    """Return the truncation warning line stored at slot ``MAX_LOG_LINES``."""
+    message = f"the log was cut after {MAX_LOG_LINES} lines"
+    return WorkLogLine(MAX_LOG_LINES, created, "WARNING", __name__, message[:MAX_LOG_MESSAGE])
+
+
+def rebase_log_lines(lines: list[WorkLogLine], start: int) -> tuple[list[WorkLogLine], int]:
+    """Renumber ``lines`` contiguously from ``start``, reserving slot ``MAX_LOG_LINES`` for the cut marker.
+
+    Any trailing cut marker is stripped before renumbering. When the remaining lines do not all fit below
+    ``MAX_LOG_LINES``, the final slot receives a cut marker and the returned next line number is
+    ``MAX_LOG_LINES + 1``.
+    """
+    ordinary = lines[:-1] if lines and lines[-1].number == MAX_LOG_LINES else lines
+    if start > MAX_LOG_LINES:
+        return [], MAX_LOG_LINES + 1
+    if not ordinary:
+        return [], start
+    room = MAX_LOG_LINES - start
+    rebased = [replace(line, number=start + index) for index, line in enumerate(ordinary[:room])]
+    if len(ordinary) > room:
+        rebased.append(cut_marker_line(ordinary[room].at))
+        return rebased, MAX_LOG_LINES + 1
+    return rebased, start + len(rebased)
+
+
 class AttemptLog:
     """The log lines of one attempt of one work item, until the queue keeps or drops them.
 
@@ -75,20 +101,9 @@ class AttemptLog:
             after = page[-1].number
 
     def rebase_pending_locked(self, start: int) -> None:
-        """Renumber ``self.pending`` contiguously from ``start`` (up to ``MAX_LOG_LINES``) while holding ``lock``."""
-        if self.pending and self.pending[-1].number == MAX_LOG_LINES:
-            self.pending = self.pending[:-1]
-        if start > MAX_LOG_LINES:
-            self.pending = []
-            self.count = MAX_LOG_LINES + 1
-            return
-        rebased = [
-            replace(line, number=start + index)
-            for index, line in enumerate(self.pending)
-            if start + index <= MAX_LOG_LINES
-        ]
-        self.pending = rebased
-        self.count = start + len(rebased)
+        """Renumber ``self.pending`` contiguously from ``start``, reserving slot ``MAX_LOG_LINES`` for the cut
+        marker, while holding ``lock``."""
+        self.pending, self.count = rebase_log_lines(self.pending, start)
 
     def add(self, record: logging.LogRecord) -> None:
         """Keep ``record`` as the next line, or as the line that says that the log was cut, and hand the log to the
@@ -97,10 +112,16 @@ class AttemptLog:
             if self.count > MAX_LOG_LINES:
                 return
             if self.count == MAX_LOG_LINES:
-                level, name, message = "WARNING", __name__, f"the log was cut after {MAX_LOG_LINES} lines"
+                line = cut_marker_line(record.created)
             else:
-                level, name, message = record.levelname, record.name, record_text(record)
-            self.pending.append(WorkLogLine(self.count, record.created, level, name, message[:MAX_LOG_MESSAGE]))
+                line = WorkLogLine(
+                    self.count,
+                    record.created,
+                    record.levelname,
+                    record.name,
+                    record_text(record)[:MAX_LOG_MESSAGE],
+                )
+            self.pending.append(line)
             self.count += 1
         FLUSHER.hold(self)
 
@@ -155,13 +176,13 @@ class AttemptLog:
                     with self.lock:
                         self.needs_resync = False
                         if actual_next != lines[0].number:
-                            rebased = [
-                                replace(line, number=actual_next + index)
-                                for index, line in enumerate(lines)
-                                if actual_next + index <= MAX_LOG_LINES
-                            ]
-                            self.rebase_pending_locked(actual_next + len(rebased))
+                            rebased, next_number = rebase_log_lines(lines, actual_next)
+                            self.rebase_pending_locked(next_number)
                             lines = rebased
+                            if not lines:
+                                if not self.pending:
+                                    FLUSHER.discard(self)
+                                return
             if transient_error is None and permanent_error is None:
                 try:
                     self.queue.logs.append(
@@ -196,13 +217,13 @@ class AttemptLog:
                         if actual_next == lines[0].number:
                             transient_error = conflict
                         else:
-                            rebased = [
-                                replace(line, number=actual_next + index)
-                                for index, line in enumerate(lines)
-                                if actual_next + index <= MAX_LOG_LINES
-                            ]
+                            rebased, next_number = rebase_log_lines(lines, actual_next)
                             with self.lock:
-                                self.rebase_pending_locked(actual_next + len(rebased))
+                                self.rebase_pending_locked(next_number)
+                                if not rebased and not self.pending:
+                                    FLUSHER.discard(self)
+                            if not rebased:
+                                return
                             lines = rebased
                             try:
                                 self.queue.logs.append(
