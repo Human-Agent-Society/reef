@@ -15,7 +15,6 @@ import asyncio
 import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -78,7 +77,6 @@ RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "rec
 #: digest of the text in front of each search state, and the checksum of the tree that served last.
 BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
 TOKEN = "service-token"
-KEY = "proposer-key"
 PRIVATE_KEY = "-----BEGIN PRIVATE " + f"KEY-----\n{'b' * 64}\nbb==\n-----END PRIVATE KEY-----"
 TASKS = ("Sort the file.", "Count the lines.")
 INSTRUCTION = "Prefer short rules."
@@ -99,21 +97,19 @@ EXTENSION = {"extensions/note.ts": "export default function () {}\n"}
 
 #: A reply that never ends: its body comes in small pieces.
 TRICKLE = "trickle"
-#: A reply that sends the client to another address.
-REDIRECT = 302
 
 
 class Endpoint(ThreadingHTTPServer):
-    """The model that the scenario serves, and below ``/proposer`` the proposer. The proposer answers with the next of
+    """The model that the scenario serves, and below ``/models/proposer`` the proposer. The proposer answers with the next of
     ``replies``: a text, a status, or ``TRICKLE``. ``requests`` holds the body of each of its calls, and ``keys`` the
-    key. ``unexpected`` counts its calls for which there was no reply, and ``followed`` those after a redirect."""
+    key. ``unexpected`` counts its calls for which there was no reply."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), Handler)
         self.replies: list[str | int] = []
         self.requests: list[dict[str, Any]] = []
         self.keys: list[str | None] = []
-        self.unexpected = self.followed = 0
+        self.unexpected = 0
 
     @property
     def prompts(self) -> list[str]:
@@ -137,14 +133,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:
-        self.server.followed += 1
-        self.answer(200, b"{}")
-
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         reply: str | int = f"I did it under these rules: {body['messages'][0]['content']}"
-        if self.path.startswith("/proposer/"):
+        if self.path == "/models/proposer/v1/chat/completions":
             self.server.requests.append(body)
             self.server.keys.append(self.headers["Authorization"])
             self.server.unexpected += not self.server.replies
@@ -152,7 +144,7 @@ class Handler(BaseHTTPRequestHandler):
         if reply == TRICKLE:
             self.trickle()
         elif isinstance(reply, int):
-            self.answer(reply, b"no", Location=f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+            self.answer(reply, b'{"error": {"message": "the test says so"}}')
         else:
             message = {"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}
             self.answer(200, json.dumps({"choices": [message]}).encode())
@@ -289,9 +281,7 @@ class MetaHarnessRounds:
         given = {
             "benchmark": "tasks",
             "iterations": 0,
-            "model_url": f"{url}/proposer",
             "model": "proposer",
-            "model_api_key_env": "PROPOSER_KEY",
         }
         with self.dispatcher.lifecycle.access.locked("s"):
             self.run = scenario_recipe_runs(self.current).start(
@@ -398,7 +388,7 @@ class MetaHarnessRounds:
                 "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", "s"),
                 "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
                 "REEF_ROUND_FILE": str(round_file),
-                "PROPOSER_KEY": KEY,
+                "REEF_MODELS_URL": f"http://127.0.0.1:{self.endpoint.server_port}/models",
                 **(environ or {}),
             },
             timeout=300,
@@ -550,7 +540,9 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
     assert f"{len(replies)} iterations are done, and the harness {tree(4).checksum()}, which serves" in reason
     # The search refuses, rejects and selects. Each tree ran once on each task and repeat.
     assert refused and any(step["selected"] for step in proposed) and not all(step["selected"] for step in proposed)
-    assert len(run.lab.runs) == len(members) * 4 and set(endpoint.keys) == {f"Bearer {KEY}"}
+    assert len(run.lab.runs) == len(members) * 4
+    # The key of each call is the token of its round.
+    assert all(str(key).startswith("Bearer reef-round.") for key in endpoint.keys)
 
 
 def test_the_prompts_are_those_of_the_built_in_method() -> None:
@@ -1088,13 +1080,11 @@ def test_long_replies_and_long_tasks_stay_within_the_state(rounds, endpoint: End
         ({"max_files": 0}, [], "max_files must be at least 1"),
         ({"iterations": "many"}, [], "a limit of the config is no number"),
         ({"model_timeout_s": 3001}, [], "at most 3000"),
-        ({"model_url": ""}, [], "must not propose its own improvements"),
-        ({"model_url": "api.example.com:443"}, [], "model_url is an address that starts with https:// or http://"),
-        ({"model_api_key_env": "NO_KEY"}, [], "NO_KEY, which is not set"),
-        ({"model_api_key_env": "REEF_RECIPE_TOKEN"}, [], "a name that starts with REEF_ is Reef's"),
-        ({}, [400], "refused the prompt with HTTP 400"),
-        ({}, [401], "answered HTTP 401: correct its address, name or key"),
-        ({}, [REDIRECT], "redirect"),
+        ({"model": ""}, [], "must not propose its own improvements"),
+        ({"model": "active"}, [], "must not propose its own improvements"),
+        ({}, [400], "refused the prompt with HTTP 400: the test says so. When the prompt is too long"),
+        ({}, [401], "answered HTTP 401: the test says so"),
+        ({}, [404], "answered HTTP 404: the test says so. Check the entry of the model in inference.models"),
     ],
 )
 def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
@@ -1102,7 +1092,7 @@ def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
 ) -> None:
     run = rounds(**options)
     assert reason in run.finished(*replies)
-    assert run.lab.runs == [] and endpoint.followed == 0 and len(endpoint.requests) == len(replies)
+    assert run.lab.runs == [] and len(endpoint.requests) == len(replies)
 
 
 @pytest.mark.integration
@@ -1157,7 +1147,8 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     endpoint.replies = ["{}"]
     before = signal.getsignal(signal.SIGALRM)
     models = source_module("models")
-    model = models.Model(f"http://model.test:{port}/proposer", "proposer", KEY, "openai", 1.0)
+    monkeypatch.setenv("REEF_MODELS_URL", f"http://model.test:{port}/models")
+    model = models.Model("round-token", "proposer", 1.0)
     with pytest.raises(models.ModelUnavailableError, match="no whole reply in 1 seconds"):
         model.chat("Be brief.", "Propose.")
     assert connected == ["192.0.2.1"] and endpoint.requests == []
@@ -1166,36 +1157,15 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     assert model.chat("Be brief.", "Propose.") == "{}"
 
 
-@pytest.mark.parametrize(
-    ("api", "field", "answer"),
-    [
-        (
-            "responses",
-            "input",
-            {"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}]},
-        ),
-        ("anthropic", "messages", {"content": [{"type": "thinking"}, {"type": "text", "text": "{}"}]}),
-    ],
-)
-def test_the_proposer_speaks_each_api(api: str, field: str, answer: dict[str, Any]) -> None:
+def test_an_answer_without_text_is_no_reply() -> None:
     models = source_module("models")
-    model = models.Model("http://proposer/", "big", KEY, api, 10.0)
-    sent = []
-
-    class Opener:
-        def open(self, request):
-            sent.append(request)
-            return io.BytesIO(json.dumps(answer).encode())
-
-    model.opener = Opener()
-    assert model.chat("Be brief.", "Propose.") == "{}"
-    body = json.loads(sent[0].data)
-    assert body["model"] == "big" and body[field][-1] == {"role": "user", "content": "Propose."}
-    assert sent[0].full_url == "http://proposer" + models.ROUTES[api]
-    if api == "anthropic":
-        assert body["system"] == "Be brief." and sent[0].headers["X-api-key"] == KEY and body["max_tokens"] > 0
-    else:
-        assert body["input"][0] == {"role": "system", "content": "Be brief."}
-    for body in (b'{"content": [], "output": []}', b"not JSON", b"[" * 100_000):
+    for body in (b'{"choices": []}', b'{"choices": [{"message": {"content": null}}]}', b"not JSON", b"[" * 100_000):
         with pytest.raises(models.NoReplyError):
-            model.reply_text(body)
+            models.reply_text(body)
+
+
+def test_a_round_without_the_url_of_the_models_says_what_is_missing(monkeypatch) -> None:
+    monkeypatch.delenv("REEF_MODELS_URL", raising=False)
+    models = source_module("models")
+    with pytest.raises(models.SettingsError, match=r"'proposer' names a model of inference\.models"):
+        models.Model("round-token", "proposer", 1.0)

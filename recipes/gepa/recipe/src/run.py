@@ -81,7 +81,7 @@ class Settings:
         self.perfect_score = setting("perfect_score", float, 1.0)
         self.components = [str(name) for name in setting("components", list, ("rules", "skill"))]
         self.seed = setting("seed", int, 0)
-        self.model_timeout_s = setting("model_timeout_s", float, 600.0)
+        model_timeout_s = setting("model_timeout_s", float, 600.0)
         self.base_rules = str(config.get("base_rules") or "").strip()
         if not self.train_benchmark or not self.validation_benchmark:
             raise SettingsError("set train_benchmark and validation_benchmark to benchmarks that the scenario uses")
@@ -89,8 +89,9 @@ class Settings:
             raise SettingsError(
                 "minibatch_size and validation_rollouts must be at least 1, and max_metric_calls at least 0"
             )
-        if not 0 < self.model_timeout_s <= MAX_CALL_SECONDS:
+        if not 0 < model_timeout_s <= MAX_CALL_SECONDS:
             raise SettingsError(f"model_timeout_s is above 0 and at most {MAX_CALL_SECONDS:g}")
+        self.model = Model(reef, str(config.get("model") or "active"), model_timeout_s)
 
 
 class Search:
@@ -333,7 +334,7 @@ def reflection(search: Search, evaluation: Evaluation, runs: list[tuple[str, int
     kept = reef.state.get(REPLY)
     if kept is None or kept["iteration"] != search.step["iteration"]:
         prompt = render_prompt(text, read_examples(reef, evaluation, runs, dict(search.train)))
-        reply = Model.of_config(reef, config, search.settings.model_timeout_s).chat(prompt)
+        reply = search.settings.model.chat(prompt)
         kept = {"iteration": search.step["iteration"], "text": reply}
         reef.state.set(REPLY, kept)
     return kept["text"]
@@ -457,7 +458,6 @@ def main() -> None:
     serving = reef.round.serving_artifact
     if serving is None:
         raise SettingsError("the scenario serves no harness")
-    Model.of_config(reef, config, settings.model_timeout_s)
     search = Search(settings)
     if search.proposed is not None and not search.archive.candidates:
         # The version only gave the harness its base rules. When it does not serve, the one that serves may need them.

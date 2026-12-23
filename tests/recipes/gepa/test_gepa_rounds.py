@@ -127,7 +127,7 @@ class SearchModel(ThreadingHTTPServer):
     answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS``, ``TRICKLING_BODY`` or
     ``BROKEN_OFF``; without one, a new prompt with the next of
     ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
-    each reflection."""
+    each reflection, and ``paths`` its path."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), SearchHandler)
@@ -135,9 +135,7 @@ class SearchModel(ThreadingHTTPServer):
         self.texts: list[str] = []
         self.known: dict[str, str] = {}
         self.prompts: list[str] = []
-        #: The address that an answer with a redirect status names, and the number of the GET requests.
-        self.redirects_to = ""
-        self.get_count = 0
+        self.paths: list[str] = []
 
 
 class SearchHandler(BaseHTTPRequestHandler):
@@ -164,10 +162,6 @@ class SearchHandler(BaseHTTPRequestHandler):
             # The client left.
             pass
 
-    def do_GET(self) -> None:
-        self.server.get_count += 1
-        self.send_error(404)
-
     def do_POST(self) -> None:
         messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
         reply: str | int
@@ -176,6 +170,7 @@ class SearchHandler(BaseHTTPRequestHandler):
         else:
             prompt = messages[0]["content"]
             self.server.prompts.append(prompt)
+            self.server.paths.append(self.path)
             if prompt not in self.server.known and self.server.texts and not self.server.replies:
                 self.server.known[prompt] = self.server.texts.pop(0)
             reply = (
@@ -188,8 +183,6 @@ class SearchHandler(BaseHTTPRequestHandler):
         answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
         self.send_response(reply if isinstance(reply, int) else 200)
         self.send_header("Content-Type", "application/json")
-        if isinstance(reply, int) and reply < 400:
-            self.send_header("Location", self.server.redirects_to)
         self.send_header("Content-Length", str(len(answer) + (reply == BROKEN_OFF)))
         self.close_connection = reply == BROKEN_OFF
         self.end_headers()
@@ -443,6 +436,7 @@ class GepaRounds:
                 "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
                 "REEF_ROUND_FILE": str(round_file),
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
+                "REEF_MODELS_URL": f"http://127.0.0.1:{self.endpoint.server_port}/models",
                 **(environ or {}),
             },
             timeout=300,
@@ -1183,8 +1177,9 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: P
         # A proxy of the developer would take the call.
         "no_proxy": "*",
         "NO_PROXY": "*",
+        "REEF_MODELS_URL": "http://two.test",
     }
-    run = rounds(model_url="http://two.test", model_timeout_s=2)
+    run = rounds(model="big", model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
@@ -1208,6 +1203,32 @@ def test_a_reply_that_breaks_off_is_asked_again(rounds, model: SearchModel) -> N
     run.round(BROKEN_OFF)
     assert run.output.returncode == 0 and len(model.prompts) == 5
     assert run.state()["step"]["phase"] == "compare"
+
+
+@pytest.mark.integration
+def test_the_config_can_name_a_model_of_the_deployment(rounds, model: SearchModel) -> None:
+    run = rounds(model="big")
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    run.passed()
+    assert model.paths == ["/models/big/v1/chat/completions"] and run.state()["step"]["phase"] == "compare"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_model_that_only_a_person_can_correct_ends_the_run_with_the_reason(
+    rounds, model: SearchModel, status: int
+) -> None:
+    run = rounds(model="big")
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    reason = run.passed(status).finish_reason
+    assert reason is not None and f"the model big answered HTTP {status}: refused" in reason
+    assert ("Check the entry of the model in inference.models" in reason) == (status == 404) and len(
+        model.prompts
+    ) == 1
 
 
 def open_next_round(run: GepaRounds, waits: RoundRecord) -> None:
@@ -1234,30 +1255,11 @@ def test_an_iteration_ends_after_12_rounds_without_an_answer(rounds, tmp_path: P
         assert (waits.round, run.state()["waited"]) == (number, [*range(2, number + 1)])
         open_next_round(run, waits)
     run.passed(503)
-    assert "no child of candidate 0: no answer in 12 rounds: the model answered with status 503" in run.output.stdout
+    assert (
+        "no child of candidate 0: no answer in 12 rounds: the model active answered HTTP 503: refused"
+        in run.output.stdout
+    )
     assert [row["child_scores"] for row in run.proposals()] == [None] and run.state()["waited"] == []
-
-
-@pytest.mark.integration
-# Without its own handler, ``urllib`` follows the first one with a GET, and refuses the second one.
-@pytest.mark.parametrize("status", [302, 307])
-def test_a_model_call_follows_no_redirect(rounds, model: SearchModel, status: int) -> None:
-    elsewhere = SearchModel()
-    thread = threading.Thread(target=elsewhere.serve_forever, daemon=True)
-    thread.start()
-    model.redirects_to = f"http://localhost:{elsewhere.server_port}/v1/chat/completions"
-    try:
-        run = rounds()
-        run.script((0.25, 0.25), better=(0.5, 0.5))
-        run.passed()
-        run.passed()
-        record = run.passed(status)
-        assert record.finish_reason is not None and f"a redirect (HTTP {status})" in record.finish_reason
-        assert (elsewhere.get_count, elsewhere.prompts) == (0, [])
-    finally:
-        elsewhere.shutdown()
-        elsewhere.server_close()
-        thread.join()
 
 
 @pytest.mark.integration
@@ -1294,7 +1296,6 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
         ({"base_rules": ""}, "holds no file of rules"),
         ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
         ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
-        ({"model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
 def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:

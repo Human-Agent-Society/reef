@@ -35,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from algorithm import ReplyError, curate, reflect
-from models import ModelUnavailableError, NoReplyError, model_of
+from models import Model, ModelUnavailableError, NoReplyError
 from playbook import Playbook, bullet_tags, merged, normalized, playbook_in, rules_with
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
@@ -83,7 +83,7 @@ number = reef.round.round
 serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add a playbook to")
-model = model_of(reef, config)
+model = Model(reef, str(config.get("model") or "active"), float(config.get("model_timeout_s", 600)))
 if 2 * model.timeout_s > RUN_SECONDS:
     raise SystemExit(f"model_timeout_s is at most {RUN_SECONDS // 2}: a run makes two calls in one round")
 

@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 
 from reef.control.recipe.sources import RecipeSourceError, RecipeSources, unpack_source
 from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
-from reef.core.http.public import EVALUATION, ROUND
+from reef.core.http.public import EVALUATION, NAMED_MODELS, ROUND
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTaskError, write_round_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
@@ -95,6 +95,13 @@ def served_model_url(served_url: str, scenario: str) -> str:
     routes: what ``src`` gets as ``REEF_MODEL_GATEWAY_URL``. An OpenAI client takes it with ``/v1``, an Anthropic
     client as it is."""
     return served_url.rstrip("/") + EVALUATION.format(scenario=urllib.parse.quote(scenario, safe=""))
+
+
+def named_models_url(served_url: str, scenario: str) -> str:
+    """The base URL of the calls of ``scenario``'s rounds to the models of ``inference.models``, at the
+    ``served_url`` of the model routes: what ``src`` gets as ``REEF_MODELS_URL``. A script adds ``/<name>``, and an
+    OpenAI client also ``/v1``."""
+    return served_url.rstrip("/") + NAMED_MODELS.format(scenario=urllib.parse.quote(scenario, safe=""))
 
 
 class RoundTrialWorker(QueueWorker):
@@ -194,17 +201,15 @@ class RoundTrialWorker(QueueWorker):
                         f"the round's tokens expire in {max(remaining, 0):.0f} s, before its trial could end"
                     )
                 carried = unpack_carry(work.carry, manifest.carry, root / "carried")
+                served_url = self.served_url or self.recipe_api_url
                 task = write_round_task(
                     recipe,
                     manifest,
                     self.context(manifest, work),
                     RoundNetwork(
                         round_routes_url(self.recipe_api_url, scenario),
-                        (
-                            served_model_url(self.served_url or self.recipe_api_url, scenario)
-                            if self.serves_model(scenario)
-                            else None
-                        ),
+                        named_models_url(served_url, scenario),
+                        served_model_url(served_url, scenario) if self.serves_model(scenario) else None,
                         restricted=self.environment != "docker",
                     ),
                     root / "task",
@@ -268,4 +273,11 @@ class RoundTrialWorker(QueueWorker):
         return manifest.src.timeout_seconds + tests + TRIAL_OVERHEAD_SECONDS
 
 
-__all__ = ["RoundTrialWorker", "pack_carry", "round_routes_url", "served_model_url", "unpack_carry"]
+__all__ = [
+    "RoundTrialWorker",
+    "named_models_url",
+    "pack_carry",
+    "round_routes_url",
+    "served_model_url",
+    "unpack_carry",
+]
