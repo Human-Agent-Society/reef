@@ -85,23 +85,25 @@ def test_sao_parser_converts_rows_and_preserves_masks_and_source_fields() -> Non
                     producing_artifact_id=None,
                     rollout_created_at=None,
                 ),
+                # An observation token.
+                _sao_row("c", loss_mask=[1, 0, 1], action_mask=[1, 0, 1]),
             ]
         ),
         resolve_loss_family(SAO),
     )
 
     assert converted["loss"] == "sao"
-    assert converted["tokens"] == [[9, 1, 2, 3], [9, 1, 2, 3]]
-    assert converted["loss_masks"] == [[1, 1, 1], [1, 0, 1]]
-    assert converted["action_masks"] == [[1, 1, 1], [1, 1, 1]]
-    assert converted["rewards"] == [0.5, 1.0]
-    assert converted["response_lengths"] == [3, 3]
-    assert converted["rollout_log_probs"] == [[-0.1, -0.2, -0.3], [-0.1, -0.2, -0.3]]
+    assert converted["tokens"] == [[9, 1, 2, 3]] * 3
+    assert converted["loss_masks"] == [[1, 1, 1], [1, 0, 1], [1, 0, 1]]
+    assert converted["action_masks"] == [[1, 1, 1], [1, 1, 1], [1, 0, 1]]
+    assert converted["rewards"] == [0.5, 1.0, 0.5]
+    assert converted["response_lengths"] == [3, 3, 3]
+    assert converted["rollout_log_probs"] == [[-0.1, -0.2, -0.3]] * 3
     # The producing artifact and timestamp support the producing-artifact and queue-age metrics.
-    assert converted["producing_artifact_ids"] == ["artifact-3", None]
-    assert converted["rollout_created_ats"] == [1234.5, None]
+    assert converted["producing_artifact_ids"] == ["artifact-3", None, "artifact-3"]
+    assert converted["rollout_created_ats"] == [1234.5, None, 1234.5]
     # No comparison-group barrier: one rollout per id, and no advantages.
-    assert converted["rollout_ids"] == [0, 1]
+    assert converted["rollout_ids"] == [0, 1, 2]
     assert "advantages" not in converted
 
 

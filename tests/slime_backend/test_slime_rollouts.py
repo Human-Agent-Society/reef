@@ -501,6 +501,7 @@ class BlockingLab(AgentLab):
         super().__init__()
         self.lock = threading.Lock()
         self.two_running = threading.Event()
+        self.three_running = threading.Event()
         self.release = threading.Event()
         self.running = 0
         self.most = 0
@@ -511,6 +512,8 @@ class BlockingLab(AgentLab):
             self.most = max(self.most, self.running)
             if self.running == 2:
                 self.two_running.set()
+            elif self.running == 3:
+                self.three_running.set()
         self.release.wait(5)
         with self.lock:
             self.running -= 1
@@ -528,8 +531,8 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
         rollouts = [asyncio.create_task(session.run(name, Path(path), index)) for index in range(5)]
         # The loop goes on while two agents block, and it alone releases them.
         assert await asyncio.to_thread(lab.two_running.wait, 5)
-        # Time for a third rollout to start, if nothing bounds them.
-        await asyncio.sleep(0.05)
+        # Without a bound, a third rollout starts while the first two block.
+        assert not await asyncio.to_thread(lab.three_running.wait, 0.2)
         lab.release.set()
         await asyncio.gather(*rollouts)
 
