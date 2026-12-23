@@ -10,6 +10,7 @@ import os
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,6 +31,7 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES
@@ -37,6 +39,7 @@ from reef.core.http.web import service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
@@ -221,6 +224,20 @@ def create_harness_app(
 
     own_dispatcher(app, dispatcher)
     return app
+
+
+@dataclass(frozen=True)
+class DirectoryScenarios(KnownScenarios):
+    """The scenarios that control's registry has loaded or registered (``ScenarioDirectory.has``).
+
+    Values: ``directory`` is the dispatcher's scenario directory. Purpose: the ``KnownScenarios`` of the inference
+    replica that control's own process runs.
+    """
+
+    directory: ScenarioDirectory
+
+    def has(self, scenario: str) -> bool:
+        return self.directory.has(scenario)
 
 
 def register_routed_chat(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -533,6 +550,7 @@ def create_app(
                 for_codex=harness_adapter(dispatcher.live) == "codex",
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
+                scenarios=DirectoryScenarios(dispatcher.scenarios),
             )
         else:
             replica = None

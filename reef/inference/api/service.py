@@ -20,7 +20,8 @@ Routes:
   round while the round runs it (``reef.control.recipe.round_access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
-- ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state.
+- ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state, or
+  ``not_serving`` for a scenario that serves nothing; 404 ``scenario_not_found`` for an unknown scenario.
 - ``GET /reef/scenarios/{s}/inference/target?model=active``: an exact binding for one non-streaming artifact chat call.
   Both binding headers opt in to strict validation and disable replica retries; other calls keep the existing rules.
 
@@ -61,6 +62,7 @@ import hashlib
 import json
 import logging
 import re
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,7 +72,8 @@ from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.artifact.backend import ArtifactBackend
+from reef.core.errors import INFERENCE_ABORT_ERROR, ScenarioNotFoundError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -121,12 +124,41 @@ CLIENT_CLOSED_REQUEST_STATUS = 499
 INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
 
 
+class KnownScenarios(ABC):
+    """Which scenarios exist, for the inference status read.
+
+    Values: ``has(scenario)`` is True when the deployment holds the scenario ``scenario``, and False otherwise. It
+    reads without loading the scenario and changes nothing.
+
+    Purpose: ``InferenceReplica.startup_status`` asks it for a scenario without a serving request, to answer
+    ``scenario_not_found`` (404) for an unknown scenario and the state ``not_serving`` for a known one.
+    ``RegisteredScenarios`` reads the artifact store; control's app reads its scenario registry.
+    """
+
+    @abstractmethod
+    def has(self, scenario: str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class RegisteredScenarios(KnownScenarios):
+    """The scenarios whose registration the deployment's artifact store holds (``ArtifactBackend.has_registration``).
+
+    Values: ``artifacts`` is the deployment's artifact store. Purpose: the inference service's ``KnownScenarios``.
+    """
+
+    artifacts: ArtifactBackend
+
+    def has(self, scenario: str) -> bool:
+        return self.artifacts.has_registration(scenario, fresh=True)
+
+
 @dataclass
 class InferenceReplica:
     """One inference replica.
 
     Values: ``cache`` reads local routes. ``serving_status`` reads startup work through the deployment's queue
-    transport. ``storage`` holds each scenario's records and commit history.
+    transport. ``storage`` holds each scenario's records and commit history. ``scenarios`` tells which scenarios
+    exist (``KnownScenarios``); None means that the replica cannot tell, and then it reads every scenario as known.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
@@ -142,6 +174,7 @@ class InferenceReplica:
     timeout_seconds: float = 300.0
     for_codex: bool = False
     connections: ProviderConnections = field(default_factory=ProviderConnections)
+    scenarios: KnownScenarios | None = None
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
@@ -206,39 +239,75 @@ class InferenceReplica:
             store.close()
         return item.agent_record_id
 
-    def startup_status(self, scenario: str, model: str = ACTIVE) -> dict[str, JsonValue]:
+    def startup_status(
+        self, scenario: str, model: str = ACTIVE, *, check_scenario: bool = True
+    ) -> dict[str, JsonValue]:
         """Read the current serving work's artifact, state, and safe error without changing it, and for a ready
         artifact its engine's state (``engine_state``, RFC #1269).
 
         The model is ``active``, an active artifact alias, or an artifact served beside it. An artifact that a
         published route of the model serves already is ``ready``, whatever the state of the work: one request serves
         the active artifact and each beside one, and the start of one does not change the others.
-        Unknown models answer 404; an unreadable or invalid work item answers 503.
+
+        A scenario without a serving request, or whose current request withdraws its routes, has the state
+        ``not_serving`` when ``scenarios`` knows it, and raises ``ScenarioNotFoundError`` (404) otherwise.
+        ``requested_artifact_id`` is the artifact that the request asks for (also ``artifact_id``),
+        ``served_artifact_id`` the artifact of the model's published route, and ``generation`` the
+        ``created_sequence`` of the current request: it increases each time control asks for another serving.
+        Each is None when there is none. Unknown models answer 404; an unreadable or invalid work item answers 503.
         """
         try:
             item = self.serving_status.current_request(scenario)
         except (SQLAlchemyError, ReefError, OSError, ValueError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if item is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
         try:
-            request = SERVE_KIND_CONTRACT.payload_of(item).request
-            reports = SERVE_KIND_CONTRACT.progress_of(item)
+            request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
+            reports = () if item is None else SERVE_KIND_CONTRACT.progress_of(item)
         except MessageError as exc:
-            logger.warning("The serving request %s of %s is not valid: %s", item.id, scenario, exc)
+            logger.warning("The serving request of %s is not valid: %s", scenario, exc)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if request is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
+        if item is None or request is None:
+            if check_scenario and self.scenarios is not None:
+                try:
+                    known = self.scenarios.has(scenario)
+                except (ReefError, OSError) as exc:
+                    logger.warning("Could not check scenario registration for %s: %s", scenario, type(exc).__name__)
+                    raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+                if not known:
+                    raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            try:
+                route = self.cache.read_named(scenario, model)
+            except (NotServedError, StaleServedModelsError, LookupError):
+                route = None
+            return {
+                "artifact_id": None,
+                "requested_artifact_id": None,
+                "served_artifact_id": None if route is None else route.artifact_id,
+                "generation": None if item is None else item.created_sequence,
+                "state": "not_serving",
+                "error": None,
+                "engine": None,
+                "engine_detail": None,
+                "engine_replicas": None,
+                "startup": None,
+            }
         artifact_id = request.artifact_id
         if model not in (ACTIVE, artifact_id) and model not in request.aliases:
             if model not in request.beside:
                 raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
         try:
-            route = self.cache.read(scenario, model)
+            route = self.cache.read_named(scenario, model)
         except (NotServedError, StaleServedModelsError, LookupError):
-            route = None
+            if model == request.artifact_id:
+                try:
+                    route = self.cache.read_named(scenario, ACTIVE)
+                except (NotServedError, StaleServedModelsError, LookupError):
+                    route = None
+            else:
+                route = None
+        served_artifact_id = None if route is None else route.artifact_id
         if item.state == "finished" or (route is not None and route.artifact_id == artifact_id):
             # A published route serves the artifact already: the request that starts another artifact beside it, or
             # its failure, does not change this artifact's state.
@@ -256,6 +325,9 @@ class InferenceReplica:
             steps = reported_steps(reports, artifact_id, item.created_at, None)
         return {
             "artifact_id": artifact_id,
+            "requested_artifact_id": artifact_id,
+            "served_artifact_id": served_artifact_id,
+            "generation": item.created_sequence,
             "state": state,
             "error": startup_error(item.error) if state == "failed" else None,
             "engine": engine,
@@ -301,7 +373,13 @@ class InferenceReplica:
                 return await asyncio.to_thread(self.route, scenario, payload, session_key, refresh=refresh)
             return await asyncio.to_thread(self.cache.read, scenario, payload.get("model"), refresh=refresh), None
         except NotServedError as exc:
-            status = await asyncio.to_thread(self.startup_status, scenario, ACTIVE if name is None else name)
+            # A model call to a scenario that serves nothing, or to no scenario, answers 404 as it always has.
+            unserved = f"scenario {scenario!r} has no inference startup request"
+            status = await asyncio.to_thread(
+                self.startup_status, scenario, ACTIVE if name is None else name, check_scenario=False
+            )
+            if status["state"] == "not_serving":
+                raise web.HTTPNotFound(text=unserved) from exc
             if status["state"] in ("pending", "starting"):
                 raise web.HTTPServiceUnavailable(
                     text=json.dumps(
@@ -710,4 +788,4 @@ class InferenceReplica:
         return response
 
 
-__all__ = ["INFERENCE_PATHS", "InferenceReplica"]
+__all__ = ["INFERENCE_PATHS", "InferenceReplica", "KnownScenarios", "RegisteredScenarios"]

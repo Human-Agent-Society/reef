@@ -216,7 +216,13 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
             client = TestClient(TestServer(create_app(dispatcher)))
             await client.start_server()
             try:
-                assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
+                # The scenario exists and serves nothing; another name is no scenario.
+                status = await client.get("/reef/scenarios/roleplay/inference/status")
+                assert status.status == 200
+                assert (await status.json())["state"] == "not_serving"
+                missing = await client.get("/reef/scenarios/nowhere/inference/status")
+                assert missing.status == 404
+                assert (await missing.json())["error"]["code"] == "scenario_not_found"
                 response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
                 assert response.status == 404, await response.text()
                 assert "has no inference startup request" in await response.text()

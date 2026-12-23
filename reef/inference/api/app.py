@@ -17,7 +17,7 @@ from reef.core.http.web import add_public_route, service_application
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica
+from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica, KnownScenarios
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
@@ -145,6 +145,7 @@ def deployment_replica(
     for_codex: bool,
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
+    scenarios: KnownScenarios | None = None,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -154,6 +155,7 @@ def deployment_replica(
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``).
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -169,6 +171,7 @@ def deployment_replica(
         timeout_seconds,
         for_codex,
         ProviderConnections(connection_limit),
+        scenarios,
     )
 
 
@@ -182,8 +185,10 @@ def build_inference_app(
     max_cache_age_seconds: float = 300.0,
     timeout_seconds: float = 300.0,
     for_codex: bool = False,
+    scenarios: KnownScenarios | None = None,
 ) -> web.Application:
-    """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens."""
+    """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens.
+    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``)."""
     replica = InferenceReplica(
         ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds),
         coordination.serving_requests,
@@ -191,6 +196,7 @@ def build_inference_app(
         engines,
         timeout_seconds,
         for_codex,
+        scenarios=scenarios,
     )
     app = service_application(tokens, evaluation_tokens=evaluation_tokens)
     add_inference_routes(app, replica)
