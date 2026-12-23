@@ -1,10 +1,11 @@
 Proposed generic task exchange
 ==============================
 
-This proposed exchange shows Control submitting a job and Training executing
-it through Data Service. For an example that runs on the current server, see
-`the training job API <runtime-training.rst>`__. The complete
-JSON bodies below illustrate the proposed contract.
+This exchange shows Control submitting a job and Training executing it through
+Data Service. The complete JSON bodies illustrate the proposed contract.
+
+**Status: proposal.** The server does not expose these paths. For an example that
+runs on the current server, see `the training job API <runtime-training.rst>`__.
 
 Control already holds its `owner lease <resources.rst>`__, has prepared the job
 data and has received any required training check. The training backend and

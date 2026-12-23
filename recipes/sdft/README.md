@@ -14,7 +14,6 @@ reference implementation is [idanshen/Self-Distillation](https://github.com/idan
   - **Two GPUs**, one to serve the model and one to train it, inside the Reef GPU image
     (`docker/Dockerfile.reef`).
   - `Qwen/Qwen2.5-1.5B-Instruct` in `~/models/Qwen2.5-1.5B-Instruct`.
-  - One chat template for serving and training.
 
 ## Run the example
 
@@ -22,15 +21,22 @@ Start Reef with the quickstart's deployment file:
 
 ```bash
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
-export REEF_TOKEN=reef-local
-reef serve -c recipes/sdft/examples/quickstart/serve.yaml
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef serve -c recipes/sdft/examples/quickstart/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario,
 `sdft-quickstart`, and run the client:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
   --config @recipes/sdft/examples/quickstart/config.json
 python recipes/sdft/examples/quickstart/client.py
@@ -49,41 +55,54 @@ reef recipe status sdft-quickstart
 reef recipe stop sdft-quickstart RUN_ID
 ```
 
-Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url` of
-`serve.yaml`: `http://host.docker.internal:8900`. Docker Desktop gives the host this name. On Linux, Docker does not
-give it by default: bind Reef to an address that the container reaches, such as `reef.host: 0.0.0.0` (Reef then
-needs a token), and set `reef.recipe-api-url` to an address of the host that the container reaches, such as the
-address of Docker's bridge, `http://172.17.0.1:8900`.
-
 ## What it trains
 
-The served model's weights. Each report references one model call and gives a demonstration:
+The served model's weights. The served model that reads the demonstration in its prompt is the teacher. The same model
+without it is the student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response.
+Serving and training must use the same chat template.
+
+### The report
+
+The client sends one report for each model call, to `POST /reef/report` or with `ReefClient.report`:
 
 ```json
 {"references": ["<inference receipt>"], "metadata": {"teacher_context": "<demonstration>"}}
 ```
 
-Each round of `recipe/src/run.py` does two things:
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `references` | list of one string | yes | The receipt of the call whose answer trains. |
+| `metadata.teacher_context` | string | yes | The demonstration, which only the teacher reads. |
+| `score` | number | no | Reef keeps it with the sample. It does not enter the loss. |
 
-1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
-   has no `tests/`, so the last candidate of a round serves.
-2. It takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
-   stale when a version older than the serving one answered its call (`max_artifact_lag`). It writes a teacher
-   request for each: the student's request with the demonstration block. It registers the reports with these
-   requests as a trajectory set, in which each report is one sample, the model's own answer. Then it trains the
-   built-in `sdft` algorithm on the set.
+A report trains nothing in these cases:
 
-A report trains nothing when its `teacher_context` is no text, when it does not reference exactly one call, or when
-that call has no reply.
+- `teacher_context` is no string. Without `teacher_context`, the report trains with an empty demonstration, so always
+  send it.
+- It does not reference exactly one call.
+- The call has no reply, or the token limit cut its reply.
 
-The next round opens when the job ends. It proposes the artifact and starts no job; the round after it finds the new
-version as the serving one, and reads on. Without a job, it opens when a report came after the last report read for
-each report that is missing. A round that fails runs again, and repeats the same calls with the same
-keys.
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 
-The served model that reads the demonstration in its prompt is the teacher. The same model without it is the
-student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response. Scores do not
-enter the loss.
+### How a round goes
+
+Each round of `recipe/src/run.py` does one of these:
+
+1. When the round before started a training job, and the job finished, it proposes the job's artifact and starts no job.
+   The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
+   the serving one, and reads on.
+2. Else it takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
+   stale when none of the last `max_artifact_lag + 1` versions that served answered its call. Then it:
+   - writes a teacher request for each report: the student's request with the demonstration block;
+   - registers the reports with these requests as a trajectory set, in which each report is one sample, the model's own
+     answer;
+   - trains the built-in `sdft` algorithm on the set. The next round opens when the job ends.
+
+Without enough reports, the round starts no job. The next round opens when as many new reports came as are missing. It
+then reads all reports since the last job again.
+
+A round that fails runs again, up to three attempts, and repeats the same calls with the same keys. When a job fails,
+its reports do not train again: the next round reads the reports after them.
 
 ## When to use it
 
@@ -96,54 +115,69 @@ Use another algorithm for other feedback:
 
 ## Configuration
 
-Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` changes key by key):
+### Recipe config
 
-- `job_samples`: the reports of one job (4). Set Slime's `global-batch-size` to the same number, so that one job is
-  one optimizer step. The quickstart's client sends the next reports after the new artifact serves, so each job
-  trains the responses of the weights that it starts from.
-- `max_artifact_lag`: how many versions older than the serving one the version that answered a report's call may be
-  (0). A staler report does not train, and does not count for `job_samples`. The versions that a round of this run
-  found serving count, not one that served only between two rounds.
-- `max_teacher_tokens`: the longest teacher sequence (the request, the demonstration and the response) that trains
-  (2048); 0 is no limit. Set it to the trainer's `seq-length` or less.
-- `job_parameters`: the parameters of each training job, which the training backend checks. A key of `--config`
-  replaces the whole key of the manifest, so a `job_parameters` of `--config` must repeat `algorithm_options`
-  ([`examples/quickstart/config.json`](examples/quickstart/config.json)).
-  - `options`: Slime's training hyperparameters of each job, such as `global-batch-size` and `lr`. Training refuses
-    `calculate-per-token-loss` with a `skip-response-tokens` option above 0.
-  - `algorithm_options`: the options of the `sdft` algorithm and its
-    [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
-    `sdft-<name>`. `divergence: forward` is SDFT's own loss, KL(teacher || student).
-  - `algorithm_options.teacher-update-rate`: the self-teacher is a copy of the weights that a job starts with, and
-    this rate moves it between the steps of one job (0.01).
-  - `algorithm_options.teacher` and `top-k`: SDFT's method is `teacher: self` with `top-k: 0`. With
-    `teacher: separate` or a `top-k` above 0, the workers run the general functions of the distillation base.
-  - `algorithm_options.importance-sampling-cap`: the importance weight compares the trainer with the sampler when
-    every sample records the sampler's log-probabilities, and with the job's start weights otherwise.
+The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml):
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `job_samples` | integer | `4` | The reports of one job. Set Slime's `global-batch-size` to the same number, so that one job is one optimizer step. |
+| `max_teacher_tokens` | integer | `2048` | The longest teacher sequence (the request, the demonstration and the response) that trains, in tokens; `0` is no limit. Set it to the trainer's `seq-length` or less. |
+| `max_artifact_lag` | integer | `0` | How many versions older than the serving one the version that answered a report's call may be. An older one makes the report stale: it does not train, and does not count for `job_samples`. |
+| `job_parameters.options` | object | none | Slime's training hyperparameters of each job, such as `global-batch-size` and `lr`. |
+| `job_parameters.algorithm_options` | object | `{divergence: forward}` | The options of the `sdft` algorithm, in the next table. |
+
+`reef recipe run --config` takes a JSON object, or `@PATH` of a JSON file, and merges it into these keys. Nested
+objects merge key by key too.
+
+[`examples/quickstart/config.json`](examples/quickstart/config.json) holds the options of the quickstart.
+`--model` names the model of a new scenario. The quickstart's `serve.yaml` names no model.
+
+The versions that a round of this run found serving count for `max_artifact_lag`. A version that served only between two
+rounds does not count.
+
+The quickstart's client sends the next reports after the new artifact serves, so each job trains the responses of the
+weights that it starts from.
+
+The keys of `algorithm_options` that a reader changes. Each is the Slime flag `sdft-<name>`, and
+[`DistillAlgorithmSettings`](../../reef/train/slime_backend/objectives/distill/algorithm.py) describes them all:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `divergence` | string | `forward` | The loss at each token. `forward` is SDFT's own: `KL(teacher \|\| student)`. |
+| `teacher` | string | `self` | Who scores the student's response. `self` is SDFT's method: a copy of the weights that a job starts with. |
+| `teacher-update-rate` | number, 0 to 1 | `0.01` | How far the self-teacher moves toward the student after each step of one job. `0` freezes it. |
+| `top-k` | integer | `0` | The token IDs of each position that the loss compares. `0` is SDFT's method: the whole vocabulary. |
+| `importance-sampling-cap` | number | `2.0` | The largest importance weight; `0` turns the weights off. The weight compares the trainer with the sampler when every sample records the sampler's log-probabilities, and with the job's start weights otherwise. |
+| `skip-response-tokens` | integer | `0` | The first response tokens that the loss leaves out. With a value above 0, training refuses `calculate-per-token-loss`. |
+
+With `teacher: separate` or a `top-k` above 0, the workers run the general functions of the distillation base.
 
 The demonstration block of the teacher prompt is `DEMONSTRATION_TEMPLATE` in
 [`recipe/src/run.py`](recipe/src/run.py), the block of the reference implementation. A `register_set` request holds
 the teacher requests of up to 1000 reports and is at most 64 MiB: for a job of many long requests, lower `SET_RECORDS`
 in the script.
 
-`--model` names the model of a new scenario. The quickstart's `serve.yaml` names no model.
+### Deployment file
 
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+The keys of `serve.yaml` ([the deployment file](../../docs/reference/configuration.rst)) that the recipe needs:
 
-- `reef.recipe-sources`: where Reef keeps the recipe directories that `reef recipe run` uploads.
-- `reef.recipe-api-url`: the address at which a round's container reaches Reef.
-- `training.options`: Slime's GPUs, parallelism and model architecture flags. `seq-length` is the longest sequence
-  that trains.
+| Key | Meaning |
+| --- | --- |
+| `reef.recipe-sources` | Where Reef keeps the recipe directories that `reef recipe run` uploads. |
+| `reef.recipe-api-url` | The address at which a round's container reaches Reef. |
+| `training.options` | Slime's GPUs, parallelism and model architecture flags. `seq-length` is the longest sequence that trains. |
 
 The [settings reference](../../docs/reference/configuration-settings.rst) lists every key of `serve.yaml`.
 
 ## The skill stream example
 
 [SDFT on a skill stream](examples/skill_stream/README.md) trains Qwen2.5-7B-Instruct on Tool Use and then on Science
-Q&A, scores both skills every ten steps, and compares SDFT with an SFT control. It needs eight GPUs, four to train
-and four to serve, and `uv` on the host. It does not use the recipe directory yet: its `run.py` mounts its own
-`recipe.yaml`, a recipe file of the same built-in classes, on the scenario of each stage with `reef scenario mount`.
-Its README gives the protocol and its settings.
+Q&A, and scores both skills every ten steps. Its recorded run is compared with an SFT control. It needs eight GPUs, four
+to train and four to serve, and `uv` on the host.
+
+It does not use the recipe directory yet. Its `run.py` mounts a recipe file of the same built-in classes, its own
+`recipe.yaml`, on the scenario of each stage, as `reef scenario mount` does.
 
 ```bash
 hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
@@ -173,7 +207,7 @@ sdft/
       serve.yaml         a deployment on two GPUs
       config.json        the Slime job parameters, for --config of reef recipe run
       client.py          calls the model, reports each answer with a demonstration, waits for the new version
-    skill_stream/        Tool Use, then Science Q&A, against an SFT control (a recipe file)
+    skill_stream/        Tool Use, then Science Q&A, with a recipe file
 ```
 
 The algorithm ships with Reef, one file for each service that runs a part:

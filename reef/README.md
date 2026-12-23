@@ -49,8 +49,9 @@ Manages the scenarios and runs their training in the background.
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, its runs,
+    and the loop that opens and decides their rounds. For a recipe class: the contract, its loading, and the decision
+    interface between control and the recipe.
 
 ### Domain
 
