@@ -5,6 +5,9 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
+from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
+from tests.support.polling import wait_until
+from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples.tttd.harness.run_controller import (
     ReefTrainingStatusClient,
@@ -263,56 +266,50 @@ def test_controller_fails_when_the_steps_training_job_failed(tmp_path) -> None:
         controller.run(1)
 
 
-@pytest.mark.unit
-def test_status_client_reads_authenticated_public_training_status() -> None:
-    observed = {}
+@pytest.mark.integration
+def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraining) -> None:
+    client = ReefTrainingStatusClient(training.url + "/", token=TOKEN)
 
-    class _Response:
-        def __enter__(self):
-            return self
+    def read() -> ScenarioTrainingStatus:
+        status = client.scenario_status(SCENARIO)
+        assert status is not None
+        return status
 
-        def __exit__(self, *_args):
-            return False
+    # Before the first job.
+    first = read()
+    assert (first.finished_jobs, first.running_job_id, first.failed_steps) == (0, None, ())
+    # The job of step 0 runs, and its checkpoint serves after it.
+    training.report_step(0)
+    wait_until(lambda: read().running_job_id is not None)
+    running = read()
+    assert (running.finished_jobs, running.running_job_id) == (0, training.component.running_job().job_id)
+    training.component.finish({}, {})
+    wait_until(lambda: read().finished_jobs == 1 and read().served_artifact_id != first.served_artifact_id)
+    finished = read()
+    assert (finished.running_job_id, finished.failed_job_error) == (None, None)
+    assert finished.served_artifact_id
+    # The job of step 1 fails.
+    training.report_step(1)
+    wait_until(lambda: read().running_job_id is not None)
+    training.component.fail("RuntimeError: out of memory")
+    wait_until(lambda: read().finished_jobs == 2)
+    failed = read()
+    assert failed.failed_job_error == "RuntimeError: out of memory"
+    assert failed.served_artifact_id == finished.served_artifact_id
 
-        def read(self):
-            return json.dumps(
-                {
-                    "error": None,
-                    "preload_errors": {},
-                    "scenarios": {
-                        "smoke": {
-                            "commit_number": 3,
-                            "training_job": None,
-                            "finished_jobs": 1,
-                            "last_training_commit": {
-                                "commit_number": 3,
-                                "metrics": {"training_job": {"job_id": "job-0", "event": "finished"}},
-                            },
-                            "served_artifact_id": "v1",
-                            "job_data_ready": False,
-                            "pipeline": {"failed_steps": []},
-                        }
-                    },
-                }
-            ).encode()
 
-    def opener(request, *, timeout):
-        observed.update(url=request.full_url, authorization=request.get_header("Authorization"), timeout=timeout)
-        return _Response()
+@pytest.mark.integration
+def test_the_status_client_reads_a_discarded_step_and_an_unknown_scenario(training: ServedTraining) -> None:
+    client = ReefTrainingStatusClient(training.url, token=TOKEN)
+    training.discard_step(0, ("v1", "v2"))
 
-    status = ReefTrainingStatusClient(
-        "http://reef:8900/",
-        token="secret",
-        timeout_s=7,
-        opener=opener,
-    ).scenario_status("smoke")
+    status = client.scenario_status(SCENARIO)
 
-    assert status == _status(1, "v1")
-    assert observed == {
-        "url": "http://reef:8900/reef/status",
-        "authorization": "Bearer secret",
-        "timeout": 7.0,
-    }
+    assert status is not None
+    assert status.failed_steps == (ScenarioTrainingFailure(0, "mixed_artifact_ids", ("v1", "v2")),)
+    assert client.scenario_status("unknown") is None
+    with pytest.raises(RuntimeError, match="401"):
+        ReefTrainingStatusClient(training.url, token="other").scenario_status(SCENARIO)
 
 
 @pytest.mark.unit

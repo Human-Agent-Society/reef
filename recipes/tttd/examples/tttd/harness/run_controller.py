@@ -61,7 +61,7 @@ class ScenarioTrainingStatus:
 
     ``finished_jobs`` is the number of training jobs that ended, a
     non-negative int; one job trains one search step. ``running_job_id`` is
-    the running job's ID, or ``None`` while no job runs. ``served_artifact_id``
+    the ID of a running job, the first when several run, or ``None`` while no job runs. ``served_artifact_id``
     is the ID of the artifact that serves the scenario's requests, or ``None``. ``failed_steps`` are the TTTD steps
     the samples class discarded. ``failed_job_error`` is the error of the last
     commit's job when that job failed, or ``None``. ``ReefTrainingStatusClient``
@@ -131,10 +131,11 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         finished_jobs = value.get("finished_jobs")
         if not isinstance(finished_jobs, int) or isinstance(finished_jobs, bool) or finished_jobs < 0:
             raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid finished_jobs {finished_jobs!r}")
-        running_job = value.get("training_job")
-        running_job_id = running_job.get("job_id") if isinstance(running_job, Mapping) else None
-        if running_job is not None and (not isinstance(running_job_id, str) or not running_job_id):
-            raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid training_job {running_job!r}")
+        running_jobs = value.get("training_jobs")
+        if not isinstance(running_jobs, list) or not all(
+            isinstance(job, Mapping) and isinstance(job.get("job_id"), str) and job["job_id"] for job in running_jobs
+        ):
+            raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid training_jobs {running_jobs!r}")
         served_artifact_id = value.get("served_artifact_id")
         if served_artifact_id is not None and (not isinstance(served_artifact_id, str) or not served_artifact_id):
             raise RuntimeError(
@@ -179,7 +180,7 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         )
         return ScenarioTrainingStatus(
             finished_jobs=finished_jobs,
-            running_job_id=running_job_id,
+            running_job_id=running_jobs[0]["job_id"] if running_jobs else None,
             served_artifact_id=served_artifact_id,
             job_data_ready=value.get("job_data_ready") is True,
             failed_steps=tuple(failed_steps),

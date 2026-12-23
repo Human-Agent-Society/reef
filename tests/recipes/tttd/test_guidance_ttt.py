@@ -15,6 +15,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
+from tests.support.polling import wait_until
+from tests.support.round_scripts import TOKEN
+
 from recipes.tttd.examples.guidance_ttt.harness import (
     ExecutionBackend,
     OpenAICompatibleExecutionClient,
@@ -44,7 +48,6 @@ from recipes.tttd.examples.guidance_ttt.harness.run_controller import (
     read_json,
     require_step_success,
     scenario_status,
-    wait_for_training_step,
     write_json,
 )
 from recipes.tttd.examples.guidance_ttt.harness.scorer import JudgeResult, JudgeScorer, Scorer, extract_solution_code
@@ -413,125 +416,102 @@ TRAIN_METRICS = {
 }
 
 
-def _job_commits(*, end_event: str = "finished", rollout_id: int = 0, error: str | None = None) -> list[dict]:
-    """The three commits of one job: its submission, its checkpoint and its end."""
-    job = {"job_id": "job-1", "backend": "slime"}
-    end = {**job, "event": end_event, **({} if error is None else {"error": error})}
-    return [
-        {"commit_number": 1, "metrics": {"training_job": {**job, "event": "submitted"}}},
-        {
-            "commit_number": 2,
-            "metrics": {**TRAIN_METRICS, "selected": True, "training_job": {**job, "event": "checkpoint", "step": 1}},
-        },
-        {"commit_number": 3, "metrics": {"rollout_id": rollout_id, "training_job": end}},
-    ]
+def _progress(training: ServedTraining, *, timeout_s: float = 60) -> StatusTrainingProgress:
+    return StatusTrainingProgress(training.url, SCENARIO, token=TOKEN, timeout_s=timeout_s, poll_interval_s=0.05)
 
 
-def _wait(statuses, commits=_job_commits, *, timeout_s: float = 1, expected_rollout_id: int = 0):
-    statuses = iter(statuses)
-    return wait_for_training_step(
-        status=lambda: scenario_status(next(statuses), "guidance-run"),
-        commits=lambda after_commit_number: commits(),
-        after=TrainingPosition(0, 0, None),
-        expected_rollout_id=expected_rollout_id,
-        timeout_s=timeout_s,
-        poll_interval_s=0,
-    )
+def _run_job(training: ServedTraining, progress: StatusTrainingProgress) -> TrainingPosition:
+    """Report step 0, and return the position of its job while it runs."""
+    training.report_step(0)
+    wait_until(lambda: progress.position().running_job_id is not None)
+    return progress.position()
 
 
-def test_training_wait_returns_the_checkpoint_once_the_job_ended() -> None:
-    running = _reef_status(commit_number=1, training_job={"job_id": "job-1"})
-    ended = _reef_status(commit_number=3, finished_jobs=1, served_artifact_id="artifact-1")
+@pytest.mark.integration
+def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: ServedTraining) -> None:
+    progress = _progress(training)
+    # A scenario that the status does not list yet has not trained.
+    assert StatusTrainingProgress(training.url, "unknown", token=TOKEN).position() == TrainingPosition(0, 0, None)
+    before = progress.position()
+    assert (before.finished_jobs, before.running_job_id) == (0, None)
 
-    outcome = _wait([_reef_status(), running, ended])
+    running = _run_job(training, progress)
+    job_id = training.component.running_job().job_id
+    assert (running.finished_jobs, running.running_job_id) == (0, job_id)
+    training.component.finish(TRAIN_METRICS, {"rollout_id": 0})
+    outcome = progress.wait_for_step(after=before, expected_rollout_id=0)
 
-    assert outcome == TrainingJobOutcome(
-        job_id="job-1",
-        rollout_id=0,
-        checkpoint_metrics=_job_commits()[1]["metrics"],
-        position=TrainingPosition(3, 1, None),
-        served_artifact_id="artifact-1",
-    )
+    assert (outcome.job_id, outcome.rollout_id) == (job_id, 0)
+    assert outcome.checkpoint_metrics.items() >= TRAIN_METRICS.items()
+    assert (outcome.position.finished_jobs, outcome.position.running_job_id) == (1, None)
+    assert outcome.position.commit_number > before.commit_number
+    assert outcome.served_artifact_id
 
 
-def test_training_wait_fails_on_a_failed_job_or_the_wrong_rollout() -> None:
-    ended = _reef_status(commit_number=3, finished_jobs=1)
+@pytest.mark.integration
+def test_training_wait_fails_on_a_failed_job(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    _run_job(training, progress)
+    training.component.fail("RuntimeError: out of memory")
 
-    with pytest.raises(RuntimeError, match="job-1 failed: RuntimeError: out of memory"):
-        _wait([ended], lambda: _job_commits(end_event="failed", error="RuntimeError: out of memory"))
+    with pytest.raises(RuntimeError, match="failed: RuntimeError: out of memory"):
+        progress.wait_for_step(after=before, expected_rollout_id=0)
+
+
+@pytest.mark.integration
+def test_training_wait_fails_on_the_wrong_rollout(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    _run_job(training, progress)
+    training.component.finish(TRAIN_METRICS, {"rollout_id": 4})
+
     with pytest.raises(RuntimeError, match="saved rollout 4, expected 0"):
-        _wait([ended], lambda: _job_commits(rollout_id=4))
+        progress.wait_for_step(after=before, expected_rollout_id=0)
 
 
-def test_training_wait_fails_when_tttd_reports_the_expected_step_failure() -> None:
-    failed = _reef_status(
-        failed_steps=[
-            {
-                "step": 1,
-                "reason": "mixed_artifact_ids",
-                "artifact_ids": ["artifact-old", "artifact-new"],
-            }
-        ],
-    )
+@pytest.mark.integration
+def test_training_wait_fails_when_tttd_reports_the_expected_step_failure(training: ServedTraining) -> None:
+    progress = _progress(training)
+    before = progress.position()
+    training.discard_step(1, ("artifact-old", "artifact-new"))
 
     with pytest.raises(
         RuntimeError,
         match=r"step 1 failed \(mixed_artifact_ids\).*artifact-old.*artifact-new",
     ):
-        _wait([failed], expected_rollout_id=1)
+        progress.wait_for_step(after=before, expected_rollout_id=1)
 
 
-def test_training_wait_fails_on_reef_training_error() -> None:
+@pytest.mark.integration
+def test_training_wait_fails_on_reef_training_error(training: ServedTraining) -> None:
     """Issue #344: a failure before the job must not look like a step still in progress."""
-    body = _reef_status(error="guidance-run: RuntimeError: failed before the training job was submitted")
+    body = {
+        **_progress(training).get_json("/reef/status"),
+        "error": "s: RuntimeError: failed before the training job was submitted",
+    }
 
     with pytest.raises(RuntimeError, match="failed before the training job was submitted"):
-        _wait([body], timeout_s=0.01)
+        scenario_status(body, SCENARIO)
 
 
-def test_training_wait_deadline_is_not_a_builtin_timeout(monkeypatch) -> None:
-    monotonic = iter([0.0, 0.0, 2.0])
-    monkeypatch.setattr(
-        "recipes.tttd.examples.guidance_ttt.harness.run_controller.time.monotonic",
-        lambda: next(monotonic),
-    )
+@pytest.mark.integration
+def test_training_wait_deadline_is_not_a_builtin_timeout(training: ServedTraining) -> None:
+    progress = _progress(training, timeout_s=0.2)
+    before = progress.position()
+    _run_job(training, progress)
 
-    with pytest.raises(GuidanceTrainingTimeoutError, match="rollout 11 did not complete after 1s") as raised:
-        _wait([_reef_status(commit_number=1, training_job={"job_id": "job-1"})], expected_rollout_id=11)
+    with pytest.raises(GuidanceTrainingTimeoutError, match=r"rollout 11 did not complete after 0\.2s") as raised:
+        progress.wait_for_step(after=before, expected_rollout_id=11)
 
     assert not isinstance(raised.value, TimeoutError)
 
 
-def _reef_status(
-    *,
-    error: str | None = None,
-    failed_steps: list[dict] | None = None,
-    commit_number: int = 0,
-    finished_jobs: int = 0,
-    training_job: dict | None = None,
-    served_artifact_id: str | None = None,
-) -> dict:
-    return {
-        "error": error,
-        "preload_errors": {},
-        "scenarios": {
-            "guidance-run": {
-                "commit_number": commit_number,
-                "training_job": training_job,
-                "finished_jobs": finished_jobs,
-                "served_artifact_id": served_artifact_id,
-                "pipeline": {"failed_steps": failed_steps or []},
-            }
-        },
-    }
-
-
-def test_status_progress_reads_reef_over_http(monkeypatch) -> None:
+def test_status_progress_reads_each_page_of_the_commits(monkeypatch) -> None:
     from recipes.tttd.examples.guidance_ttt.harness import run_controller
 
-    commits = _job_commits()
+    commits = [{"commit_number": number, "metrics": None} for number in (1, 2, 3)]
     pages = {
-        "/reef/status": {"error": None, "scenarios": {}},
         "/reef/scenarios/guidance-run/commits?after_commit_number=0&limit=100": {
             "commits": commits[:2],
             "next_after_commit_number": 2,
@@ -563,10 +543,8 @@ def test_status_progress_reads_reef_over_http(monkeypatch) -> None:
     monkeypatch.setattr(run_controller.urllib.request, "urlopen", urlopen)
     progress = StatusTrainingProgress("http://127.0.0.1:8900/", "guidance-run", token="reef-local")
 
-    # A scenario the status does not list yet has not trained.
-    assert progress.position() == TrainingPosition(0, 0, None)
     assert progress.commits_after(0) == commits
-    assert seen == [("Bearer reef-local", 30.0)] * 3
+    assert seen == [("Bearer reef-local", 30.0)] * 2
 
     with pytest.raises(ValueError, match="training timeout"):
         StatusTrainingProgress("http://127.0.0.1:8900", "guidance-run", timeout_s=0)
