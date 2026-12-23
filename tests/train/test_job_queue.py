@@ -31,6 +31,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
+from reef.control.workers import work_retention
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -342,6 +343,10 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     queue.take(JOBS_QUEUE, "training-0", [job_kind("old-release")])
     entry = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
     queue.append_progress(JOBS_QUEUE, "old", "training-0", entry, number=0)
+    current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
+    queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
+    # The listing shows only the checkpoints of the current form, also after the item is quarantined below.
+    assert scenario_jobs(queue, "s")[0]["checkpoints"] == [current]
 
     state = JobLoopState("steps:base", (RunningJob("old", "steps:base"),))
     ended = JobLoopState.from_dict(loop.poll(state).result.state)
@@ -353,7 +358,7 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     assert queue.read(JOBS_QUEUE, "old").state == "failed"
     assert view.status("old").state == "failed"
     view.cancel("old")
-    assert [listed["id"] for listed in scenario_jobs(queue, "s")] == ["old"]
+    assert [(listed["id"], listed["checkpoints"]) for listed in scenario_jobs(queue, "s")] == [("old", [current])]
 
     # The trainer goes on: its next job is checked and runs.
     submit(view, job("next"))
@@ -1120,8 +1125,8 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
-        kept = discard_ended_content(queue, backends, ended_before=now - 100, give_up_before=now - 200)
-        return queue.maintenance.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
+        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        return sweeper.sweep()
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
     assert sweep(ended_at + 101) == 2
@@ -1141,7 +1146,6 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     queue.cancel(JOBS_QUEUE, "c", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "c").ended_at
     assert sweep(ended_at + 101) == 0 and sweep(ended_at + 201) == 1
-    assert sweeper.sweep() == 0
 
 
 class UnansweringMaintenance:
@@ -1213,18 +1217,6 @@ def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_pat
     queue.cancel(JOBS_QUEUE, "j1", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "j1").ended_at
     assert discard_ended_content(queue, NoStore(), ended_before=ended_at + 1, give_up_before=0.0) == ()
-
-
-@pytest.mark.unit
-def test_the_job_listing_shows_only_checkpoints_of_the_current_form(tmp_path):
-    queue = memory_coordination(lease_seconds=30).work_queue
-    queue.append(NewWork(JOBS_QUEUE, "old", "s", job_kind("steps"), JobPayload.of(job("old")).to_json()))
-    queue.take(JOBS_QUEUE, "training-0", [job_kind("steps")])
-    old = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
-    queue.append_progress(JOBS_QUEUE, "old", "training-0", old, number=0)
-    current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
-    queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
-    assert job_json(queue.read(JOBS_QUEUE, "old"))["checkpoints"] == [current]
 
 
 @pytest.mark.unit
