@@ -916,6 +916,23 @@ def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_pat
     (build_result,) = read_task_rollout_results(Path(build_source.job_directory))
     assert build_result.reward is None and build_result.cause == "sandbox_start_failed"
 
+    class RaisingCapacityBuildLab(AgentLab):
+        async def build_environment(self, task_path, *, overrides) -> str:
+            raise SandboxCapacityError("no build capacity")
+
+    build_capacity_source = source_of(tmp_path / "build-capacity", sandbox="modal")
+    build_capacity_session = sessions(build_capacity_source, RaisingCapacityBuildLab())
+    run_one(build_capacity_session, build_capacity_source)
+    (build_capacity_result,) = read_task_rollout_results(Path(build_capacity_source.job_directory))
+    assert build_capacity_result.reward is None and build_capacity_result.cause == "sandbox_capacity"
+
+    raw_line = json.loads((Path(build_capacity_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0])
+    assert raw_line["cause"] == "sandbox_capacity"
+    scored_line = json.loads(
+        (Path(scored_unreadable_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0]
+    )
+    assert "cause" not in scored_line
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
@@ -955,10 +972,13 @@ def test_the_job_record_reads_back(tmp_path) -> None:
         verifier_timeout_reward=None,
         max_failed_fraction=0.5,
     )
-    assert TaskJobSource.from_record(json.loads(json.dumps(source.to_record()))) == source
-    legacy = json.loads(json.dumps(source.to_record()))
-    legacy["harbor"].pop("max_failed_fraction")
-    assert TaskJobSource.from_record(legacy).harbor.max_failed_fraction is None
+    recorded = source.to_record()
+    assert recorded["harbor"]["max_failed_fraction"] == 0.5
+    assert TaskJobSource.from_record(json.loads(json.dumps(recorded))) == source
+    unset_source = source_of(tmp_path / "unset", sandbox="modal", concurrency=3)
+    unset_record = unset_source.to_record()
+    assert "max_failed_fraction" not in unset_record["harbor"]
+    assert TaskJobSource.from_record(unset_record).harbor.max_failed_fraction is None
     with pytest.raises(ValueError, match="distinct names"):
         TaskJobSource("j", "t", (("a", "/a"), ("a", "/b")), HarborSettings(), "/job", 1.0, 0)
     with pytest.raises(ValueError, match="absolute"):

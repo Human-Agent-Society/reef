@@ -24,14 +24,17 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 from reef.storage.durable_files import read_json, write_json
+from reef.train.component import JobFailedWithMetricsError
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
 from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 #: How long the disposal of the serving session may take, in seconds.
 DISPOSE_TIMEOUT_S = 120.0
@@ -72,7 +75,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, stop)
     runner = start_slime_runner(settings, job, directory, serving=serving)
     try:
-        metrics = runner.run(job, directory)
+        try:
+            metrics = runner.run(job, directory)
+        except JobFailedWithMetricsError as exc:
+            error_payload: dict[str, Any] = {"error": str(exc), "metrics": dict(exc.metrics)}
+            if isinstance(exc, TooManyRolloutsFailedError):
+                error_payload["error_type"] = "too_many_rollouts_failed"
+            write_json(directory / DRIVER_RESULT_FILE, error_payload)
+            raise
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})
     finally:
         runner.close()

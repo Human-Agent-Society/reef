@@ -40,9 +40,9 @@ class TaskJobSource:
     defined by ``tasks``, ``rollout_seed``, and ``rollout_shuffle``. When ``cursor_state`` is present, it is the
     authoritative resume position and ``ReefDatasetSource.refresh()`` ignores ``skip_rollouts``; when it is None,
     ``refresh()`` resumes after ``skip_rollouts * rollout_batch_size`` prompts. ``to_record()`` omits
-    ``"cursor_state"`` when it is None to keep legacy records byte-compatible, and ``from_record()`` maps a missing
-    or None field to None. Purpose: the driver makes it; ``ReefDatasetSource`` and ``task_session`` read it from the
-    record in the rollout manager's process.
+    ``"cursor_state"`` when it is None and omits ``harbor["max_failed_fraction"]`` when it is None to keep legacy
+    records byte-compatible, and ``from_record()`` maps missing or None fields to None. Purpose: the driver makes it;
+    ``ReefDatasetSource`` and ``task_session`` read it from the record in the rollout manager's process.
     """
 
     job_id: str
@@ -71,11 +71,14 @@ class TaskJobSource:
 
     def to_record(self) -> dict[str, Any]:
         """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
+        harbor_record = asdict(self.harbor)
+        if self.harbor.max_failed_fraction is None:
+            harbor_record.pop("max_failed_fraction", None)
         record: dict[str, Any] = {
             "job_id": self.job_id,
             "token": self.token,
             "tasks": [list(task) for task in self.tasks],
-            "harbor": asdict(self.harbor),
+            "harbor": harbor_record,
             "job_directory": self.job_directory,
             "timeout_seconds": self.timeout_seconds,
             "skip_rollouts": self.skip_rollouts,

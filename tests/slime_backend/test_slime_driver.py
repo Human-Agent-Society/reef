@@ -44,6 +44,7 @@ from reef.train.slime_backend.component import (
 from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 SETTINGS = SlimeSettings(
     arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),
@@ -562,3 +563,53 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
     assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+
+
+@pytest.mark.unit
+def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_component(tmp_path, parsed, monkeypatch):
+    metrics = {
+        "rollout_rewards": {"task-0": [1.0], "task-1": []},
+        "removed_rollouts": 1,
+        "failed_rollouts": 1,
+        "failed_by_cause": {"harness_error": 1},
+        "scored_share": 0.5,
+        "trained_steps": 1,
+    }
+    calls: dict[str, Any] = {}
+
+    class RefusingRunner(Runner):
+        def run(self, job, directory):
+            raise TooManyRolloutsFailedError("too many rollouts failed: 1 of 2 (50%), over the limit of 25%", metrics)
+
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: RefusingRunner(settings, calls)
+    )
+    directory = job_directory(tmp_path, batch_for(0), False)
+    with pytest.raises(TooManyRolloutsFailedError, match="1 of 2"):
+        driver.main([str(directory)])
+    assert calls["closed"]
+    assert read_json(directory / DRIVER_RESULT_FILE) == {
+        "error": "too many rollouts failed: 1 of 2 (50%), over the limit of 25%",
+        "error_type": "too_many_rollouts_failed",
+        "metrics": metrics,
+    }
+
+    component = Component(SETTINGS)
+    component.script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"payload = {read_json(directory / DRIVER_RESULT_FILE)!r}\n"
+        "(Path(sys.argv[1]) / 'driver-result.json').write_text(json.dumps(payload))\n"
+        "raise SystemExit(1)\n"
+    )
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component))
+        status = finished(component, "job-0")
+        assert status.state == "failed"
+        assert (
+            status.error == "TooManyRolloutsFailedError: too many rollouts failed: 1 of 2 (50%), over the limit of 25%"
+        )
+        assert status.metrics == metrics
+    finally:
+        component.close()

@@ -193,13 +193,14 @@ def task_rollout_settings[T: HarborSettings](parameters: Mapping[str, Any], name
 
 
 class TooManyRolloutsFailedError(JobFailedWithMetricsError):
-    """More of a task job's rollouts failed than its ``max_failed_fraction`` allows: the job trains nothing.
+    """More of a task job's rollouts failed than its ``max_failed_fraction`` allows.
 
     Values: the message gives the failed and total rollouts and the limit. It holds no rollout's error, because the
-    job's error becomes the result of each task of the job. ``metrics`` is ``TaskJobRollouts.metrics`` of the job's rollouts without
-    the keys that count trained samples and tokens (``TRAINING_METRICS``), since the job trains nothing. So
-    ``rollout_rewards`` names each task of the job with the rewards that its rollouts earned.
-    Purpose: ``run_train_tasks`` raises it, and the job fails with its message and these metrics.
+    job's error becomes the result of each task of the job. ``metrics`` carries the rollout metrics without the keys
+    that count trained samples and tokens (``TRAINING_METRICS``). So ``rollout_rewards`` names each task of the job
+    with the rewards that its rollouts earned.
+    Purpose: ``run_train_tasks`` raises it before training (the job trains nothing); ``SlimeJobRunner.run_slime_loop``
+    raises it before training the refused rollout and adds ``trained_steps`` for any earlier completed rollouts.
     """
 
     #: The keys of ``TaskJobRollouts.metrics`` that count what a job trains; a refused job reports none of them.

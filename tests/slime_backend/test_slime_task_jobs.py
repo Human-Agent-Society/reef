@@ -288,8 +288,67 @@ def test_a_rollout_over_max_failed_fraction_fails_before_training_with_metrics(t
         "failed_rollouts": 1,
         "failed_by_cause": {"harness_error": 1},
         "scored_share": 2 / 3,
+        "trained_steps": 0,
     }
     assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_uses_cumulative_rollouts_across_batches(tmp_path, task_stack) -> None:
+    stack, _, group = task_stack
+    # Batch 1: 4 scored. Batch 2: 2 scored + 2 failed (50% of batch 2, 25% of all 8 rollouts <= 0.30).
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, 1.0), (1, 1.0)], [(0, 1.0), (0, 1.0), (1, None), (1, None)])
+    job = task_job(stack, tmp_path, count=4, harbor_overrides={"max_failed_fraction": 0.3})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    metrics = stack.component.run(job, directory)
+    assert len(stack.group.train_calls) == 2
+    assert metrics["trained_steps"] == 2
+    assert metrics["failed_rollouts"] == 2
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_refuses_later_batch_with_trained_steps_and_cumulative_metrics(
+    tmp_path, task_stack
+) -> None:
+    stack, _, group = task_stack
+    # Batch 1: 2 scored (saves step 1). Batch 2: 2 scored + 3 failed (3/7 > 0.40).
+    group.queue_outcomes([(0, 1.0), (0, 1.0)], [(0, 1.0), (0, 1.0), (1, None), (1, None), (1, None)])
+    job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(TooManyRolloutsFailedError, match="3 of 7") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0, 1.0, 1.0], "task-1": [], "task-2": [], "task-3": []},
+        "removed_rollouts": 3,
+        "failed_rollouts": 3,
+        "failed_by_cause": {"harness_error": 3},
+        "scored_share": 4 / 7,
+        "trained_steps": 1,
+    }
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    # First driver: 2 scored, 1 failed (1/3 <= 0.40).
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None)])
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: len(stack.group.saved) == 1)
+    stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    # Second driver: 2 scored, 2 failed (cumulative 3/7 > 0.40).
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: False)
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None), (1, None)])
+    with pytest.raises(TooManyRolloutsFailedError, match="3 of 7") as caught:
+        stack.component.run(job, directory)
+    assert caught.value.metrics["trained_steps"] == 1
+    assert caught.value.metrics["failed_rollouts"] == 3
+    assert caught.value.metrics["failed_by_cause"] == {"harness_error": 3}
 
 
 @pytest.mark.unit

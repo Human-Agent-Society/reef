@@ -257,6 +257,16 @@ def use_thread_logging_workers() -> None:
         logging_worker.GLOBAL_LOGGING_WORKER = ThreadLoggingWorker()  # type: ignore[misc]  # replaced on purpose
 
 
+def sandbox_exception_cause(exc: Exception) -> str:
+    """Return the ``ROLLOUT_FAILURE_CAUSES`` name for a raised sandbox or rollout exception."""
+    exception_name = type(exc).__name__
+    if exception_name in SANDBOX_CAPACITY_ERRORS:
+        return "sandbox_capacity"
+    if exception_name in SANDBOX_REQUEST_ERRORS:
+        return "sandbox_start_failed"
+    return OTHER_FAILURE_CAUSE
+
+
 def training_rollout_failure_cause(rollout: TaskRollout) -> str:
     """Return the ``ROLLOUT_FAILURE_CAUSES`` name explaining why an unscored ``TaskRollout`` failed.
 
@@ -303,8 +313,8 @@ class HarborRolloutSession:
     ``close`` closes the chat endpoint and lets the threads end when their work ends.
 
     ``builds`` maps each remote task path to the current build attempt on Slime's event loop. Each entry holds
-    the nonnegative index of the prompt group that started the attempt and its future. The future returns an empty
-    string on success or a nonempty error string on failure. ``built`` starts an attempt for a new path and shares
+    the nonnegative index of the prompt group that started the attempt and its future. The future returns ``("", None)``
+    on success or ``(error, cause)`` on failure. ``built`` starts an attempt for a new path and shares
     every pending attempt. It keeps successful attempts for the session. After a failed or cancelled attempt, only a
     group with a larger index can replace it. Cancelling a waiter leaves the shared attempt running.
 
@@ -325,7 +335,7 @@ class HarborRolloutSession:
         self.results_path = Path(source.job_directory) / TASK_ROLLOUTS_FILE
         self.results_lock = threading.Lock()
         self.threads = ThreadPoolExecutor(max_workers=settings.concurrency, thread_name_prefix="task-rollout")
-        self.builds: dict[Path, tuple[int, asyncio.Future[str]]] = {}
+        self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
         self.runner = TaskRolloutRunner(
@@ -352,41 +362,44 @@ class HarborRolloutSession:
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
     ) -> SampleFields:
         """One rollout of ``task``, called on Slime's event loop."""
-        build_error = await self.built(task_path, group_index)
+        build_error, build_cause = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
                 task,
                 group_index,
                 removed_fields(f"the environment of {task} did not start: {build_error}", self.top_k),
                 None,
-                cause="sandbox_start_failed",
+                cause=build_cause or "sandbox_start_failed",
             )
         return await self.on_own_loop(self.rollout(task, task_path, group_index, sampling_params))
 
-    async def built(self, task_path: Path, group_index: int) -> str:
-        """Wait for the shared build of the task's remote environment: "", or the error that stopped it.
+    async def built(self, task_path: Path, group_index: int) -> tuple[str, str | None]:
+        """Wait for the shared build of the task's remote environment: ``("", None)``, or ``(error, cause)``.
 
         Two concurrent rollouts of one task must not build its environment together, which E2B refuses. A task with
         prepared images has nothing to build (``TaskRolloutRunner.builds_environment_first``). A group with a larger
         index than the group that started a failed or cancelled build starts a new build.
         """
         if not self.runner.builds_environment_first(task_path):
-            return ""
+            return "", None
         attempt = self.builds.get(task_path)
         if attempt is None or (
-            group_index > attempt[0] and attempt[1].done() and (attempt[1].cancelled() or attempt[1].result())
+            group_index > attempt[0] and attempt[1].done() and (attempt[1].cancelled() or attempt[1].result()[0])
         ):
             attempt = group_index, asyncio.ensure_future(self.on_own_loop(self.build(task_path)))
             self.builds[task_path] = attempt
         # An aborted rollout must not cancel a build that other rollouts wait for.
         return await asyncio.shield(attempt[1])
 
-    async def build(self, task_path: Path) -> str:
+    async def build(self, task_path: Path) -> tuple[str, str | None]:
         try:
-            return await self.runner.build_task_environment(task_path, asyncio.Semaphore(1))
+            error = await self.runner.build_task_environment(task_path, asyncio.Semaphore(1))
         # Harbor and the provider's SDK raise their own types, and one task's build must not stop the other tasks.
         except Exception as exc:
-            return str(exc) or type(exc).__name__
+            return str(exc) or type(exc).__name__, sandbox_exception_cause(exc)
+        if error:
+            return error, "sandbox_start_failed"
+        return "", None
 
     async def rollout(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
@@ -400,15 +413,12 @@ class HarborRolloutSession:
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:
             logger.warning("a rollout of task %s failed", task, exc_info=True)
-            exception_name = type(exc).__name__
-            if exception_name in SANDBOX_CAPACITY_ERRORS:
-                cause = "sandbox_capacity"
-            elif exception_name in SANDBOX_REQUEST_ERRORS:
-                cause = "sandbox_start_failed"
-            else:
-                cause = OTHER_FAILURE_CAUSE
             return self.finish(
-                task, group_index, removed_fields(f"the rollout raised: {exc!r}", self.top_k), None, cause=cause
+                task,
+                group_index,
+                removed_fields(f"the rollout raised: {exc!r}", self.top_k),
+                None,
+                cause=sandbox_exception_cause(exc),
             )
         rollout = task_rollouts.training_rollout(rollout)
         if rollout.reward is None:
@@ -451,8 +461,11 @@ class HarborRolloutSession:
         result = TaskRolloutResult(
             self.source.token, task, group_index, reward, not fields.remove_sample, fields.error, cause
         )
+        result_record = asdict(result)
+        if result.cause is None:
+            result_record.pop("cause", None)
         with self.results_lock, open(self.results_path, "a", encoding="utf-8") as results:
-            results.write(json.dumps(asdict(result)) + "\n")
+            results.write(json.dumps(result_record) + "\n")
         return fields
 
     async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:

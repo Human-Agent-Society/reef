@@ -22,6 +22,7 @@ from reef.execution.executor.base import resolve
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
+from reef.train.component import JobFailedWithMetricsError
 from reef.train.learning_rate import (
     LearningRateScheduleState,
     learning_rate_metrics,
@@ -70,7 +71,7 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.task_rollouts import HarborSettings, task_name
+from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)
 
@@ -547,10 +548,12 @@ class SlimeJobRunner(SlimeJobs):
 
         Each rollout runs Slime's sequence: the engines take the workers' weights, generate the rollout and release
         their memory, and the workers train it. Every ``save_interval`` rollouts (None: only the last) and the last
-        save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose unscored fraction
-        exceeds ``tasks.harbor.max_failed_fraction`` raises ``TooManyRolloutsFailedError`` before training
-        (``check_rollout_failure_rate``), and a rollout whose prompt groups cannot train fails the job
-        (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the completed rollout count of the job.
+        save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose cumulative unscored
+        fraction (including earlier resumed drivers) exceeds ``tasks.harbor.max_failed_fraction`` raises
+        ``TooManyRolloutsFailedError`` before training (``check_rollout_failure_rate``) while preserving any earlier
+        saved checkpoints, and a rollout whose prompt groups cannot train fails the job (``check_rollout_can_train``).
+        ``metrics["trained_steps"]`` reports the completed rollout count of the job, including when the loop raises
+        ``JobFailedWithMetricsError``.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.
@@ -565,58 +568,64 @@ class SlimeJobRunner(SlimeJobs):
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
         results_read = 0
         trained_steps = done
-        for index in range(done, total):
-            if self.stopping(directory):
-                break
-            rollout_id = self.next_rollout_id
-            try:
-                self.rollout_group.sync(self.group)
-                data = self.rollout_group.generate(rollout_id)
-            except BaseException:
+        try:
+            for index in range(done, total):
+                if self.stopping(directory):
+                    break
+                rollout_id = self.next_rollout_id
                 try:
-                    self.rollout_group.release()
+                    self.rollout_group.sync(self.group)
+                    data = self.rollout_group.generate(rollout_id)
                 except BaseException:
-                    logging.getLogger(__name__).exception("could not release Slime rollout engines")
-                raise
-            self.rollout_group.release()
-            if tasks is not None:
-                results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
-                new_results = results[results_read:]
-                check_rollout_failure_rate(
-                    new_results,
-                    max_failed_fraction=tasks.harbor.max_failed_fraction,
-                    task_names=[name for name, _ in tasks.tasks],
-                )
-                check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
-                results_read = len(results)
-                task_reward = fmean(result.reward for result in new_results if result.reward is not None)
-            else:
-                task_reward = None
-            self.resolve(self.group.async_train(rollout_id, data))
-            rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
-            # Workers that keep an earlier job's recipe schedule report their update count; this loop has no schedule.
-            rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
-            if task_reward is not None:
-                rollout_metrics["rollout/raw_reward"] = task_reward
-            metrics.update(rollout_metrics)
-            step = index + 1
-            trained_steps = step
-            if step % interval and step != total:
-                self.next_rollout_id = rollout_id + 1
-                continue
-            rollout = SlimeRound(rollout_id, step, None, None, None, {})
-            # Workers that report no reward give the checkpoint none: a reward of 0 would rank it among the scored
-            # checkpoints under the ``best_reward`` retention policy.
-            raw_reward = rollout_metrics.get("rollout/raw_reward")
-            reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
-            reward = None if reported is None else float(reported)
-            protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
-            with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
-                if storage_plan["blocked"]:
-                    raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
-                write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
-                self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
-            metrics["rollout_id"] = rollout_id
+                    try:
+                        self.rollout_group.release()
+                    except BaseException:
+                        logging.getLogger(__name__).exception("could not release Slime rollout engines")
+                    raise
+                self.rollout_group.release()
+                if tasks is not None:
+                    all_results = read_task_rollout_results(directory)
+                    results = [r for r in all_results if r.token == tasks.token]
+                    new_results = results[results_read:]
+                    check_rollout_failure_rate(
+                        all_results,
+                        max_failed_fraction=tasks.harbor.max_failed_fraction,
+                        task_names=[name for name, _ in tasks.tasks],
+                    )
+                    check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
+                    results_read = len(results)
+                    task_reward = fmean(result.reward for result in new_results if result.reward is not None)
+                else:
+                    task_reward = None
+                self.resolve(self.group.async_train(rollout_id, data))
+                rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
+                # Workers that keep an earlier job's recipe schedule report their update count; this loop has no schedule.
+                rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
+                if task_reward is not None:
+                    rollout_metrics["rollout/raw_reward"] = task_reward
+                metrics.update(rollout_metrics)
+                step = index + 1
+                trained_steps = step
+                if step % interval and step != total:
+                    self.next_rollout_id = rollout_id + 1
+                    continue
+                rollout = SlimeRound(rollout_id, step, None, None, None, {})
+                # Workers that report no reward give the checkpoint none: a reward of 0 would rank it among the scored
+                # checkpoints under the ``best_reward`` retention policy.
+                raw_reward = rollout_metrics.get("rollout/raw_reward")
+                reported = raw_reward if raw_reward is not None else rollout_metrics.get("rollout/rewards")
+                reward = None if reported is None else float(reported)
+                protected = set() if self.loaded_rollout_id is None else {self.loaded_rollout_id}
+                with self.storage.admit(rollout_id=rollout_id, active_rollouts=protected) as storage_plan:
+                    if storage_plan["blocked"]:
+                        raise RuntimeError(f"checkpoint storage is full: {'; '.join(storage_plan['reasons'])}")
+                    write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
+                    self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
+                metrics["rollout_id"] = rollout_id
+        except TooManyRolloutsFailedError as exc:
+            raise TooManyRolloutsFailedError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
+        except JobFailedWithMetricsError as exc:
+            raise JobFailedWithMetricsError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
         metrics["trained_steps"] = trained_steps
         return metrics
 

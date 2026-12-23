@@ -64,7 +64,7 @@ from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
     STARTUP_JOB_ARGUMENTS,
@@ -90,6 +90,7 @@ from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoin
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.single_job import STARTS_DIRECTORY
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
@@ -410,10 +411,18 @@ class SlimeTrainingComponent(SlimeJobs):
                 time.sleep(1)
         finally:
             stop_driver(driver)
+        result = read_json(directory / DRIVER_RESULT_FILE)
         if driver.returncode != 0:
+            if (
+                result is not None
+                and isinstance(result.get("error"), str)
+                and isinstance(result.get("metrics"), Mapping)
+            ):
+                if result.get("error_type") == "too_many_rollouts_failed":
+                    raise TooManyRolloutsFailedError(result["error"], result["metrics"])
+                raise JobFailedWithMetricsError(result["error"], result["metrics"])
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]
             raise RuntimeError(f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}")
-        result = read_json(directory / DRIVER_RESULT_FILE)
         if result is None:
             raise RuntimeError(f"the Slime driver exited without {DRIVER_RESULT_FILE}")
         return result["metrics"]
