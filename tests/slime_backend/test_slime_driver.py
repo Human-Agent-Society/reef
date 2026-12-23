@@ -681,10 +681,8 @@ def test_the_idle_driver_of_a_dataset_job_trains_the_next_dataset(reusing):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "cause", ["killed before the request", "killed at the request", "killed after the request", "lost worker"]
-)
-def test_a_new_driver_trains_the_job_when_the_idle_one_ended_before_it_trained(reusing, tmp_path, cause):
+@pytest.mark.parametrize("cause", ["killed before the request", "killed at the request", "lost worker"])
+def test_a_new_driver_trains_the_job_when_the_idle_one_ended_before_it_trained(reusing, cause):
     ended(reusing, sft_job(reusing))
     job = continuing_job(reusing, "job-0", "job-1")
     process = reusing.idle_driver.process
@@ -703,17 +701,34 @@ def test_a_new_driver_trains_the_job_when_the_idle_one_ended_before_it_trained(r
     else:
         process.kill()
         process.wait()
-    # A pipe takes a request that its reader never reads; a file does so also after the reader ended.
-    with open(tmp_path / "unread-request", "wb") as unread:
-        if cause == "killed after the request":
-            reusing.idle_driver = replace(reusing.idle_driver, requests=unread)
-        status = ended(reusing, job)
-
+    status = ended(reusing, job)
     assert status.state == "finished", status.error
     assert (status.metrics["rollout_id"], status.metrics["driver_started"]) == (1, 1)
     trained = [(process_id, event) for process_id, event in driver_events(reusing) if event != "close"]
     assert [event for _, event in trained] == ["start", "train job-0", "start", "train job-1"]
     assert trained[0][0] != trained[2][0] and reusing.idle_driver.job.job_id == "job-1"
+
+
+@pytest.mark.unit
+def test_a_signal_after_handoff_cannot_launch_another_driver(reusing):
+    ended(reusing, sft_job(reusing))
+    process = reusing.idle_driver.process
+
+    def accept_then_die(request):
+        # The write succeeds, but the process dies before it can acknowledge any work or release.
+        process.kill()
+        process.wait()
+        return len(request)
+
+    requests = types.SimpleNamespace(closed=False, write=accept_then_die)
+    reusing.idle_driver = replace(reusing.idle_driver, requests=requests)
+    failed = ended(reusing, continuing_job(reusing, "job-0", "job-1"))
+    assert failed.state == "failed" and f"exited with {-signal.SIGKILL}" in failed.error
+    retry = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
+    assert retry.state == "failed" and "did not confirm the release" in retry.error
+    with pytest.raises(RuntimeError, match="did not confirm the release"):
+        reusing.archive_scenario("s")
+    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0"]
 
 
 @pytest.mark.unit
