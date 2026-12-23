@@ -35,8 +35,9 @@ class HeldComponent(SavingComponent):
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id not in self.statuses:
-            self.submitted.append(job)
+            # The status comes first: running_job, on the test's thread, reads the status of each submitted job.
             self.statuses[job.job_id] = JobStatus(job.job_id, "running")
+            self.submitted.append(job)
 
     def running_job(self) -> TrainingJob:
         """The job that runs now, once the training worker has it: control reports a job before that."""
