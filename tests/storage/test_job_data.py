@@ -104,6 +104,7 @@ HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
     ("text", "message"),
     [
         ("{", "is not JSON"),
+        ("[" * 100000, "is not JSON"),
         (json.dumps([HEADER]), "is not a JSON object"),
         (json.dumps({**HEADER, "format": 1}), "no job data directory of format 2"),
         (json.dumps({**HEADER, "format": 2.0}), "no job data directory of format 2"),

@@ -223,7 +223,7 @@ def parse_job_header(text: str, directory: Path) -> WrittenJobData:
     """
     try:
         header = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"{directory}/{JOB_FILE} is not JSON: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError(f"{directory}/{JOB_FILE} is not a JSON object")
