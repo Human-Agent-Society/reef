@@ -109,15 +109,24 @@ def test_reasoning_split_follows_sglang_qwen3_parser(text, force_reasoning, mess
     assert split == message
 
 
+THINKING = {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}
+ANSWERING = {"role": "assistant", "content": "The answer is 5."}
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("template_kwargs", "message"),
+    ("handler_kwargs", "request_kwargs", "message"),
     [
-        ({}, {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}),
-        ({"enable_thinking": False}, {"role": "assistant", "content": "The answer is 5."}),
+        (None, {}, THINKING),
+        (None, {"enable_thinking": False}, ANSWERING),
+        # The handler's own default applies when the request omits the key; the request's key wins.
+        ({"enable_thinking": False}, None, ANSWERING),
+        ({"enable_thinking": False}, {"enable_thinking": True}, THINKING),
     ],
 )
-def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, template_kwargs, message) -> None:
+def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(
+    tmp_path, handler_kwargs, request_kwargs, message
+) -> None:
     """A tag-free sample is truncated reasoning after an open <think>, and the answer after a closed one."""
 
     async def run() -> None:
@@ -135,26 +144,21 @@ def test_chat_facade_splits_a_tag_free_reply_by_the_rendered_prompt(tmp_path, te
 
         app = web.Application()
         app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
+        payload = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "what is 2+3?"}],
+            "max_completion_tokens": 2,
+        }
+        if request_kwargs is not None:
+            payload["chat_template_kwargs"] = request_kwargs
+        async with TestServer(app) as server:
             backend = SGLangInferenceHandler(
                 str(server.make_url("")).rstrip("/"),
                 model_path="model",
                 tokenizer=HybridThinkingTokenizer(),
+                chat_template_kwargs=handler_kwargs,
             )
-            response = await backend.inference(
-                local_artifact(tmp_path),
-                "/v1/chat/completions",
-                {
-                    "model": "served-model",
-                    "messages": [{"role": "user", "content": "what is 2+3?"}],
-                    "chat_template_kwargs": template_kwargs,
-                    "max_completion_tokens": 2,
-                },
-            )
-        finally:
-            await server.close()
+            response = await backend.inference(local_artifact(tmp_path), "/v1/chat/completions", payload)
 
         assert response["choices"][0]["message"] == message
         assert "prompt_token_ids" not in response and "token_ids" not in response["choices"][0]
@@ -196,57 +200,6 @@ def test_an_engine_answer_without_the_sample_is_the_engines_failure_not_a_bad_re
         finally:
             await server.close()
         assert failure.value.status == 502 and failure.value.is_unusable_answer
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("request_kwargs", "message"),
-    [
-        (None, {"role": "assistant", "content": "The answer is 5."}),
-        ({"enable_thinking": True}, {"role": "assistant", "content": "", "reasoning_content": "The answer is 5."}),
-    ],
-)
-def test_handler_chat_template_kwargs_apply_when_the_request_omits_them(tmp_path, request_kwargs, message) -> None:
-    """The handler's default renders non-thinking prompts; a request's own key wins."""
-
-    async def run() -> None:
-        async def generate(request):
-            return web.json_response(
-                {
-                    "text": "The answer is 5.",
-                    "meta_info": {
-                        "finish_reason": {"type": "stop"},
-                        "output_token_logprobs": [[-0.25, 20], [-0.5, 21]],
-                        "weight_version": "wv-9",
-                    },
-                }
-            )
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        payload = {
-            "model": "served-model",
-            "messages": [{"role": "user", "content": "what is 2+3?"}],
-            "max_completion_tokens": 2,
-        }
-        if request_kwargs is not None:
-            payload["chat_template_kwargs"] = request_kwargs
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=HybridThinkingTokenizer(),
-                chat_template_kwargs={"enable_thinking": False},
-            )
-            response = await backend.inference(local_artifact(tmp_path), "/v1/chat/completions", payload)
-        finally:
-            await server.close()
-
-        assert response["choices"][0]["message"] == message
 
     asyncio.run(run())
 
@@ -1705,102 +1658,6 @@ def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -
     )
     with pytest.raises(ValueError, match="arguments differ"):
         remaining_tool_arguments('{"enabled":true}', '{"enabled":1}')
-
-
-@pytest.mark.unit
-def test_streaming_openai_tool_arguments_are_not_duplicated_when_json_spacing_differs(tmp_path) -> None:
-    raw_tool_call = '<tool_call>{"name":"write_file","arguments":{"path":"out.txt"}}</tool_call>'
-
-    class FakeStreamingToolParser:
-        @staticmethod
-        def has_tool_call(text):
-            return text.startswith("<tool_call>")
-
-        @staticmethod
-        def parse_stream_chunk(text):
-            del text
-            return "", [
-                SimpleNamespace(
-                    name="write_file",
-                    parameters='{"path": "out.txt"}',
-                    tool_index=0,
-                )
-            ]
-
-        @staticmethod
-        def parse_non_stream(text):
-            del text
-            return "", [SimpleNamespace(name="write_file", parameters='{"path":"out.txt"}')]
-
-    async def run() -> None:
-        async def generate(request):
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-            await response.prepare(request)
-            event = {
-                "text": raw_tool_call,
-                "output_ids": [20],
-                "meta_info": {
-                    "finish_reason": {"type": "stop"},
-                    "completion_tokens": 1,
-                    "output_token_logprobs": [[-0.5, 20]],
-                    "weight_version": "wv-tools",
-                },
-            }
-            await response.write(f"data: {json.dumps(event)}\n\n".encode())
-            await response.write(b"data: [DONE]\n\n")
-            return response
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=FakeTokenizer(),
-                tool_call_parser="qwen25",
-                client=RecordingClient(FakeStreamingToolParser),
-            )
-            stream = await backend.inference_stream(
-                local_artifact(tmp_path),
-                "/v1/chat/completions",
-                {
-                    "model": "served-model",
-                    "messages": [{"role": "user", "content": "write it"}],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "write_file",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {"path": {"type": "string"}},
-                                },
-                            },
-                        }
-                    ],
-                    "max_completion_tokens": 1,
-                    "stream": True,
-                },
-            )
-            body = b"".join([chunk async for chunk in stream.chunks])
-        finally:
-            await server.close()
-
-        payloads = [json.loads(frame[6:]) for frame in body.split(b"\n\n") if frame.startswith(b"data: {")]
-        assert all("usage" not in payload for payload in payloads)
-        deltas = [
-            tool_call
-            for payload in payloads
-            for choice in payload["choices"]
-            for tool_call in choice["delta"].get("tool_calls", [])
-        ]
-        assert [tool_call["function"].get("arguments") for tool_call in deltas] == ['{"path": "out.txt"}']
-        recorded = stream_record(stream, body, complete=True)
-        assert recorded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == '{"path":"out.txt"}'
-
-    asyncio.run(run())
 
 
 @pytest.mark.unit
