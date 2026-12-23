@@ -39,7 +39,8 @@ Recipes
      - ``tttd``
      - ``training.backend``: Slime or Tinker
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
-     - A judge model scores each turn of a conversation from the next user turn. Each judged turn is one sample.
+     - A recipe directory. A judge model scores each turn of a conversation from the next user turn. Each judged turn
+       is one sample.
      - ``openclawrl``
      - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
