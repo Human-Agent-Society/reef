@@ -78,6 +78,10 @@ class TrainingProgress(ABC):
     def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
         """Wait until the scenario finished the one training job that follows ``after``."""
 
+    @abstractmethod
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        """The IDs of the artifacts that answered the calls ``agent_record_ids``."""
+
 
 @dataclass(frozen=True)
 class TrainingPosition:
@@ -206,6 +210,13 @@ class StatusTrainingProgress(TrainingProgress):
             timeout_s=self.timeout_s,
             poll_interval_s=self.poll_interval_s,
         )
+
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        records = f"/reef/scenarios/{urllib.parse.quote(self.scenario, safe='')}/records"
+        return {
+            self.get_json(f"{records}/{urllib.parse.quote(record_id, safe='')}").get("artifact_id")
+            for record_id in agent_record_ids
+        }
 
     def scenario_status(self) -> dict[str, Any] | None:
         """The scenario's status; ``None`` while Reef does not list the scenario, or does not answer in time: the
@@ -475,7 +486,8 @@ class GuidanceRunController:
 
         saved = self.state_store.load()
         start_step = int(saved["next_step"]) if saved else 0
-        if start_step >= total_steps:
+        # A run whose steps are all done only waits for the artifact of the last one, and returns no new results.
+        if start_step > total_steps:
             raise GuidanceRunStateError(f"run already completed {start_step} steps; requested total is {total_steps}")
         # A state of an earlier release names no artifact: any served one goes on then.
         position = self.progress.position(saved.get("trained_artifact_id") if saved else None)
@@ -490,11 +502,17 @@ class GuidanceRunController:
 
         step_summaries = [dict(summary) for summary in (saved or {}).get("step_summaries", [])]
         all_results: list[Any] = []
-        served_artifact_id: str | None = None
         for step in range(start_step, total_steps):
             started_at = time.monotonic()
             self.emit({"event": "guidance_step_started", "step": step})
             results = tuple(self.harness.run_step(step))
+            # The step belongs to the artifact that served at its start: an operator may activate another one meanwhile.
+            sampled = self.progress.sampled_artifacts([result.agent_record_id for result in results])
+            if sampled - {position.served_artifact_id}:
+                raise GuidanceRunStateError(
+                    f"step {step} began on the artifact {position.served_artifact_id}, but "
+                    f"{sorted(map(str, sampled))} sampled it; another artifact was activated during the step"
+                )
             outcome = self.progress.wait_for_step(after=position, expected_rollout_id=step)
             grouped_rewards = [
                 [result.reward for result in results[offset : offset + rollouts]]
@@ -546,14 +564,13 @@ class GuidanceRunController:
             self.emit({"event": "guidance_step_committed", **summary})
             # The step is saved, so a run that stops in this wait goes on from here.
             position = self.progress.position(outcome.artifact_id)
-            served_artifact_id = position.served_artifact_id
 
         return GuidanceRunOutcome(
             results=tuple(all_results),
             start_step=start_step,
             next_step=total_steps,
             step_summaries=tuple(step_summaries),
-            served_artifact_id=served_artifact_id,
+            served_artifact_id=position.served_artifact_id,
         )
 
 

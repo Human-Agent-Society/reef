@@ -25,6 +25,9 @@ def test_a_restart_keeps_the_running_run_and_an_ended_run_is_not_started_again(t
     options = {"job_parameters": {"options": {"lr": 1e-5}}}
     with pytest.raises(SystemExit, match=r"another config, which it keeps: restore \['job_parameters'\]"):
         running_run(server, SCENARIO, MODEL, {**GRID, **options})
+    # A key that the file no longer sets has the recipe's own value again.
+    with pytest.raises(SystemExit, match=r"restore \['rollouts_per_group'\]"):
+        running_run(server, SCENARIO, MODEL, {"groups_per_step": GRID["groups_per_step"]})
 
     server.call("POST", f"{start_recipe.runs_path(SCENARIO)}/{run['run_id']}/stop")
     with pytest.raises(SystemExit, match=r"ended \(stopped: .*use a new state directory"):

@@ -19,6 +19,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.values import deep_merge
 from reef.deploy.recipe_cli import ReefServer, run_recipe
 
@@ -36,12 +37,13 @@ def running_run(server: ReefServer, scenario: str, model: str, config: dict[str,
     for run in runs:
         if run["state"] == "running":
             kept = run["config"]
-            wanted = deep_merge(kept, config)
-            changed = sorted(key for key in wanted if wanted[key] != kept.get(key))
+            # As Reef makes the config of a new run: the config file over the recipe's own values.
+            wanted = deep_merge(read_recipe_manifest(RECIPE).config, config)
+            changed = sorted(key for key in {*wanted, *kept} if wanted.get(key) != kept.get(key))
             if changed:
                 raise SystemExit(
                     f"the recipe of scenario {scenario!r} runs with another config, which it keeps: restore {changed} "
-                    "in the config file, or use a new state directory"
+                    "in the config file or the recipe, or use a new state directory"
                 )
             return run["run_id"]
     if runs:

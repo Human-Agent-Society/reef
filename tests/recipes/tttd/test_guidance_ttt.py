@@ -7,6 +7,7 @@ import logging
 import socket
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -443,6 +444,7 @@ def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: Serve
     training.component.finish(TRAIN_METRICS, {"rollout_id": 0})
     outcome = progress.wait_for_step(after=before, expected_rollout_id=0)
 
+    assert progress.sampled_artifacts(["i0-0", "i0-1"]) == {before.served_artifact_id}
     assert (outcome.job_id, outcome.rollout_id) == (job_id, 0)
     assert outcome.checkpoint_metrics.items() >= TRAIN_METRICS.items()
     assert (outcome.position.finished_jobs, outcome.position.running_job_id) == (1, None)
@@ -730,6 +732,11 @@ class _OneJobProgress(TrainingProgress):
         self.jobs = 0
         self.serves = False
         self.awaited: list[str | None] = []
+        #: An artifact that an operator activates while the next step samples.
+        self.activated: str | None = None
+
+    def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+        return {self.activated or f"artifact-{self.jobs}" for _ in agent_record_ids}
 
     def position(self, artifact_id: str | None = None) -> TrainingPosition:
         self.awaited.append(artifact_id)
@@ -745,19 +752,22 @@ class _OneJobProgress(TrainingProgress):
         )
 
 
-def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_path: Path) -> None:
-    store = GuidanceRunStateStore(tmp_path / "state", _identity())
+def _one_job_controller(
+    store: GuidanceRunStateStore, progress: _OneJobProgress, sampled: list[int]
+) -> GuidanceRunController:
+    """A controller whose steps are added to ``sampled``."""
     write_json(store.working_library_path, {"nodes": {}})
-    sampled: list[int] = []
 
     class Harness(SearchHarness):
         def run_step(self, step: int) -> list[SimpleNamespace]:
             sampled.append(step)
             valid = SimpleNamespace(valid=True)
-            return [SimpleNamespace(reward=r, verification=valid, guidance_format_ok=True) for r in range(8)]
+            return [
+                SimpleNamespace(reward=r, verification=valid, guidance_format_ok=True, agent_record_id=f"{step}-{r}")
+                for r in range(8)
+            ]
 
-    progress = _OneJobProgress()
-    controller = GuidanceRunController(
+    return GuidanceRunController(
         harness=Harness(),
         library=SimpleNamespace(snapshot=lambda: {"nodes": {}}),
         progress=progress,
@@ -765,6 +775,21 @@ def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_
         resume_extra={},
         emit=lambda _event: None,
     )
+
+
+def test_a_step_that_another_artifact_sampled_is_not_saved(tmp_path: Path) -> None:
+    store, progress = GuidanceRunStateStore(tmp_path / "state", _identity()), _OneJobProgress()
+    progress.activated = "rollback"
+    with pytest.raises(GuidanceRunStateError, match=r"step 0 began on the artifact artifact-0, but \['rollback'\]"):
+        _one_job_controller(store, progress, []).run(1)
+    assert store.load() is None and not store.committed_library_path.exists()
+
+
+def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_path: Path) -> None:
+    store = GuidanceRunStateStore(tmp_path / "state", _identity())
+    sampled: list[int] = []
+    progress = _OneJobProgress()
+    controller = _one_job_controller(store, progress, sampled)
     with pytest.raises(GuidanceTrainingTimeoutError, match="artifact-1 does not serve"):
         controller.run(2)
     # The next run waits for that artifact, and does not sample step 0 again.
@@ -772,6 +797,10 @@ def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_
     outcome = controller.run(2)
     assert (outcome.start_step, outcome.next_step, outcome.served_artifact_id) == (1, 2, "artifact-2")
     assert (sampled, progress.awaited) == ([0, 1], ["artifact-1", "artifact-2"])
+    # After the last step too: the run only waits, and ends without another step.
+    again = controller.run(2)
+    assert (again.results, again.next_step, again.served_artifact_id) == ((), 2, "artifact-2")
+    assert sampled == [0, 1]
 
 
 def _harbor_agent_module(monkeypatch):
@@ -835,6 +864,9 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
             if artifact_id is None:
                 return TrainingPosition(0, 0, None, "artifact-0")
             return TrainingPosition(4, 1, None, artifact_id)
+
+        def sampled_artifacts(self, agent_record_ids: Sequence[str]) -> set[str | None]:
+            return {"artifact-0" for _ in agent_record_ids}
 
         def wait_for_step(self, *, after, expected_rollout_id):
             assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None, "artifact-0"), 0)
