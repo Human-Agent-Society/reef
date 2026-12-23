@@ -404,8 +404,13 @@ class ItemWrites:
         patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     ) -> tuple[StoredItem, ...]:
         """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
-        transaction. ``patch`` names the scenarios and the sets that these patches add, so that the transaction
-        locks the scenarios whose uses can change."""
+        transaction. ``patch`` names the scenarios that these patches change, and has a key of ``SET_KEYS`` when they
+        can change the sets of the items. The part of a patch from ``patch_of`` under the keys of ``SET_KEYS`` depends
+        only on those keys of the metadata.
+
+        The transaction locks only the scenarios whose uses can change: those that ``patch`` names in ``scenarios``,
+        and those that hold a set that an item joins or leaves. A use that does not change keeps its row and its
+        sequence, so a write of it needs no lock of its scenario."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
         with self.database.transaction() as connection:
@@ -415,21 +420,25 @@ class ItemWrites:
             holds: dict[tuple[str, str], set[tuple[str, str]]] | None = None
             if isinstance(patch, Mapping) and any(key in patch for key in SET_KEYS.values()):
                 # The uses that the holds give change with the sets of the items. Under ``HOLDS_LOCK`` no other
-                # write changes a set of these items or a hold, so the unlocked read below names the scenarios to
-                # lock, and one call locks them all.
+                # write changes a set of these items or a hold, so the sets of the unlocked read below are those of
+                # the locked read, and one call locks the holders of each set that an item joins or leaves.
                 self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-                before = self.database.rows(connection, owner, unique_ids)
                 sets: dict[str, set[str]] = {}
-                for set_kind, key in SET_KEYS.items():
-                    named = patch.get(key)
-                    sets[set_kind] = {
-                        name for name in (named if isinstance(named, list) else []) if isinstance(name, str)
-                    }
-                for row in before.values():
-                    kind, names = held_sets(json.loads(row["metadata_json"])) or ("", ())
-                    sets.setdefault(kind, set()).update(names)
+                joined_or_left: dict[str, set[str]] = {}
+                for row in self.database.rows(connection, owner, unique_ids).values():
+                    metadata = json.loads(row["metadata_json"])
+                    kind, old_names = held_sets(metadata) or ("", ())
+                    _, new_names = held_sets(patched_metadata(metadata, patch_of(metadata))) or ("", ())
+                    sets.setdefault(kind, set()).update(old_names, new_names)
+                    joined_or_left.setdefault(kind, set()).update(set(old_names) ^ set(new_names))
+                # ``write_uses`` needs the holds of every set of the items, also of the sets that do not change.
                 holds = self.item_sets.holds_of(connection, owner, sets)
-                marked.update(scenario for held in holds.values() for scenario, _ in held)
+                marked.update(
+                    scenario
+                    for kind, names in joined_or_left.items()
+                    for name in names
+                    for scenario, _ in holds.get((kind, name), ())
+                )
             self.database.lock_scenarios(connection, owner, marked)
             # A patch merges into the whole metadata, so a concurrent patch must read after this one commits.
             existing = self.database.rows(connection, owner, unique_ids, lock=True)
