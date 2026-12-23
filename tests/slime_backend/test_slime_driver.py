@@ -820,19 +820,39 @@ def test_no_driver_starts_until_a_restart_after_one_did_not_release_its_workers(
     assert [event for _, event in driver_events(reusing)] == [*events, "start", "train job-4", "close"]
 
 
+#: The start of a driver's script. The process blocks SIGTERM, as the component started it, and goes on to its imports
+#: once the signal is pending. Without a signal it ends after a minute.
+WAIT_FOR_SIGTERM = """
+import signal, sys, time
+from pathlib import Path
+Path("starting").touch()
+deadline = time.monotonic() + 60
+while signal.SIGTERM not in signal.sigpending():
+    if time.monotonic() > deadline:
+        sys.exit("no SIGTERM arrived")
+    time.sleep(0.01)
+"""
+
+
 @pytest.mark.unit
 def test_a_cancel_while_the_driver_starts_leaves_no_failure(stepped, monkeypatch):
-    driver_metrics = stepped.driver_metrics
+    driver_metrics, starting = stepped.driver_metrics, stepped.job_directory("job-0") / "starting"
 
-    def cancel_then_wait(process, job, directory):
-        # The process still imports its modules, so it does not handle SIGTERM yet.
+    def cancel_then_stop(process, job, directory):
         stepped.cancel(job.job_id)
-        return driver_metrics(process, job, directory)
+        try:
+            wait_until(starting.exists)
+        finally:
+            # This sends SIGTERM, also to a process that did not start in time.
+            metrics = driver_metrics(process, job, directory)
+        return metrics
 
     with monkeypatch.context() as patch:
-        patch.setattr(stepped, "driver_metrics", cancel_then_wait)
+        patch.setattr(stepped, "script", WAIT_FOR_SIGTERM + REUSABLE_DRIVER)
+        patch.setattr(stepped, "driver_metrics", cancel_then_stop)
         cancelled = ran(stepped, sft_job(stepped))
 
+    assert starting.exists()
     assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
     # The driver ended before it started workers, and the next job gets a new one.
     assert not (stepped.root / "driver-events").exists()
@@ -2236,3 +2256,39 @@ def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, c
         driver.main([str(job_directory(tmp_path, batch_for(0), False))])
     assert exited.value.code == RELEASE_FAILED_EXIT_STATUS
     assert "the workers did not end" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("owner", ["Reef", "Ray"])
+@pytest.mark.parametrize("moment", ["before the handler changes", "while the error is logged"])
+def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_release(
+    tmp_path, monkeypatch, owner, moment
+):
+    previous, set_handler = signal.getsignal(signal.SIGTERM), signal.signal
+    sent: list[str] = []
+
+    def send() -> None:
+        sent.append(moment)
+        signal.raise_signal(signal.SIGTERM)
+
+    def send_then_set(signum, handler):
+        # Python runs the old handler for a signal that arrived just before the change.
+        send()
+        return set_handler(signum, handler)
+
+    def start(settings, job, directory, *, serving):
+        if owner == "Ray":
+            set_handler(signal.SIGTERM, lambda signum, frame: sys.exit(signum))
+        if moment == "before the handler changes":
+            monkeypatch.setattr(signal, "signal", send_then_set)
+        else:
+            monkeypatch.setattr("traceback.print_exc", send)
+        raise slime_runner.WorkerReleaseError("the workers did not end")
+
+    monkeypatch.setattr(driver, "start_slime_runner", start)
+    try:
+        with pytest.raises(SystemExit) as exited:
+            driver.main([str(job_directory(tmp_path, batch_for(0), False))])
+    finally:
+        set_handler(signal.SIGTERM, previous)
+    assert exited.value.code == RELEASE_FAILED_EXIT_STATUS and sent == [moment]

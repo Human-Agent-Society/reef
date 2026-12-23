@@ -100,8 +100,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         runner = start_slime_runner(settings, job, directory, serving=serving)
     except WorkerReleaseError as exc:
-        traceback.print_exc()
-        raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
+        closing = True
+        try:
+            # Ray can have replaced ``stop`` while the runner started. Its handler raises SystemExit at each signal.
+            signal.signal(signal.SIGTERM, stop)
+            traceback.print_exc()
+        finally:
+            # A signal must not replace this status with 15, which says that the driver released its workers.
+            raise SystemExit(RELEASE_FAILED_EXIT_STATUS) from exc
     try:
         # Ray can install a handler of its own while the runner starts.
         signal.signal(signal.SIGTERM, stop)

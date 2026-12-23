@@ -421,9 +421,12 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(tmp_
     new = restarted_actor(1, skipped_rollouts=1, **options)
     assert earlier_version_weight(path, new) == 1.5
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == 1.5
-    # The job can also stop before it saves rollout 1. A new worker then trains it again from rollout 0.
+    # The job can also stop before it saves rollout 1. A new worker then trains it again from rollout 0. Without the
+    # optimizer state, an earlier version drops the copy, so a downgrade then needs a backup (operate.rst).
     path.write_bytes(after_skipped)
-    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(0, **options)) == 1.5
+    interrupted = restarted_actor(0, **options)
+    assert earlier_version_weight(path, interrupted) == (2.0 if interrupted.args.no_load_optim else 1.5)
+    assert teacher_weight(worker.KeptCopy(0.5, path), interrupted) == 1.5
     # A copy of another branch still starts again.
     path.write_bytes(after_skipped)
     assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(7, **options)) == 9.0
