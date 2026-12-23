@@ -30,6 +30,7 @@ from typing import Any
 from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
 from reef.core.recipe_rounds.manifest import RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 
 #: The Reef server that a command calls without ``--url`` and ``REEF_URL``.
 DEFAULT_URL = "http://127.0.0.1:8900"
@@ -76,7 +77,7 @@ def read_recipe_directory_manifest(directory: Path) -> None:
     if not (directory / "recipe.yml").is_file():
         raise DeployConfigError(no_recipe_directory(directory))
     try:
-        read_recipe_manifest(directory)
+        read_report_schema(directory, read_recipe_manifest(directory))
     except RecipeManifestError as exc:
         raise DeployConfigError(f"{directory / 'recipe.yml'}: {exc}") from exc
 

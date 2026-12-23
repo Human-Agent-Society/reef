@@ -79,7 +79,7 @@ The served model's weights, from one report for each rollout.
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `references` | list with one string | yes | The receipt of the last model call of the rollout. A report of several conversations does not train |
-| `score` | number | yes | The reward of the rollout. A report without a finite score does not train |
+| `score` | number | yes | The reward of the rollout. While the recipe runs, Reef answers 400 to a report without it |
 
 ```json
 {"references": ["<receipt>"], "score": 1.0}
@@ -154,6 +154,7 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 sao/
   recipe/                the recipe directory that reef recipe run uploads, and nothing else
     recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    report.schema.json   what Reef requires of a report: a score
     environment/
       Dockerfile         the image of each round: Python and reef-client
     src/

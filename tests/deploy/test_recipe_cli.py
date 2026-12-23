@@ -141,6 +141,13 @@ def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> No
     (directory / "recipe.yml").write_text("schema: reef.recipe/1\nname: demo\nversion: 1\n")
     with pytest.raises(DeployConfigError, match=r"recipe\.yml"):
         run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
+    # A schema that the start of a run refuses is refused before the upload.
+    directory = recipe_directory(tmp_path / "schema")
+    manifest = directory / "recipe.yml"
+    manifest.write_text(manifest.read_text() + "report: report.schema.json\n")
+    (directory / "report.schema.json").write_text('{"minProperties": 1}')
+    with pytest.raises(DeployConfigError, match="which Reef does not check"):
+        run_recipe(ReefServer("http://127.0.0.1:9", TOKEN), "s", directory)
 
 
 @pytest.mark.unit

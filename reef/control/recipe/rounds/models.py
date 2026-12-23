@@ -409,9 +409,9 @@ class RecipeRun:
     its manifest): each candidate of a round is an artifact of it. ``config`` is the manifest's ``config`` with the
     config that started the run merged in. ``actions`` and ``objectives`` are the manifest's ``permissions.actions``,
     sorted, and ``permissions.objectives``: the actions that ``src`` may take and the objectives that ``train`` may
-    name. ``state``
-    is ``running`` until the run ends: ``finished`` (a script finished it), ``stopped`` (a person stopped it) or
-    ``failed``. ``reason`` explains an ended run, and is None while it runs.
+    name. ``report_schema`` is the JSON Schema of client reports that the manifest's ``report`` names, or None for a
+    recipe that takes every report. ``state`` is ``running`` until the run ends: ``finished`` (a script finished it),
+    ``stopped`` (a person stopped it) or ``failed``. ``reason`` explains an ended run, and is None while it runs.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
     """
 
@@ -423,6 +423,7 @@ class RecipeRun:
     reason: str | None = None
     actions: tuple[str, ...] = ()
     objectives: tuple[str, ...] = ()
+    report_schema: dict[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
@@ -445,6 +446,7 @@ class RecipeRun:
             "reason": self.reason,
             "actions": list(self.actions),
             "objectives": list(self.objectives),
+            "report_schema": None if self.report_schema is None else object_copy(self.report_schema),
         }
 
     @classmethod
@@ -453,6 +455,10 @@ class RecipeRun:
         config = document["config"]
         if not isinstance(config, dict):
             raise RoundStoreError("a stored run's config is an object")
+        # A run of a release before the report schemas has none, and takes every report.
+        report_schema = document.get("report_schema")
+        if report_schema is not None and not isinstance(report_schema, dict):
+            raise RoundStoreError("a stored run's report_schema is an object or null")
         return cls(
             run_id=str(document["run_id"]),
             source=str(document["source"]),
@@ -463,6 +469,7 @@ class RecipeRun:
             # A run of a release before the actions permits none.
             actions=text_tuple(document.get("actions", [])),
             objectives=text_tuple(document.get("objectives", [])),
+            report_schema=report_schema,
         )
 
 

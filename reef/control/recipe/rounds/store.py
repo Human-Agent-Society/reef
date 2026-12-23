@@ -41,7 +41,7 @@ from reef.control.recipe.rounds.models import (
     check_reason,
     state_key,
 )
-from reef.control.scenario.scenario import Scenario
+from reef.control.scenario.scenario import RunReports, Scenario
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
@@ -69,23 +69,29 @@ def runs_generation(scenario: str) -> tuple[int, int]:
         return SCENARIO_RUNS_GENERATION.get(scenario, 0), GLOBAL_RUNS_STATE["generation"]
 
 
+def read_run(store: TaskStore, run_id: str) -> RecipeRun | None:
+    """The run ``run_id`` in ``store``, a scenario's task store ``recipe-runs``, or None when it holds no such run."""
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        return None
+    document = store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
+    return None if document is None else RecipeRun.from_document(json.loads(document))
+
+
 class ScenarioRecipeRuns:
     """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``: one record for each run.
 
     At most one record has the state ``running``: ``start`` checks it under the scenario's lock, which the caller holds
-    around each call.
+    around each call. ``reports`` is the loaded scenario's ``run_reports``.
     """
 
-    def __init__(self, store: TaskStore, *, scenario: str | None = None) -> None:
+    def __init__(self, store: TaskStore, reports: RunReports, *, scenario: str | None = None) -> None:
         self.store = store
+        self.reports = reports
         self.scenario = scenario
 
     def read(self, run_id: str) -> RecipeRun | None:
         """The run ``run_id``, or None when the scenario has no such run."""
-        if not RUN_ID_PATTERN.fullmatch(run_id):
-            return None
-        document = self.store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
-        return None if document is None else RecipeRun.from_document(json.loads(document))
+        return read_run(self.store, run_id)
 
     def ensure_open_index(self) -> None:
         """Backfill the ``open-run/`` index once for stores written before the index existed."""
@@ -149,12 +155,20 @@ class ScenarioRecipeRuns:
         *,
         actions: Iterable[str] = (),
         objectives: Sequence[str] = (),
+        report_schema: dict[str, JsonValue] | None = None,
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
-        permits ``src`` the ``actions`` and the ``objectives``; ``RunConflictError`` while a run runs."""
+        permits ``src`` the ``actions`` and the ``objectives``. While it runs, Reef takes only reports that match
+        ``report_schema``, or every report for None. ``RunConflictError`` while a run runs."""
         self.require_no_run()
         run = RecipeRun(
-            uuid.uuid4().hex, source, target, config, actions=tuple(sorted(actions)), objectives=tuple(objectives)
+            uuid.uuid4().hex,
+            source,
+            target,
+            config,
+            actions=tuple(sorted(actions)),
+            objectives=tuple(objectives),
+            report_schema=report_schema,
         )
         return self.write(run)
 
@@ -167,7 +181,9 @@ class ScenarioRecipeRuns:
 
     def write(self, run: RecipeRun) -> RecipeRun:
         """Index ``run`` as open, store it under its ID, and return it. The index entry comes first: a stop between the
-        two writes leaves an entry without a run, which ``open_runs`` skips, never a run that no entry finds."""
+        two writes leaves an entry without a run, which ``open_runs`` skips, never a run that no entry finds. The next
+        report reads the runs again (``running_report_schema``), also when a write fails."""
+        self.reports.is_known, self.reports.schema = False, None
         self.ensure_open_index()
         self.store.write_state_document(key=f"{OPEN_RUN_KEY_PREFIX}{run.run_id}", document="1")
         self.store.write_state_document(key=f"{RUN_KEY_PREFIX}{run.run_id}", document=json.dumps(run.document()))
@@ -358,7 +374,19 @@ class ScenarioRounds:
 
 def scenario_recipe_runs(current: Scenario) -> ScenarioRecipeRuns:
     """The recipe runs of the scenario ``current``. The caller holds the scenario's lock."""
-    return ScenarioRecipeRuns(current.store.tasks.open(RUNS_STORE_NAME), scenario=current.name)
+    return ScenarioRecipeRuns(current.store.tasks.open(RUNS_STORE_NAME), current.run_reports, scenario=current.name)
+
+
+def running_report_schema(current: Scenario) -> dict[str, JsonValue] | None:
+    """The JSON Schema that the running run of ``current`` checks reports with, or None when no run runs or its recipe
+    names none. The first call after a load or a change of a run reads the store; the others read memory. Only the
+    process that runs control may call it, since it alone changes the runs. The caller holds the scenario's lock."""
+    reports = current.run_reports
+    if not reports.is_known:
+        run = scenario_recipe_runs(current).running()
+        reports.schema = None if run is None else run.report_schema
+        reports.is_known = True
+    return reports.schema
 
 
 def scenario_recipe_rounds(current: Scenario, run_id: str) -> ScenarioRounds:

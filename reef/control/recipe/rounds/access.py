@@ -9,7 +9,7 @@ the scenario's store before a script's call to the served model (``require_open_
 from __future__ import annotations
 
 from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord
-from reef.control.recipe.rounds.store import ScenarioRecipeRuns, ScenarioRounds
+from reef.control.recipe.rounds.store import ScenarioRounds, read_run
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.storage.data.tasks import TaskStore
@@ -28,7 +28,7 @@ def current_round(store: TaskStore, credential: RoundCredential) -> tuple[Scenar
 
     ``RoundClosedError`` when the run does not run, or its current record has another round or attempt than the
     credential. The caller checks the stage (``require_stage``)."""
-    run = ScenarioRecipeRuns(store).read(credential.run_id)
+    run = read_run(store, credential.run_id)
     if run is None or run.state != "running":
         raise RoundClosedError(f"recipe run {credential.run_id} does not run")
     rounds = ScenarioRounds(store, credential.run_id)

@@ -313,12 +313,12 @@ def test_report_with_missing_references_still_carries_parent_links():
         scenario="s",
         agent_id="a",
         commit_hash="c",
-        score=None,
+        score=0.0,
         status="crashed",
     )
     payload = report.payload()
     assert "references" not in payload
-    assert "score" not in payload
+    assert payload["score"] == 0.0
     assert payload["metadata"]["coral"]["status"] == "crashed"
 
 

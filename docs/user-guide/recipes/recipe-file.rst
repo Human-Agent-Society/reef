@@ -214,7 +214,8 @@ fields fail validation.
    * - ``report``
      - String
      - The recipe class's ``report``
-     - The report type, a ``package.module:ClassName`` of a ``Report`` class
+     - The report type, a ``package.module:ClassName`` of a ``Report`` class. In ``recipe.yml`` of a `recipe directory
+       <recipe-directory.rst#the-reports-that-a-recipe-takes>`__, this key names a JSON Schema file
      - The recipe file itself
    * - ``samples``
      - Object

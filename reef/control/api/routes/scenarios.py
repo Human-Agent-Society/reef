@@ -102,7 +102,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
 
     async def scenario_contract(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        contract = request_handling.dispatcher.settings.scenario_contract(scenario)
+        contract = await asyncio.to_thread(request_handling.dispatcher.settings.scenario_contract, scenario)
         return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "scenarios.get_scenarios", list_scenarios)

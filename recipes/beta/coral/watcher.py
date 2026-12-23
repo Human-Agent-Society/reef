@@ -154,8 +154,8 @@ class AttemptWatcher:
         self.token = token
         self.state_path = Path(state_path) if state_path else self.coral_dir / "reef_reported.json"
         self.reports: list[AttemptReport] = []
-        self._reported: set[str] = set()  # commit hashes acknowledged by reef
-        self._claimed: set[str] = set()  # journal record ids attributed to a report
+        self._reported: set[str] = set()  # commit hashes acknowledged by reef, or skipped for good
+        self._claimed: set[str] = set()  # journal record ids attributed to an attempt
         self._load_state()
 
     # -- state persistence --------------------------------------------------
@@ -203,8 +203,11 @@ class AttemptWatcher:
     # -- the poll ------------------------------------------------------------
 
     def poll_once(self) -> list[AttemptReport]:
-        """Report every newly finalized attempt; returns the reports posted.
+        """Report every newly finalized attempt that has a score; returns the reports posted.
 
+        An attempt that ended without a score, such as a crashed one, gets no
+        report: the recipe cannot train on it, and Reef refuses it. Its calls
+        stay its own, so that no later attempt from the same parent takes them.
         A report that fails with a transport error stays unreported and is
         retried on the next poll; the deterministic report id keeps a resend
         after a mid-POST crash from double-counting.
@@ -218,6 +221,12 @@ class AttemptWatcher:
                 self._save_state()
                 continue
             references = self._resolve_references(attempt)
+            if attempt.score is None:
+                self._reported.add(attempt.commit_hash)
+                self._claimed.update(references)
+                self._save_state()
+                logger.info("attempt %s has no score (%s); not reported", attempt.commit_hash[:12], attempt.status)
+                continue
             report = AttemptReport(
                 scenario=self.scenario,
                 agent_id=attempt.agent_id,

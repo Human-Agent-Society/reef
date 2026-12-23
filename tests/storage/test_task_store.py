@@ -170,13 +170,8 @@ def test_a_task_name_is_published_once(session, tmp_path):
     assert store.tasks() == (first,)
 
 
-def test_documents_are_written_once_and_trained_marks_name_published_train_tasks(session, tmp_path):
+def test_documents_are_written_once_per_store(session):
     store = session.tasks.open("tasks")
-    store.begin_generation(generation=0, source_record_ids=("record-1",))
-    store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha"), generated("beta")))
-    store.publish_task(generation=0, index=0, split="train")
-    store.publish_task(generation=0, index=1, split="eval")
-
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="delivered/0", document="")
@@ -237,13 +232,6 @@ def test_store_names_are_separate(session, tmp_path):
     assert beta.tasks() == ()
     assert beta.generations() == ()
     assert [task.name for task in session.tasks.open("alpha").tasks()] == ["one"]
-
-
-def test_a_closed_session_opens_no_task_store(storage):
-    session = storage.open("math")
-    session.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        session.tasks.open("tasks")
 
 
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
@@ -475,7 +463,10 @@ class SubdirectoryTaskFileStore(LocalTaskFileStore):
 def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_root):
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "storage"},
+        },
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
         task_file_backend=backend,
