@@ -89,9 +89,53 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
     rows = dispatcher.scenarios.list()
     names = [row["scenario"] for row in rows]
     assert names == ["a", "b"]
+    assert [row["owner"] for row in rows] == ["a", "b"]
     assert all(row["loaded"] and row["components"] for row in rows)
     assert all("release_id" not in row and "content_id" not in row for row in rows)
     assert all("recipe" not in row for row in rows)
+
+
+@pytest.mark.unit
+def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            assert (await client.post("/reef/scenarios", json={"name": "alpha"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "beta", "owner": "acme"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "gamma", "owner": "acme"})).status == 201
+            record_files = {path.name for path in (tmp_path / "records").glob("*.sqlite3")}
+
+            all_rows = (await (await client.get("/reef/scenarios")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in all_rows] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            empty_filter = (await (await client.get("/reef/scenarios?owner=")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in empty_filter] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            default_owner = (await (await client.get("/reef/scenarios?owner=alpha")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in default_owner] == [("alpha", "alpha")]
+
+            acme_rows = (await (await client.get("/reef/scenarios?owner=acme")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in acme_rows] == [("beta", "acme"), ("gamma", "acme")]
+
+            assert await (await client.get("/reef/scenarios?owner=beta")).json() == {"scenarios": []}
+            assert await (await client.get("/reef/scenarios?owner=unknown")).json() == {"scenarios": []}
+
+            for bad_owner in ("a%2Fb", ".", ".."):
+                refused = await client.get(f"/reef/scenarios?owner={bad_owner}")
+                assert refused.status == 400
+
+            assert {path.name for path in (tmp_path / "records").glob("*.sqlite3")} == record_files
+
+    asyncio.run(run())
 
 
 def test_list_scenarios_empty_when_nothing_exists(dispatcher_stack, tmp_path) -> None:

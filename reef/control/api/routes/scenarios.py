@@ -35,7 +35,9 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     """The reads of what each scenario stores, which every service with the scenarios' stores answers."""
 
     async def list_scenarios(request: web.Request) -> web.Response:
-        return web.json_response({"scenarios": list(request_handling.dispatcher.scenarios.list())})
+        owner = request.query.get("owner") or None
+        scenarios = await asyncio.to_thread(request_handling.dispatcher.scenarios.list, owner=owner)
+        return web.json_response({"scenarios": list(scenarios)})
 
     async def scenario_settings(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(

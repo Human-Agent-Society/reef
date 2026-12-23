@@ -104,10 +104,23 @@ List scenarios
 
 Lists the scenarios.
 
-**Request:** no body.
+**Request:** no body. Optional query parameter:
 
-**Response:** 200 with ``{scenarios}``. Each row has ``scenario``, ``loaded``, the active ``components`` when
-loaded, and the harness ``adapter`` when the recipe has a harness.
+.. container:: config
+
+   ``owner`` : string
+       Return only scenarios with this data-store owner. It must be a non-empty name without ``/``, other than ``.``
+       and ``..``. An empty ``owner`` is ignored and returns all scenarios.
+
+**Response:** 200 with ``{scenarios}``. Each row has ``scenario``, ``owner``, ``loaded``, the active ``components``
+when loaded, and the harness ``adapter`` when the recipe has a harness.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       An invalid ``owner``.
 
 Read settings
 -------------
