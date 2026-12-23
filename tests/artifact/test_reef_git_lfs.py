@@ -35,6 +35,7 @@ from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import (
     HUB_REFS,
+    WORKSPACE_LOCKS,
     GitWorkspace,
     LocalLFSObjects,
     encoded_scenario,
@@ -619,6 +620,33 @@ def test_a_delete_ends_while_git_runs_in_the_clone(
     assert not clone.parent.exists()
     if delete == "archive_registration":
         assert factory.list_registrations() == ()
+
+
+@pytest.mark.integration
+def test_a_clone_that_a_build_makes_after_the_delete_goes_with_the_build(tmp_path: Path, fake_git_lfs: None) -> None:
+    """A training service opens the scenario while an operation holds its clone, and answers the archive check of the
+    delete before the clone is free."""
+    control, training = (
+        GitLFSRepositoryBackend.factory(
+            tmp_path / "artifacts.git", work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
+        )
+        for name in ("control", "training")
+    )
+    control("demo").register(root_tree(tmp_path / "root"), metadata={})
+    work = tmp_path / "training" / "work" / encoded_scenario("demo")
+    with ThreadPoolExecutor(1) as pool:
+        with WORKSPACE_LOCKS.setdefault(work.resolve(), threading.RLock()):
+            build = pool.submit(training, "demo")
+            assert became_true(work.exists, timeout_seconds=60)
+            control.archive_registration("demo")
+            training.forget_scenario("demo")
+            assert not build.done()
+        build.result(60)
+    assert not work.exists() and training.local_scenarios() == ()
+    # The cleanup opens the scenario in its own process.
+    control.open_deleted("demo").contents.discard_all()
+    control.forget_scenario("demo")
+    assert control.local_scenarios() == ()
 
 
 @pytest.mark.integration

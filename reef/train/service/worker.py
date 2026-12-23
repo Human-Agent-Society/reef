@@ -414,8 +414,11 @@ class TrainingJobWorker(QueueWorker):
         )
         with suppress(WorkLeaseLostError):
             self.queue.fail(JOBS_QUEUE, item.id, self.worker_id, SCENARIO_DELETED_ERROR, retryable=False, claim=item)
-        self.backends(item.scenario).contents.discard_all()
-        self.backends.forget_scenario(item.scenario)
+        try:
+            self.backends.open_deleted(item.scenario).contents.discard_all()
+        finally:
+            # Control's sweep discards what stays after an error.
+            self.backends.forget_scenario(item.scenario)
         return True
 
 
