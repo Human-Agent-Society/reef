@@ -146,7 +146,6 @@ tests/api/test_record_import_cli.py
 tests/api/test_record_retention.py
 tests/api/test_reef_contracts.py
 tests/api/test_reef_recipe_requests.py
-tests/api/test_reef_removed_lifecycle.py
 tests/api/test_reef_wire.py
 tests/api/test_artifact_page.py
 tests/api/test_reports.py
