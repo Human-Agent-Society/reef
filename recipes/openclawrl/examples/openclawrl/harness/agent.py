@@ -59,7 +59,7 @@ from urllib.parse import urlsplit
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
-from reef_client import ReefClient
+from reef_client import ReefClient, ReefClientError
 from reef_client.serve import CaptureStore, ServeConfig, build_handler
 
 TOKEN = os.environ.get("REEF_TOKEN", "")  # run.sh mints one per run: the stack listens on the LAN
@@ -200,7 +200,6 @@ class HermesStreamAgent(BaseAgent):
     async def _ensure_scenario(self, environment: BaseEnvironment) -> str:
         existing = (await self._exec(environment, f"cat {STATE_DIR}/scenario 2>/dev/null || true")).strip()
         if existing:
-            await asyncio.to_thread(self._require_running_recipe, existing)
             await self._wait_until_serving(existing)
             return existing
         minted = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}"
@@ -214,17 +213,28 @@ class HermesStreamAgent(BaseAgent):
         return minted
 
     async def _wait_until_serving(self, scenario: str) -> None:
-        """Return once the engines serve ``scenario``. They start after the scenario exists, and Reef refuses its
-        calls before: hermes could end its first session without a turn. ``TimeoutError`` after ``SERVING_TIMEOUT_S``.
+        """Return once the engines serve ``scenario`` and a run of the recipe is running on it.
+
+        The engines start after the scenario exists, and Reef refuses its calls before: hermes could end its first
+        session without a turn. The status route answers 404 before Reef asks for the engines, and 503 while it cannot
+        read their state: both mean not ready yet. ``RuntimeError`` as soon as no recipe runs, and ``TimeoutError``
+        after ``SERVING_TIMEOUT_S``.
         """
         client = ReefClient(self._reef_url, token=TOKEN)
         deadline = time.monotonic() + SERVING_TIMEOUT_S
         while True:
-            status = await asyncio.to_thread(client.get, f"/reef/scenarios/{scenario}/inference/status")
-            if status["state"] == "ready":
+            state = "not known yet"
+            try:
+                state = (await asyncio.to_thread(client.get, f"/reef/scenarios/{scenario}/inference/status"))["state"]
+            except ReefClientError as error:
+                if error.status not in (404, 503):
+                    raise
+            # After the status, so that no session starts on a recipe that ended during the wait.
+            await asyncio.to_thread(self._require_running_recipe, scenario)
+            if state == "ready":
                 return
             if time.monotonic() > deadline:
-                raise TimeoutError(f"scenario {scenario!r} does not serve: {status}")
+                raise TimeoutError(f"scenario {scenario!r} does not serve: its state is {state}")
             await asyncio.sleep(SERVING_POLL_S)
 
     def _start_recipe(self, scenario: str) -> None:
@@ -242,8 +252,10 @@ class HermesStreamAgent(BaseAgent):
         """Raise when no run of the recipe is running on ``scenario``: the stream would go on and train nothing."""
         runs = ReefClient(self._reef_url, token=TOKEN).get(f"/reef/scenarios/{scenario}/recipe-runs")["runs"]
         if not any(run["state"] == "running" for run in runs):
-            last = f"{runs[-1]['state']}: {runs[-1]['reason']}" if runs else "it never started"
-            raise RuntimeError(f"no recipe runs on scenario {scenario!r} ({last}); use a new run directory")
+            ended = "; ".join(f"run {run['run_id']} {run['state']}: {run['reason']}" for run in runs)
+            raise RuntimeError(
+                f"no recipe runs on scenario {scenario!r} ({ended or 'it never started'}); use a new run directory"
+            )
 
     def _upstream_health(self) -> tuple[int, str]:
         """``(successful reef calls so far, last upstream error seen)``.

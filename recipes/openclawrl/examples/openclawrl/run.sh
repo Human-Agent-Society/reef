@@ -3,8 +3,8 @@
 # GSM8K stream through reef-eval. Setup (once): see README. State goes to $RUN_DIR.
 #
 # The stack is left running and a healthy one is reused, so a re-run continues
-# where the lab left off. `kill "$(cat ~/reef-run/reef.pid)"` stops Reef and `docker compose down` stops the
-# two models. A trained stack is bound to its scenario, so switching STREAM_NAME or RUN_DIR needs a
+# where the lab left off. `kill "$(cat ~/reef-run/reef.pid)"` stops the Reef that this script started, and
+# `docker compose down` stops the two models. A trained stack is bound to its scenario, so switching STREAM_NAME or RUN_DIR needs a
 # restart.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -21,6 +21,7 @@ REEF_URL="http://${HOST_IP}:28900"
 # Prerequisites
 command -v reef >/dev/null \
     || { echo "run.sh: reef not found; run this in the environment with Reef and Slime (see README)" >&2; exit 1; }
+command -v ps >/dev/null || { echo "run.sh: ps not found (install procps)" >&2; exit 1; }
 command -v uvx >/dev/null || { echo "run.sh: uvx not found (pip install uv)" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 1; }
 docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
@@ -41,7 +42,21 @@ REEF_TOKEN="$(cat "$RUN_DIR/token")"
 echo "==> [1/2] the reef stack at $REEF_URL (a cold boot takes ~6 minutes on B200s)"
 REEF_IMAGE="$REEF_IMAGE" MODEL_DIR="$MODEL_DIR" docker compose up -d --wait \
     || { echo "run.sh: the PRM or the student model never became healthy; docker compose logs" >&2; exit 1; }
-if ! curl -sf "$REEF_URL/healthz" >/dev/null; then
+# reef.pid names the Reef that this script started. A PID that is gone, or that another program has now, is stale.
+reef_pid="$(cat "$RUN_DIR/reef.pid" 2>/dev/null || true)"
+if [ -n "$reef_pid" ] && [[ "$(ps -o args= -p "$reef_pid" 2>/dev/null || true)" != *"reef serve"* ]]; then
+    rm "$RUN_DIR/reef.pid"
+    reef_pid=""
+fi
+healthy() { curl -sf --max-time 10 "$REEF_URL/healthz" >/dev/null; }
+if healthy; then
+    [ -n "$reef_pid" ] || echo "    using a Reef that this script did not start; stop it where you started it"
+else
+    if [ -n "$reef_pid" ]; then
+        echo "run.sh: Reef (process $reef_pid) runs but does not answer; see $RUN_DIR/reef.log." >&2
+        echo "run.sh: wait for it, or stop it with: kill $reef_pid" >&2
+        exit 1
+    fi
     # Slime alone uses this pool: four actor GPUs and one rollout GPU. setsid keeps Reef running after this script.
     CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-3,4,5,6,7}" \
     OPENCLAWRL_RUN_DIR="$RUN_DIR" OPENCLAWRL_HOST_IP="$HOST_IP" REEF_TOKEN="$REEF_TOKEN" \
@@ -49,7 +64,7 @@ if ! curl -sf "$REEF_URL/healthz" >/dev/null; then
     reef_pid=$!
     echo "$reef_pid" > "$RUN_DIR/reef.pid"
     ready_deadline=$((SECONDS + 3600))
-    while ! curl -sf "$REEF_URL/healthz" >/dev/null; do
+    while ! healthy; do
         if ! kill -0 "$reef_pid" 2>/dev/null || (( SECONDS >= ready_deadline )); then
             tail -n 100 "$RUN_DIR/reef.log" >&2
             echo "run.sh: Reef did not become ready" >&2

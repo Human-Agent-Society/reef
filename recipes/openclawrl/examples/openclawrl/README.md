@@ -66,6 +66,9 @@ kill "$(cat ~/reef-run/reef.pid)"
 docker compose down
 ```
 
+`reef.pid` names the Reef that `run.sh` started. If you [started Reef by hand](#run-reef-by-hand), stop it in its own
+terminal instead of with the `kill` command.
+
 Each round of the recipe is a container that calls Reef and the PRM at the host's IP. `reef recipe status SCENARIO`
 with `--url http://<host-ip>:28900` and the token of `~/reef-run/token` shows the rounds.
 

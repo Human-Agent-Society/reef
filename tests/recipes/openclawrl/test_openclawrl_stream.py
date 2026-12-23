@@ -264,7 +264,10 @@ class TestHarness:
         from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
 
         agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
-        runs = [{"state": "stopped", "reason": "a new trial"}, {"state": "running", "reason": None}]
+        runs = [
+            {"run_id": "r1", "state": "stopped", "reason": "a new trial"},
+            {"run_id": "r2", "state": "running", "reason": None},
+        ]
         read = []
 
         def get(client, path):
@@ -275,11 +278,48 @@ class TestHarness:
         agent._require_running_recipe("stream-1")
         assert read == ["/reef/scenarios/stream-1/recipe-runs"]
         runs.pop()
-        with pytest.raises(RuntimeError, match=r"no recipe runs on scenario 'stream-1' \(stopped: a new trial\)"):
+        with pytest.raises(
+            RuntimeError, match=r"no recipe runs on scenario 'stream-1' \(run r1 stopped: a new trial\)"
+        ):
             agent._require_running_recipe("stream-1")
         runs.clear()
         with pytest.raises(RuntimeError, match="it never started"):
             agent._require_running_recipe("stream-1")
+
+    def test_the_wait_ends_when_the_scenario_serves_with_a_running_recipe(self, harbor_runtime, monkeypatch):
+        import asyncio
+
+        from reef_client import ReefClientError
+
+        from recipes.openclawrl.examples.openclawrl.harness import HermesStreamAgent
+        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
+
+        agent = HermesStreamAgent(logs_dir=Path("/tmp"), **AGENT_ARGUMENTS)
+        run = {"run_id": "r1", "state": "running", "reason": None}
+        answers: list[object] = []
+
+        def get(client, path):
+            if path.endswith("/recipe-runs"):
+                return {"runs": [run]}
+            answer = answers.pop(0)
+            if isinstance(answer, int):
+                raise ReefClientError(answer, "refused")
+            return {"state": answer}
+
+        monkeypatch.setattr(agent_module, "SERVING_POLL_S", 0)
+        monkeypatch.setattr(agent_module.ReefClient, "get", get)
+        # Reef has not asked for the engines yet, and then cannot read their state.
+        answers.extend([404, 503, "starting", "ready"])
+        asyncio.run(agent._wait_until_serving("stream-1"))
+        assert not answers
+        answers.append(401)
+        with pytest.raises(ReefClientError):
+            asyncio.run(agent._wait_until_serving("stream-1"))
+        # A scenario still serves its model after its recipe ended.
+        answers.append("ready")
+        run.update(state="failed", reason="the script exited with 1")
+        with pytest.raises(RuntimeError, match="run r1 failed: the script exited with 1"):
+            asyncio.run(agent._wait_until_serving("stream-1"))
 
     def test_a_recipe_that_does_not_start_stops_the_session(self, harbor_runtime, monkeypatch):
         from types import SimpleNamespace
@@ -363,6 +403,8 @@ class TestHarness:
             # Hermes makes no call before the engines serve the scenario.
             assert not any("hermes chat" in command for command in environment.commands)
             read.append(path)
+            if path.endswith("/recipe-runs"):
+                return {"runs": [{"run_id": "r1", "state": "running", "reason": None}]}
             return next(serving)
 
         monkeypatch.setattr(agent_module, "SERVING_POLL_S", 0)
@@ -383,7 +425,7 @@ class TestHarness:
         config = {**json.loads((EXAMPLE / "config.json").read_text()), "prm_url": AGENT_ARGUMENTS["prm_url"]}
         recipe = REPO_ROOT / "recipes" / "openclawrl" / "recipe"
         assert started == [(AGENT_ARGUMENTS["reef_url"], scenario, recipe, AGENT_ARGUMENTS["model"], config)]
-        assert read == [f"/reef/scenarios/{scenario}/inference/status"] * 2
+        assert read == [f"/reef/scenarios/{scenario}/{route}" for route in ("inference/status", "recipe-runs")] * 2
         # The recipe reads each key of the config.
         assert set(config) <= set(read_recipe_manifest(recipe).config)
         # One position, one tagged conversation: the processor correlates on
