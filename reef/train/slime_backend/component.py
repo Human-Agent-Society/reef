@@ -176,12 +176,12 @@ class SlimeTrainingComponent(SlimeJobs):
     self-distillation teacher, even with weights-only checkpoints. The idle driver keeps its GPUs until the next job
     is incompatible or fails during setup, its last job's checkpoint is rejected, no attempt continues its last job
     after a failure or lost lease, the scenario is archived or the component closes.
-    A new driver can replace a lost idle driver. Once a driver accepts a job, a replacement requires a confirmed
-    release before the first rollout (``ROLLOUT_FILE``).
+    A new driver replaces an idle one only after the idle one confirmed the release of its workers, also when it ended
+    by itself. If it ended after it accepted a job, that job must also not have started a rollout (``ROLLOUT_FILE``).
     Cancelled jobs, jobs whose scenario was archived during training and jobs whose result cannot be written leave no
     idle driver.
-    When a stopped driver does not confirm the release of its workers, or a driver reports that the release failed,
-    those workers can still hold their GPUs and write to the save root. The component then starts no driver and
+    When a stopped or idle driver does not confirm the release, or a driver reports that the release failed, the
+    workers can still hold their GPUs and write to the save root. The component then starts no driver and
     archives no scenario, and each job, archive and ``close`` raises the failure (``release_failure``). An operator
     checks that the old workers ended and restarts the component. A job that was cancelled, or that ``close``
     interrupted, keeps its state, and only the log has the error.
@@ -225,8 +225,8 @@ class SlimeTrainingComponent(SlimeJobs):
         self.idle_driver: IdleDriver | None = None
         #: Only this job may leave an idle driver. Archiving its scenario clears the reference while the job runs.
         self.reusable_job: TrainingJob | None = None
-        #: The driver that may have left workers that still run, and what the operator does (``check_release``). None
-        #: while every driver released its workers or was lost. Only a new component starts without the failure.
+        #: The driver that may have left workers that still run, and what the operator does (``check_release``), else
+        #: None. Only a new component starts without the failure.
         self.release_failure: str | None = None
         #: Protects the three fields until the previous driver releases its GPUs. Never acquire it while holding
         #: ``jobs_lock``, which ``stopping`` takes while this lock is held.
@@ -571,7 +571,8 @@ class SlimeTrainingComponent(SlimeJobs):
     def continued_driver(self, job: TrainingJob) -> subprocess.Popen[bytes] | None:
         """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot.
 
-        If this driver or an earlier one did not release its workers, ``stop_idle_driver`` raises and ``job`` fails.
+        If this driver or an earlier one did not confirm the release of its workers, ``stop_idle_driver`` raises and
+        ``job`` fails.
         """
         with self.idle_driver_lock:
             idle = self.idle_driver
@@ -580,9 +581,9 @@ class SlimeTrainingComponent(SlimeJobs):
                 try:
                     idle.requests.write(f"{json.dumps(job.job_id)}\n".encode())
                 except BrokenPipeError:
-                    logger.warning("the idle Slime driver ended; a new driver trains job %s", job.job_id)
-                    # Its input closes just before its exit status is ready. Without the status, the stop below would
-                    # take the lost driver for a running one that did not release its workers.
+                    logger.warning("the idle Slime driver ended before job %s", job.job_id)
+                    # Its input closes just before its exit status is ready. A signal from the stop below could
+                    # replace a status that confirms the release.
                     with suppress(subprocess.TimeoutExpired):
                         idle.process.wait(timeout=DRIVER_STOP_TIMEOUT_S)
                 else:
@@ -594,31 +595,27 @@ class SlimeTrainingComponent(SlimeJobs):
     def stop_idle_driver(self) -> None:
         """Stop the idle driver, if there is one. It releases its workers and GPUs.
 
-        ``RuntimeError``: this driver or an earlier one did not confirm the release (``release_failure``), and each
-        further call raises too. ``OSError``: the driver still runs (``stop_driver``), and the next call tries again.
+        ``RuntimeError``: this driver or an earlier one did not confirm the release (``release_failure``), also when
+        it ended by itself. Each further call raises too. ``OSError``: the driver still runs (``stop_driver``), and
+        the next call tries again.
         """
         with self.idle_driver_lock:
             idle = self.idle_driver
             if idle is not None:
-                # A failed stop closes the input. Check its outcome even if the driver has since exited.
-                previous_stop, stopped = idle.requests.closed, True
                 try:
-                    stopped = stop_driver(idle.process) or previous_stop
+                    stop_driver(idle.process)
                 finally:
                     if idle.process.poll() is not None:
                         self.idle_driver = None
-                        self.check_release(idle.process, idle.job, stopped)
+                        self.check_release(idle.process, idle.job)
             if self.release_failure is not None:
                 raise RuntimeError(self.release_failure)
 
-    def check_release(self, driver: subprocess.Popen[bytes], job: TrainingJob, require_confirmation: bool) -> None:
-        """Set ``release_failure`` when the workers of ``driver``, whose last job is ``job``, can still run.
-
-        A failed release always blocks reuse. A stop or a handoff also requires confirmation through the exit
-        status (``RELEASED_EXIT_STATUSES``). An idle driver lost before the handoff can be replaced.
-        """
+    def check_release(self, driver: subprocess.Popen[bytes], job: TrainingJob) -> None:
+        """Set ``release_failure`` unless the exit status of ``driver``, whose last job is ``job``, confirms that it
+        released its workers (``RELEASED_EXIT_STATUSES``). They can still run then."""
         status = driver.returncode
-        if status in RELEASED_EXIT_STATUSES or not (require_confirmation or status == RELEASE_FAILED_EXIT_STATUS):
+        if status in RELEASED_EXIT_STATUSES:
             return
         with self.idle_driver_lock:
             # A call for another scenario raises this too, so it does not quote the log.
@@ -779,7 +776,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 # The pipe accepted the job. Even if the process died before recording a rollout, its workers
                 # can still hold the GPUs. A replacement needs both a confirmed release and an untouched job.
                 if self.release_failure is None:
-                    self.check_release(continued, job, require_confirmation=True)
+                    self.check_release(continued, job)
                 if (
                     self.release_failure is not None
                     or self.stopping(directory)
@@ -841,12 +838,15 @@ class SlimeTrainingComponent(SlimeJobs):
                 time.sleep(1)
         finally:
             if not is_idle:
-                stopped = True
+                was_running = True
                 try:
-                    stopped = stop_driver(driver)
+                    was_running = stop_driver(driver)
                 finally:
-                    # After an error, this driver can still run, and no later call stops it.
-                    self.check_release(driver, job, stopped)
+                    # After an error, this driver can still run, and no later call stops it. A driver with a pipe
+                    # already waits for its next job after the result, so it needs the confirmation like an idle one.
+                    was_waiting = driver.stdin is not None and (directory / DRIVER_RESULT_FILE).exists()
+                    if was_running or was_waiting or driver.returncode == RELEASE_FAILED_EXIT_STATUS:
+                        self.check_release(driver, job)
         if metrics is not None and (is_idle or driver.returncode in RELEASED_EXIT_STATUSES):
             return metrics
         if driver.returncode != 0:

@@ -679,7 +679,8 @@ class SlimeJobRunner(SlimeJobs):
     ) -> None:
         """Record the saved ``rollout`` as the job's checkpoint at ``rollout.step`` and as the next start.
 
-        The start records ``schedule_state`` and the rollout's objective state.
+        The start records ``schedule_state`` and the rollout's objective state. The algorithm then finishes the
+        rollout (``SlimeAlgorithm.finish_rollout``).
         """
         hf = Path(self.args.save_hf.format(rollout_id=rollout.rollout_id))
         if hf.is_symlink() or not hf.is_dir():
@@ -688,6 +689,9 @@ class SlimeJobRunner(SlimeJobs):
         start_dir, artifact_dir = write_rollout_start(self.starts_root, hf, rollout, schedule_state, lora=self.lora)
         self.loaded_rollout_id = rollout.rollout_id
         self.save_checkpoint(directory, SavedCheckpoint(rollout.step, str(start_dir), str(artifact_dir), metrics))
+        # A cancelled job records nothing, so the next job starts from an earlier checkpoint.
+        if any(checkpoint.path == str(start_dir) for checkpoint in self.saved(directory)):
+            self.algorithm.finish_rollout(self.args, rollout.rollout_id)
 
     def resolve(self, value: Any) -> Any:
         return resolve(value, timeout=self.train_timeout_s)

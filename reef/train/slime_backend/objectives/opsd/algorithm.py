@@ -25,7 +25,10 @@ and ``loss``.
 from __future__ import annotations
 
 import math
+import os
+from argparse import Namespace
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from reef.protocol.samples import TrajectorySample
@@ -34,6 +37,13 @@ from reef.train.slime_backend.objectives.distill.algorithm import (
     DistillAlgorithmSettings,
     distill_sample_row,
 )
+
+#: The directory of the self-teacher's kept copies, one file for each rank (``worker.KeptCopy``), beside the directory
+#: of the Megatron checkpoints (``--save``).
+KEPT_COPY_DIRECTORY = "opsd-self-teacher"
+#: In the name of a file that waits beside a kept copy, between the name of the kept copy and the rollout whose
+#: optimizer steps were all skipped. ``OpsdAlgorithm.finish_rollout`` replaces the kept copy with it.
+SKIPPED_ROLLOUT_MARK = ".skipped-"
 
 
 @dataclass(frozen=True)
@@ -115,6 +125,13 @@ class OpsdAlgorithm(DistillAlgorithm):
         if not row[5]:
             row[5] = list(row[1])
         return row
+
+    def finish_rollout(self, args: Namespace, rollout_id: int) -> None:
+        """Replace the self-teacher's kept copy of each rank with the file that waits for ``rollout_id``, if every
+        optimizer step of the rollout was skipped (``worker.KeptCopy``)."""
+        directory = Path(args.save).parent / KEPT_COPY_DIRECTORY
+        for waiting in list(directory.glob(f"rank-*.pt{SKIPPED_ROLLOUT_MARK}{rollout_id}")):
+            os.replace(waiting, waiting.with_suffix(""))
 
 
 __all__ = ["OpsdAlgorithm", "OpsdSettings"]

@@ -265,12 +265,6 @@ With ``conflict``, later commits wait and the earlier commit stays; ``error`` gi
 `control failover <production.rst#restart-a-service>`__ and the
 `commit order <../concepts/state-model.rst#commit-ordering>`__.
 
-If a Slime OPSD rollout skips every optimizer step and stops before its checkpoint is complete, an older Reef
-can reset the teacher to the student's weights when resuming without optimizer state (for example, with
-``--no-save-optim`` or ``load_optimizer_state: false``). Before downgrading, stop all writers and restore the entire
-deployment from one `backup <production.rst#back-up-a-deployment>`__ taken before the job. Include both ``save``
-and ``opsd-self-teacher``.
-
 Troubleshoot
 ------------
 

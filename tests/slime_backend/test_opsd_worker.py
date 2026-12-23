@@ -8,6 +8,7 @@ replaced by plain ones, and compare them with the library's functions.
 
 from __future__ import annotations
 
+import shutil
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -401,43 +402,95 @@ def test_the_kept_copy_continues_after_a_rollback_to_an_earlier_version(
     assert earlier_version_weight(path, restarted_actor(loaded_rollout, **options)) == expected
 
 
+def new_worker_weights(path: Path, loaded_rollout: int, **options: Any) -> tuple[float, float]:
+    """The self-teacher's weight in the first pass of a new worker (``restarted_actor``), with the earlier version and
+    with this one. The files at ``path`` stay as they are."""
+    actor = restarted_actor(loaded_rollout, **options)
+    files = shutil.copytree(path.parent, path.parent.with_name("read"))
+    weights = earlier_version_weight(path, actor), teacher_weight(worker.KeptCopy(0.5, files / path.name), actor)
+    shutil.rmtree(files)
+    return weights
+
+
+def finish_rollout(path: Path, rollout_id: int) -> None:
+    """What the job's driver does with the kept copy at ``path`` after it recorded the checkpoint of ``rollout_id``."""
+    OpsdAlgorithm().finish_rollout(Namespace(save=str(path.parent.parent / "megatron")), rollout_id)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("options", RELOAD_OPTIONS)
-def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(tmp_path, options: dict[str, Any]) -> None:
-    path = tmp_path / "rank-0.pt"
+@pytest.mark.parametrize("is_new_worker", [False, True])
+def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
+    tmp_path, options: dict[str, Any], is_new_worker: bool
+) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
     copy, actor = worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options)
+    assert teacher_weight(copy, actor) == 1.0
+    if is_new_worker:
+        copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
+    else:
+        actor.model["w"].fill_(2.0)
+        actor.opt_param_scheduler.num_steps = 8
 
-    def live_weight(rollout_id: int, weight: float, trained_samples: int) -> float:
-        actor.model["w"].fill_(weight)
-        actor.opt_param_scheduler.num_steps, actor.training_rollout_id = trained_samples, rollout_id
-        return teacher_weight(copy, actor)
+    for rollout_id in (1, 2):
+        actor.training_rollout_id = rollout_id
+        assert teacher_weight(copy, actor) == 1.5
+        before_skipped = path.read_bytes()
+        # Every step of the rollout is skipped, so its checkpoint will hold the same weights.
+        copy.record_skipped_rollout(actor)
 
-    assert [live_weight(0, 1.0, 0), live_weight(1, 2.0, 8)] == [1.0, 1.5]
-    # Every step of rollout 1 is skipped, so its checkpoint holds the same weights. The actor says so before the save.
+        # The job can stop before the checkpoint is complete, and train the rollout again from the one before. The
+        # kept copy did not change, so the earlier version also goes on with the exact copy, whatever its count is.
+        assert path.read_bytes() == before_skipped
+        before = {**options, "skipped_rollouts": rollout_id - 1}
+        assert new_worker_weights(path, rollout_id - 1, **before) == (1.5, 1.5)
+        # The job can also stop between the save and its record. This version then finds the waiting file.
+        after = {**options, "skipped_rollouts": rollout_id}
+        assert new_worker_weights(path, rollout_id, **after)[1] == 1.5
+
+        finish_rollout(path, rollout_id)
+        assert [file.name for file in path.parent.iterdir()] == ["rank-0.pt"]
+        assert new_worker_weights(path, rollout_id, **after) == (1.5, 1.5)
+        # A job that failed after the record can still start from the checkpoint before.
+        assert new_worker_weights(path, rollout_id - 1, **before)[1] == 1.5
+        # A copy of another branch still starts again.
+        assert new_worker_weights(path, 7, **options) == (9.0, 9.0)
+
+    # Rollout 3 trains, and the copy moves in every worker.
+    actor.training_rollout_id = 3
+    assert teacher_weight(copy, actor) == 1.5
+    assert new_worker_weights(path, 3, skipped_rollouts=2, **options) == (2.25, 2.25)
+    actor.model["w"].fill_(3.0)
+    actor.opt_param_scheduler.num_steps += 8
+    actor.training_rollout_id = 4
+    assert teacher_weight(copy, actor) == 2.25
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
+@pytest.mark.parametrize("retried_by", ["this version", "the earlier version"])
+def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
+    tmp_path, options: dict[str, Any], retried_by: str
+) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options))
+    copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
+    assert teacher_weight(copy, actor) == 1.5
     copy.record_skipped_rollout(actor)
-    after_skipped = path.read_bytes()
 
-    # A new worker that loads rollout 1 does not move the copy toward these weights again, whatever its count is.
-    new = restarted_actor(1, skipped_rollouts=1, **options)
-    assert earlier_version_weight(path, new) == 1.5
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 1.5
-    # The job can also stop before it saves rollout 1. A new worker then trains it again from rollout 0. Without the
-    # optimizer state, an earlier version drops the copy, so a downgrade then needs a backup (operate.rst).
-    path.write_bytes(after_skipped)
-    interrupted = restarted_actor(0, **options)
-    assert earlier_version_weight(path, interrupted) == (2.0 if interrupted.args.no_load_optim else 1.5)
-    assert teacher_weight(worker.KeptCopy(0.5, path), interrupted) == 1.5
-    # A copy of another branch still starts again.
-    path.write_bytes(after_skipped)
-    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(7, **options)) == 9.0
+    # The save fails. The job trains rollout 1 again from rollout 0, and no step is skipped this time.
+    retry = restarted_actor(0, **options)
+    if retried_by == "this version":
+        assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
+        finish_rollout(path, 1)
+    else:
+        assert earlier_version_weight(path, retry) == 1.5
+        kept = torch.load(path, weights_only=True)
+        moved_at = retry.opt_param_scheduler.num_steps
+        torch.save({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": moved_at, "weights": kept["weights"]}, path)
 
-    # The live worker does not move the copy either. Rollout 2 then trains, and the copy moves in every worker.
-    path.write_bytes(after_skipped)
-    assert live_weight(2, 2.0, 8) == 1.5
-    new = restarted_actor(2, skipped_rollouts=1, **options)
-    assert earlier_version_weight(path, new) == 2.25
-    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 2.25
-    assert live_weight(3, 3.0, 16) == 2.25
+    # The copy moves half of the way to the weights of rollout 1, 3.0, although the skipped run left a file.
+    assert new_worker_weights(path, 1, **options) == (2.25, 2.25)
 
 
 @pytest.mark.unit

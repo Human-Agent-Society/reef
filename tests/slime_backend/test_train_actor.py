@@ -211,8 +211,17 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
                 self.model["w"].add_(1.0)
                 self.opt_param_scheduler.num_steps += 8
 
+    save_file, written = torch.save, []
+
+    def count_then_save(value, path):
+        written.append(path)
+        save_file(value, path)
+
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
     monkeypatch.setattr(opsd_worker, "score_samples", score_samples)
-    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "train_actor", train, raising=False)
+    monkeypatch.setattr(torch, "save", count_then_save)
+    monkeypatch.setattr(base, "train_actor", train, raising=False)
+    monkeypatch.setattr(base, "save_model", lambda self, rollout_id, force_sync=False: None, raising=False)
 
     def started_actor(loaded_rollout: int | None, weight: float, trained_samples: int):
         """The actor of a new worker process, which loaded ``weight`` and, if it was saved, the scheduler's count."""
@@ -249,7 +258,7 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
         return actor
 
     def train_rollout(actor, rollout_id: int, *steps: bool) -> bytes:
-        """Train one rollout, and return the kept copy as it is when the runner then saves the rollout."""
+        """Train, save and finish one rollout as the runner does, and return the kept copy that it leaves."""
         actor.train_actor(
             rollout_id,
             {
@@ -260,6 +269,13 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
                 "steps": steps,
             },
         )
+        # Until the runner recorded the checkpoint, the kept copy is the one of the pass before the training.
+        trained = torch.load(kept_copy, weights_only=True)
+        assert (trained["trained_rollout"], trained["trained_rollout_skipped"]) == (rollout_id, False)
+        actor.save_model(rollout_id, force_sync=True)
+        assert torch.load(kept_copy, weights_only=True)["moved_at"] == trained["moved_at"]
+        OpsdAlgorithm().finish_rollout(actor.args, rollout_id)
+        assert torch.load(kept_copy, weights_only=True)["trained_rollout_skipped"] is not any(steps)
         return kept_copy.read_bytes()
 
     kept_copy = tmp_path / "opsd-self-teacher" / "rank-0.pt"
@@ -269,6 +285,8 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
     # One of the two steps of rollout 2 updates the weights.
     after_updated = train_rollout(live, 2, False, True)
     train_rollout(live, 3, True)
+    # Each rollout writes the copy once, and only the skipped one writes it again.
+    assert len(written) == 5
     # The copy moves toward 2.0 once. It moves again only after rollout 2, which trained the weights to 3.0.
     assert self_teacher_weights == [1.0, 1.5, 1.5, 2.25]
 

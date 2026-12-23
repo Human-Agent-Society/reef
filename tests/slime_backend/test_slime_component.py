@@ -843,6 +843,91 @@ def test_a_symlinked_checkpoint_fails_the_job(tmp_path, stacks, monkeypatch) -> 
     assert status.checkpoints == ()
 
 
+def kept_self_teachers(root: Path) -> list[Path]:
+    """The kept copy of OPSD's self-teacher of each of two ranks in the save root ``root``, before rollout 0. Beside
+    each waits the file that the rank wrote because every optimizer step of the rollout was skipped."""
+    directory = root / "opsd-self-teacher"
+    directory.mkdir()
+    kept = [directory / f"rank-{rank}.pt" for rank in range(2)]
+    for path in kept:
+        path.write_text("before the rollout")
+        path.with_name(f"{path.name}.skipped-0").write_text("after the rollout")
+    return kept
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failing",
+    [None, "actor save", "critic save", "storage record", "start record", "checkpoint record", "cancel"],
+)
+def test_the_kept_self_teacher_changes_only_after_the_checkpoint_is_recorded(
+    tmp_path, stacks, monkeypatch, failing
+) -> None:
+    stack = stacks(tmp_path, loss_family="opsd", critic=True)
+    kept = kept_self_teachers(tmp_path)
+    calls = {
+        "actor save": (stack.group, "save_model"),
+        "critic save": (stack.critic, "save_model"),
+        "storage record": (stack.storage, "complete"),
+        "start record": (slime_runner, "write_rollout_start"),
+        "checkpoint record": (stack.component, "save_checkpoint"),
+    }
+    made: list[tuple[str, set[str]]] = []
+
+    def watched(name, call):
+        def run_call(*arguments, **options):
+            made.append((name, {path.read_text() for path in kept}))
+            if name == failing:
+                raise RuntimeError(f"{name} failed")
+            if failing == "cancel" and name == "checkpoint record":
+                stack.component.cancel("job-0")
+            return call(*arguments, **options)
+
+        return run_call
+
+    for name, (owner, attribute) in calls.items():
+        monkeypatch.setattr(owner, attribute, watched(name, getattr(owner, attribute)))
+    status = stack.run("opsd", step=0)
+    # A cancelled job has its result before the job thread ends the call.
+    stack.component.close()
+
+    names = list(calls)
+    expected_calls = names[: names.index(failing) + 1] if failing in calls else names
+    assert made == [(name, {"before the rollout"}) for name in expected_calls]
+    # After a failure, the next job trains from the checkpoint before the rollout, which needs the kept copy as it was.
+    assert status.state == ("finished" if failing is None else "failed"), status.error
+    assert bool(status.checkpoints) is (failing is None)
+    assert {path.read_text() for path in kept} == {"after the rollout" if failing is None else "before the rollout"}
+
+
+@pytest.mark.unit
+def test_a_resumed_job_that_records_a_saved_rollout_changes_the_kept_self_teacher(tmp_path, stacks) -> None:
+    # A restart stopped the job after Megatron saved the skipped rollout 0, which the restarted workers loaded.
+    write_json(
+        tmp_path / "reef-jobs" / "job-0" / "job.json",
+        {
+            "scenario": "s",
+            "start": str(tmp_path / "reef-starts" / "base"),
+            "data": submitted_data(batch_for(0)),
+            "parameters": parameters("opsd"),
+        },
+    )
+    write_json(tmp_path / "reef-jobs" / "job-0" / ROLLOUT_FILE, {"rollout_id": 0, "step": 2})
+    (tmp_path / "hf" / "0").mkdir(parents=True)
+    (tmp_path / "megatron" / "iter_0000000").mkdir(parents=True)
+    kept = kept_self_teachers(tmp_path)
+    other = kept[0].with_name("notes.skipped-0")
+    other.write_text("unrelated")
+
+    stack = stacks(tmp_path, loss_family="opsd", start_rollout_id=1)
+    status = finished(stack.component, "job-0")
+
+    assert status.state == "finished", status.error
+    assert stack.group.train_calls == [] and status.metrics["resumed"] == 1
+    assert {path.read_text() for path in kept} == {"after the rollout"}
+    assert other.read_text() == "unrelated"
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "progress",

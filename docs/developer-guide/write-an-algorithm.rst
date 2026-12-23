@@ -325,7 +325,7 @@ are in three layers. Most algorithms write only the first:
        score centering.
    * - Backend plumbing
      - ``train``, ``bind``, ``prepare_rollout``, ``configure_backend_args``, ``configure_critic_args``,
-       ``rollout_metrics`` and the ``critic_*`` attributes
+       ``rollout_metrics``, ``finish_rollout`` and the ``critic_*`` attributes
      - For an algorithm with a second model, such as a critic (SAO), or a teacher engine (the distillation
        base): how one job runs on the worker groups.
 
