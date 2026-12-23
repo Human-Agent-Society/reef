@@ -1373,7 +1373,7 @@ def test_collection_average_controls_progress_and_activation(
 
 
 def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_reopens_it(
-    dispatcher_stack, tmp_path: Path
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
@@ -1383,24 +1383,30 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
         store_end = evaluations.results.end
+        access = dispatcher.lifecycle.access
+        locked = access.locked
         retries: list[threading.Thread] = []
+        at_lock = threading.Event()
+
+        def observed_lock(scenario: str, **options):
+            if threading.current_thread().name == "retry":
+                at_lock.set()
+            return locked(scenario, **options)
+
+        monkeypatch.setattr(access, "locked", observed_lock)
 
         def end_while_a_retry_arrives(current, evaluation_id, request, result):
             if not retries:
-                entered = threading.Event()
-
-                def run_retry():
-                    entered.set()
-                    evaluations.run_again("s", evaluation_id, "retry")
-
-                retry = threading.Thread(target=run_retry)
+                retry = threading.Thread(
+                    target=evaluations.run_again, args=("s", evaluation_id, "retry"), name="retry"
+                )
                 retry.start()
-                assert entered.wait(timeout=5)
+                assert at_lock.wait(timeout=10), "the retry did not reach the scenario lock"
                 # The client treats a stopped thread as a completed retry. Publish it only after it starts.
                 retries.append(retry)
                 # The retry waits for the scenario's lock, which the settle holds from its read of the rollouts:
                 # it cannot finish while the end is stored. An end that is stored under no lock lets it finish.
-                retry.join(timeout=5)
+                retry.join(timeout=0.5)
             return store_end(current, evaluation_id, request, result)
 
         evaluations.results.end = end_while_a_retry_arrives
