@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import insert, select
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from reef.core.work.queue import WorkLogLine
 from reef.storage.coordination.work_queue import WorkLogs, check_log_page
@@ -60,7 +62,11 @@ class SQLWorkLogs(WorkLogs, SQLWorkPart):
                 )
                 if current != created_sequence:
                     return
-            connection.execute(insert(log), rows)
+            dialect_insert = sqlite_insert if connection.dialect.name == "sqlite" else postgresql_insert
+            statement = dialect_insert(log).on_conflict_do_nothing(
+                index_elements=["queue", "item_id", "attempt", "number"]
+            )
+            connection.execute(statement, rows)
 
     @queue_operation
     def read(
