@@ -139,8 +139,20 @@ def ignored_strings(tree: ast.Module) -> set[int]:
     return ignored
 
 
+def nodes_inside_functions(tree: ast.Module) -> set[int]:
+    """The IDs of the nodes inside a function: a definition among them is local, so no other module can import it."""
+    return {
+        id(child)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for child in ast.walk(node)
+        if child is not node
+    }
+
+
 def read_uses(tree: ast.Module, index: Index, public_module: bool) -> None:
     ignored = ignored_strings(tree)
+    local = nodes_inside_functions(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             index.used.add(node.id)
@@ -159,9 +171,9 @@ def read_uses(tree: ast.Module, index: Index, public_module: bool) -> None:
                 index.used.update(WORD.findall(node.value))
         elif isinstance(node, ast.ClassDef):
             index.bases.setdefault(node.name, set()).update(base_name(base) for base in node.bases)
-            if public_module:
+            if public_module and id(node) not in local:
                 index.public.add(node.name)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and public_module:
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and public_module and id(node) not in local:
             index.public.add(node.name)
 
 

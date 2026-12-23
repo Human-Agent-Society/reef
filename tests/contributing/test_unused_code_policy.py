@@ -101,3 +101,12 @@ class InternalHook:
 """
     for public in ("from reef.hooks import InternalHook\n", "from reef.hooks import InternalHook as ExportedHook\n"):
         assert unused({"reef/hooks.py": source, "reef/plugins/kind.py": public}) == []
+
+
+def test_a_definition_inside_a_function_of_a_public_module_is_not_public() -> None:
+    source = """
+def hook() -> None:
+    def nested_only_tests() -> None: ...
+    class LocalOnlyTests: ...
+"""
+    assert unused({"reef/plugins/kind.py": source}) == ["hook.nested_only_tests", "hook.LocalOnlyTests"]

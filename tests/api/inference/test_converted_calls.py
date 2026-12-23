@@ -15,6 +15,7 @@ from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.api.inference.test_inference_request_payload import SCENARIO, recorded_requests, replica_client
 from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
 from tests.support.chat_backend import BODIES, ChatBackend, answer_chunks
+from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError
@@ -25,7 +26,6 @@ from reef.core.snapshot import SnapshotRef
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.inference.api import app as app_module
-from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import FixedEngineClients
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
 from reef.storage.sql.coordination.store import memory_coordination
