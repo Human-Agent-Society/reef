@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 
 import pytest
 from aiohttp import web
@@ -104,21 +104,36 @@ def test_service_runs_retention_retries_failure_and_stops_on_cleanup(dispatcher_
     assert "record retention failed" in caplog.text
 
 
+class ObservedLock:
+    """The lock ``lock`` that sets ``wanted`` before each acquire."""
+
+    def __init__(self, lock: Lock, wanted: Event) -> None:
+        self.lock = lock
+        self.wanted = wanted
+
+    def __enter__(self) -> None:
+        self.wanted.set()
+        self.lock.acquire()
+
+    def __exit__(self, *error: object) -> None:
+        self.lock.release()
+
+
 def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
     dispatcher.lifecycle.registry.get_or_create("math")
-    started, release, deleting = Event(), Event(), Event()
+    started, release, archiving = Event(), Event(), Event()
     original = data.record_retention.prune
+    deletions = dispatcher.lifecycle.sweeper.deletions
 
     def held(max_bytes):
         started.set()
-        assert release.wait(3)
+        assert release.wait(15)
         return original(max_bytes)
 
     def remove():
-        deleting.set()
         dispatcher.lifecycle.delete_scenario("math")
         # The sweep archives the scenario's storage, and waits for the retention that runs.
         dispatcher.lifecycle.sweeper.sweep()
@@ -126,18 +141,21 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
         return cleanup.result
 
     monkeypatch.setattr(data.record_retention, "prune", held)
+    monkeypatch.setattr(deletions, "record_retention_lock", ObservedLock(deletions.record_retention_lock, archiving))
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             pruning = executor.submit(dispatcher.lifecycle.prune_record_archives, RecordRetention())
-            assert started.wait(3)
-            deletion = executor.submit(remove)
             try:
-                assert deleting.wait(3)
-                assert not deletion.done()
+                assert started.wait(10)
+                deletion = executor.submit(remove)
+                # The callback wakes the test when the sweep ends without a wait for the retention.
+                deletion.add_done_callback(lambda _: archiving.set())
+                assert archiving.wait(10)
+                assert not deletion.done(), "the sweep ended while the retention still ran"
                 assert list(tmp_path.glob("*.sqlite3"))
             finally:
                 release.set()
-            assert pruning.result(timeout=3) == 0
-            assert deletion.result(timeout=3)["archived"]
+            assert pruning.result(timeout=10) == 0
+            assert deletion.result(timeout=10)["archived"]
     finally:
         dispatcher.close()
