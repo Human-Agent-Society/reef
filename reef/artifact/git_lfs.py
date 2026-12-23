@@ -253,16 +253,19 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             )
             # Identical roots registered in the same second still need distinct snapshot revisions.
             commit = self._workspace.commit(f"register scenario {uuid.uuid4().hex}")
+            existing_head: str | None = None
             with self._workspace.writing_objects():
                 snapshot = self.stored_snapshot(commit)
                 self.bind_artifact_ids(snapshot)
                 try:
                     self._workspace.push(f"{commit}:{self.ref_name}")
                 except ArtifactPublicationError:
-                    existing = self._workspace.ls_remote(self.ref_name)
-                    if existing is None:
+                    existing_head = self._workspace.ls_remote(self.ref_name)
+                    if existing_head is None:
                         raise
-                    return self.local_snapshot(self._workspace.fetch_version(existing))
+            if existing_head is not None:
+                self._workspace.drop_objects(commit)
+                return self.local_snapshot(self._workspace.fetch_version(existing_head))
             paths = tuple(
                 path
                 for path in self._workspace.client.git("ls-files", "-z").split("\0")
@@ -278,6 +281,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 },
             )
             self._workspace.fetch_version(commit)
+            self._workspace.drop_objects(commit)
             return snapshot.ref
 
     def metadata(self) -> Mapping[str, object] | None:
@@ -406,6 +410,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 published = self.push_snapshot(commit, expected_parent, advance_head)
             if not linked:
                 self.cache_snapshot(commit, artifact.local_path, paths, files)
+            self._workspace.drop_objects(commit)
             return published
 
     def push_snapshot(
