@@ -9,6 +9,7 @@ import json
 import tarfile
 import threading
 import time
+import tracemalloc
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,7 @@ from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.inference.remote import engine_group as engine_group_module
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.remote.engine_group import EngineGroup
+from reef.inference.remote.pins import StreamCompletionVerifier, generation_stopped
 from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
 from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
@@ -2420,3 +2422,244 @@ def test_transferred_pin_is_released_when_relay_is_cancelled_before_start(compon
                 await server.pinned_session.close()
 
     asyncio.run(run())
+
+
+def final_frame_bytes(engine: str, *, text: str = "ok", finish_reason: str | None = "stop") -> bytes:
+    """One native JSON frame for ``engine`` with an optional ``finish_reason``."""
+    if engine == "sglang":
+        payload = {"text": text, "meta_info": {"finish_reason": finish_reason}}
+    else:
+        payload = {"choices": [{"text": text, "finish_reason": finish_reason}]}
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_matches_generation_stopped(engine):
+    done = b"data: [DONE]\n\n"
+    final = b"data: " + final_frame_bytes(engine, text="café 中文 🚀") + b"\n\n"
+    partial = (
+        b'data: {"text": "hi"}\n\n'
+        if engine == "sglang"
+        else b'data: {"choices": [{"text": "hi", "finish_reason": null}]}\n\n'
+    )
+    bad_last = (
+        b'data: {"meta_info": "stop"}\n\n'
+        if engine == "sglang"
+        else b'data: {"choices": [{"finish_reason": "stop"}, {"finish_reason": null}]}\n\n'
+    )
+    empty_last = b'data: {"meta_info": {}}\n\n' if engine == "sglang" else b'data: {"choices": []}\n\n'
+    cases = [
+        ("single_valid", final + done, True),
+        ("single_valid_no_done", final, True),
+        ("multi_valid", partial + partial + final + done, True),
+        ("valid_with_trailing_whitespace", final + done + b"   \n", True),
+        ("valid_with_trailing_comment_event", final + done + b": keepalive\n\n", True),
+        ("valid_with_empty_data_event", b"data:\n\n" + b"data: \n\n" + final + done, True),
+        (
+            "valid_with_leading_spaces_and_tab",
+            b"data:  " + final_frame_bytes(engine) + b"\n\ndata:\t" + final_frame_bytes(engine) + b"\n\n",
+            True,
+        ),
+        ("valid_without_space_after_colon", b"data:" + final_frame_bytes(engine) + b"\n\n", True),
+        ("valid_multiline_json_event", b'data: {"text": "a",\ndata: ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_leading_empty_data_line", b"data:\ndata: " + final_frame_bytes(engine) + b"\n\n", True),
+        ("valid_crlf", (partial + final + done).replace(b"\n", b"\r\n"), True),
+        ("valid_cr_only", (partial + final + done).replace(b"\n", b"\r"), True),
+        ("valid_mixed_crlf_cr_cr", b"data: " + final_frame_bytes(engine) + b"\r\n\r\rdata: [DONE]\r\n\r\n", True),
+        ("valid_trailing_crlf_cr", b"data: " + final_frame_bytes(engine) + b"\r\n\r", True),
+        ("valid_form_feed_event_ignored", final + b"\x0c\n\n" + done, True),
+        ("valid_form_feed_remainder", final + done + b"\x0c\r\n", True),
+        ("valid_invalid_utf8_replaced", b'data: {"text": "\xff", ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_falsy_error_with_finish", b'data: {"error": "", ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_null_error_with_finish", b'data: {"error": null, ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_falsy_error_then_finish", b'data: {"error": ""}\n\n' + final + done, True),
+        ("refusal_string", b'data: {"error": "bad"}\n\n', True),
+        ("refusal_string_with_done", b'data: {"error": "bad"}\n\n' + done, True),
+        ("refusal_dict", b'data: {"error": {"message": "bad"}}\n\n' + done, True),
+        ("refusal_empty_string", b'data: {"error": ""}\n\n' + done, True),
+        ("refusal_false", b'data: {"error": false}\n\n', True),
+        ("refusal_zero", b'data: {"error": 0}\n\n', True),
+        ("refusal_with_none_meta_info", b'data: {"error": "bad", "meta_info": null}\n\n', False),
+        ("refusal_with_none_text", b'data: {"error": "bad", "text": null}\n\n', False),
+        ("refusal_with_none_choices", b'data: {"error": "bad", "choices": null}\n\n', False),
+        ("refusal_with_none_output_ids", b'data: {"error": "bad", "output_ids": null}\n\n', False),
+        ("truthy_error_with_finish", b'data: {"error": "boom", ' + final_frame_bytes(engine)[1:] + b"\n\n", False),
+        ("truthy_error_first_frame", b'data: {"error": "boom"}\n\n' + final + done, False),
+        ("truthy_error_last_frame", final + b'data: {"error": "boom"}\n\n' + done, False),
+        ("refusal_then_valid", b'data: {"error": "bad"}\n\n' + final + done, False),
+        ("trailing_json_after_done", final + done + final, False),
+        ("duplicate_done", final + done + done, False),
+        ("trailing_unfinished_after_done", final + done + b"data: {}", False),
+        ("done_only", done, False),
+        ("double_space_done", final + b"data:  [DONE]\n\n", False),
+        ("invalid_json", b"data: {not json}\n\n" + done, False),
+        ("invalid_json_before_valid", b"data: {bad}\n\n" + final + done, False),
+        ("double_empty_data_lines", b"data:\ndata:\n\n" + done, False),
+        ("non_object_list", b"data: []\n\n" + done, False),
+        ("non_object_number", b"data: 123\n\n" + done, False),
+        ("non_object_string", b'data: "text"\n\n' + done, False),
+        ("non_object_null", b"data: null\n\n" + done, False),
+        ("non_object_bool", b"data: true\n\n" + done, False),
+        ("truncated_no_blank_line", b"data: " + final_frame_bytes(engine) + b"\n", False),
+        ("truncated_lone_cr", b"data: " + final_frame_bytes(engine) + b"\r", False),
+        ("truncated_comment_at_eof", final + done + b": keepalive\n", False),
+        ("truncated_incomplete_utf8", final + done + b"\xc3", False),
+        ("nbsp_remainder", final + done + b"\xc2\xa0\n", False),
+        ("missing_finish_reason_last", final + partial + done, False),
+        ("bad_last_frame", bad_last + done, False),
+        ("empty_last_frame", empty_last + done, False),
+        ("empty_body", b"", False),
+        ("whitespace_only", b"   \n\n", False),
+        ("comment_only", b": ping\n\n", False),
+    ]
+    for name, body, expected in cases:
+        assert generation_stopped(body, "text/event-stream", engine) is expected, name
+        for chunk_size in (len(body) or 1, 1, 2, 3, 7):
+            verifier = StreamCompletionVerifier(engine)
+            for offset in range(0, len(body), chunk_size):
+                verifier.feed(body[offset : offset + chunk_size])
+            result = verifier.finish()
+            assert result is expected, f"{name} chunk_size={chunk_size}"
+            assert verifier.finish() is expected, f"{name} repeat finish"
+            with pytest.raises(RuntimeError, match="finished"):
+                verifier.feed(b"")
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_splits_utf8_and_crlf_across_chunks(engine):
+    frame = final_frame_bytes(engine, text="é中🚀")
+    raw = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\n"
+    # Split every byte boundary to cut mid-UTF-8 (2-, 3-, and 4-byte), mid-"data:", and between \r and \n.
+    for split in range(1, len(raw)):
+        verifier = StreamCompletionVerifier(engine)
+        verifier.feed(raw[:split])
+        verifier.feed(raw[split:])
+        assert verifier.finish() is True, f"split={split}"
+    crlf_first = raw.index(b"\r\n")
+    verifier = StreamCompletionVerifier(engine)
+    verifier.feed(raw[: crlf_first + 1])
+    verifier.feed(raw[crlf_first + 1 : crlf_first + 3])
+    verifier.feed(raw[crlf_first + 3 :])
+    assert verifier.finish() is True
+    # Also ensure a multi-byte character split immediately after a bare CR preserves the CR state.
+    cr_utf8 = b"data: " + final_frame_bytes(engine, text="x") + b"\r\n\r\xc3\xa9\r\n\r\n"
+    pos = cr_utf8.index(b"\xc3")
+    verifier = StreamCompletionVerifier(engine)
+    verifier.feed(cr_utf8[:pos])
+    verifier.feed(cr_utf8[pos : pos + 1])
+    verifier.feed(cr_utf8[pos + 1 :])
+    assert verifier.finish() is True
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_generation_stopped_handles_non_sse_objects(engine):
+    valid = final_frame_bytes(engine)
+    cases = [
+        ("valid", valid, True),
+        ("refusal", b'{"error": {"message": "bad"}}', True),
+        ("refusal_empty_error", b'{"error": ""}', True),
+        ("refusal_with_generation_key", b'{"error": "bad", "text": ""}', False),
+        ("refusal_with_none_generation_key", b'{"error": "bad", "meta_info": null}', False),
+        ("error_with_finish", b'{"error": "boom", ' + valid[1:], False),
+        ("missing_finish", final_frame_bytes(engine, finish_reason=None), False),
+        ("invalid_json", b"{", False),
+        ("non_object", b"[1, 2]", False),
+    ]
+    for name, body, expected in cases:
+        assert generation_stopped(body, "application/json", engine) is expected, name
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_constant_memory_on_large_stream(engine):
+    chunk_frame = b"data: " + final_frame_bytes(engine, text="x" * 100, finish_reason=None) + b"\n\n"
+    final_frame = b"data: " + final_frame_bytes(engine, text="done", finish_reason="stop") + b"\n\n"
+    done_frame = b"data: [DONE]\n\n"
+    frame_count = 10_000
+    verifier = StreamCompletionVerifier(engine)
+    tracemalloc.start()
+    try:
+        for _ in range(frame_count - 1):
+            verifier.feed(chunk_frame)
+            assert not verifier.line_parts
+            assert not verifier.data_lines
+        # Mid-frame split keeps at most one frame buffered.
+        half = len(final_frame) // 2
+        verifier.feed(final_frame[:half])
+        assert sum(len(part) for part in verifier.line_parts) == half
+        verifier.feed(final_frame[half:])
+        verifier.feed(done_frame)
+        assert verifier.finish() is True
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    total_bytes = len(chunk_frame) * (frame_count - 1) + len(final_frame) + len(done_frame)
+    assert total_bytes > 1_000_000
+    assert verifier.frame_count == frame_count
+    assert peak_bytes < 64 * 1024
+
+
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
+@pytest.mark.parametrize("mode", ["valid", "trailing_after_done", "truncated"])
+def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
+    server, tmp_path, monkeypatch, engine_name, mode
+):
+    frame = final_frame_bytes(engine_name, text="café")
+    if mode == "valid":
+        payload_bytes = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\n"
+    elif mode == "trailing_after_done":
+        payload_bytes = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\ndata: " + frame + b"\r\n\r\n"
+    else:
+        payload_bytes = b"data: " + frame + b"\r\n"
+
+    async def sse_generate(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8"})
+        await response.prepare(request)
+        split = payload_bytes.index(b"\xc3") + 1
+        crlf = payload_bytes.index(b"\r\n") + 1
+        for chunk in (payload_bytes[:split], payload_bytes[split:crlf], payload_bytes[crlf:]):
+            await response.write(chunk)
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/generate", sse_generate)
+    app.router.add_post("/inference/v1/generate", sse_generate)
+    events: list = []
+    services = []
+    with serving(app) as engine_url:
+        monkeypatch.setattr(
+            engine_group_module,
+            "inference_service_for",
+            lambda name, config: (
+                services.append(FakeService({"backend": name, **config}, events, engine_url)) or services[-1]
+            ),
+        )
+        monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
+        with serving(server.application()) as url:
+            service, backend = pinned_service((url, events, tmp_path / "work", services), server)
+            load_marker(backend, tmp_path, "A", "owner:6")
+            backend.resume()
+            route = "/generate" if engine_name == "sglang" else "/inference/v1/generate"
+            request = urllib.request.Request(
+                group_url(url) + route,
+                data=json.dumps({"stream": True}).encode(),
+                headers={
+                    "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                    "Content-Type": "application/json",
+                    "x-reef-served-model": full_weight_name("toy", "owner:6"),
+                },
+            )
+            if mode == "valid":
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    assert response.read() == payload_bytes
+                service.check_health()
+                assert default_group(server).pins.uncertain is False
+            else:
+                with (
+                    urllib.request.urlopen(request, timeout=5) as response,
+                    pytest.raises(http.client.IncompleteRead),
+                ):
+                    response.read()
+                assert default_group(server).pins.uncertain is True
+                with pytest.raises(RuntimeError, match="binding recovery"):
+                    service.check_health()
