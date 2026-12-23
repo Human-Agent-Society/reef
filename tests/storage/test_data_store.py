@@ -2681,6 +2681,11 @@ def test_a_list_change_refuses_a_value_that_is_no_list_and_changes_nothing(store
     ):
         with pytest.raises(ValueError, match=message):
             ListChange(added, removed)
+    # A change keeps its own tuple: a later change of the caller's list does not change it.
+    values = ["x"]
+    change = ListChange(added=values)  # type: ignore[arg-type]
+    values.append("x")
+    assert (change.added, change.applied([])) == (("x",), ["x"])
 
 
 def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, tmp_path):

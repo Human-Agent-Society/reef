@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import tarfile
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,11 +26,15 @@ from tests.support.trajectory_uploads import (
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
+from reef.control.data_access import DataAccess
+from reef.control.operations import data as data_operations
 from reef.control.recipe.base import Recipe
 from reef.core.tasks.harbor import write_harbor_task
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
+from reef.storage.data.items import StoredItem
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
@@ -387,10 +392,46 @@ def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Pat
             ({"ids": ["t1"], "lists": {"tags": {}}}, 400),
             ({"ids": ["t1"], "lists": {}}, 400),
             ({"ids": ["t1"], "patch": {}}, 400),
+            ({"ids": [["t1"]], "lists": {"tags": {"add": ["a"]}}}, 400),
             ({"ids": ["t1", "missing"], "lists": {"tags": {"add": ["a"]}}}, 404),
         ):
             assert (await client.post(lists, headers=AUTH, json=body)).status == status, body
         assert (await (await client.get(f"{base}/t1", headers=AUTH)).json())["metadata"]["tags"] == ["new"]
+
+    served(dispatcher, check)
+
+
+def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_after_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    read_items, sync = data_operations.touched_items, data_operations.sync_touched
+    synced: list[set[str]] = []
+
+    def read_before_the_add(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
+        # The read of the removal sees t1 as it was before another request added it to day-1.
+        return [
+            replace(item, metadata={**item.metadata, "trajectory_sets": []}) for item in read_items(store, owner, ids)
+        ]
+
+    def recorded_sync(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait: bool = True) -> bool:
+        synced.append(set(scenarios))
+        return sync(data, owner, synced[-1], wait=wait)
+
+    async def check(client: TestClient) -> None:
+        base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        await upload_trajectories(client, AUTH, "t1", scenario=None, base=base)
+        await client.put("/reef/namespaces/acme/scenarios/math/trajectory-sets/day-1", headers=AUTH, json={})
+        added = {"ids": ["t1"], "lists": {"trajectory_sets": {"add": ["day-1"]}}}
+        assert (await client.post(lists, headers=AUTH, json=added)).status == 200
+        monkeypatch.setattr(data_operations, "touched_items", read_before_the_add)
+        monkeypatch.setattr(data_operations, "sync_touched", recorded_sync)
+        removed = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}}
+        response = await client.post(lists, headers=AUTH, json=removed)
+        assert response.status == 200, await response.text()
+        assert (await response.json())["items"][0]["metadata"]["trajectory_sets"] == []
+        assert synced == [{"math"}]
 
     served(dispatcher, check)
 

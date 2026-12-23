@@ -401,8 +401,9 @@ class ListChange:
     removed: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        check_names(self.added, "the added values")
-        check_names(self.removed, "the removed values")
+        # The fields hold tuples, so that a caller's later change of its list does not change the value.
+        object.__setattr__(self, "added", check_names(self.added, "the added values"))
+        object.__setattr__(self, "removed", check_names(self.removed, "the removed values"))
         both = set(self.added) & set(self.removed)
         if both:
             raise ValueError(f"a list change adds and removes {sorted(both)[0]!r}")

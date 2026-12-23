@@ -608,7 +608,7 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
 
     Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Each
     scenario that uses an item before or after the change, also by the hold of a set, syncs, as after
-    ``update_items``. Raise ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key
+    ``update_items``; so does each scenario that holds a set that ``lists`` names. Raise ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key
     whose value is not a list, or for a list that ``patched_metadata`` refuses.
     """
     check_owner(owner)
@@ -622,9 +622,13 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
     changes = {key: ListChange.from_json(change) for key, change in lists.items()}
     store = data.require_store()
     current = touched_items(store, owner, ids)
+    # Each named value counts as a member, so that the holders of a set sync also when another writer changes the
+    # item between this read and the write.
+    named = {key: [*change.added, *change.removed] for key, change in changes.items()}
     changed: list[Mapping[str, Any]] = []
     for item in current:
-        changed += [item.metadata, patched_metadata(item.metadata, changed_lists(item.metadata, changes))]
+        after = patched_metadata(item.metadata, changed_lists(item.metadata, changes))
+        changed += [item.metadata, after, {**item.metadata, **named}]
     # The holds are read before the write: a task that leaves a benchmark leaves the scenarios that hold it.
     touched = using_scenarios(store, owner, changed)
     updated = store.update_lists(owner, ids, changes)
@@ -726,11 +730,11 @@ def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
 def touched_items(store: DataStore, owner: str, ids: Sequence[object]) -> list[StoredItem]:
     """The stored items of ``ids``, without content, each once, in the order given, from one read; ``ValueError``
     for a bad ID, ``ItemNotFoundError`` if unknown."""
-    item_ids: list[str] = []
-    for item_id in dict.fromkeys(ids):
-        if not isinstance(item_id, str) or not item_id:
-            raise ValueError("an item ID is a non-empty string")
-        item_ids.append(item_id)
+    # The check comes before the removal of repeated IDs, which hashes each ID.
+    item_ids = [item_id for item_id in ids if isinstance(item_id, str) and item_id]
+    if len(item_ids) != len(ids):
+        raise ValueError("an item ID is a non-empty string")
+    item_ids = list(dict.fromkeys(item_ids))
     found = {item.item_id: item for item in store.read_many(owner, item_ids, content=False)}
     missing = [item_id for item_id in item_ids if item_id not in found]
     if missing:
