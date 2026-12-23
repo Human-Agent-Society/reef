@@ -201,6 +201,25 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
 
 
 @pytest.mark.unit
+def test_a_replica_with_a_manifest_checks_the_named_models_and_serves_none(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.yaml"
+    path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")
+    entry = {"url": "http://127.0.0.1:1", "model": "m"}
+    settings = replace(external_settings(tmp_path, path), inference_models={"judge": entry})
+    with pytest.raises(ValueError, match=r"inference\.models"):
+        build_service_app("inference", replace(settings, inference_models={"a.b": entry}), environ=ENVIRONMENT)
+    app = build_service_app("inference", settings, environ=ENVIRONMENT)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            url = "/reef/scenarios/coding/models/judge/v1/chat/completions"
+            answer = await client.post(url, headers=routing_headers(), json=CHAT)
+            assert answer.status == 404 and "does not serve inference.models" in await answer.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_a_replica_refuses_settings_that_cannot_route(tmp_path: Path) -> None:
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(routing_manifest("http://127.0.0.1:1")), encoding="utf-8")

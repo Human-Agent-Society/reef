@@ -20,6 +20,9 @@ Routes:
   round while the round runs it (``reef.control.recipe.round_access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
+- ``/reef/scenarios/{s}/models/{name}/v1/...``: a call to the model outside Reef that ``inference.models`` names
+  ``name`` (``reef.inference.named_models``); no record, no artifact and no engine. The ``src`` script of a recipe's
+  round calls it while the round runs it.
 - ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state, or
   ``not_serving`` for a scenario that serves nothing; 404 ``scenario_not_found`` for an unknown scenario.
 - ``GET /reef/scenarios/{s}/inference/target?model=active``: an exact binding for one non-streaming artifact chat call.
@@ -53,6 +56,9 @@ Rules:
 - A non-streaming call whose client disconnects before the engine answers: the replica cancels its call to the
   engine, appends no record and ends the call with status 499, which no client reads. It looks at the connection
   every ``CLIENT_CHECK_SECONDS``.
+- A call to a named model goes to the provider with the provider's model ID and key, within the time limit of
+  the model. The answer is the provider's. The errors have the statuses of an engine's errors. Of the provider's
+  headers, only the content type of a stream reaches the client.
 """
 
 from __future__ import annotations
@@ -63,8 +69,9 @@ import json
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any
 
 import aiohttp
@@ -81,6 +88,7 @@ from reef.core.errors import (
     UpstreamStatusError,
     inference_aborted,
 )
+from reef.core.http.errors import raised_answer, translate_model_error
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -113,9 +121,11 @@ from reef.inference.contracts import (
     EngineState,
     InferenceArtifact,
     InferenceHandler,
+    InferenceStream,
     RuntimeLoadMismatchError,
 )
 from reef.inference.dialects import ModelCall, model_call
+from reef.inference.named_models import NamedModel, NamedModels
 from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps, startup_error
 from reef.protocol.base import JsonValue, MessageError, ReefError
@@ -130,6 +140,25 @@ CLIENT_CHECK_SECONDS = 1.0
 CLIENT_CLOSED_REQUEST_STATUS = 499
 #: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
 INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
+
+
+async def answer_while_connected(
+    request: web.Request, call: Coroutine[Any, Any, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The result of ``call``, or None when the client of ``request`` disconnects before it ends.
+
+    ``call`` is cancelled when the client disconnects and when this wait is cancelled, which closes its connection to
+    the backend. What ``call`` raises, this raises.
+    """
+    running = asyncio.ensure_future(call)
+    try:
+        # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
+        while not (await asyncio.wait({running}, timeout=CLIENT_CHECK_SECONDS))[0]:
+            if request.transport is None:
+                return None
+        return running.result()
+    finally:
+        running.cancel()
 
 
 class KnownScenarios(ABC):
@@ -170,6 +199,7 @@ class InferenceReplica:
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
+    ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer`` and status reads to ``startup_status``, and
     opens ``connections`` when the app starts and closes them when it stops.
@@ -183,6 +213,7 @@ class InferenceReplica:
     for_codex: bool = False
     connections: ProviderConnections = field(default_factory=ProviderConnections)
     scenarios: KnownScenarios | None = None
+    named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
@@ -605,18 +636,12 @@ class InferenceReplica:
                             client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
                             in ("1", "true"),
                         )
-                    engine_call = asyncio.ensure_future(self.forward(served, call, serving_config=serving_config))
-                    try:
-                        # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
-                        while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
-                            if request.transport is None:
-                                return web.Response(
-                                    status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request"
-                                )
-                        response = engine_call.result()
-                    finally:
-                        # Cancelling the call closes its connection to the engine: the engine sees a disconnect.
-                        engine_call.cancel()
+                    answered = await answer_while_connected(
+                        request, self.forward(served, call, serving_config=serving_config)
+                    )
+                    if answered is None:
+                        return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                    response = answered
                 except RuntimeLoadMismatchError as exc:
                     if attempt == attempts - 1:
                         raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
@@ -805,6 +830,87 @@ class InferenceReplica:
             transport = request.transport
             if transport is not None:
                 transport.abort()
+        return response
+
+    async def answer_named(self, request: web.Request, name: str, path: str) -> web.StreamResponse:
+        """Answer one call to the model ``name`` of ``named_models``; see the module rules.
+
+        ``UnknownNamedModelError`` (404) for another name, and 400 for a body or an API that the model cannot take. A
+        provider's 4xx keeps its status and message. A 5xx, a redirect, an answer that is no JSON object and a failed
+        connection are 502, and a call beyond the model's time limit is 504. The limit covers the whole stream.
+        The log gets the name and the status of a failed call, never the text of the provider or of the request.
+        """
+        named = self.named_models.get(name)
+        payload = await read_object(request)
+        # The handler sends nothing about the artifact: this value only fills the argument of the call.
+        artifact = InferenceArtifact(name)
+        deadline = asyncio.get_running_loop().time() + named.timeout_seconds
+        try:
+            call = named.call(path, payload)
+            if payload.get("stream") is not True:
+                async with asyncio.timeout_at(deadline):
+                    response = await answer_while_connected(request, call.send(artifact))
+                if response is None:
+                    return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                return web.json_response(response)
+            async with asyncio.timeout_at(deadline):
+                upstream = await call.open_stream(artifact)
+        except UpstreamStatusError as exc:
+            # The middleware logs the text of an error that it translates, so the answer is made here.
+            answer = translate_model_error(named.handler.visible_error(exc))
+            if answer is None:
+                raise
+            if exc.status == HTTPStatus.TOO_EARLY:
+                # The script reads it as "try again"; the other model routes answer 400 for it.
+                answer.set_status(exc.status)
+            logger.warning("model %s failed (HTTP %d)", name, answer.status)
+            raise raised_answer(answer) from exc
+        # A timeout of the connection is both a TimeoutError and a ClientError.
+        except TimeoutError as exc:
+            raise web.HTTPGatewayTimeout(text=f"model {name!r} did not answer in time") from exc
+        except aiohttp.ClientError as exc:
+            raise web.HTTPBadGateway(text=f"model {name!r} cannot be reached: {type(exc).__name__}") from exc
+        return await self.relay_named_stream(request, path, named, upstream, deadline)
+
+    async def relay_named_stream(
+        self, request: web.Request, path: str, named: NamedModel, upstream: InferenceStream, deadline: float
+    ) -> web.StreamResponse:
+        """Send the open stream ``upstream`` of the model ``named`` to the client until its terminal event, at most
+        until ``deadline`` on the running loop's clock. Close ``upstream`` in any case.
+
+        A stream that fails, or ends without a terminal event, ends without one, and its connection closes: the
+        client reads a transport error. ``upstream`` is an event stream (``NamedModelHandler``, ``ConvertedCall``).
+        """
+        response = web.StreamResponse(status=upstream.status, headers={"Content-Type": "text/event-stream"})
+        error: str | None = None
+        try:
+            await response.prepare(request)
+            async with asyncio.timeout_at(deadline):
+                relay = SSERelay(path, response, for_codex=False, captured_stream=False)
+                async for chunk in named.handler.visible_events(upstream.chunks):
+                    if await relay.feed(chunk):
+                        break
+                if relay.terminal is None:
+                    await relay.finish()
+                if relay.error is not None:
+                    error = relay.error
+                elif relay.terminal is None:
+                    error = "the stream ended without a terminal event"
+                else:
+                    # A client that stops reading holds this write.
+                    await response.write(relay.terminal)
+        except ConnectionResetError:
+            error = CLIENT_DISCONNECT_ERROR
+        except TimeoutError:
+            error = "the stream timed out"
+        except (aiohttp.ClientError, ValueError) as exc:
+            error = type(exc).__name__
+        finally:
+            await upstream.close()
+        if error is not None:
+            logger.warning("stream of model %s ended early: %s", named.name, error)
+            if request.transport is not None:
+                request.transport.abort()
         return response
 
 

@@ -81,9 +81,26 @@ A round goes on until it has to wait, and the next round goes on there. One gene
 After the last generation, the run is `finished`. A new run starts from generation 0, without the results of the run
 before.
 
-A Designer outside Reef needs `model_url` in the config, its host in `src.egress`, and its key in `src.secrets` of
-`recipe/recipe.yml`, with the name of the key in `model_api_key_env`. Use an https URL when the model is outside your
-own network: with http, the key and the prompts travel as clear text.
+To use a Designer outside Reef, give the model a name under `inference.models` in the
+[deployment file](../../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
+
+```yaml
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
+      timeout-s: 1800
+```
+
+Set the key's variable in the environment of `reef serve`, and `"model": "strong"` in the config of the run. Reef adds the
+address and the key to each call. The rounds of every scenario of the deployment can call the model. Use an https URL
+when the model is outside your own network: with http, the key and the prompts travel as clear text.
 
 ### What the regret compares
 
@@ -174,12 +191,9 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `difficulty` | string | `medium` | The difficulty that the Designer aims for: `easy`, `medium` or `hard` |
 | `turn_limit` | integer | 12 | The turn limit that the Designer writes for, at least 2 |
 | `grounding` | string | empty | The text of a document that the tasks build on. The prompt holds its first 6000 characters |
-| `model` | string | `active` | The Designer's model; `active` is the model that the scenario serves |
-| `model_api` | string | `openai` | The API of the Designer's calls: `openai` or `responses` |
-| `model_options` | object | `{}` | More fields of each request |
-| `model_timeout_s` | number | 1800 | The seconds of one Designer call, at most 3000 |
-| `model_url` | string | empty | The address of a Designer outside Reef, without `/v1` |
-| `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
+| `model` | string | `active` | The Designer's model; `active` is the model that the scenario serves. Another value is a name of `inference.models` in the deployment file |
+| `model_options` | object | `{}` | More Chat Completions fields of each request |
+| `model_timeout_s` | number | 1800 | The seconds of one Designer call, at most 3000. The `timeout-s` of an entry of `inference.models` also ends a call |
 | `check_concurrency` | integer | 1 | The most sandboxes of one check |
 | `eval_fraction` | number | 0 | The share of the accepted tasks that goes to the scenario's `eval` split. These tasks do not train, get no play with the hint, and do not go into the prompts |
 | `split_seed` | integer | 0 | The seed of the split. Keep it and `eval_fraction` for the life of a run |
@@ -220,6 +234,7 @@ The recipe file also sets:
 Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
 
 - `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
+- `inference.models`: with the recipe directory, a Designer outside Reef.
 - `generator.designer-url` and `generator.designer-model`: with the recipe file, send the Designer to another model.
 
 ## Results

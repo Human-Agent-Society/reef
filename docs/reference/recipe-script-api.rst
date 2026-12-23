@@ -59,6 +59,8 @@ Install the package in the recipe's image with ``pip install "reef-client>=0.19"
      - `state`_, `tests_state`_
    * - Call the served model
      - `model_url`_, `model_token`_
+   * - Call a model outside Reef
+     - `REEF_MODELS_URL`_
 
 Rules for every method
 ----------------------
@@ -1350,6 +1352,34 @@ The API key for ``model_url``. A property.
 **Scripts:** src.
 
 **Returns:** a ``str``, or None without a ``model_url``.
+
+Call a model outside Reef
+-------------------------
+
+REEF_MODELS_URL
+~~~~~~~~~~~~~~~
+
+The base URL of the models that `inference.models <configuration-inference.rst#name-models-outside-reef>`__ of the
+deployment names. An environment variable, set in every round.
+
+**Scripts:** src.
+
+Add the name of a model. The key is ``REEF_RECIPE_TOKEN``, and Reef adds the provider's own key. This example reads the
+name from the recipe's config, where ``active`` means the model that the scenario serves:
+
+.. code:: python
+
+   import os
+
+   from openai import OpenAI
+
+   name = reef.config["model"]
+   base = reef.model_url if name == "active" else os.environ["REEF_MODELS_URL"] + "/" + name
+   client = OpenAI(base_url=base + "/v1", api_key=os.environ["REEF_RECIPE_TOKEN"])
+   messages = [{"role": "user", "content": "What is 6 x 7?"}]
+   answer = client.chat.completions.create(model=name, messages=messages)
+
+Reef does not record these calls (`limits <http-api-recipe-runs.rst#call-a-model-outside-reef>`__).
 
 Values
 ------
