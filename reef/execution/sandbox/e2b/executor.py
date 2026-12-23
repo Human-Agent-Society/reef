@@ -77,8 +77,8 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
 
     ``create_arguments`` holds the keyword arguments of each call. Its ``idempotency_key`` is the key of this create,
     and its ``metadata`` names the key under :data:`CREATE_KEY_LABEL`. Each call sends the same arguments, so E2B
-    makes at most one sandbox for all the calls. ``request_timeout_s`` is the time in seconds that one call may take;
-    with None, a call gets the rest of the capacity window (:data:`CREATE_CAPACITY_WAIT_S`).
+    makes at most one sandbox for all the calls. ``request_timeout_s`` is the time in seconds that one request may take;
+    with None, a create call gets the rest of the capacity window (:data:`CREATE_CAPACITY_WAIT_S`).
 
     A refusal for want of capacity (HTTP 429 or 503), or an answer that an earlier call with the key still runs (HTTP
     409), is sent again after a growing pause until the window ends. When E2B answers that the outcome of an earlier
@@ -137,6 +137,9 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
         ) from last_refusal
     # An earlier call with the key can have made the sandbox, with the key in its metadata.
     api_options = {name: value for name, value in create_arguments.items() if name in ApiParams.__optional_keys__}
+    # The configured time of one request also bounds the search and the connect; without one, the SDK default applies.
+    if request_timeout_s is not None:
+        api_options["request_timeout"] = request_timeout_s
     query = SandboxQuery(
         metadata={CREATE_KEY_LABEL: create_arguments["idempotency_key"]}, state=[SandboxState.RUNNING]
     )
