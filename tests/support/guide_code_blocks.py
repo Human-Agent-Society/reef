@@ -26,7 +26,7 @@ def stripped_lines(text: str) -> list[str]:
 
 def holds(lines: list[str], excerpt: list[str]) -> bool:
     """Whether ``excerpt`` is a run of consecutive lines of ``lines``."""
-    return any(
+    return not excerpt or any(
         lines[start] == excerpt[0] and lines[start : start + len(excerpt)] == excerpt
         for start in range(len(lines) - len(excerpt) + 1)
     )

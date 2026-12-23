@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
-import re
 import subprocess
 import sys
 import unicodedata
@@ -1212,13 +1211,12 @@ def test_package_exports_only_the_version_without_loading_services() -> None:
 def test_dispatcher_callers_use_the_owning_services() -> None:
     """Reject removed dispatcher attributes in production and in tests that assemble a real deployment."""
     retired = {"registry", "access", "data_store", "candidates", "errors", "local_workers"}
-    # Parse only a file whose text can hold such an attribute.
-    possible = re.compile(rf"\bdispatcher[\s)]*\.\s*({'|'.join(sorted(retired))})\b")
     violations = []
     for directory in ("reef", "tests", "recipes"):
         for path in (REPO_ROOT / directory).rglob("*.py"):
             source = path.read_text(encoding="utf-8")
-            if possible.search(source) is None:
+            # Parse only a file that names a dispatcher and a removed attribute, however it spaces them.
+            if "dispatcher" not in source or not any(name in source for name in retired):
                 continue
             for node in ast.walk(ast.parse(source)):
                 if not isinstance(node, ast.Attribute) or node.attr not in retired:
