@@ -1860,3 +1860,31 @@ def test_register_drops_clone_lfs_objects_after_a_rejected_push(
     assert not list(clone_objects.rglob("*/*/*"))
     materialized = loser.materialize(returned).local_path
     assert materialized is not None and (materialized / "model.safetensors").read_bytes() == winner_weights
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [OSError("too many open files"), ArtifactPublicationError("lfs ls-files failed")])
+def test_publish_returns_snapshot_when_dropping_clone_objects_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")(
+        "agent"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"root-weights" * 256)
+    head = backend.register(Artifact.local(root), metadata={})
+
+    next_dir = tmp_path / "next"
+    next_dir.mkdir()
+    (next_dir / "model.safetensors").write_bytes(b"next-weights" * 256)
+
+    def fail_drop(workspace: GitWorkspace, commit: str) -> None:
+        raise error
+
+    monkeypatch.setattr(GitWorkspace, "drop_objects", fail_drop)
+    published = backend.publish(Artifact.local(next_dir), expected_parent=head)
+    assert backend.current() == published
