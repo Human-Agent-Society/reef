@@ -92,12 +92,12 @@ def use_id_prefix(uses: Table, prefix: str, *, sqlite: bool) -> ColumnElement[bo
 
     A query of the uses of one scenario then reads them from ``data_item_use_by_item`` in item order and checks the
     ID of each (``ItemReads.filtered``). On PostgreSQL the condition is the range of ``prefix_range`` in the "C"
-    collation, which no index of the table has. On SQLite that range would use the unique index of the uses, so the
-    condition compares the first ``len(prefix)`` characters of the ID with ``prefix`` instead. SQLite counts these
-    characters in code points, as Python does, and compares strings by their bytes, so it keeps the same rows.
+    collation, which no index of the table has. On SQLite that range would use the unique index of the uses, so
+    ``instr`` checks that the prefix starts at position one. It compares the entire prefix, including embedded
+    NULs that would truncate the result of ``substr``.
     """
     if sqlite:
-        return func.substr(uses.c.item_id, 1, len(prefix)) == prefix
+        return func.instr(uses.c.item_id, prefix) == 1
     return prefix_range(uses.c.item_id.collate("C"), prefix)
 
 
