@@ -64,7 +64,6 @@ tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py
 tests/recipes/coral/test_coral_service_integration.py
 tests/train/harness_backend/test_harness_artifact_transactions.py
-tests/recipes/openclawrl/test_openclawrl.py
 tests/recipes/openclawrl/test_openclawrl_gpu_pool.py
 tests/train/harness_backend/methods/test_builtin_methods.py
 tests/train/harness_backend/methods/reefine/test_reefine_agent.py

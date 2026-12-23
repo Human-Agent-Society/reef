@@ -41,7 +41,7 @@ Recipes
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
      - A judge model scores each turn of a conversation from the next user turn. Each judged turn is one sample.
      - ``openclawrl``
-     - ``training.backend``: Slime
+     - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
      - A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes
        one new harness tree, code included. The tree serves when its mean score on a benchmark is higher.
@@ -170,7 +170,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, Reefine) names it, such as
+- A recipe with a class of its own (TTT-Discover, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's

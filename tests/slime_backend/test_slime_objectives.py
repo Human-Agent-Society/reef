@@ -242,8 +242,8 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
             (
                 "import sys\n"
                 "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipes = [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
-                "    ('tttd', 'TTTDRecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
+                "recipes = [recipe_class_for(reference) for reference in (\n"
+                "    'recipes.tttd.recipe:TTTDRecipe', 'tests.support.slime_builtin_recipe:SlimeBuiltinRecipe')]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"

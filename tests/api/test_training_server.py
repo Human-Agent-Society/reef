@@ -22,6 +22,7 @@ from tests.support.harness_jobs import IdleMethod, evolution_config
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import RepositoryBackendContext
@@ -51,7 +52,6 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
 
-OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
@@ -146,18 +146,21 @@ def build(tmp_path: Path, **overrides) -> Dispatcher:
 
 def load(**overrides):
     """The recipe that the ``RecipeSettings`` fields of ``overrides`` describe (``recipe_of``; ``recipe`` is
-    OpenClawRL by default), with the deployment of ``service_settings`` and the other ``overrides``, as a scenario
+    ``SlimeBuiltinRecipe`` by default), with the deployment of ``service_settings`` and the other ``overrides``, as a scenario
     that mounts it loads it."""
-    recipe = {"recipe": OPENCLAWRL_RECIPE, **{key: value for key, value in overrides.items() if key in RECIPE_FIELDS}}
+    recipe = {
+        "recipe": SLIME_BUILTIN_RECIPE,
+        **{key: value for key, value in overrides.items() if key in RECIPE_FIELDS},
+    }
     deployment = {key: value for key, value in overrides.items() if key not in RECIPE_FIELDS}
     return recipe_of(RecipeSettings(**recipe), service_settings(**deployment), {})
 
 
 @pytest.mark.unit
 def test_recipe_settings_expose_shared_batch_controls() -> None:
-    recipe = recipe_settings_from_mapping({"reef": {"recipe": OPENCLAWRL_RECIPE, "batch_size": 4}})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": SLIME_BUILTIN_RECIPE, "batch_size": 4}})
 
-    assert recipe.recipe == OPENCLAWRL_RECIPE
+    assert recipe.recipe == SLIME_BUILTIN_RECIPE
     assert not hasattr(recipe, "default_recipe")
     # Recipe config fields are not settings fields: they pass through raw so each
     # default lives with its recipe.
@@ -349,14 +352,14 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
 
 @pytest.mark.unit
 def test_a_recipe_applies_common_recipe_controls() -> None:
-    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
+    recipe = load(recipe=SLIME_BUILTIN_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
     assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).facts.buffer_size == 4
 
 
 @pytest.mark.unit
 def test_a_jobs_batch_size_is_an_unknown_stage_key() -> None:
     # The training backend owns the batch size; the stage config has no batch_size key and no fallback.
-    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"batch_size": 4}}})
+    recipe = load(recipe=SLIME_BUILTIN_RECIPE, pipeline_settings={"jobs": {"config": {"batch_size": 4}}})
     # Stage configs are checked when a scenario builds its pipeline.
     with pytest.raises(PluginConfigError, match="unknown config fields: batch_size"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
@@ -367,7 +370,7 @@ def test_a_jobs_batch_size_is_an_unknown_stage_key() -> None:
     ("recipe", "activation", "rule_type"),
     [
         (
-            OPENCLAWRL_RECIPE,
+            SLIME_BUILTIN_RECIPE,
             {"module": "tests.support.activation_rule_plugin:ComponentRule", "config": {"component": "weights"}},
             ComponentRule,
         ),
@@ -405,7 +408,7 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
 @pytest.mark.parametrize(
     ("recipe", "error", "message"),
     [
-        (OPENCLAWRL_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
+        (SLIME_BUILTIN_RECIPE, RecipeConfigError, "must name a class that inherits Samples"),
         # A recipe that trains no weights reads the section too, and refuses the same mistake.
         ("reef.control.recipe.base:Recipe", RecipeConfigError, "must name a class that inherits Samples"),
     ],
@@ -422,8 +425,8 @@ def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
     """A recipe-shaped reef.* key no config field consumes must fail the recipe's load loudly: the alternative is a
     scenario silently running on recipe defaults. A stage setting such as batch_size belongs under its pipeline
     key, not under reef.*."""
-    with pytest.raises(RecipeConfigError, match=rf"OpenClawRLRecipe does not consume reef\.{key}") as excinfo:
-        load(recipe=OPENCLAWRL_RECIPE, recipe_config={key: 4})
+    with pytest.raises(RecipeConfigError, match=rf"SlimeBuiltinRecipe does not consume reef\.{key}") as excinfo:
+        load(recipe=SLIME_BUILTIN_RECIPE, recipe_config={key: 4})
     # The error lists what the recipe would consume.
     assert "reef.training_mode" in str(excinfo.value)
 
@@ -468,13 +471,13 @@ def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_it
 
 @pytest.mark.unit
 def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tmp_path) -> None:
-    pipeline = {"samples": {"config": {"prm_m": 2}}}
-    recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
+    pipeline = {"samples": {"config": {"realign_threshold": 2}}}
+    recipe = load(recipe=SLIME_BUILTIN_RECIPE, pipeline_settings=pipeline)
 
     # The key belongs to the samples class; the training component never receives it.
     with build(tmp_path) as dispatcher:
-        assert "prm_m" not in dispatcher.job_components[0].config
-    assert recipe.stages().samples.config == {"prm_m": 2}
+        assert "realign_threshold" not in dispatcher.job_components[0].config
+    assert recipe.stages().samples.config == {"realign_threshold": 2}
     TrainingPipeline.of(recipe.stages(), PipelineContext("s")).close()
 
 

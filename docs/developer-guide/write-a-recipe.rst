@@ -336,7 +336,7 @@ Recipe classes
 --------------
 
 The other recipes of the cookbook, such as `TTT-Discover <../../recipes/tttd/README.md>`__ and
-`OpenClaw-RL <../../recipes/openclawrl/README.md>`__, and the generic recipes of the algorithms' examples, are recipe
+`Reefine <../../recipes/beta/reefine/README.md>`__, and the generic recipes of the algorithms' examples, are recipe
 classes. A scenario mounts a recipe file that names the class (`The recipe file
 <../user-guide/recipes/recipe-file.rst>`__). This section describes this form, for the recipes that still use it.
 RFC #2370 moves them to recipe directories.

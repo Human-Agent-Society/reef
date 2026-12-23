@@ -1,8 +1,6 @@
 """Focused unit tests for the computed-feedback pipeline's state machine.
 
-tests.recipes.openclawrl.test_openclawrl_contracts pins the real recipe's behavior; these tests pin the
-mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a
-toy recipe, where recipe policy cannot blur the state machine.
+These tests pin the mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a toy recipe.
 """
 
 from __future__ import annotations
