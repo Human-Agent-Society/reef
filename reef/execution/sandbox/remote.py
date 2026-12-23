@@ -659,13 +659,19 @@ class TunnelPump:
             return tag + struct.pack("!I", len(payload)) + payload
 
         async def post_stream(body_stream: AsyncIterator[bytes]) -> None:
-            async with tunnel.post(
-                reply,
-                data=body_stream,
-                headers=stream_headers,
-                allow_redirects=False,
-                timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
-            ) as response:
+            try:
+                response = await tunnel.post(
+                    reply,
+                    data=body_stream,
+                    headers=stream_headers,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
+                )
+            except AttributeError as exc:
+                # When the relay closes the connection while the body still streams, aiohttp can drop the
+                # connection's protocol before it reads the answer, and raise AttributeError: the reply failed.
+                raise ClientConnectionError("the relay closed the reply connection") from exc
+            async with response:
                 if response.status == 410:
                     return
                 if response.status >= 300:
@@ -688,10 +694,21 @@ class TunnelPump:
             yield pack_frame(b"X", b"")
 
         async def try_abort() -> None:
-            try:
-                await post_stream(abort_reply())
-            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
-                logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
+            # The abort follows a reply that failed, often on a connection that the relay closed: try it on a new
+            # connection again, as a lost abort would leave the process waiting for an answer that never comes.
+            for attempt in range(3):
+                try:
+                    await post_stream(abort_reply())
+                    return
+                except ClientResponseError as failure:
+                    if (failure.status < 500 and failure.status != 429) or attempt == 2:
+                        logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
+                        return
+                except (ClientConnectionError, ClientPayloadError, TimeoutError) as failure:
+                    if attempt == 2:
+                        logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
+                        return
+                await asyncio.sleep(0.25 * (attempt + 1))
 
         headers = {
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
