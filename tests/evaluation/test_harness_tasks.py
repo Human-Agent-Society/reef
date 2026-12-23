@@ -18,12 +18,10 @@ SEED = ("task one",)
 
 def test_collection_dedupes_against_the_seed_and_the_collected_prompts_and_caps_the_total() -> None:
     tasks = EvaluationTasks(seed_tasks=SEED, collect_failures=True, max_collected=2)
-    first = tasks.for_job(traced("A", "B", "C"), (), {})
-    # A cap of 2 admits only the first two distinct prompts; the evaluation runs the seed, then them.
-    assert first.collected_tasks == ("A", "B") and first.tasks == ("task one", "A", "B")
-    # A later job dedupes against the collected prompts and the seed; nothing new fits.
-    second = tasks.for_job(traced("A", "task one", "B"), first.collected_tasks, first.collected_clients)
-    assert second.collected_tasks == ("A", "B") and second.tasks == first.tasks
+    first = tasks.for_job(traced("task one", "A", "A"), (), {})
+    assert first.collected_tasks == ("A",) and first.tasks == ("task one", "A")
+    second = tasks.for_job(traced("A", "task one", "B", "C"), first.collected_tasks, first.collected_clients)
+    assert second.collected_tasks == ("A", "B") and second.tasks == ("task one", "A", "B")
 
 
 def test_secret_and_directive_shaped_prompts_are_never_collected() -> None:
@@ -50,9 +48,11 @@ def test_collection_caps_each_tagged_client_and_exempts_untagged() -> None:
     assert first.collected_clients == {"alice": 2, "bob": 1}
     # The count carries into the next job, so alice stays full.
     second = tasks.for_job(
-        traced("A4", "B2", "U2", clients=("alice", "bob", None)), first.collected_tasks, first.collected_clients
+        traced("A4", "B2", "U2", "U3", clients=("alice", "bob", None, None)),
+        first.collected_tasks,
+        first.collected_clients,
     )
-    assert second.collected_tasks == ("A1", "A2", "B1", "U1", "B2", "U2")
+    assert second.collected_tasks == ("A1", "A2", "B1", "U1", "B2", "U2", "U3")
     assert second.collected_clients == {"alice": 2, "bob": 2}
 
 

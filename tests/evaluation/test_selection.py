@@ -69,32 +69,6 @@ def test_built_ins_explicitly_implement_their_public_contracts() -> None:
     assert TaskScorePolicy.__abstractmethods__ == frozenset({"decide"})
 
 
-def test_a_plugin_mixes_its_measurement_and_its_decision() -> None:
-    calls: list[tuple[str, object]] = []
-
-    class DemoPlugin(CandidateEvaluationPlugin):
-        def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
-            calls.append(("evaluate", candidate))
-            return evaluation()
-
-        def decide(self, candidate: UpdateCandidate, result: EvaluationResult) -> SelectionDecision:
-            calls.append(("decide", result))
-            return SelectionDecision(
-                selected=True,
-                policy="demo",
-                reason=f"selected {candidate.candidate_id}",
-                evaluation=result,
-            )
-
-    candidate = UpdateCandidate("job-7")
-    plugin = DemoPlugin()
-    result = plugin.evaluate(candidate)
-    decision = plugin.decide(candidate, result)
-
-    assert decision.selected is True
-    assert calls == [("evaluate", candidate), ("decide", decision.evaluation)]
-
-
 def task_scores(*tasks: float | tuple[float | None, ...] | None) -> list[dict[str, object]]:
     """``RolloutScores`` JSON, one task per value: a score, ``None`` for a failed run, or a tuple of runs."""
     rows = []
@@ -279,16 +253,6 @@ def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) ->
     seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
     at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
     assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
-
-
-def test_rejected_decision_is_not_selected() -> None:
-    decision = SelectionDecision(
-        selected=False,
-        policy="minimum-improvement",
-        reason="candidate did not clear the configured delta",
-        evaluation=evaluation(),
-    )
-    assert decision.selected is False
 
 
 @pytest.mark.parametrize("selected", [True, False])

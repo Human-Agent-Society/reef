@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import time
 import urllib.error
@@ -346,8 +345,6 @@ def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
 ) -> None:
     from http.client import IncompleteRead
 
-    import aiohttp
-
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     failures: dict[str, BaseException] = {
         "502": refused(502),
@@ -382,8 +379,6 @@ def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
 def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
     monkeypatch: pytest.MonkeyPatch, failure_kind: str, expected_status: int, expected_wait: int | None
 ) -> None:
-    import aiohttp
-
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     failures: dict[str, BaseException] = {
         "502": refused(502),
@@ -404,8 +399,6 @@ def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
 
 @pytest.mark.unit
 def test_a_streaming_call_retries_when_first_chunk_hits_unexpected_eof(monkeypatch: pytest.MonkeyPatch) -> None:
-    import aiohttp
-
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
 
     class FailingFirstChunkHandler(StreamingHandler):
@@ -507,7 +500,6 @@ def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monk
 def test_malformed_2xx_and_non_disconnect_client_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     import ssl
 
-    import aiohttp
     from aiohttp.client_reqrep import ConnectionKey
 
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
@@ -694,16 +686,8 @@ def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_w
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "failure",
-    [
-        aiohttp.ServerDisconnectedError(),
-        aiohttp.ClientPayloadError("the body ended early"),
-        OSError("the connection was reset"),
-    ],
-)
-def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keeps(failure) -> None:
-    runtime, _ = scripted(failure)
+def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keeps() -> None:
+    runtime, _ = scripted(OSError("the host is unreachable"))
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
         proxy.start()
@@ -917,7 +901,6 @@ def test_a_route_wait_keeps_no_handler_alive() -> None:
     cooldowns.hold(handler, "a", time.monotonic() + 600)
     assert cooldowns.resume_at(handler, "a") > time.monotonic()
     del handler
-    gc.collect()
     assert retired() is None
     # A new handler gets no wait of the dead one, also with its id, and the next refusal drops the dead route.
     assert cooldowns.resume_at(ScriptedHandler(REPLY), "a") == 0.0

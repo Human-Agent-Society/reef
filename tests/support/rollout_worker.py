@@ -622,7 +622,7 @@ class DeadlineBuilder(TaskTemplateBuilder):
     Operations: ``build(scenario, task_name, task_directory)`` first appends ``task_name`` to ``calls``. Then:
 
     - ``busy``: the first call raises ``TimeoutError`` (no free builder); each later call returns None at once.
-    - ``waiting``: the call sleeps 0.1 s and returns None. On cancellation it sets ``cancelled`` and raises
+    - ``waiting``: the call sleeps an hour and returns None. On cancellation it sets ``cancelled`` and raises
       ``CancelledError`` again.
     - ``late_result``: as ``waiting``, but on cancellation it sets ``cancelled`` and returns None. The worker must
       not take this return as a ready template.
@@ -648,7 +648,7 @@ class DeadlineBuilder(TaskTemplateBuilder):
                 raise TimeoutError("builder busy")
             return
         try:
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(3600)
         except asyncio.CancelledError:
             self.cancelled.set()
             if self.behavior == "waiting":

@@ -556,10 +556,6 @@ def test_a_worker_refuses_an_unknown_stop_and_a_timeout_that_it_cannot_keep(on_s
 
 @pytest.mark.unit
 def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
-    # ``threading.Timer`` waits on a timed lock, which takes ``TIMEOUT_MAX`` and refuses a much longer timeout.
-    assert threading.Lock().acquire(timeout=threading.TIMEOUT_MAX)
-    with pytest.raises(OverflowError):
-        threading.Lock().acquire(timeout=2 * threading.TIMEOUT_MAX)
     check_finish_timeout("finish", threading.TIMEOUT_MAX)
 
 

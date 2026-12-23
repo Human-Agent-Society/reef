@@ -18,7 +18,7 @@ from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.evaluation.service.artifact_endpoint_server import OpenedStream
 
 
-def _post_json(url: str, payload: dict) -> tuple[int, bytes]:
+def post_json(url: str, payload: dict) -> tuple[int, bytes]:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         f"{url}/v1/chat/completions",
@@ -30,10 +30,30 @@ def _post_json(url: str, payload: dict) -> tuple[int, bytes]:
         return response.status, response.read()
 
 
+def open_endpoint(kind: str = "artifact") -> ArtifactEndpoint:
+    """An endpoint of an artifact, or of the model that a scenario serves: both answer for ``art-1``."""
+    runtime = SimpleNamespace(serves_any_artifact=kind == "artifact")
+    if kind == "artifact":
+        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
+        return ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+    return ArtifactEndpoint(runtime, None, ServedArtifact("art-1", "http://engine.test", "m"))  # type: ignore[arg-type]
+
+
+def answer_chunks(endpoint: ArtifactEndpoint, chunks: Callable[[], AsyncIterator[bytes]]) -> None:
+    """Answer each call of ``endpoint`` with a stream of ``chunks``."""
+
+    async def answer(path: str, payload: dict):
+        async def close() -> None:
+            return None
+
+        stream = SimpleNamespace(status=200, headers={}, chunks=chunks(), close=close)
+        return 200, OpenedStream(stream, SimpleNamespace(release=lambda: None))  # type: ignore[arg-type]
+
+    endpoint.answer = answer  # type: ignore[method-assign]
+
+
 def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
-    runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+    endpoint = open_endpoint()
     seen_loops: list[int] = []
 
     async def fake_answer(path: str, payload: dict):
@@ -46,7 +66,7 @@ def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
         loop = endpoint.server.loop
         assert loop is not None and not loop.is_closed()
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(_post_json, endpoint.url, {"index": i}) for i in range(6)]
+            futures = [pool.submit(post_json, endpoint.url, {"index": i}) for i in range(6)]
             results = [json.loads(future.result()[1]) for future in futures]
         assert len(seen_loops) == 6
         assert set(seen_loops) == {id(loop)}
@@ -56,9 +76,7 @@ def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
 
 
 def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
-    runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+    endpoint = open_endpoint()
     events: list[tuple[str, int]] = []
 
     async def fake_answer(path: str, payload: dict):
@@ -82,39 +100,28 @@ def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
     with endpoint:
         loop = endpoint.server.loop
         assert loop is not None
-        status, body = _post_json(endpoint.url, {"stream": True})
+        status, body = post_json(endpoint.url, {"stream": True})
         assert status == 200
         assert body == b"data: one\n\ndata: two\n\n"
         assert events == [("answer", id(loop)), ("close", id(loop)), ("release", 0)]
 
 
 def test_artifact_endpoint_reports_handler_runtime_error_as_502() -> None:
-    import urllib.error
-
-    runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+    endpoint = open_endpoint()
 
     async def boom(path: str, payload: dict):
         raise RuntimeError("handler failed")
 
     endpoint.answer = boom  # type: ignore[method-assign]
-    with endpoint:
-        try:
-            _post_json(endpoint.url, {})
-            raise AssertionError("expected HTTPError")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 502
-            body = json.loads(exc.read())
-            assert "handler failed" in body["error"]["message"]
+    with endpoint, pytest.raises(urllib.error.HTTPError) as failed:
+        post_json(endpoint.url, {})
+    assert failed.value.code == 502
+    assert "handler failed" in json.loads(failed.value.read())["error"]["message"]
 
 
-def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop() -> None:
-    import threading
-
-    runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(monkeypatch) -> None:
+    monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 1.0)
+    endpoint = open_endpoint()
     stream_started = threading.Event()
     close_started = threading.Event()
     close_finished = threading.Event()
@@ -142,36 +149,20 @@ def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(
 
     endpoint.answer = slow_stream_answer  # type: ignore[method-assign]
     with endpoint:
-        request = urllib.request.Request(
-            f"{endpoint.url}/v1/chat/completions",
-            data=b"{}",
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        done = threading.Event()
-
-        def read_stream() -> None:
-            try:
-                with urllib.request.urlopen(request, timeout=15) as resp:
-                    resp.read()
-            except Exception:
-                pass
-            finally:
-                done.set()
-
-        client = threading.Thread(target=read_stream, daemon=True)
-        client.start()
-        assert stream_started.wait(timeout=2.0)
+        pool = ThreadPoolExecutor(max_workers=1)
+        answer = pool.submit(post_json, endpoint.url, {})
+        assert stream_started.wait(timeout=5.0)
         # Exiting the endpoint cancels the in-flight stream and must wait for async close() and release().
     assert close_started.is_set()
     assert close_finished.is_set()
     assert released.is_set()
-    assert done.wait(timeout=2.0)
+    # The stream is cut: the client got the head and the bytes sent before the end.
+    assert answer.result(timeout=5.0)[0] == 200
+    pool.shutdown()
 
 
 def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler() -> None:
     import socket
-    import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     from reef.inference.connections import ProviderConnections
@@ -215,9 +206,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
         foreign_pool = ProviderConnections()
         handler = HttpInferenceHandler(f"http://127.0.0.1:{port}", timeout_s=5.0)
         handler.use_connections(foreign_pool)
-        runtime = SimpleNamespace(serves_any_artifact=True)
-        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-        endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
+        endpoint = open_endpoint()
 
         async def call_upstream(path: str, payload: dict):
             if payload.get("stream"):
@@ -229,11 +218,11 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
         endpoint.answer = call_upstream  # type: ignore[method-assign]
         with endpoint:
             assert endpoint.server.connections.session is not None
-            status1, body1 = _post_json(endpoint.url, {"stream": False})
+            status1, body1 = post_json(endpoint.url, {"stream": False})
             assert status1 == 200 and json.loads(body1) == {"ok": True}
-            status2, body2 = _post_json(endpoint.url, {"stream": True})
+            status2, body2 = post_json(endpoint.url, {"stream": True})
             assert status2 == 200 and body2 == b"data: ok\n\n"
-            status3, body3 = _post_json(endpoint.url, {"stream": False})
+            status3, body3 = post_json(endpoint.url, {"stream": False})
             assert status3 == 200 and json.loads(body3) == {"ok": True}
             assert handler.connections is foreign_pool
             assert foreign_pool.session is None
@@ -246,28 +235,17 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
 
 
 def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> None:
-    import urllib.error
-
-    runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-    endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
-    closed_called = False
-    released = False
+    endpoint = open_endpoint()
+    events: list[str] = []
 
     async def closing_stream_answer(path: str, payload: dict):
-        nonlocal closed_called, released
         endpoint.closed.set()
 
         async def chunks():
             yield b"data: never\n\n"
 
         async def close_stream() -> None:
-            nonlocal closed_called
-            closed_called = True
-
-        def release() -> None:
-            nonlocal released
-            released = True
+            events.append("close")
 
         stream = SimpleNamespace(
             status=200,
@@ -275,42 +253,15 @@ def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> No
             chunks=chunks(),
             close=close_stream,
         )
-        admission = SimpleNamespace(release=release)
+        admission = SimpleNamespace(release=lambda: events.append("release"))
         return 200, OpenedStream(stream, admission)  # type: ignore[arg-type]
 
     endpoint.answer = closing_stream_answer  # type: ignore[method-assign]
     with endpoint:
-        try:
-            _post_json(endpoint.url, {"stream": True})
-            raise AssertionError("expected HTTPError 503")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 503
-            body = json.loads(exc.read())
-            assert "error" in body
-        assert closed_called
-        assert released
-
-
-def open_endpoint(kind: str) -> ArtifactEndpoint:
-    """An endpoint of an artifact, or of the model that a scenario serves: both answer for ``art-1``."""
-    runtime = SimpleNamespace(serves_any_artifact=kind == "artifact")
-    if kind == "artifact":
-        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
-        return ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
-    return ArtifactEndpoint(runtime, None, ServedArtifact("art-1", "http://engine.test", "m"))  # type: ignore[arg-type]
-
-
-def answer_chunks(endpoint: ArtifactEndpoint, chunks: Callable[[], AsyncIterator[bytes]]) -> None:
-    """Answer each call of ``endpoint`` with a stream of ``chunks``."""
-
-    async def answer(path: str, payload: dict):
-        async def close() -> None:
-            return None
-
-        stream = SimpleNamespace(status=200, headers={}, chunks=chunks(), close=close)
-        return 200, OpenedStream(stream, SimpleNamespace(release=lambda: None))  # type: ignore[arg-type]
-
-    endpoint.answer = answer  # type: ignore[method-assign]
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            post_json(endpoint.url, {"stream": True})
+        assert refused.value.code == 503 and "error" in json.loads(refused.value.read())
+        assert events == ["close", "release"]
 
 
 @pytest.mark.parametrize("kind", ["artifact", "served_model"])
@@ -331,7 +282,7 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
         ):
             caplog.clear()
             answer_chunks(endpoint, chunks)
-            assert _post_json(endpoint.url, {}) == (200, b"data: start\n\n")
+            assert post_json(endpoint.url, {}) == (200, b"data: start\n\n")
             assert [record.getMessage() for record in caplog.records] == [message]
             monkeypatch.setattr(artifact_endpoint_server, "CALL_TIMEOUT_SECONDS", 1.0)
 
@@ -358,7 +309,7 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
         with endpoint:
             loop, thread = endpoint.server.loop, endpoint.server.loop_thread
             monkeypatch.setattr(endpoint.server.connections, "close", closes_late)
-            call = pool.submit(_post_json, endpoint.url, {})
+            call = pool.submit(post_json, endpoint.url, {})
             assert started.wait(timeout=5.0)
             monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 0.5)
         with pytest.raises(urllib.error.HTTPError) as refused:
