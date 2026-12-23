@@ -310,16 +310,6 @@ def test_settings_reject_invalid_values(config: dict[str, Any], message: str) ->
         SFTSettings(**config)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "config", [{"tokenizer_path": "/models/served"}, {"chat_template_kwargs": {"enable_thinking": False}}]
-)
-def test_settings_refuse_the_removed_rendering_keys(config: dict[str, Any]) -> None:
-    # The training component renders with its own model's chat template, so the stage takes no tokenizer.
-    with pytest.raises(PluginConfigError, match=f"unknown config fields: {next(iter(config))}"):
-        SFTSettings.parse(config, plugin_class=SFTSamples)
-
-
 # --- recipe -------------------------------------------------------------------
 
 
@@ -354,9 +344,11 @@ def test_the_sft_recipe_file_builds_its_stages_and_names_the_objective() -> None
 def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_keys() -> None:
     context = PipelineContext("science", TeacherContextReport)
     assert TrainingPipeline.of(sft_recipe({}).stages(), context).classic_recipe.samples.target == "demonstration"
-    removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
-    with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
-        TrainingPipeline.of(sft_recipe(removed).stages(), context)
+    # The training component renders with its own model's chat template, so the stage takes no tokenizer.
+    for name, value in (("tokenizer_path", "/models/served"), ("chat_template_kwargs", {"enable_thinking": False})):
+        removed = {"pipeline": {"samples": {"config": {name: value}}}}
+        with pytest.raises(PluginConfigError, match=f"unknown config fields: {name}"):
+            TrainingPipeline.of(sft_recipe(removed).stages(), context)
 
 
 @pytest.mark.unit
