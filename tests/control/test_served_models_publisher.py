@@ -521,20 +521,24 @@ def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> No
     def blocked_desired(scenario: str):
         entered_desired.set()
         assert release_desired.wait(5.0)
-        return original_desired(scenario)
+        # The first publish needs the registry lock while it holds its scenario lock, as a caller of
+        # ``scenario_committed`` does: with the inverted order, it would wait for the second publish forever.
+        with registry.lock_for(scenario):
+            return original_desired(scenario)
 
     def publish_under_registry_lock() -> None:
         with registry.lock_for("math"):
             publisher.publish(registry.scenario, now=2.0)
 
     publisher.desired = blocked_desired  # type: ignore[method-assign]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(publisher.publish, registry.scenario, now=1.0)
-        assert entered_desired.wait(5.0)
-        # Re-entering publish under registry.lock_for("math") completes instead of deadlocking on inverted lock order.
-        second = pool.submit(publish_under_registry_lock)
-        assert not second.done()
-        release_desired.set()
-        first.result(timeout=5.0)
-        second.result(timeout=5.0)
+    # Daemon threads, so that a deadlock fails the test instead of holding the interpreter at exit.
+    first = Thread(target=publisher.publish, args=(registry.scenario,), kwargs={"now": 1.0}, daemon=True)
+    second = Thread(target=publish_under_registry_lock, daemon=True)
+    first.start()
+    assert entered_desired.wait(5.0)
+    second.start()
+    release_desired.set()
+    first.join(5.0)
+    second.join(5.0)
+    assert not first.is_alive() and not second.is_alive(), "the publishes deadlocked on the lock order"
     assert store.serving_requests.current_request("math") is not None

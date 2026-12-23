@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import sse_failure
@@ -327,14 +327,20 @@ class SSERelay:
                 if data == SSE_DONE or all(not line or line.startswith(b":") for line in frame.splitlines()):
                     continue
                 raise ValueError("the engine sent data after its terminal event")
+            # A sender that leaves out the empty lines between events puts several payloads in one frame
+            # (``frame_payloads``); each one counts for the failure and the text, as ``stream_events`` reads them.
+            payloads = [parsed for part in frame_payloads(frame) if (parsed := parse_sse_payload(part)) is not None]
             payload = parse_sse_payload(data)
-            failure = sse_failure(frame, payload=payload)
+            failure = next(
+                (found for part in payloads if (found := sse_failure(frame, payload=part)) is not None),
+                sse_failure(frame, payload=None),
+            )
             if failure is not None:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure
-            if payload is not None:
-                self.record_text_delta(payload)
+            for part in payloads:
+                self.record_text_delta(part)
             if self.for_codex:
                 frame = frame_for_codex_from_payload(frame, payload)
             if is_terminal_sse_payload(self.path, data, payload):

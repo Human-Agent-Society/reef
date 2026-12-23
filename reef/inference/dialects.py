@@ -456,7 +456,9 @@ class ChatExchange(httpx.AsyncBaseTransport):
                     if data == SSE_DONE:
                         yield frame
                         return
-                    problem = sse_failure(frame, payload=event)
+                    # ``event`` is None for data that does not start with "{", such as JSON after a second space;
+                    # ``sse_failure`` then parses the frame itself.
+                    problem = sse_failure(frame) if event is None else sse_failure(frame, payload=event)
                     if problem is not None:
                         status = 409 if problem == INFERENCE_ABORT_ERROR else 502
                         raise UpstreamStatusError(problem, status=status)

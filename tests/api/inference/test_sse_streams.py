@@ -5,6 +5,7 @@ import asyncio
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
+from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.api.streaming import (
     SSERelay,
     aggregate_sse_text,
@@ -214,6 +215,18 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
         asyncio.run(relay.feed(body.encode("utf-8")))
         asyncio.run(relay.finish())
         assert relay.aggregated_text == aggregate_sse_text(body)
+
+    # A sender that leaves out the empty line between two events: each payload counts, the abort too.
+    joined = (
+        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n'
+        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    asyncio.run(relay.feed(joined.encode("utf-8")))
+    asyncio.run(relay.finish())
+    assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
+    assert relay.error == INFERENCE_ABORT_ERROR
 
     reused = stream_record(FakeStream(), b"not sse", complete=True, aggregated_text="precomputed")
     assert reused["message"] == {"role": "assistant", "content": "precomputed"}

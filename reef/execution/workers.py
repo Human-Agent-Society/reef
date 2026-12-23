@@ -503,10 +503,8 @@ class QueueWorker(ServiceWorker):
             else:
                 self.run_taken(item)
         finally:
-            with self._item_threads_lock:
-                current_thread = threading.current_thread()
-                if current_thread in self.item_threads:
-                    self.item_threads.remove(current_thread)
+            # The thread stays in ``item_threads`` until another thread sees it end (``run_once``, ``drain``,
+            # ``stop``), so a stop still waits for this cleanup.
             with self._active_items_lock:
                 self._active_items -= 1
             self.free_slots.release()

@@ -73,9 +73,10 @@ class InferenceControl:
         return result
 
     def resume(self) -> object:
+        # Some engines may resume before another one fails, so the pause is no longer confirmed from here on.
+        self.pause_confirmed = False
         result = self._engines.resume()
         self.paused = False
-        self.pause_confirmed = False
         return result
 
     def terminate(self) -> int:

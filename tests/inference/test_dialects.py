@@ -693,3 +693,19 @@ def test_chat_exchange_close_closes_its_http_client() -> None:
     asyncio.run(exchange.close())
     assert http_client.is_closed
     assert exchange.http_client is None
+
+
+def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
+    exchange = dialects.ChatExchange(prepared(ChatBackend(), MESSAGES_PATH), artifact())  # type: ignore[arg-type]
+
+    async def chunks():
+        yield b'data:  {"error":{"message":"boom"}}\n\n'
+        yield b"data: [DONE]\n\n"
+
+    async def run() -> None:
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError, match="stream error"):
+        asyncio.run(run())
+    assert isinstance(exchange.failure, UpstreamStatusError)

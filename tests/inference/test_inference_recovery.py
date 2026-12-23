@@ -125,6 +125,8 @@ def test_failed_resume_keeps_the_pause(control):
     with pytest.raises(RuntimeError, match="failed resume_engines"):
         controller.resume()
     assert controller.paused
+    # Some engines may have resumed, so the next recovery pauses the group again.
+    assert not controller.pause_confirmed
 
 
 def test_recovery_skips_redundant_pause_only_when_confirmed_and_none_replaced(control):
