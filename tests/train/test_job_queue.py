@@ -130,6 +130,10 @@ class StepComponent(LocalJobComponent):
         records = self.job_directory(job_id) / "step-1"
         return records if records.is_dir() else None
 
+    def job_resources(self, job_id: str) -> object:
+        # Every job retains resources, so a test sees each release.
+        return job_id
+
     def archive_scenario(self, scenario: str) -> None:
         self.archived.append(scenario)
 
@@ -761,11 +765,14 @@ def test_an_ended_attempt_releases_its_finished_run_only_when_no_job_can_use_it(
         poll_seconds=0.02,
     )
     locked = noted_row_locks(monkeypatch, queue)
-    released: list[tuple[str, bool, bool]] = []
+    released: list[tuple[str, bool, bool, bool]] = []
     finish, store_records = queue.finish, worker.store_records
 
-    def release_job_resources(job_id: str) -> None:
-        released.append((job_id, bool(locked), worker.lost_runs_lock.locked()))
+    def job_resources(job_id: str) -> tuple[str, bool]:
+        return job_id, bool(locked)
+
+    def release_job_resources(resources: tuple[str, bool]) -> None:
+        released.append((*resources, bool(locked), worker.lost_runs_lock.locked()))
 
     def fail_first_store(item: WorkItem, ended: TrainingJob) -> None:
         if item.attempt_count == 1:
@@ -788,6 +795,7 @@ def test_an_ended_attempt_releases_its_finished_run_only_when_no_job_can_use_it(
             queue.append(work)
         return finish(*arguments, **options)
 
+    monkeypatch.setattr(component, "job_resources", job_resources)
     monkeypatch.setattr(component, "release_job_resources", release_job_resources)
     if outcome.startswith("store failed"):
         monkeypatch.setattr(worker, "store_records", fail_first_store)
@@ -805,8 +813,8 @@ def test_an_ended_attempt_releases_its_finished_run_only_when_no_job_can_use_it(
             else:
                 assert worker.run_once()
                 assert queue.read(JOBS_QUEUE, "j1").state == "finished"
-        # The worker releases the run after it left the queue row and its own lock.
-        expected = [("j1", False, False)] if is_released else []
+        # The worker chooses the resources while it holds the queue row. It releases them without the row and its lock.
+        expected = [("j1", True, False, False)] if is_released else []
         assert released == expected and component.status("j1").state == "finished"
         # A later check releases nothing again, and the worker has forgotten the run.
         worker.check_lost_runs()

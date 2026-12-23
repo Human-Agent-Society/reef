@@ -203,9 +203,10 @@ class TrainingJobWorker(QueueWorker):
             job_ids = tuple(self.lost_runs)
         for job_id in job_ids:
             try:
-                if self.take_abandoned_run(job_id):
+                resources = self.take_abandoned_run(job_id)
+                if resources is not None:
                     try:
-                        self.component.release_job_resources(job_id)
+                        self.component.release_job_resources(resources)
                     finally:
                         with self.lost_runs_lock:
                             self.releasing_runs.remove(job_id)
@@ -214,19 +215,21 @@ class TrainingJobWorker(QueueWorker):
                 with self.lost_runs_lock:
                     self.lost_runs.add(job_id)
 
-    def take_abandoned_run(self, job_id: str) -> bool:
-        """Cancel the local run of ``job_id`` if no attempt can continue it. Return whether to release its resources.
+    def take_abandoned_run(self, job_id: str) -> object | None:
+        """Cancel the local run of ``job_id`` if no attempt can continue it. Return its resources to release, or None.
 
         No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
         other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
-        ``lost_runs``. The queue row stays locked through cancellation, so no attempt adopts the run in between. The
-        resources stay when the item finished and no other known run scope finished it: the next job can continue on
-        them. The caller releases the others and then clears ``releasing_runs``.
+        ``lost_runs``. The queue row stays locked while the worker cancels the run and reads its resources
+        (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the resources of a
+        later attempt. The resources stay when the item finished and no other known run scope finished it: the next
+        job can continue on them. The caller releases the returned resources and then clears ``releasing_runs``.
         """
         with self.lost_runs_lock:
             if job_id not in self.lost_runs or job_id in self.releasing_runs:
                 # Another slot of this worker has checked the run, or releases it now.
-                return False
+                return None
+            resources: object | None = None
             with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
                 other_scope = (
                     self.run_scope is not None
@@ -234,15 +237,15 @@ class TrainingJobWorker(QueueWorker):
                     and current.run_scope is not None
                     and self.run_scope != current.run_scope
                 )
-                if current is None or current.final or other_scope:
-                    self.component.cancel(job_id)
-                else:
-                    return False
+                if current is not None and not current.final and not other_scope:
+                    return None
+                self.component.cancel(job_id)
+                if current is None or current.state == "failed" or other_scope:
+                    resources = self.component.job_resources(job_id)
             self.lost_runs.remove(job_id)
-            is_abandoned = current is None or current.state == "failed" or other_scope
-            if is_abandoned:
+            if resources is not None:
                 self.releasing_runs.add(job_id)
-        return is_abandoned
+        return resources
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.

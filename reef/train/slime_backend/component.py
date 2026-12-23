@@ -129,8 +129,9 @@ class IdleDriver:
     Values: ``process`` is the driver process, ``requests`` is its open standard input, and ``job`` is the last job
     that it trained. ``job`` saved a checkpoint, and the workers of ``process`` hold its last one. No job trains on
     them.
-    Purpose: ``SlimeTrainingComponent.driver_metrics`` makes it when ``job`` ends. ``continued_driver`` sends the
-    next job's ID to ``requests``, or stops ``process``.
+    Purpose: ``SlimeTrainingComponent.driver_metrics`` makes it when ``job`` ends. ``submit`` replaces it with an equal
+    object when another attempt adopts ``job``. ``continued_driver`` sends the next job's ID to ``requests``, or stops
+    ``process``.
     """
 
     process: subprocess.Popen[bytes]
@@ -472,10 +473,37 @@ class SlimeTrainingComponent(SlimeJobs):
                 stop_driver(self.idle_driver.process)
                 self.idle_driver = None
 
-    def release_job_resources(self, job_id: str) -> None:
-        """Stop the idle driver only if ``job_id`` is still the last job it trained."""
+    def submit(self, job: TrainingJob) -> None:
+        """Submit ``job``. If it already left an idle driver, the new attempt takes the driver over.
+
+        The driver then gets a new ``IdleDriver`` object. So a release that a worker chose for an earlier attempt
+        (``job_resources``) does not stop it. A release that already began wins, and the call waits for its end.
+        """
+        super().submit(job)
+        if self.job_resources(job.job_id) is None:
+            # Do not wait here while the driver of another job stops.
+            return
         with self.idle_driver_lock:
-            if self.idle_driver is not None and self.idle_driver.job.job_id == job_id:
+            idle = self.job_resources(job.job_id)
+            if idle is not None:
+                self.idle_driver = replace(idle)
+
+    def job_resources(self, job_id: str) -> IdleDriver | None:
+        """The idle driver if ``job_id`` is the last job it trained, else None.
+
+        This reads ``idle_driver`` without ``idle_driver_lock``, which another thread can hold until a driver stops.
+        The read misses no driver: a finished job left its driver before its result, and ``run_job`` stops the driver
+        of a cancelled one.
+        """
+        idle = self.idle_driver
+        if idle is None or idle.job.job_id != job_id:
+            return None
+        return idle
+
+    def release_job_resources(self, resources: object) -> None:
+        """Stop the idle driver only if it is still the ``IdleDriver`` object ``resources``."""
+        with self.idle_driver_lock:
+            if self.idle_driver is resources:
                 self.stop_idle_driver()
 
     def close_resources(self) -> None:

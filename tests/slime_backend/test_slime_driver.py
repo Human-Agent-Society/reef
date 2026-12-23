@@ -24,8 +24,9 @@ from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.components import ComponentChecks
+from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.scenario.live_objects import DeploymentChecks
 from reef.core.training_jobs import JobStatus
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
@@ -792,28 +793,36 @@ class RefusingChecks(ComponentChecks):
         raise ValueError("the checkpoint is refused")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("moment", "state", "idle_job", "events"),
-    [
-        ("before the job's result", "failed", None, ["start", "train job-0", "close"]),
-        ("after the job finished", "finished", None, ["start", "train job-0", "close"]),
-        ("after the next job took the driver", "finished", "job-1", ["start", "train job-0", "train job-1"]),
-    ],
-)
-def test_a_refused_checkpoint_stops_only_the_driver_that_its_job_left(
-    stepped, tmp_path, monkeypatch, moment, state, idle_job, events
-):
+def job_worker(
+    component: SlimeTrainingComponent, job: TrainingJob, tmp_path: Path, checks: ComponentChecks
+) -> TrainingJobWorker:
+    """A worker of ``component`` whose queue holds ``job``."""
     queue = memory_coordination(lease_seconds=300).work_queue
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     (tmp_path / "root-snapshot").mkdir()
     # The worker runs only jobs of a registered scenario.
     backends("s").register(Artifact.local(tmp_path / "root-snapshot"), metadata={})
     data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
-    worker = TrainingJobWorker(stepped, queue, data_store, backends, checks=RefusingChecks(), worker_id="training")
+    queue.append(NewWork(JOBS_QUEUE, job.job_id, "s", job_kind("slime"), JobPayload.of(job).to_json()))
+    return TrainingJobWorker(component, queue, data_store, backends, checks=checks, worker_id="training")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("moment", "state", "idle_job", "events"),
+    [
+        ("before the job's result", "failed", None, ["start", "train job-0", "close"]),
+        ("after the job finished", "finished", None, ["start", "train job-0", "close"]),
+        ("before the next job takes the driver", "finished", "job-1", ["start", "train job-0", "train job-1"]),
+        ("after the next job took the driver", "finished", "job-1", ["start", "train job-0", "train job-1"]),
+    ],
+)
+def test_a_refused_checkpoint_stops_only_the_driver_that_its_job_left(
+    stepped, tmp_path, monkeypatch, moment, state, idle_job, events
+):
     refused = sft_job(stepped)
-    queue.append(NewWork(JOBS_QUEUE, "job-0", "s", job_kind("slime"), JobPayload.of(refused).to_json()))
-    driver_metrics = stepped.driver_metrics
+    worker = job_worker(stepped, refused, tmp_path, RefusingChecks())
+    driver_metrics, take_abandoned_run = stepped.driver_metrics, worker.take_abandoned_run
 
     def keep_then_refuse(process, job, directory):
         metrics = driver_metrics(process, job, directory)
@@ -821,22 +830,68 @@ def test_a_refused_checkpoint_stops_only_the_driver_that_its_job_left(
         worker.run_once()
         return metrics
 
+    def choose_then_continue(job_id):
+        resources = take_abandoned_run(job_id)
+        # The worker chose the driver and has not released it yet.
+        ran(stepped, continuing_job(stepped, "job-0", "job-1"))
+        return resources
+
     # The worker finds the job that the component already has, so the test chooses when the worker reads it.
     if moment == "before the job's result":
         monkeypatch.setattr(stepped, "driver_metrics", keep_then_refuse)
         ran(stepped, refused)
     else:
         ran(stepped, refused)
-        if moment == "after the next job took the driver":
+        if moment == "before the next job takes the driver":
+            monkeypatch.setattr(worker, "take_abandoned_run", choose_then_continue)
+        elif moment == "after the next job took the driver":
             ran(stepped, continuing_job(stepped, "job-0", "job-1"))
         worker.run_once()
 
-    item = queue.read(JOBS_QUEUE, "job-0")
+    item = worker.queue.read(JOBS_QUEUE, "job-0")
     assert item.state == "failed" and "refused checkpoint 2 of job job-0" in item.error
     # The component keeps the result of a job that finished before the refusal.
     assert stepped.status("job-0").state == state
     assert (None if stepped.idle_driver is None else stepped.idle_driver.job.job_id) == idle_job
     assert [event for _, event in driver_events(stepped)] == events
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failed_call", ["submit", "finish"])
+def test_the_release_of_a_failed_attempt_keeps_the_driver_of_a_retry_with_the_same_job_id(
+    reusing, tmp_path, monkeypatch, failed_call
+):
+    worker = job_worker(reusing, sft_job(reusing), tmp_path, DeploymentChecks(ScenarioComponents()))
+    queue = worker.queue
+    queue.max_attempts[JOBS_QUEUE] = 1
+    # The first attempt fails before the component has the job, or after the job finished and left its driver.
+    owner, call = (reusing, reusing.submit) if failed_call == "submit" else (queue, queue.finish)
+    take_abandoned_run = worker.take_abandoned_run
+
+    def fail_once(*arguments, **options):
+        monkeypatch.setattr(owner, failed_call, call)
+        raise OSError(f"no answer to {failed_call}")
+
+    def choose_then_retry(job_id):
+        monkeypatch.setattr(worker, "take_abandoned_run", take_abandoned_run)
+        resources = take_abandoned_run(job_id)
+        # Control retries the job, and the retry ends, before the worker releases what the failed attempt left.
+        queue.retry(JOBS_QUEUE, job_id)
+        worker.run_once()
+        return resources
+
+    monkeypatch.setattr(owner, failed_call, fail_once)
+    monkeypatch.setattr(worker, "take_abandoned_run", choose_then_retry)
+    # ``run_taken`` holds no slot, so the worker can run the retry while the failed attempt ends.
+    worker.run_taken(queue.take(JOBS_QUEUE, "training", [job_kind("slime")], run_scope=reusing.run_scope))
+
+    item = queue.read(JOBS_QUEUE, "job-0")
+    assert item.state == "finished", item.error
+    idle = reusing.idle_driver
+    assert idle is not None and idle.job.job_id == "job-0" and idle.process.poll() is None
+    # The idle driver is the only one that started, and it trained the job once.
+    process_id = str(idle.process.pid)
+    assert driver_events(reusing) == [(process_id, "start"), (process_id, "train job-0")]
 
 
 def finished_and_continuing_jobs(component: SlimeTrainingComponent) -> tuple[TrainingJob, TrainingJob]:
