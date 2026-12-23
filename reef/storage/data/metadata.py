@@ -409,8 +409,10 @@ class ListChange:
             raise ValueError(f"a list change adds and removes {sorted(both)[0]!r}")
 
     def applied(self, values: list[Any]) -> list[Any]:
-        kept = [value for value in values if value not in self.removed]
-        return kept + [value for value in self.added if value not in kept]
+        removed = set(self.removed)
+        kept = [value for value in values if not isinstance(value, str) or value not in removed]
+        present = {value for value in kept if isinstance(value, str)}
+        return kept + [value for value in self.added if value not in present]
 
     @classmethod
     def from_json(cls, value: object) -> Self:
