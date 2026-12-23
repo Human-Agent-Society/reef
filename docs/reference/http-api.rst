@@ -117,7 +117,7 @@ Response headers:
 Errors
 ------
 
-An error body is plain text that says what is wrong:
+A refused request gets a JSON body that says what is wrong:
 
 .. code:: bash
 
@@ -126,61 +126,88 @@ An error body is plain text that says what is wrong:
 .. code:: text
 
    HTTP/1.1 404 Not Found
-   Content-Type: text/plain; charset=utf-8
+   Content-Type: application/json; charset=utf-8
+   X-Request-ID: 4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98
 
-   unknown scenario 'missing'
+   {"error": {"code": "scenario_not_found", "message": "unknown scenario 'missing'", "retryable": false,
+              "details": {}},
+    "request_id": "4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98"}
 
-An entry names each error with a JSON body. These statuses mean the same on every route:
+.. container:: config
+
+   ``error.code`` : string
+       The failure, in lower-case words joined by ``_``. Act on the code. The message is for a person and can change.
+
+   ``error.message`` : string
+       What is wrong.
+
+   ``error.retryable`` : boolean
+       Whether the same request can pass later without a change, such as after ``commit_pending``, ``model_not_ready`` or
+       an unavailable store. When Reef knows the wait, the answer also has ``Retry-After``.
+
+   ``error.details`` : object
+       The fields of some failures: ``max_body_bytes`` of a 413, the ``key`` of a refused JSON value, and the
+       ``upstream_status`` of a failed engine. An empty object for the others.
+
+   ``request_id`` : string
+       The ID of the failure in Reef's log, also in the ``X-Request-ID`` header.
+
+**Model routes.** ``/v1/*`` and the routes below ``/reef/scenarios/{scenario}`` that end in ``/v1/...`` answer as a model
+provider does: with the message as text, or with a JSON body that the entry names. A read of the inference status is
+not a model route.
+
+These statuses mean the same on every route. The code is the one of the table when a failure has no more specific one:
 
 .. list-table::
    :header-rows: 1
-   :widths: 12 52 36
+   :widths: 22 46 32
 
    * - Status
      - When
      - What to do
-   * - 400
+   * - 400 ``invalid_request``
      - An invalid body, query or header, or a value that the recipe or store refuses.
      - Correct the request.
-   * - 401
+   * - 401 ``unauthenticated``
      - A missing or wrong credential, or one that does not open the route.
      - Check the token.
-   * - 403
+   * - 403 ``forbidden``
      - An origin that ``reef.console-origins`` does not list, or a round token whose round is over or that does not
        allow the call.
      - Use an allowed origin or the service token.
-   * - 404
+   * - 404 ``not_found``
      - An unknown scenario, artifact, item, evaluation or route.
      - Check the ID.
-   * - 409
+   * - 409 ``conflict``
      - A known ID with other content, a change while a training commit waits, a deleted scenario's name,
        ``reef.max-scenarios`` reached, or two aborted attempts.
-     - Read the text: use a new ID, or try again later.
-   * - 413
+     - Read ``code``: use a new ID, or try again later.
+   * - 413 ``limit_exceeded``
      - A body over its limit.
      - Send less in one request.
-   * - 422
+   * - 422 ``invalid_request``
      - A recipe source whose bytes do not match its digest.
      - Compute the digest again.
-   * - 500
+   * - 500 ``internal_error``
      - An internal fault of Reef.
      - Read the service's log.
-   * - 501
+   * - 501 ``not_implemented``
      - An operation that the store or backend does not support.
      - Change the deployment.
-   * - 502
+   * - 502 ``bad_gateway``
      - An engine that failed or returned no JSON object.
      - Try again, and read the engine's log.
-   * - 503
+   * - 503 ``unavailable``
      - A store, engine or route that is not available, a record that Reef cannot write, or a full scenario cache.
      - Try again, after ``Retry-After`` seconds when it is there.
-   * - 504
+   * - 504 ``upstream_timeout``
      - An engine that did not answer within ``inference.timeout-s``.
      - Try again.
 
 **Engine errors.** An engine's 4xx keeps its message. Reef keeps 400, 401, 402, 403, 404, 408, 409, 422 and 429, with
-the engine's ``Retry-After``, and returns 400 for other 4xx. When the engine names the limit that refused the call, the
-body is JSON: ``{"error": {"message": "...", "code": "..."}}``. An engine's 5xx becomes 502.
+the engine's ``Retry-After``, and returns 400 for other 4xx. The code is ``upstream_error``, or
+``rate_limit``, ``payment_required`` or ``access_denied`` when the engine names that limit. A model route then answers
+with the JSON body ``{"error": {"message": "...", "code": "..."}}``. An engine's 5xx becomes 502.
 
 Pagination
 ----------

@@ -71,11 +71,21 @@ class TaskStoreError(ReefError):
 
 
 class TaskConflictError(TaskStoreError):
-    """A task name is already published with different files or in the other split."""
+    """A task name is already published with different files or in the other split.
+
+    Its code is ``task_conflict``.
+    """
+
+    code = "task_conflict"
 
 
 class TaskFilesNotFoundError(TaskStoreError, MissingResourceError):
-    """A partition of the task file store holds no complete task directory of a digest and a name."""
+    """A partition of the task file store holds no complete task directory of a digest and a name.
+
+    Its code is ``task_files_not_found``.
+    """
+
+    code = "task_files_not_found"
 
 
 @dataclass(frozen=True)

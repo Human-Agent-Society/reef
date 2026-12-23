@@ -428,8 +428,8 @@ the tests are separate.
 Round errors
 ~~~~~~~~~~~~
 
-Each round route can return these errors. The sections below list only the others. The body is ``<code>: <message>`` as
-plain text.
+Each round route can return these errors. The sections below list only the others. The body is the
+`JSON error body <http-api.rst#errors>`__, with the code that an entry names.
 
 .. container:: errors
 

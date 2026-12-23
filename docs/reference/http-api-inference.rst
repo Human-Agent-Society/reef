@@ -914,12 +914,24 @@ starts nothing.
 
 .. container:: config
 
-   ``artifact_id`` : string
-       The artifact.
+   ``artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``; the same as ``requested_artifact_id``.
+
+   ``requested_artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``. Null for ``not_serving``.
+
+   ``served_artifact_id`` : string or null
+       The artifact that the published route of ``model`` serves now. While a new artifact starts, this is still the
+       old one. Null when no route serves ``model``.
+
+   ``generation`` : integer or null
+       Grows each time the scenario asks for another serving: a new artifact, mapping, withdrawal or retry. Use it to
+       tell a new request from the one that you saw. Null when the scenario has never asked.
 
    ``state`` : string
-       ``pending``, ``starting``, ``ready`` or ``failed``. An artifact with a published route stays ``ready`` while
-       others start.
+       ``pending``, ``starting``, ``ready``, ``failed`` or ``not_serving``. An artifact with a published route stays
+       ``ready`` while others start. ``not_serving``: the scenario asked for no serving yet, or it serves nothing
+       (``serves: false``, or an empty ``served`` mapping).
 
    ``error`` : string or null
        Why the start failed.
@@ -952,7 +964,8 @@ starts nothing.
 
    .. code:: json
 
-      {"artifact_id": "artifact:a1", "state": "ready", "error": null, "engine": null, "engine_detail": null,
+      {"artifact_id": "artifact:a1", "requested_artifact_id": "artifact:a1", "served_artifact_id": "artifact:a1",
+       "generation": 1, "state": "ready", "error": null, "engine": null, "engine_detail": null,
        "engine_replicas": null, "startup": null}
 
 **Errors:**
@@ -960,7 +973,7 @@ starts nothing.
 .. container:: errors
 
    404
-       An unknown scenario, or a model that it does not serve.
+       ``scenario_not_found``: an unknown scenario. ``not_found``: a model that the scenario does not serve.
    503
        Reef cannot read the startup state. Try again.
 

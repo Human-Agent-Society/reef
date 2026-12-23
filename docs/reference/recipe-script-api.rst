@@ -62,8 +62,8 @@ Errors
 ~~~~~~
 
 When Reef refuses a request, a method raises ``reef_client.ReefClientError``, with ``status``, the HTTP status, and
-``body``, the text of the answer. A refused action writes nothing. These errors are common to the methods; each entry
-lists its own.
+``body``, the `JSON error body <http-api.rst#errors>`__ as text. Read ``code`` in it. A refused action writes nothing.
+These errors are common to the methods; each entry lists its own.
 
 .. list-table::
    :header-rows: 1
