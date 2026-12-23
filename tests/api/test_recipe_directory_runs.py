@@ -124,7 +124,7 @@ def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path) -> None:
                     {},
                     "not valid YAML at line",
                 ),
-                ({"recipe.yml": b"config: " + b"[" * 1000 + b"]" * 1000 + b"\n"}, {}, "nested too deeply"),
+                ({"recipe.yml": b"config: " + b"[" * 5000 + b"]" * 5000 + b"\n"}, {}, "nested too deeply"),
             ):
                 source = directory_source() if files is None else tar_gz(files)
                 digest = source_digest(source)
