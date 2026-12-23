@@ -435,7 +435,7 @@ def grouped() -> TaskJobRollouts:
 
     scores = RolloutScores((("add", (RolloutScore.scored(1.0), RolloutScore.scored(0.0))),))
     tokens = (RolloutTokens("add", 2, 2, assembled=True), RolloutTokens("add", 3, 2, assembled=True))
-    return TaskJobRollouts((sample("add", 1.0), sample("add", 0.0)), scores, tokens)
+    return TaskJobRollouts((sample("add", 1.0), sample("add", 0.0)), scores, tokens, left_out=1)
 
 
 class RewardObjective(ImportanceSamplingLoss):
