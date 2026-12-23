@@ -1115,6 +1115,30 @@ def test_a_custom_config_can_replace_the_actor_overrides_after_flag_parsing(role
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("weights_only", "requires_optimizer", "can_reuse"),
+    [(None, True, True), ("actor", True, False), ("critic", True, False), ("critic", None, True)],
+)
+def test_a_job_that_requires_optimizer_state_needs_both_roles_to_save_it(
+    role_config, monkeypatch, weights_only, requires_optimizer, can_reuse
+):
+    def configure(args, family, arguments):
+        args.use_critic = True
+        return args, None
+
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    roles = [
+        {"name": role, "role": role, "overrides": {"no_save_optim": role == weights_only}}
+        for role in ("actor", "critic")
+    ]
+    role_config.write_text(yaml.safe_dump({"megatron": roles}))
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": requires_optimizer})
+    component.write_driver_files(job, component.job_directory(job.job_id))
+    assert component.can_keep_workers(job) is can_reuse
+
+
+@pytest.mark.unit
 def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = sft_job(component)

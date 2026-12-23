@@ -541,6 +541,50 @@ def test_the_critic_loads_its_optimizer_state_as_the_actor_does(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "load_optimizer_state", "is_refused"),
+    [
+        ({"has_optimizer_state": True}, True, False),
+        ({"has_optimizer_state": False}, True, True),
+        ({}, True, True),
+        # The job takes what there is: the live critic keeps its optimizer state.
+        ({"has_optimizer_state": False}, None, False),
+        ({}, None, False),
+    ],
+)
+def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
+    tmp_path, sao_stacks, record, load_optimizer_state, is_refused
+) -> None:
+    from reef.storage.durable_files import read_json, write_json
+    from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
+    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+
+    stack = sao_stacks(tmp_path, critic_save_interval=2)
+    stack.actor.check_health = stack.critic.check_health = lambda: None
+    stack.component.args.reef_load_optimizer_state = load_optimizer_state
+    stack.run(0)
+    # The critic has no checkpoint yet, which a new driver does not refuse either.
+    stack.component.prepare_next_job()
+    stack.run(1)
+    stack.run(2)
+    # The actor's latest checkpoint is rollout 2, and the critic's is rollout 1.
+    assert stack.critic.saved == [(1, True)]
+    path = checkpoint_record_path(tmp_path, 1)
+    saved = {name: value for name, value in read_json(path).items() if name != "has_optimizer_state"}
+    write_json(path, {**saved, **record})
+
+    critic_args = critic_prep_args(
+        critic_save=str(tmp_path / "megatron-critic"), reef_load_optimizer_state=load_optimizer_state
+    )
+    for prepare in (stack.component.prepare_next_job, lambda: prepare_critic_args(critic_args)):
+        if is_refused:
+            with pytest.raises(ValueError, match=r"load_optimizer_state is true, .* of rollout 1 in"):
+                prepare()
+        else:
+            prepare()
+
+
+@pytest.mark.unit
 def test_prepare_critic_args_applies_the_critic_learning_rate() -> None:
     from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args

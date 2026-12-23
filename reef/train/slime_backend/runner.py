@@ -51,6 +51,7 @@ from reef.train.slime_backend.reef_adapters.train_groups import (
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     critic_checkpoint_due,
+    is_optimizer_state_loaded,
     latest_megatron_iteration,
 )
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
@@ -191,8 +192,16 @@ class SlimeJobRunner(SlimeJobs):
         session is unavailable.
 
         The workers keep their weights and optimizer state. The algorithm gets the state of a new run, as in a new
-        driver.
+        driver. ``ValueError``: the jobs ask for the optimizer state (``load_optimizer_state``), and the record of the
+        critic's latest checkpoint does not say that it holds one.
         """
+        critic_root = self.storage.critic_root
+        if critic_root is not None:
+            # The critic of a new driver would load this checkpoint (apply_critic_checkpoint_roots). It can be older
+            # than the job's start, which check_start checks. All jobs of these workers have the same parameter.
+            critic_rollout_id = latest_megatron_iteration(critic_root)
+            if critic_rollout_id is not None:
+                is_optimizer_state_loaded(critic_root, critic_rollout_id, self.args.reef_load_optimizer_state)
         for group in (self.group, self.critic_group):
             if group is not None:
                 group.check_health()

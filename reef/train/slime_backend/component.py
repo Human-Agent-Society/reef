@@ -452,6 +452,9 @@ class SlimeTrainingComponent(SlimeJobs):
         args = copy.copy(self.loss_family_args(family, parameters))
         if args.megatron_config_path is not None:
             args.megatron_config_path = str(self.job_directory(job.job_id) / ROLE_CONFIG_FILE)
+            # A checkpoint has one record for both roles. It cannot attest to a role that omits its optimizer.
+            if parameters.load_optimizer_state and args.use_critic and role_arguments(args, "critic").no_save_optim:
+                return False
         # Slime and the driver set these for the start of each job. Without their values, only an override sets one.
         args.load, args.ckpt_step = None, None
         args.no_load_optim, args.no_load_rng, args.finetune = False, False, False
@@ -461,7 +464,8 @@ class SlimeTrainingComponent(SlimeJobs):
             built_in = resolve_loss_family(name)
             known_functions.update((built_in.at_worker_start, built_in.before_train))
         return (
-            job.parameters.get("load_optimizer_state") is not False
+            parameters.load_optimizer_state is not False
+            and not (parameters.load_optimizer_state and args.no_save_optim)
             and {family.at_worker_start, family.before_train} <= known_functions
             and not args.keep_old_actor
             and args.ref_update_interval is None
