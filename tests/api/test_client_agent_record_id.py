@@ -30,31 +30,27 @@ def test_report_accepts_and_echoes_client_agent_record_id(dispatcher_stack) -> N
         dispatcher = dispatcher_stack.enter_context(
             assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
         )
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            first = await client.post("/reef/report", json=_report(agent_record_id="grader:turn-1"), headers=HEADERS)
+            assert first.status == 200
+            assert (await first.json())["agent_record_id"] == "grader:turn-1"
 
-        first = await client.post("/reef/report", json=_report(agent_record_id="grader:turn-1"), headers=HEADERS)
-        assert first.status == 200
-        assert (await first.json())["agent_record_id"] == "grader:turn-1"
+            # Identical retry (fresh timestamp) dedups onto the stored record.
+            retry = await client.post("/reef/report", json=_report(agent_record_id="grader:turn-1"), headers=HEADERS)
+            assert retry.status == 200
+            assert (await retry.json())["agent_record_id"] == "grader:turn-1"
 
-        # Identical retry (fresh timestamp) dedups onto the stored record.
-        retry = await client.post("/reef/report", json=_report(agent_record_id="grader:turn-1"), headers=HEADERS)
-        assert retry.status == 200
-        assert (await retry.json())["agent_record_id"] == "grader:turn-1"
+            # Same id, different content: conflict, nothing overwritten.
+            conflict = await client.post(
+                "/reef/report", json=_report(score=-1.0, agent_record_id="grader:turn-1"), headers=HEADERS
+            )
+            assert conflict.status == 409
 
-        # Same id, different content: conflict, nothing overwritten.
-        conflict = await client.post(
-            "/reef/report", json=_report(score=-1.0, agent_record_id="grader:turn-1"), headers=HEADERS
-        )
-        assert conflict.status == 409
-
-        for bad in (123, "", "   ", None):
-            response = await client.post("/reef/report", json=_report(agent_record_id=bad), headers=HEADERS)
-            assert response.status == 400, bad
-        [stored] = dispatcher.lifecycle.registry.get("idempotency").records.replay("idempotency")
-        assert (stored.agent_record_id, stored.payload["score"]) == ("grader:turn-1", 1.0)
-
-        await client.close()
+            for bad in (123, "", "   ", None):
+                response = await client.post("/reef/report", json=_report(agent_record_id=bad), headers=HEADERS)
+                assert response.status == 400, bad
+            [stored] = dispatcher.lifecycle.registry.get("idempotency").records.replay("idempotency")
+            assert (stored.agent_record_id, stored.payload["score"]) == ("grader:turn-1", 1.0)
 
     asyncio.run(run())
 
