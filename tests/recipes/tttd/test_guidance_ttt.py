@@ -763,10 +763,6 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
 
     monkeypatch.setattr(agent_module, "JudgeScorer", _Scorer)
 
-    checkpoint_root = tmp_path / "checkpoints" / "megatron"
-    checkpoint_root.mkdir(parents=True)
-    (checkpoint_root / "latest_checkpointed_iteration.txt").write_text("1")
-
     class _Progress(TrainingProgress):
         def __init__(self, *args, **kwargs) -> None:
             assert args == ("http://127.0.0.1:8900", "guidance-smoke")

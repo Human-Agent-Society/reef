@@ -447,7 +447,6 @@ class GuidanceRunController:
     library: Any
     progress: TrainingProgress
     state_store: GuidanceRunStateStore
-    checkpoint_root: Path
     resume_extra: Mapping[str, Any]
     emit: Callable[[Mapping[str, Any]], None]
 
@@ -504,8 +503,6 @@ class GuidanceRunController:
                 lora_rank=identity.lora_rank,
                 allow_zero_signal=nonconstant_groups == 0,
             )
-            if not (self.checkpoint_root / "latest_checkpointed_iteration.txt").is_file():
-                raise RuntimeError(f"durable Megatron checkpoint is missing under {self.checkpoint_root}")
 
             snapshot = self.library.snapshot()
             best_node = snapshot["nodes"].get(snapshot.get("best_node_id")) or {}
