@@ -2,15 +2,22 @@
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
 # Every value is literal except the ones run.sh exports: TTTD_STATE_DIR, the
 # absolute root all durable state hangs off; REEF_INFERENCE_HOST, this
-# machine's IP, which the engines bind to; and the task's TTTD_SEQ_LENGTH,
-# TTTD_MAX_TOKENS_PER_GPU and TTTD_LOG_PROBS_CHUNK_SIZE. run.sh then mounts
-# recipe.yaml, the TTT-Discover recipe file, on the task's scenario
-# (reef scenario mount tttd-<task> recipe.yaml).
+# machine's IP, which the engines bind to; REEF_TOKEN, the service token; and
+# the task's TTTD_SEQ_LENGTH, TTTD_MAX_TOKENS_PER_GPU and
+# TTTD_LOG_PROBS_CHUNK_SIZE. run.sh then runs the TTT-Discover recipe
+# directory, recipes/tttd/recipe, on the task's scenario with config.json.
 
 reef:
-  host: 127.0.0.1
+  # Each round of the recipe runs in a Docker container on this host, and reaches Reef at this machine's IP.
+  host: 0.0.0.0
   port: 8900
-  tokens: ["reef-local"]
+  recipe-api-url: http://${REEF_INFERENCE_HOST:?}:8900
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps the uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${TTTD_STATE_DIR}/recipe-sources
   run-dir: ${TTTD_STATE_DIR}/stack
   ready-timeout: 120
 
@@ -33,7 +40,7 @@ training:
   config:
     num_gpus: 2
     # The step count and completion limit that harness/harbor_agent.py reads. Keep steps equal to num-rollout
-    # in recipe.yaml.
+    # in config.json.
     steps: 1
     max_new_tokens: 26000
     checkpoint_dir: ${TTTD_STATE_DIR}/checkpoints

@@ -30,6 +30,7 @@ def example_paths():
     return {
         # Guidance's launcher supplies these paths before resolving its deployment.
         "GUIDANCE_MODEL_PATH": os.environ.get("GUIDANCE_MODEL_PATH") or "/tmp/reef-test-model",
+        "REEF_INFERENCE_HOST": os.environ.get("REEF_INFERENCE_HOST") or "127.0.0.1",
         "GUIDANCE_STATE_DIR": os.environ.get("GUIDANCE_STATE_DIR") or "/tmp/reef-test-guidance",
         # The paths that the AutoEnvScaling Slime example reads from the shell.
         "REEF_AUTOENVSCALING_MODEL_PATH": os.environ.get("REEF_AUTOENVSCALING_MODEL_PATH") or "/tmp/reef-model",

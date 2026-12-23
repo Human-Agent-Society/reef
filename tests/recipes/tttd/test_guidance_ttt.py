@@ -430,10 +430,9 @@ def _run_job(training: ServedTraining, progress: StatusTrainingProgress) -> Trai
 @pytest.mark.integration
 def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: ServedTraining) -> None:
     progress = _progress(training)
-    # A scenario that the status does not list yet has not trained.
-    assert StatusTrainingProgress(training.url, "unknown", token=TOKEN).position() == TrainingPosition(0, 0, None)
     before = progress.position()
     assert (before.finished_jobs, before.running_job_id) == (0, None)
+    assert before.served_artifact_id
 
     running = _run_job(training, progress)
     job_id = training.component.running_job().job_id
@@ -445,7 +444,9 @@ def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: Serve
     assert outcome.checkpoint_metrics.items() >= TRAIN_METRICS.items()
     assert (outcome.position.finished_jobs, outcome.position.running_job_id) == (1, None)
     assert outcome.position.commit_number > before.commit_number
-    assert outcome.served_artifact_id
+    # The next round served the checkpoint.
+    served = training.dispatcher.lifecycle.registry.require(SCENARIO).serving_artifact_id()
+    assert outcome.position.served_artifact_id == served != before.served_artifact_id
 
 
 @pytest.mark.integration
@@ -471,16 +472,11 @@ def test_training_wait_fails_on_the_wrong_rollout(training: ServedTraining) -> N
 
 
 @pytest.mark.integration
-def test_training_wait_fails_when_tttd_reports_the_expected_step_failure(training: ServedTraining) -> None:
-    progress = _progress(training)
-    before = progress.position()
-    training.discard_step(1, ("artifact-old", "artifact-new"))
+def test_the_position_waits_for_an_artifact_that_serves(training: ServedTraining) -> None:
+    unknown = StatusTrainingProgress(training.url, "unknown", token=TOKEN, timeout_s=0.2, poll_interval_s=0.05)
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"step 1 failed \(mixed_artifact_ids\).*artifact-old.*artifact-new",
-    ):
-        progress.wait_for_step(after=before, expected_rollout_id=1)
+    with pytest.raises(GuidanceTrainingTimeoutError, match="'unknown' serves no artifact"):
+        unknown.position()
 
 
 @pytest.mark.integration
@@ -640,8 +636,7 @@ def _outcome(**metrics) -> TrainingJobOutcome:
         job_id="job-1",
         rollout_id=0,
         checkpoint_metrics={**TRAIN_METRICS, **metrics},
-        position=TrainingPosition(3, 1, None),
-        served_artifact_id="artifact-1",
+        position=TrainingPosition(3, 1, None, "artifact-1"),
     )
 
 
@@ -767,16 +762,15 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
             assert kwargs["token"] == "reef-local"
 
         def position(self) -> TrainingPosition:
-            return TrainingPosition(0, 0, None)
+            return TrainingPosition(0, 0, None, "artifact-0")
 
         def wait_for_step(self, *, after, expected_rollout_id):
-            assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None), 0)
+            assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None, "artifact-0"), 0)
             return TrainingJobOutcome(
                 job_id="job-1",
                 rollout_id=0,
                 checkpoint_metrics={**TRAIN_METRICS, "train/grad_norm": 0.5, "train/global_batch_size": 2},
-                position=TrainingPosition(3, 1, None),
-                served_artifact_id="artifact-1",
+                position=TrainingPosition(3, 1, None, "artifact-1"),
             )
 
     monkeypatch.setattr(agent_module, "StatusTrainingProgress", _Progress)

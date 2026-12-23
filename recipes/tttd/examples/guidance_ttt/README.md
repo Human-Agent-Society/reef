@@ -45,6 +45,11 @@ guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../..
    ./run.sh
    ```
 
+   `run.sh` starts Reef and runs the recipe directory `recipes/tttd/recipe` on the task's scenario. Each round of the
+   recipe runs in a Docker container that calls Reef at the host's IP. So Reef listens on every address of the host,
+   with a random token that `run.sh` keeps in `$GUIDANCE_STATE_DIR/token`, unless you set `REEF_TOKEN`. Run the example
+   on a network that you trust.
+
    Choose a fixed, nonzero port. The launcher uses the same settings as `reef serve` to resolve the port and
    the first nonempty entry in `reef.tokens`. If you run the Harbor agent separately, set `GUIDANCE_SERVICE_URL`
    and `GUIDANCE_SERVICE_TOKEN` in its environment. Use an empty token for a service without authentication.
@@ -52,15 +57,15 @@ guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../..
    For GLM-5.2, set `GUIDANCE_EXECUTOR=openrouter` and give `OPENROUTER_API_KEY` through your environment. The
    script reads the key only for executor requests. Do not put its value in configuration or source files.
 
-`serve.yaml` and `recipe.yaml` run one update with two groups of four rollouts on four GPUs, and `run.sh` uses
+`serve.yaml` and `config.json` run one update with two groups of four rollouts on four GPUs, and `run.sh` uses
 Qwen3-8B. `run.sh` selects GPUs `0,1,2,3` unless `CUDA_VISIBLE_DEVICES` is set: two for the LoRA actor and two for the
 serving engines.
 
 ### Change the run
 
-- **Grid.** The grid is `recipe.samples` in `recipe.yaml`. `run.sh` mounts that file on the task's scenario, and the
-  harness reads the grid there.
-- **Paper budget.** Set the grid to 8 by 16. Under `recipe.config.job-parameters.options` in `recipe.yaml`, set
+- **Grid.** The grid is `groups_per_step` and `rollouts_per_group` in `config.json`. `run.sh` runs the recipe with that
+  file, and the harness reads the grid there. Use at least three rollouts per group.
+- **Paper budget.** Set the grid to 8 by 16. Under `job_parameters.options` in `config.json`, set
   `rollout-batch-size` to 8, `n-samples-per-prompt` to 16, `global-batch-size` to 128 and `num-rollout` to 30. The
   harness reads the step count from `num-rollout`.
 - **Paper model.** Set `GUIDANCE_MODEL=Qwen/Qwen3-14B` for the paper's AHC058 and TriMul configurations, and size the
@@ -68,7 +73,8 @@ serving engines.
 - **Executor output.** Set `GUIDANCE_EXECUTOR_MAX_TOKENS=16384` to limit each executor response during a smoke run.
   Otherwise the provider selects its default output limit. Executor service errors stop the step; they are not
   candidate rewards.
-- **Files and paths.** `GUIDANCE_CONFIG` selects another deployment file, and `GUIDANCE_RECIPE` another recipe file.
+- **Files and paths.** `GUIDANCE_CONFIG` selects another deployment file, and `GUIDANCE_RECIPE_CONFIG` another
+  `config.json`.
   `GUIDANCE_STATE_DIR` selects an isolated state root, and `GUIDANCE_MODEL_PATH` existing weights. The launcher
   passes absolute paths to the runtime, and `run.sh` sets the defaults of the `GUIDANCE_*` paths.
 - **Judge URLs.** The host judge URL is `GUIDANCE_JUDGE_URL`; the Docker verifier uses
@@ -82,7 +88,8 @@ serving engines.
 4. Invalid programs do not enter the executable archive. AHC partial rewards remain trainable.
 5. Raw metrics determine archive ranking. Training rewards can use a different scale.
 6. Judge infrastructure failures stop the step instead of generating synthetic rewards.
-7. A committed archive is restored only with its matching training identity and checkpoint.
+7. A committed archive is restored only with its matching training identity and checkpoint. A restart keeps the
+   running recipe run; after a run that ended, `run.sh` stops and asks for a new state directory.
 
 The harness makes one guidance attempt per rollout. Malformed guidance gets a zero reward, with no format repair and
 no executor call. The executor returns a full `<solution>` and a canonical `<summary>`.
@@ -125,7 +132,7 @@ complete training test also needs the frozen executor and a supported GPU stack.
 - `harness/`: guidance search, executor client, judge adapter, archive, and controller.
 - `prepare.py`: pinned external benchmark and bootstrap downloads.
 - `judges/`: official evaluator adapters and setup instructions.
-- `run.sh`, `run.py`, `serve.yaml`, `recipe.yaml`: one complete Reef and Harbor trajectory.
+- `run.sh`, `run.py`, `serve.yaml`, `config.json`: one complete Reef and Harbor trajectory.
 - `results/`: historical measurements and paper result records.
 
 ## Source licenses

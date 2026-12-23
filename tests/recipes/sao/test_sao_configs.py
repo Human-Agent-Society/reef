@@ -113,8 +113,8 @@ def recipe_file_for(config_path: Path) -> Path:
     It is the recipe file beside the deployment (``recipe_file_of``), also when that file does not exist. A
     deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
     recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
-    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it. So the
-    recipe file is Reef's generic weight recipe with these job parameters. A recipe directory without objectives
+    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it
+    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight recipe with these job parameters. A recipe directory without objectives
     trains no weights, so its deployment has no recipe file.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -129,7 +129,8 @@ def recipe_file_for(config_path: Path) -> Path:
     manifest = read_recipe_manifest(directory)
     if not manifest.permissions.objectives:
         return beside
-    run_config = config_path.with_name("config.json")
+    own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
+    run_config = own_config if own_config.is_file() else config_path.with_name("config.json")
     config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
     (objective,) = manifest.permissions.objectives
     recipe = {
@@ -242,6 +243,7 @@ _CONFIG_ENV = {
     "REEF_CONTINUAL_ENVS_MODEL_PATH": "/root/models/Qwen3.5-9B",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
+    "REEF_INFERENCE_HOST": "127.0.0.1",
     "REEF_TOKEN": "config-test-token",
     "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
     "SDPO_MODEL_PATH": "/root/models/Qwen3-8B",
