@@ -58,6 +58,7 @@ ROUTES = MappingProxyType(
         "data.get_holds": Route("GET", HOLDS),
         "data.put_hold": Route("PUT", HOLDS + "/{name}"),
         "data.delete_hold": Route("DELETE", HOLDS + "/{name}"),
+        "data.get_set_holds": Route("GET", "/reef/namespaces/{owner}/holds"),
         "evaluations.get_newest": Route("GET", "/reef/scenarios/{scenario}/evaluations"),
         "evaluations.get_evaluation": Route("GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}"),
         "evaluations.get_rollouts": Route("GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts"),

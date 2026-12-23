@@ -2454,6 +2454,49 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
 
 
+def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sort", "lite")])
+    store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+    store.task_collections.write("acme", TaskCollection("inner", benchmarks=("lite",)))
+    store.task_collections.write("acme", TaskCollection("outer", collections=("inner",)))
+    store.task_collections.write("acme", TaskCollection("other", benchmarks=("full",)))
+    store.holds.hold("acme", "math", "benchmark", "lite", "eval")
+    store.holds.hold("acme", "math", "collection", "inner", "eval")
+    store.holds.hold("acme", "code", "collection", "outer", "train")
+    store.holds.hold("acme", "code", "collection", "other", "train")
+    store.holds.hold("acme", "code", "trajectory_set", "day-1", "train")
+
+    # A direct hold comes before a hold through a collection; a nested collection gives the outer one as via.
+    assert store.holds.holds_of_set("acme", "benchmark", "lite") == (
+        ScenarioHold("code", "benchmark", "lite", "train", 2, via="outer"),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2, via="inner"),
+    )
+    # A collection has only its direct holds: "outer" holds "inner" but is no hold of it.
+    assert store.holds.holds_of_set("acme", "collection", "inner") == (
+        ScenarioHold("math", "collection", "inner", "eval", 2),
+    )
+    assert store.holds.holds_of_set("acme", "trajectory_set", "day-1") == (
+        ScenarioHold("code", "trajectory_set", "day-1", "train", 1),
+    )
+    # A held benchmark without items, an unknown set and another owner give the holds that exist, or none.
+    assert store.holds.holds_of_set("acme", "benchmark", "full") == (
+        ScenarioHold("code", "benchmark", "full", "train", 0, via="other"),
+    )
+    assert store.holds.holds_of_set("acme", "benchmark", "missing") == ()
+    assert store.holds.holds_of_set("acme", "collection", "missing") == ()
+    assert store.holds.holds_of_set("other", "benchmark", "lite") == ()
+    for kind, name in (("set", "lite"), ("benchmark", "")):
+        with pytest.raises(ValueError, match="a hold"):
+            store.holds.holds_of_set("acme", kind, name)
+    with pytest.raises(ValueError, match="only a benchmark hold"):
+        ScenarioHold("math", "collection", "inner", "eval", 2, via="outer")
+
+    # A release ends the hold through the collection, and the direct hold stays.
+    store.holds.release("acme", "math", "collection", "inner", "eval")
+    assert [hold.via for hold in store.holds.holds_of_set("acme", "benchmark", "lite")] == ["outer", None]
+
+
 def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks(store, tmp_path):
     store.create("acme", [trajectory("t0", trajectory_sets=["a"]), trajectory("t1", trajectory_sets=["a", "b"])])
     store.create("acme", [trajectory("t2", set_id="c"), benchmark_task(tmp_path, "add", "lite", "full")])
