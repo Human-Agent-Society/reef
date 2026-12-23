@@ -111,6 +111,10 @@ def test_preparation_keeps_the_objectives_policy_signals(batch, objective, advan
     assert prepared.payload is not None
     assert prepared.payload["loss"] == loss
     assert prepared.payload["advantages"] == pytest.approx(advantages)
+    # The loss needs the sampler's log-probabilities of each row, in the job's order.
+    assert [row[3] for row in prepared.payload["samples"]] == [
+        list(sample.training["rollout_log_probs"]) for sample in batch.samples
+    ]
 
 
 @pytest.mark.parametrize(

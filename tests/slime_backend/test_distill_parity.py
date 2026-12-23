@@ -251,12 +251,11 @@ def test_teacher_weights_move_toward_the_actor_in_float32() -> None:
     # The reference's ref = 0.99 * ref + 0.01 * policy, accumulated where a
     # 1% step of a small change survives (bfloat16 would round it away).
     teacher = {"w": torch.full((4,), 1.0, dtype=torch.float32), "steps": torch.tensor([3])}
-    actor = {"w": torch.full((4,), 1.0 + 1e-3, dtype=torch.bfloat16), "steps": torch.tensor([9])}
+    actor = {"w": torch.full((4,), 1.0 + 2**-7, dtype=torch.bfloat16), "steps": torch.tensor([9])}
 
     mix_teacher_weights(teacher, actor, 0.01)
 
-    expected = 0.99 * 1.0 + 0.01 * torch.full((4,), 1.0 + 1e-3, dtype=torch.bfloat16).float()
-    assert torch.allclose(teacher["w"], expected)
+    assert torch.allclose(teacher["w"], torch.full((4,), 1.0 + 0.01 * 2**-7), rtol=0, atol=1e-6)
     assert teacher["w"].dtype == torch.float32
     assert teacher["steps"].tolist() == [3]
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
@@ -323,7 +322,7 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(div
 @pytest.mark.unit
 def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float32() -> None:
     actor = FakeActor()
-    teacher = MovingCopy(0.01)
+    teacher = MovingCopy(0.001)
 
     teacher.switch_in(actor)
     assert actor.active == TEACHER_TAG
@@ -332,10 +331,13 @@ def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float3
     assert actor.active == ACTOR_TAG
 
     actor.train_step(1.0)
+    for _ in range(19):
+        teacher.switch_in(actor)
+        teacher.switch_out(actor)
     teacher.switch_in(actor)
-    # ref = 0.99 * ref + 0.01 * policy: a step the bfloat16 copy alone would round away.
-    expected = 0.99 * 1.0 + 0.01 * 2.0
-    assert torch.allclose(actor.model["w"].float(), torch.full((3,), expected), atol=1e-2)
+    # Each step of 0.001 is below half a bfloat16 unit: a bfloat16 accumulator would stay at the seed.
+    expected = 1.0 + (1.0 - 0.999**20)
+    assert torch.equal(actor.model["w"], torch.full((3,), expected, dtype=torch.bfloat16))
     assert actor.weights_backuper.get(TEACHER_TAG)["w"].dtype == torch.bfloat16
     assert actor.model["steps"].tolist() == [0]  # integer buffers stay the seed's, unmixed
     teacher.switch_out(actor)

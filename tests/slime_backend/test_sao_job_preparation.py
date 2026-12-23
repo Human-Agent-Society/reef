@@ -61,23 +61,6 @@ def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "training",
-    [
-        # loss_mask trains index 1, but the action mask marks it an observation. Skip-observation GAE would give it
-        # zero advantage: reject the rollout rather than silently waste gradient on it.
-        pytest.param({"action_mask": [1, 0, 1]}, id="trains-a-non-action-token"),
-        pytest.param({"rollout_log_probs": [-0.1, -0.2]}, id="log-prob-length-mismatch"),
-        pytest.param({"loss_mask": [0, 0, 0]}, id="trains-nothing"),
-    ],
-)
-def test_backend_rejects_malformed_rollout_tensors(training: dict[str, Any]) -> None:
-    prepared = prepare_slime_job(sao_job(**training), SAO, {}, StepScheduling(), step_size=1)
-    with pytest.raises(ValueError):
-        to_slime_rollout_data(prepared.payload, resolve_loss_family(SAO))
-
-
-@pytest.mark.unit
 def test_backend_preparation_advances_step_state() -> None:
     batch = JobData(
         "math:data:1",

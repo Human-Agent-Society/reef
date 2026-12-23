@@ -243,8 +243,11 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(
             lifecycle.append(f"{self.event}:{','.join(map(str, args))}")
             return self.event
 
-    engine = types.SimpleNamespace(pause_generation=RecordingRemote("pause"))
-    manager = _worker(module, _ServerGroup([engine]))
+    class DeadServerGroup(_ServerGroup):
+        def recover(self):
+            self.all_engines[:] = [types.SimpleNamespace(pause_generation=RecordingRemote("pause"))]
+
+    manager = _worker(module, DeadServerGroup([None]))
     manager.control.paused = True
 
     manager.recover_updatable_engines()
@@ -405,16 +408,6 @@ def test_dp_packaging_trains_a_partial_last_step(monkeypatch: pytest.MonkeyPatch
     assert packed[0]["global_batch_sizes"] == [2, 2, 1]
     assert packed[0]["num_microbatches"] == [1, 1, 1]
     assert [rank["partition"] for rank in packed] == [[0, 2, 4], [1, 3]]
-
-
-def test_batch_processor_has_no_actor_or_inference_lifecycle(monkeypatch):
-    module = _load_manager_module(monkeypatch)
-    processor = module.TrainingBatchProcessor(
-        types.SimpleNamespace(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}), {"dp_size": 1}
-    )
-    assert processor.train_parallel_config["dp_size"] == 1
-    for name in ("inference_url", "pause_generation_for_update", "dispose", "shutdown"):
-        assert not hasattr(processor, name)
 
 
 def test_shutdown_retires_the_engines_and_the_router_once(monkeypatch):

@@ -200,9 +200,7 @@ def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None
 
     # A reward-weighted-SFT author must hear that sft trains unweighted and
     # where the weighted objective lives, not train silently unweighted.
-    with pytest.raises(ValueError, match="sft ignores advantages"):
-        to_slime_rollout_data(payload, resolve_loss_family("sft"))
-    with pytest.raises(ValueError, match="use a loss family that reads advantages"):
+    with pytest.raises(ValueError, match=r"(?s)sft ignores advantages.*use a loss family that reads advantages"):
         to_slime_rollout_data(payload, resolve_loss_family("sft"))
 
     del payload["advantages"]

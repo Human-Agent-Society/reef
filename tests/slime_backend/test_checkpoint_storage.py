@@ -179,29 +179,11 @@ class TestCheckpointStorage:
         _write_bytes(storage._source_megatron_checkpoint, 10)
         assert storage.validate_capacity()["reservation_bytes"] == int(1.2 * 10)
 
-    def test_cold_start_estimates_from_the_hf_source_alone(self, tmp_path: Path) -> None:
-        # The first boot of a fresh deployment has saved nothing yet, and
-        # Slime clears --load when the load root holds no checkpoint, so the
-        # store is built with source_megatron unset. The HF source is enough:
-        # refusing here blocked every cold start of a training stack.
-        root, source_hf = tmp_path / "checkpoints", tmp_path / "source-hf"
-        _write_bytes(source_hf, 10)
-        storage = CheckpointStorage(
-            RetentionSettings(max_storage_bytes=1000, min_free_space_bytes=0),
-            hf_template=str(root / "hf" / "{rollout_id}"),
-            megatron_root=root / "megatron",
-            source_hf=source_hf,
-            source_megatron=None,
-            measure=_logical_bytes,
-            disk_usage=lambda path: Usage(1000, 0, 1000),
-        )
-
-        assert storage.validate_capacity()["reservation_bytes"] == 80
-
-    @pytest.mark.parametrize(("saves_optimizer", "reservation"), [(True, 80), (False, 20)])
-    def test_cold_start_reserves_the_optimizer_only_when_it_is_saved(
-        self, tmp_path: Path, saves_optimizer: bool, reservation: int
+    @pytest.mark.parametrize(("options", "reservation"), [({}, 80), ({"saves_optimizer": False}, 20)])
+    def test_cold_start_estimates_from_the_hf_source_alone(
+        self, tmp_path: Path, options: dict[str, bool], reservation: int
     ) -> None:
+        # The first boot has no Megatron source yet: refusing here blocked every cold start of a training stack.
         # With --no-save-optim a pair is the HF export and the Megatron model. An
         # estimate that included the optimizer blocked a 27B model on a 500 GB disk.
         root, source_hf = tmp_path / "checkpoints", tmp_path / "source-hf"
@@ -213,7 +195,7 @@ class TestCheckpointStorage:
             source_hf=source_hf,
             measure=_logical_bytes,
             disk_usage=lambda path: Usage(1000, 0, 1000),
-            saves_optimizer=saves_optimizer,
+            **options,
         )
 
         assert storage.validate_capacity()["reservation_bytes"] == reservation
@@ -250,13 +232,16 @@ class TestCheckpointStorage:
             storage.validate_capacity()
 
     def test_source_measurement_follows_nested_symlinks(self, tmp_path: Path) -> None:
-        target = tmp_path / "weights"
-        target.write_bytes(b"x" * 4096)
-        link = tmp_path / "link"
-        link.symlink_to(target)
-        assert checkpoint_storage._allocated_bytes(link, follow_symlinks=True) == checkpoint_storage._allocated_bytes(
-            target
-        )
+        # A Hugging Face snapshot holds links to blobs, and two names may share one blob.
+        blob = tmp_path / "blob"
+        blob.write_bytes(b"x" * 1_000_000)
+        nested = tmp_path / "snapshot" / "nested"
+        nested.mkdir(parents=True)
+        for name in ("weights", "same-weights"):
+            (nested / name).symlink_to(blob)
+        measured = checkpoint_storage._allocated_bytes(nested.parent, follow_symlinks=True)
+        blob_bytes = checkpoint_storage._allocated_bytes(blob)
+        assert blob_bytes <= measured < 2 * blob_bytes
 
     @pytest.mark.parametrize(
         ("policy", "metrics", "deleted"),
@@ -513,6 +498,7 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     tmp_path: Path, monkeypatch, free_bytes: int
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         preflight,
         "CheckpointStorage",
@@ -520,7 +506,11 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
     )
     _write_bytes(tmp_path / "source-hf", 10)
     args = slime_args(
-        tmp_path, save="checkpoints/megatron", use_critic=True, hf_checkpoint=str(tmp_path / "source-hf")
+        tmp_path,
+        save="checkpoints/megatron",
+        save_hf="~/checkpoints/hf/{rollout_id}",
+        use_critic=True,
+        hf_checkpoint=str(tmp_path / "source-hf"),
     )
     if free_bytes == 0:
         with pytest.raises(RuntimeError, match="filesystem free-space floor"):
@@ -528,7 +518,7 @@ def test_preflight_checks_free_space_and_pins_actor_and_critic_paths(
         return
     storage = prepare_checkpoint_storage(args, RetentionSettings())
     assert args.save == str(storage.megatron_root) == str(tmp_path / "checkpoints" / "megatron")
-    assert args.save_hf == storage.hf_template
+    assert args.save_hf == storage.hf_template == str(tmp_path / "checkpoints" / "hf" / "{rollout_id}")
     # A critic without --critic-save keeps its weights beside the policy's, so a restart resumes them.
     assert args.critic_save == str(storage.critic_root) == f"{args.save}-critic"
 
