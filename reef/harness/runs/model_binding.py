@@ -368,6 +368,17 @@ class ModelBinding:
         self._call_state.response = None
         self._call_state.usage = None
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclude thread-local call state so ``ModelBinding`` stays picklable and deep-copyable."""
+        state = dict(self.__dict__)
+        state.pop("_call_state", None)
+        return state
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "_call_state", threading.local())
+
     def last_usage(self) -> dict[str, int] | None:
         """The tokens the latest ``complete`` on this thread reported (``usage_of`` of its response), or None."""
         return getattr(self._call_state, "usage", None)

@@ -1001,3 +1001,20 @@ def test_concurrent_budgeted_binding_chat_isolates_response_and_usage(monkeypatc
     assert by_reply["reply-alpha"]["usage"] == {"input_tokens": 11, "output_tokens": 101}
     assert by_reply["reply-beta"]["response"]["id"] == "resp-beta"
     assert by_reply["reply-beta"]["usage"] == {"input_tokens": 22, "output_tokens": 202}
+
+
+@pytest.mark.unit
+def test_model_binding_remains_picklable_and_deepcopyable() -> None:
+    """Thread-local call state must not break pickle (mp executor) or copy.deepcopy."""
+    import copy
+    import pickle
+
+    binding = ModelBinding("http://example.invalid", "shared-model")
+    restored = pickle.loads(pickle.dumps(binding))
+    copied = copy.deepcopy(binding)
+    assert restored == binding
+    assert copied == binding
+    assert restored.last_response() is None
+    assert restored.last_usage() is None
+    assert copied.last_response() is None
+    assert copied.last_usage() is None
