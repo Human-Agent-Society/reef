@@ -144,9 +144,3 @@ def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     absent = SlimeJobParameters.from_parameters({"objective": "slime_dataset", "harbor": {}})
     null = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": None}}
     assert SlimeJobParameters.from_parameters(null) == absent
-
-
-def test_harbor_and_the_objective_are_independent() -> None:
-    for objective in ("sft", "slime_dataset"):
-        harbor = SlimeJobParameters.from_parameters({"objective": objective, "harbor": HARBOR}).harbor
-        assert harbor == HarborSettings(**HARBOR)

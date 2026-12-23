@@ -375,7 +375,7 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
 
 @pytest.mark.unit
 def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
+    calls: list[object] = []
     misc = importlib.import_module("slime.utils.misc")
     monkeypatch.setattr(misc, "load_function", lambda path: lambda _args: calls.append(path))
     monkeypatch.setattr(worker_hooks, "resolve_objective_paths", lambda _args: calls.append("resolve"))
@@ -402,16 +402,14 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     # Score centering wraps the loss last, after the pg primitive is routed.
     assert calls[-2:] == ["pg", "score_centering"]
 
-    configured: list[object] = []
     monkeypatch.setattr(
         worker_hooks,
         "resolve_args_loss_family",
-        lambda args: SimpleNamespace(configure_critic_args=lambda value: configured.append((args.loss_family, value))),
+        lambda args: SimpleNamespace(configure_critic_args=lambda value: calls.append((args.loss_family, value))),
     )
     critic = SimpleNamespace(loss_family="sao", reef_chained_critic_args_hook_path="custom.critic")
     worker_hooks.configure_critic_objective(critic)
-    assert calls[-1] == "custom.critic"
-    assert configured == [("sao", critic)]
+    assert calls[-2:] == ["custom.critic", ("sao", critic)]
 
 
 @pytest.mark.unit
