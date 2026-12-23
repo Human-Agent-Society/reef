@@ -366,6 +366,8 @@ def test_a_separate_checkpoint_is_loaded_once_beside_the_actor() -> None:
 
     teacher.switch_in(actor)
     assert actor.loaded == [(TEACHER_TAG, "/models/teacher")]
+    # As frozen weights: the step that the actor resumed (``--ckpt-step``) names no iteration of the teacher.
+    assert len(actor.frozen_load_steps) == 1
     assert actor.model["w"].tolist() == [7.0, 7.0, 7.0]
     teacher.switch_out(actor)
     assert actor.model["w"].tolist() == [1.0, 1.0, 1.0]

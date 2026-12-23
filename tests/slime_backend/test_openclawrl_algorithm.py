@@ -140,7 +140,7 @@ class _FakeActor:
         self.weights_backuper.backup("actor")  # what init leaves behind
         self.calls: list = []
 
-    def load_other_checkpoint(self, tag, path):
+    def load_frozen_checkpoint(self, tag, path):
         torch = pytest.importorskip("torch")
         self.calls.append(("load", tag, path))
         self.live["w"].copy_(torch.tensor(self._base))
