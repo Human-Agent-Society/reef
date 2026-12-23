@@ -475,7 +475,7 @@ control first, with the service token, then name it in ``pipeline.source``:
 - Control never imports the source. It keeps the bytes, and the recipe runs in a process of its own, which unpacks
   them and imports from there. The package can import Reef and the packages installed with it, and cannot replace
   one of them. So the deployment sets ``reef.recipe-host`` to a host other than ``in_process``, with a store of
-  sources (``reef.recipe-host.config.sources``).
+  sources: ``reef.recipe-sources``, or else ``reef.recipe-host.config.sources``.
 - Only a weight recipe names a source, and only for these two classes. The implementation, the report type, the
   activation rule and the objective are the deployment's own.
 - A mount starts the recipe once and checks what it reports: the classes import and take their config, a jobs class
