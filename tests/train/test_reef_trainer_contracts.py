@@ -52,9 +52,10 @@ def report_trainer():
 @pytest.mark.unit
 def test_training_pipeline_is_the_no_update_default() -> None:
     processor = TrainingPipeline(PipelineContext(scenario="math"))
-    assert processor.ready(1) is False
     record = AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={}, agent_record_id="r1")
+    processor.push(token_inference("i1"))
     processor.push(record)
+    assert processor.ready(1) is False and processor.status()["ready_samples"] == 0
     assert processor.classic_recipe.stage.releasable_record_ids() == frozenset()
     # The default holds no units, so it never becomes ready and
     # build_job_data refuses on that ground — the same refusal every pipeline gives.
@@ -136,11 +137,15 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> 
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert len(component.submitted) == 1
+    # The reserved batch's sample leaves the buffer, and the buffer takes one job's data.
+    assert trainer.pipeline_status() == {"ready_samples": 0, "buffer_size": 1, "job_samples": 1}
+    assert trainer.pending_job_data is not None and len(trainer.pending_job_data.samples) == 1
     assert not trainer.consumed_record_ids
     prepared = trainer.jobs.prepare_commit(result)
     assert any(item.startswith("sample:") for item in prepared.consumed_ids)
     assert not trainer.consumed_record_ids
     trainer.jobs.settle_commit(prepared)
+    assert trainer.job_running and trainer.algorithm_state_dict() == result.state
     assert trainer.consumed_record_ids == prepared.consumed_ids
 
 
@@ -164,10 +169,11 @@ def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting
     trainer, component, _ = report_trainer
     result = advance_job(trainer.jobs)
     assert result is not None
-    prepared = trainer.jobs.prepare_commit(result)
+    prepared = trainer.jobs.prepare_commit(result, {"provider_request_id": "request-1"})
+    assert prepared.metrics is not None and prepared.metrics["provider_request_id"] == "request-1"
     assert trainer.state == JobLoopState("example:base").to_dict()
     assert advance_job(trainer.jobs) is result
-    assert trainer.jobs.prepare_commit(result) is prepared
+    assert trainer.jobs.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
     assert len(component.submitted) == 1
 
 
