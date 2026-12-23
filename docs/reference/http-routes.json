@@ -185,6 +185,11 @@
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}"
   },
   {
+    "operation": "data.get_set_holds",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/holds"
+  },
+  {
     "operation": "evaluations.get_newest",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluations"

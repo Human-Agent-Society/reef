@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.items import ItemGroup
 from reef.storage.data.queries import check_sets
-from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
+from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
 
@@ -345,3 +345,36 @@ class ItemSets(ScenarioHolds):
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})
         return tuple(sorted({scenario for held in holds.values() for scenario, _ in held}))
+
+    def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
+        check_owner(owner)
+        check_held(kind, name)
+        holds = self.database.holds_table
+        # Each read finds its rows through the index data_scenario_hold_by_set (owner, kind, name).
+        direct = select(holds.c.scenario, holds.c.split).where(
+            holds.c.owner == owner, holds.c.kind == kind, holds.c.name == name
+        )
+        with self.database.transaction(read_only=True) as connection:
+            found: list[tuple[str, str, str | None]] = [
+                (row.scenario, row.split, None) for row in connection.execute(direct)
+            ]
+            if kind == "benchmark":
+                # A scenario that holds a collection holds each benchmark of the collection.
+                rows = connection.execute(
+                    select(holds.c.scenario, holds.c.name, holds.c.split).where(
+                        holds.c.owner == owner, holds.c.kind == "collection"
+                    )
+                ).all()
+                collections = self.collections_of(connection, owner) if rows else {}
+                held = {row.name for row in rows}
+                giving = {collection for collection in held if name in collection_benchmarks(collections, collection)}
+                found.extend((row.scenario, row.split, row.name) for row in rows if row.name in giving)
+            if not found:
+                return ()
+            if kind == "collection":
+                benchmarks = collection_benchmarks(self.collections_of(connection, owner), name)
+                count = self.collection_count(connection, owner, benchmarks)
+            else:
+                count = self.set_count(connection, owner, kind, name)
+        found.sort(key=lambda hold: (hold[0], hold[1], hold[2] is not None, hold[2] or ""))
+        return tuple(ScenarioHold(scenario, kind, name, split, count, via) for scenario, split, via in found)

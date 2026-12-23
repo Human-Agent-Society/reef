@@ -4,8 +4,9 @@ A collection names benchmarks and other collections of one owner (``reef.storage
 stores, lists, reads and deletes the collections of an owner. A scenario holds sets of items: benchmarks, each in one
 split, and trajectory sets. It then uses the items of the set, and no item changes (``ScenarioHolds.hold``). A
 scenario can also hold a collection in one split (RFC #2658): it then holds each benchmark that the collection has,
-also after a change to the collection. A client holds and releases a set or a collection, and lists a scenario's
-holds. No aiohttp types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
+also after a change to the collection. A client holds and releases a set or a collection. It lists the holds of a
+scenario, and the holds of a set by the scenarios of its owner. No aiohttp types appear here.
+``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -207,10 +208,19 @@ def release_set(
 
 def list_holds(data: DataAccess, owner: str, scenario: str, kind: str) -> dict[str, Any]:
     """The sets or collections of ``kind`` that ``scenario`` of ``owner`` holds itself, by name: ``{owner, scenario,
-    kind, holds}``, each ``{scenario, kind, name, split, item_count}``. The benchmarks of a held collection are not
-    benchmark holds."""
+    kind, holds}``, each ``{scenario, kind, name, split, item_count, via}`` with ``via`` null. The benchmarks of a held
+    collection are not benchmark holds."""
     holds = [hold for hold in data.require_store().holds.of_scenario(owner, scenario) if hold.kind == kind]
     return {"owner": owner, "scenario": scenario, "kind": kind, "holds": [hold.to_json() for hold in holds]}
+
+
+def list_holders(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:
+    """The holds of the set or collection ``name`` of ``kind`` by the scenarios of ``owner``: ``{owner, kind, name,
+    holds}``, each hold ``{scenario, kind, name, split, item_count, via}`` (``ScenarioHolds.holds_of_set``). A
+    benchmark hold through a held collection has the collection as ``via``; a direct hold has ``via`` null. A set
+    that no scenario holds gives no hold. Raise ``ValueError`` for an invalid owner, kind or name."""
+    holds = data.require_store().holds.holds_of_set(owner, kind, name)
+    return {"owner": owner, "kind": kind, "name": name, "holds": [hold.to_json() for hold in holds]}
 
 
 def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -219,7 +229,8 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
     The scenario then holds each benchmark that the collection has, now and after a change to the collection
     (``ScenarioHolds``), so a collection without a benchmark can be held too. ``holds`` is the benchmark holds that
-    the collection gives after the call, each ``{scenario, kind, name, split, item_count}``. ``task_count`` counts
+    the collection gives after the call, each ``{scenario, kind, name, split, item_count, via}`` with ``name`` as
+    ``via``. ``task_count`` counts
     each task of the collection once, as the hold counted it. A second call changes nothing. Raise
     ``CollectionNotFoundError`` for an unknown name, and ``ValueError`` as ``checked_hold`` does.
     """
@@ -237,7 +248,8 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     except CollectionNotFoundError:
         tasks = {}
     holds = [
-        ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids)) for benchmark, item_ids in tasks.items()
+        ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids), via=name)
+        for benchmark, item_ids in tasks.items()
     ]
     return {
         "owner": owner,
@@ -257,6 +269,7 @@ __all__ = [
     "delete_collection",
     "hold_set",
     "list_collections",
+    "list_holders",
     "list_holds",
     "read_collection",
     "release_set",

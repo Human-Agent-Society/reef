@@ -549,8 +549,8 @@ Makes a scenario hold the collection in one split, as
 **Request:** JSON body ``{scenario, split}``; ``split`` is ``train`` or ``eval``.
 
 **Response:** 200 with ``{owner, name, scenario, split, holds, task_count, synced}``. ``holds`` lists the benchmarks
-that the collection gives the scenario now, each ``{scenario, kind, name, split, item_count}`` with ``kind``
-``benchmark``. ``task_count`` counts each task of them once.
+that the collection gives the scenario now, each ``{scenario, kind, name, split, item_count, via}`` with ``kind``
+``benchmark`` and the collection as ``via``. ``task_count`` counts each task of them once.
 
 **Errors:**
 
@@ -586,7 +586,8 @@ Lists the benchmarks that the scenario holds directly. The benchmarks of a held 
 
 **Request:** no body.
 
-**Response:** 200 with ``{owner, scenario, kind, holds}``; a hold is ``{name, split, item_count}``.
+**Response:** 200 with ``{owner, scenario, kind, holds}``. A hold is ``{scenario, kind, name, split, item_count,
+via}``; ``via`` is null for a hold that the scenario has itself.
 
 Hold a benchmark
 ~~~~~~~~~~~~~~~~
@@ -603,7 +604,7 @@ imported tasks. A scenario that mounts none can hold any benchmark in ``train``,
 
 **Request:** JSON body ``{"split": "train"}`` or ``{"split": "eval"}``.
 
-**Response:** 200 with ``{owner, scenario, kind, name, split, item_count, synced}``.
+**Response:** 200 with ``{owner, scenario, kind, name, split, item_count, via, synced}``; ``via`` is null.
 
 End a benchmark hold
 ~~~~~~~~~~~~~~~~~~~~
@@ -719,3 +720,35 @@ collection.
 **Request:** query ``split`` (required).
 
 **Response:** as for a benchmark.
+
+List the holds of a set
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/holds``
+
+   **Served by:** `data <services.rst#data>`__
+
+Lists the scenarios of the owner that hold one benchmark, trajectory set or collection. Use it to find which
+scenarios a change to the set reaches, or whether a scenario still uses it.
+
+**Request:** query ``kind`` (``benchmark``, ``trajectory_set`` or ``collection``) and ``name``, both required.
+
+**Response:** 200 with ``{owner, kind, name, holds}``, in the order of the scenario, the split and ``via``. A hold is
+``{scenario, kind, name, split, item_count, via}``, and ``item_count`` counts the items of the set.
+
+- A hold that the scenario has itself has ``via`` null.
+- For a benchmark, each collection hold that gives the benchmark is one more hold. Its ``via`` is the held
+  collection. This includes a benchmark of a collection under the held collection. A scenario that holds the
+  benchmark in two ways has two holds.
+- A collection lists only its own holds. A hold of a collection that contains it is not in the list.
+
+A set that no scenario holds, or that the owner does not have, gives an empty ``holds``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A missing or unknown ``kind``, or a missing ``name``.
