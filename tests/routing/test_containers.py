@@ -397,9 +397,31 @@ def fake_docker(directory: Path, **state: object) -> DockerComposeRuntime:
     }
     (directory / "docker-state.json").write_text(json.dumps({**defaults, **state}))
     executable = directory / "docker"
-    executable.write_text(f"#!{sys.executable}\n{FAKE_DOCKER_PROGRAM}")
+    executable.write_text(f"#!{sys.executable} -IS\n{FAKE_DOCKER_PROGRAM}")
     executable.chmod(0o700)
     return DockerComposeRuntime(str(executable))
+
+
+class LocalImageAnswers(DockerComposeRuntime):
+    """The real runtime over ``fake_docker``'s state that runs only the image build as a process.
+
+    ``run`` logs its arguments in ``commands`` and answers in memory: ``image ls`` with ``listed`` or, for
+    ``--all``, ``inventory``; ``image inspect`` with the named image; any other command with no output.
+    """
+
+    def __init__(self, directory: Path, **state: object) -> None:
+        super().__init__(fake_docker(directory, **state).docker_command)
+        self.state = json.loads((directory / "docker-state.json").read_text())
+        self.commands: list[list[str]] = []
+
+    def run(self, arguments: Sequence[str], timeout_seconds: float = 5, *, mutation: bool = False) -> str:
+        self.commands.append(list(arguments))
+        if arguments[:2] == ["image", "ls"]:
+            return "\n".join(self.state["inventory" if "--all" in arguments else "listed"])
+        if arguments[:2] == ["image", "inspect"]:
+            identity = self.state["images"][arguments[-1]]
+            return identity if isinstance(identity, str) else json.dumps(identity)
+        return ""
 
 
 def docker_calls(directory: Path) -> list[dict[str, list[str]]]:
@@ -578,17 +600,16 @@ def test_an_image_without_this_recipes_identity_is_refused_and_never_replaced(
     tmp_path: Path, state: dict[str, object], message: str
 ) -> None:
     docker = tmp_path / "docker"
-    runtime = fake_docker(docker, **state)
+    runtime = LocalImageAnswers(docker, **state)
     with pytest.raises(ContainerCommandError, match=message) as error:
         runtime.resolve_image(tmp_path / "build.log", 30, never_stop)
     assert "secret-marker" not in str(error.value)
-    calls = [call["arguments"] for call in docker_calls(docker)]
-    builds = [arguments for arguments in calls if arguments[:2] == ["buildx", "build"]]
     # A cached image that does not match is refused, not rebuilt over.
+    builds = docker_calls(docker)
     assert len(builds) == (0 if state.get("listed") else 1)
     if builds:
         # A build's image is found by its own digests only, never by the shared cache tag.
-        assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in calls
+        assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in runtime.commands
 
 
 def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_image(tmp_path: Path) -> None:
@@ -822,16 +843,14 @@ def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Pa
 
 def test_owner_sigkill_closes_lease_without_inheriting_lock(tmp_path: Path) -> None:
     command_pid = tmp_path / "command.pid"
-    controller_pid = tmp_path / "controller.pid"
     program = f"""
-import os, sys, time
+import sys, time
 from reef.routing.managed.containers import GuardedCommand
 from reef.routing.managed.registry import DeploymentRegistry
 from pathlib import Path
 registry = DeploymentRegistry("killed", root=Path({str(tmp_path)!r}))
 registry.acquire()
 command = GuardedCommand([sys.executable, "-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], 30)
-Path({str(controller_pid)!r}).write_text(str(os.getpid()))
 time.sleep(30)
 """
     controller = subprocess.Popen([sys.executable, "-c", program])
