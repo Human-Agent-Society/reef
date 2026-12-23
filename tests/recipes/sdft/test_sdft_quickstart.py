@@ -34,15 +34,6 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
     return offline_pipeline(QUICKSTART / "serve.yaml", RECIPE_FILE)
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def reported_call(pipeline: OfflinePipeline, question: str, answer: str, demonstration: str) -> None:
     """One call of the served model, reported with its demonstration."""
     receipt = pipeline.call([{"role": "user", "content": question}], answer)

@@ -3,7 +3,8 @@ trainer, without Harbor or Docker.
 
 ``ServedReef`` serves the app on a port of this host. ``run_round`` starts a run of a recipe directory on the
 scenario ``s`` and runs ``src/run.py`` of its round 0 as a process, with the round's environment variables and
-``round.json``. ``registered_trajectories`` reads the set that a round registered.
+``round.json``. ``registered_trajectories`` reads the set that a round registered. ``bearer`` is the header of a
+round token that the app accepts.
 """
 
 from __future__ import annotations
@@ -34,6 +35,12 @@ from reef.storage.data.training_job import TrainingJob
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "service-token"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "It is 4."}, "finish_reason": "stop"}]}
+
+
+def bearer(run_id: str, phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
+    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the run ``run_id`` of ``s``."""
+    credential = RoundCredential("s", run_id, round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 class SavingComponent(UploadComponent):
