@@ -58,6 +58,8 @@ class ChatConversionCall(ModelCall):
     api: str
     #: The fields of ``CONVERTED``, and those that only this API has a conversion for.
     converted: frozenset[str] = CONVERTED
+    #: The fields of the provider's API that the conversion makes from the messages. A body cannot name one itself.
+    made: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -69,6 +71,8 @@ class ChatConversionCall(ModelCall):
     ) -> None:
         super().__init__(handler, payload, model_name=model_name)
         self.recorded = handler.request_payload(payload, serving_config=serving_config)
+        if named := sorted(name for name in self.made if self.recorded.get(name) is not None):
+            raise self.refused(f"Reef makes the field {named[0]!r} from the messages, so the body cannot have it")
         messages = self.recorded.get("messages")
         if not isinstance(messages, list) or not messages:
             raise self.refused("messages must be a list of objects and not empty")
@@ -202,6 +206,7 @@ class MessagesProviderCall(ChatConversionCall):
 
     api = "anthropic"
     converted = CONVERTED | {"stop"}
+    made = frozenset({"system"})
 
     def extensions(self) -> dict[str, Any]:
         fields = super().extensions()
@@ -248,6 +253,7 @@ class ResponsesProviderCall(ChatConversionCall):
     """
 
     api = "responses"
+    made = frozenset({"input", "instructions"})
 
     def extensions(self) -> dict[str, Any]:
         fields = super().extensions()

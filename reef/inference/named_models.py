@@ -242,7 +242,7 @@ def check_no_stored_state(payload: Mapping[str, Any]) -> None:
     if named is not None:
         raise UpstreamStatusError(
             f"a call of inference.models cannot use what the provider stored, so it cannot take {named}; "
-            "send the whole input",
+            "send the whole conversation",
             status=400,
         )
 

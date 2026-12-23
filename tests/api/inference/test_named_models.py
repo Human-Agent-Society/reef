@@ -580,6 +580,19 @@ def test_a_call_cannot_use_what_a_responses_provider_stored(tmp_path: Path, rout
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("api", "field"), [("responses", "input"), ("responses", "instructions"), ("anthropic", "system")]
+)
+def test_a_field_that_the_conversion_makes_is_refused(tmp_path: Path, api: str, field: str) -> None:
+    async def calls(client: TestClient, provider: Provider) -> None:
+        answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json={**CHAT, field: "Hi"})
+        assert answer.status == 400 and f"makes the field '{field}' from the messages" in await answer.text()
+        assert provider.requests == []
+
+    run_calls(tmp_path, provider_of(answer_in_its_api), calls, api=api)
+
+
+@pytest.mark.integration
 def test_a_responses_provider_gets_the_whole_input_with_its_reasoning(tmp_path: Path) -> None:
     items = [
         {"role": "user", "content": "Hi"},

@@ -546,18 +546,20 @@ So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``
 - The Messages API needs a limit for the answer. Without ``max_tokens`` or ``max_completion_tokens``, Reef sends 32000.
   A model that allows fewer tokens refuses that, so name a limit for it.
 - Messages have text and images. An image has a ``data:`` or an ``https:`` URL. Tools are functions.
+- The conversation is in ``messages``. The fields that Reef makes from it return 400: ``input`` and ``instructions`` for
+  ``responses``, and ``system`` for ``anthropic``.
 - ``store`` goes to a Responses provider. The Messages API has no such field, so Reef leaves it out there.
 - Reef also leaves out ``metadata``, ``prompt_cache_key``, ``safety_identifier``, ``service_tier`` and ``user``.
 - Another field that the API does not have, such as ``logprobs``, goes to the provider, which can refuse it.
 
 A call cannot use what a Responses provider stored, because every scenario calls it with the same key. These return 400:
 
-- the fields ``previous_response_id``, ``conversation``, ``prompt`` and ``background``
+- a value of ``previous_response_id``, ``conversation`` or ``prompt``, and ``"background": true``
 - an item of ``input`` that names a stored item: an ``item_reference``, or a ``reasoning`` item without its
   ``encrypted_content``
 
-Send the whole conversation in ``input``. To send reasoning back, ask for it with
-``"include": ["reasoning.encrypted_content"]``.
+Send the whole conversation: in ``messages`` for ``chat/completions``, and in ``input`` for ``responses``. To send
+reasoning back in ``input``, ask for it with ``"include": ["reasoning.encrypted_content"]``.
 
 **Response:** 200 with an answer in the format of ``route``, whatever ``api`` the entry has. ``chat/completions``
 always returns a chat completion. Where the table says *Unchanged*, this is the provider's own body. The provider's
