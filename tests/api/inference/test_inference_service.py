@@ -409,7 +409,7 @@ def test_startup_status_does_not_guess_readiness_when_the_store_fails(tmp_path: 
             async with TestClient(TestServer(app)) as client:
                 response = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
                 assert response.status == 503
-                assert await response.text() == "Inference startup status is unavailable."
+                assert (await response.json())["error"]["message"] == "Inference startup status is unavailable."
         finally:
             storage.close()
             coordination.close()

@@ -752,7 +752,21 @@ def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dic
     return start
 
 
-NOT_READY = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+NOT_READY = ReefClientError(
+    409,
+    json.dumps(
+        {
+            "error": {
+                "code": "model_not_ready",
+                "message": "scenario 's' does not serve its active artifact v1 yet",
+                "retryable": True,
+                "details": {},
+            },
+            "request_id": "0" * 32,
+        }
+    ),
+    "application/json",
+)
 
 
 @pytest.mark.unit

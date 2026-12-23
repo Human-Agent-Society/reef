@@ -32,6 +32,7 @@ from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
+from reef.core.http.errors import MODEL_ROUTES
 from reef.core.http.web import service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
@@ -232,7 +233,8 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
         )
 
-    app.router.add_post("/v1/chat/completions", chat)
+    # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
+    app.setdefault(MODEL_ROUTES, set()).add(app.router.add_post("/v1/chat/completions", chat))
 
 
 def check_routing_settings(

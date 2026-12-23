@@ -12,6 +12,7 @@ from aiohttp import web
 
 from reef.control.recipe.round_access import require_open_round
 from reef.core.http.auth import round_credential
+from reef.core.http.errors import MODEL_ROUTES
 from reef.core.http.web import add_public_route, service_application
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
@@ -118,18 +119,20 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
             single_attempt="attempt" in request.match_info,
         )
 
+    # Model clients read the errors of the model routes as a provider's errors (``MODEL_ROUTES``).
+    model_routes = app.setdefault(MODEL_ROUTES, set())
     for path in INFERENCE_PATHS:
-        app.router.add_post(path, recorded(path))
+        model_routes.add(app.router.add_post(path, recorded(path)))
     add_public_route(app, "inference.get_startup_status", startup_status)
     add_public_route(app, "inference.get_target", target)
-    add_public_route(app, "inference.post_scenario_inference", scenario_inference)
-    add_public_route(app, "inference.post_evaluation", evaluation)
-    add_public_route(app, "inference.post_component_evaluation", evaluation)
+    model_routes.add(add_public_route(app, "inference.post_scenario_inference", scenario_inference))
+    model_routes.add(add_public_route(app, "inference.post_evaluation", evaluation))
+    model_routes.add(add_public_route(app, "inference.post_component_evaluation", evaluation))
     # Register before the broad routes. Older replicas reject these suffixes before executing a model.
-    add_public_route(app, "inference.post_artifact_attempt", artifact)
-    add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation)
-    add_public_route(app, "inference.post_artifact", artifact)
-    add_public_route(app, "inference.post_artifact_evaluation", artifact_evaluation)
+    model_routes.add(add_public_route(app, "inference.post_artifact_attempt", artifact))
+    model_routes.add(add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation))
+    model_routes.add(add_public_route(app, "inference.post_artifact", artifact))
+    model_routes.add(add_public_route(app, "inference.post_artifact_evaluation", artifact_evaluation))
 
 
 def deployment_replica(

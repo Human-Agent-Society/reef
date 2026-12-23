@@ -39,7 +39,7 @@ import reef.routing.preview as routing_preview
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.core.http.errors import translate_error
+from reef.core.http.errors import translate_error, translate_model_error
 from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.deploy.server.startup import build_app
@@ -940,9 +940,14 @@ def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> N
 
 @pytest.mark.parametrize("status", [400, 403, 409, 413, 429, 502, 503, 504])
 def test_every_routing_failure_status_has_an_http_answer(status: int) -> None:
-    translated = translate_error(RoutingRequestError("message", code="routing_code", status=status))
+    error = RoutingRequestError("message", code="routing_code", status=status)
+    translated = translate_error(error)
     assert translated is not None and translated.status == status
-    assert translated.text == "routing_code: message"
+    assert json.loads(translated.text)["error"]["code"] == "routing_code"
+    # A model route keeps the text that model clients read.
+    answered = translate_model_error(error)
+    assert answered is not None and answered.status == status
+    assert answered.text == "routing_code: message"
 
 
 def control_file(tmp_path: Path, **fields: object) -> Path:

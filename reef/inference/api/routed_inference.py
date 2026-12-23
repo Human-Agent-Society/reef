@@ -44,7 +44,12 @@ class InferenceRetryPolicy:
 
 
 class InferenceRetryTimeoutError(ServiceUnavailableError):
-    """The routed request exhausted its provider deadline."""
+    """The routed request exhausted its provider deadline.
+
+    Its code is ``inference_retry_timeout``, and it is retryable.
+    """
+
+    code = "inference_retry_timeout"
 
 
 @dataclass(frozen=True)

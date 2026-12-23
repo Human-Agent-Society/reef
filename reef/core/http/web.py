@@ -18,13 +18,14 @@ from reef.core.http.public import ROUTES
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
-def add_public_route(app: web.Application, operation: str, handler: Handler, *, head: bool = True) -> None:
-    """Bind one declared operation. A GET also answers HEAD unless the service disables it."""
+def add_public_route(
+    app: web.Application, operation: str, handler: Handler, *, head: bool = True
+) -> web.AbstractRoute:
+    """Bind one declared operation and return its route. A GET also answers HEAD unless the service disables it."""
     route = ROUTES[operation]
     if route.method == "GET" and head:
-        app.router.add_get(route.path, handler)
-    else:
-        app.router.add_route(route.method, route.path, handler)
+        return app.router.add_get(route.path, handler)
+    return app.router.add_route(route.method, route.path, handler)
 
 
 def service_application(

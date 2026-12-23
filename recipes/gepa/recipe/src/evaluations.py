@@ -6,6 +6,7 @@ from the iteration, the entry's name and the number of tries, so an attempt that
 started.
 """
 
+import json
 import tempfile
 import time
 from collections import Counter
@@ -66,15 +67,16 @@ def ended_evaluation(
                 )
                 entry["started"] = True
         except ReefClientError as exc:
-            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+            code, message = reef_refusal(exc)
+            if exc.status == 409 and code == "model_not_ready":
                 # The number of the round counts, so a round that runs again counts once.
                 if entry["first_wait"] is None:
                     entry["first_wait"] = reef.round.round
                 waits = reef.round.round - entry["first_wait"] + 1
                 if waits < MAX_WAITS:
-                    print(f"the evaluation {name} waits: {exc.body}")
+                    print(f"the evaluation {name} waits: {code}: {message}")
                     return {"at": time.time() + WAIT_SECONDS}
-                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {exc.body}") from exc
+                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {code}: {message}") from exc
             if entry["started"] and exc.status == 404:
                 print(f"the evaluation {name} is gone")
             elif not entry["started"] and exc.status in (400, 404):
@@ -171,3 +173,18 @@ def read_examples(
                 }
             )
     return records
+
+
+def reef_refusal(refusal: ReefClientError) -> tuple[str, str]:
+    """The code and the message of Reef's JSON error body ``{"error": {"code", "message", ...}, "request_id"}``.
+
+    A body of another form gives an empty code and the whole body as the message.
+    """
+    try:
+        body = json.loads(refusal.body)
+    except ValueError:
+        return "", refusal.body
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
+        return error["code"], error["message"]
+    return "", refusal.body

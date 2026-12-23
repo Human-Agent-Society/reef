@@ -116,7 +116,35 @@ A body can hold 64 MiB, a record import 10 MiB.
 Errors
 ------
 
-An error body is the message as plain text; JSON bodies are named in their sections.
+A refused request gets this JSON body, with the status in the table below:
+
+.. code-block:: json
+
+   {
+     "error": {
+       "code": "scenario_not_found",
+       "message": "unknown scenario 'math'",
+       "retryable": false,
+       "details": {}
+     },
+     "request_id": "4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98"
+   }
+
+- ``code`` names the failure in lower-case words joined by ``_``. Act on the code, not on the message: the message
+  is for a person and can change.
+- ``retryable`` is ``true`` when the same request can pass later without a change, such as ``commit_pending``,
+  ``model_not_ready`` or an unavailable store. When Reef knows the wait, the answer also has ``Retry-After``.
+- ``details`` holds the fields of some failures: ``max_body_bytes`` of a 413, the ``key`` of a refused JSON value,
+  and the ``upstream_status`` of a failed engine. It is an empty object for the others.
+- ``request_id`` is also in the ``X-Request-ID`` header. Reef logs it with the failure.
+
+A refusal without a more specific code has the code of its status: ``invalid_request`` (400), ``unauthenticated``
+(401), ``forbidden`` (403), ``not_found`` (404), ``method_not_allowed`` (405), ``conflict`` (409),
+``limit_exceeded`` (413) or ``unavailable`` (503).
+
+The model routes (``/v1/*`` and the routes below ``/reef/scenarios/{scenario}`` that end in ``/v1/...``) answer
+as a model provider does: the error's text, or a JSON body that its section names. An inference status read is not
+a model route.
 
 .. list-table::
    :header-rows: 1
@@ -147,7 +175,8 @@ An error body is the message as plain text; JSON bodies are named in their secti
        (with ``Retry-After``).
 
 An engine's 4xx keeps its message. Reef keeps 400, 401, 402, 403, 404, 408, 409, 422 and 429, with the engine's
-``Retry-After``, and returns 400 for other 4xx.
+``Retry-After``, and returns 400 for other 4xx. Its code is ``upstream_error``, or ``rate_limit``,
+``payment_required`` or ``access_denied`` when the engine names that limit.
 
 Pagination
 ----------

@@ -5,6 +5,7 @@ rounds in a row that waited for the scenario's model to load, or None. The key o
 iteration, the entry's name and the number of tries, so an attempt that runs again finds what the first one started.
 """
 
+import json
 import time
 from collections.abc import Iterable, Sequence
 
@@ -57,19 +58,20 @@ def ended_evaluation(
                 )
                 entry["started"] = True
         except ReefClientError as exc:
-            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+            code, message = reef_refusal(exc)
+            if exc.status == 409 and code == "model_not_ready":
                 # The number of the round counts, so a round that runs again counts once.
                 if entry["first_wait"] is None:
                     entry["first_wait"] = reef.round.round
                 waits = reef.round.round - entry["first_wait"] + 1
                 if waits < MAX_WAITS:
-                    print(f"the evaluation {key} waits: {exc.body}")
+                    print(f"the evaluation {key} waits: {code}: {message}")
                     return {"at": time.time() + WAIT_SECONDS}
-                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {exc.body}") from exc
+                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {code}: {message}") from exc
             if entry["started"] and exc.status == 404:
                 print(f"the evaluation {key} is gone")
             elif not entry["started"] and exc.status in (400, 404):
-                raise SettingsError(f"Reef does not evaluate the benchmark {benchmark!r}: {exc.body}") from exc
+                raise SettingsError(f"Reef does not evaluate the benchmark {benchmark!r}: {message}") from exc
             else:
                 raise
         if evaluation is not None:
@@ -104,3 +106,18 @@ def check_model(found: dict, known: Iterable[dict | None]) -> None:
                 f"the scenario's model changed from {model[field]} to {found[field]}, so the new scores do not compare "
                 "with the earlier ones: start a new run"
             )
+
+
+def reef_refusal(refusal: ReefClientError) -> tuple[str, str]:
+    """The code and the message of Reef's JSON error body ``{"error": {"code", "message", ...}, "request_id"}``.
+
+    A body of another form gives an empty code and the whole body as the message.
+    """
+    try:
+        body = json.loads(refusal.body)
+    except ValueError:
+        return "", refusal.body
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
+        return error["code"], error["message"]
+    return "", refusal.body
