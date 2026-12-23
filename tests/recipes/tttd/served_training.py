@@ -12,20 +12,28 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.polling import wait_for_value
+import pytest
+
+from tests.support.local_rounds import run_rounds
+from tests.support.polling import wait_for_value, wait_until
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, TOKEN, SavingComponent
-from tests.support.runtime_stubs import StubInferenceRuntime, job_sized_stages, live_objects
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.served_app import Served
 from tests.support.trajectory_uploads import dispatcher_for
 
-from recipes.tttd import TTTDRecipe
+from recipes.tttd.examples.start_recipe import running_run, wait_for_first_round
 from reef.artifact.backend import DefaultStart
+from reef.artifact.base_root import MODEL_INPUT
 from reef.control.api.app import create_app
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.sources import DirectorySources
 from reef.core.training_jobs import JobStatus
+from reef.deploy.recipe_cli import ReefServer
 from reef.storage.data.training_job import TrainingJob
 
 SCENARIO = "s"
+MODEL = "m"
 #: The grid of one step: one group of three rollouts.
 GRID = {"groups_per_step": 1, "rollouts_per_group": 3}
 
@@ -60,27 +68,31 @@ class HeldComponent(SavingComponent):
 
 
 class ServedTraining:
-    """The app on a port of this host, at ``url``. ``component`` holds the training jobs."""
+    """The app on a port of this host, at ``url``. ``component`` holds the training jobs. ``start_recipe``
+    runs the recipe directory, whose rounds run as processes on this host."""
 
-    def __init__(self, tmp_path: Path) -> None:
-        self.component = HeldComponent([], DefaultStart())
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.component = HeldComponent([], DefaultStart(inputs={MODEL_INPUT: MODEL}))
         self.component.checkpoint_root = tmp_path / "checkpoints"
-        grid = {"samples": {"config": GRID}}
-        recipe = TTTDRecipe(pipeline_stages=job_sized_stages(TTTDRecipe.pipeline_spec(), grid, job_samples=3))
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-        self.dispatcher = dispatcher_for(tmp_path, recipe, live=live_objects(self.component, runtime))
-        self.dispatcher.lifecycle.registry.get_or_create(SCENARIO)
+        live = live_objects(self.component, runtime)
+        sources = DirectorySources(tmp_path / "recipe-sources")
+        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=replace(live, recipe_sources=sources))
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         self.url = f"http://127.0.0.1:{self.served.port}"
+        run_rounds(self.dispatcher, self.url, tmp_path / "rounds", monkeypatch)
+
+    def start_recipe(self) -> None:
+        """Run the recipe as ``run.sh`` of the examples does, with the grid ``GRID``, and return once the scenario
+        serves its first artifact, which another worker than that of the rounds serves."""
+        server = ReefServer(self.url, TOKEN)
+        run_id = running_run(server, SCENARIO, MODEL, GRID)
+        wait_for_first_round(server, SCENARIO, run_id, timeout_s=60, poll_s=0.05)
+        wait_until(lambda: server.call("GET", "/reef/status")["scenarios"][SCENARIO]["served_artifact_id"] is not None)
 
     def close(self) -> None:
         self.served.close()
         self.dispatcher.close()
-
-    def discard_step(self, step: int, artifact_ids: tuple[str, ...]) -> None:
-        """Mark ``step`` as discarded, as the recipe's grouping does for rollouts from ``artifact_ids``."""
-        pipeline = self.dispatcher.lifecycle.registry.require(SCENARIO).trainer.pipeline
-        pipeline.classic_recipe.samples.grouping.failed_step_versions[step] = artifact_ids
 
     def report_step(self, step: int) -> None:
         """The three rollouts of ``step`` with their reports. The artifact that serves now sampled them."""

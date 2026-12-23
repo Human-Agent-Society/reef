@@ -12,7 +12,7 @@ algorithm on the first complete step of reports.
   - Linux, Docker and the Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
   - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
     memory for the 8 by 64 grid.
-  - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: a Tinker account and `TINKER_API_KEY`. Start with
+  - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: Docker, a Tinker account and `TINKER_API_KEY`. Start with
     the [Tinker smoke](../../tutorials/tinker/README.md).
 
 ## Run the recipe directory
@@ -33,11 +33,11 @@ reef:
 Start the recipe directory on the problem's scenario:
 
 ```bash
-reef recipe run tttd-erdos-min-overlap recipes/tttd/recipe --model ~/models/Qwen3-8B --config @tttd-config.json
+reef recipe run tttd-erdos-min-overlap recipes/tttd/recipe --model ~/models/Qwen3-8B \
+  --config @recipes/tttd/examples/tttd/config.json
 ```
 
-`tttd-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
-of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-size": 512, "kl-coef": 0.1, ...}}}`.
+[`config.json`](examples/tttd/config.json) holds the keys of the recipe's `config` to replace, and Slime's job options.
 
 Each round:
 
@@ -55,16 +55,14 @@ holds at most 1000 rollouts. `reef recipe status tttd-erdos-min-overlap` shows t
 
 ## Run the example
 
-The examples still mount the recipe file `recipe.yaml` with `reef scenario mount`: it names `TTTDRecipe`, the recipe
-class of this directory, which makes the same comparison sets. Their move to `reef recipe run` needs a GPU run.
-
 ```bash
 cd recipes/tttd/examples/tttd
 ./run.sh
 ```
 
-`run.sh` downloads Qwen3-8B on the first run. It runs one step of Erdős minimum overlap and exits when Reef has
-committed the step; `run.py` then prints `rollout reward: ...`.
+`run.sh` downloads Qwen3-8B on the first run, and starts Reef and the recipe directory
+([`start_recipe.py`](examples/start_recipe.py)). It runs one step of Erdős minimum overlap and exits when Reef serves
+the weights of the step; `run.py` then prints `rollout reward: ...`.
 
 - `TTTD_TASK=circle_packing_26` or `circle_packing_32` runs a packing problem in its own scenario and state
   directory.
@@ -75,8 +73,8 @@ committed the step; `run.py` then prints `rollout reward: ...`.
 
 ## What it trains
 
-The served model's weights, as a LoRA adapter. Each step is a grid of `groups-per-step` groups of
-`rollouts-per-group` sibling rollouts. Each report gives one rollout's score and its place in the grid:
+The served model's weights, as a LoRA adapter. Each step is a grid of `groups_per_step` groups of
+`rollouts_per_group` sibling rollouts. Each report gives one rollout's score and its place in the grid:
 
 ```json
 {"references": ["<inference receipt>"], "score": 1.0,
@@ -103,8 +101,8 @@ For several independent questions with a checker, use [SAO](../sao/README.md) or
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
 - `groups_per_step` and `rollouts_per_group`: the grid (8 by 64). Each report must announce the same grid. Use at
-  least three rollouts per group. The grid holds at most 1000 rollouts. A reply that was cut at its token limit does
-  not train. A group that keeps fewer than three rollouts gets the advantage 0, and a job without a larger group fails.
+  least three rollouts per group: with two different scores, the winner's advantage can approach one trillion. The
+  grid holds at most 1000 rollouts. A reply that was cut at its token limit does not train. A group that keeps fewer than three rollouts gets the advantage 0, and a job without a larger group fails.
 - `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
   version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
   served only between two rounds.
@@ -112,15 +110,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   `lr` and `kl-coef`: set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
   `n-samples-per-prompt` to the rollouts per group.
 
-The examples' recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
-
-- `recipe.samples.groups-per-step` and `rollouts-per-group`: the grid (8 by 64 by default,
-  [`TTTDSettings`](samples.py)). A report must announce the same grid. Use at least three rollouts per
-  group: with two different scores, the winner's advantage can approach one trillion.
-- `recipe.jobs.job-samples`: set it to groups times rollouts.
-- On Slime, `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job, such as `lr` and
-  `kl-coef`. Set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
-  `n-samples-per-prompt` to the rollouts per group.
+Each example's `config.json`, or `config-tinker.json`, holds these keys.
 
 Deployment file (`serve.yaml` or `serve-tinker.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -160,14 +150,14 @@ tttd/
   samples.py             samples service: TTTDSamples, one rollout as one sample; a step waits for its complete grid
   jobs.py                samples, the data of a job: TTTDJobData, one complete grid as one job, without its constant-reward groups
   examples/
+    start_recipe.py      starts the recipe directory on an example's scenario, once
     tttd/                Erdős minimum overlap and circle packing as Harbor tasks, with a PUCT search
     guidance_ttt/        Guidance-TTT on four discovery tasks
 ```
 
 The recipe directory and the recipe class are two forms of the method: `recipe.py`, `report.py`, `samples.py` and
-`jobs.py` are the recipe class that the examples' recipe files mount.
+`jobs.py` are the recipe class, for a recipe file.
 
-The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). They check that a round trains the comparison
-sets that the example's recipe file trains. The tests of the `tttd` algorithm are in
+The tests are in [`tests/recipes/tttd/`](../../tests/recipes/tttd/). The tests of the `tttd` algorithm are in
 [`tests/slime_backend/test_tttd_algorithm.py`](../../tests/slime_backend/test_tttd_algorithm.py) and
 [`tests/tinker_backend/test_tinker_objectives.py`](../../tests/tinker_backend/test_tinker_objectives.py).

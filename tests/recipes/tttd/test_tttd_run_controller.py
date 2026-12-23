@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from collections import deque
 from types import SimpleNamespace
 
@@ -11,7 +12,6 @@ from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples.tttd.harness.run_controller import (
     ReefTrainingStatusClient,
-    ScenarioTrainingFailure,
     ScenarioTrainingStatus,
     SearchHarness,
     TrainingStatusReader,
@@ -277,7 +277,8 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
 
     # Before the first job.
     first = read()
-    assert (first.finished_jobs, first.running_job_id, first.failed_steps) == (0, None, ())
+    assert (first.finished_jobs, first.running_job_id) == (0, None)
+    assert first.served_artifact_id
     # The job of step 0 runs, and its checkpoint serves after it.
     training.report_step(0)
     wait_until(lambda: read().running_job_id is not None)
@@ -299,38 +300,19 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
 
 
 @pytest.mark.integration
-def test_the_status_client_reads_a_discarded_step_and_an_unknown_scenario(training: ServedTraining) -> None:
+def test_the_status_client_reads_no_unknown_scenario_and_needs_the_token(training: ServedTraining) -> None:
     client = ReefTrainingStatusClient(training.url, token=TOKEN)
-    training.discard_step(0, ("v1", "v2"))
-
-    status = client.scenario_status(SCENARIO)
-
-    assert status is not None
-    assert status.failed_steps == (ScenarioTrainingFailure(0, "mixed_artifact_ids", ("v1", "v2")),)
     assert client.scenario_status("unknown") is None
     with pytest.raises(RuntimeError, match="401"):
         ReefTrainingStatusClient(training.url, token="other").scenario_status(SCENARIO)
 
 
 @pytest.mark.unit
-def test_controller_fails_fast_when_reef_discards_a_mixed_artifact_step(tmp_path) -> None:
-    failure = ScenarioTrainingFailure(
-        step=0,
-        reason="mixed_artifact_ids",
-        artifact_ids=("v0", "v1"),
-    )
-    store = TTTDRunStateStore(tmp_path / "state.json", _identity())
-    store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
-    controller = TTTDRunController(
-        _Harness([]),
-        _StatusReader([ScenarioTrainingStatus(0, None, "v0", False, (failure,))]),
-        store,
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: None,
-    )
-
-    with pytest.raises(TTTDRunStateError, match="mixed_artifact_ids"):
-        controller.run(1)
+def test_a_status_that_does_not_come_in_time_is_not_an_error() -> None:
+    """Reef may hold the status back while an engine starts: the controller asks again until its own timeout."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        client = ReefTrainingStatusClient(f"http://127.0.0.1:{silent.getsockname()[1]}", timeout_s=0.1)
+        assert client.scenario_status(SCENARIO) is None
 
 
 @pytest.mark.unit

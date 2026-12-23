@@ -1,24 +1,21 @@
 """The TTT-Discover recipe directory: what a round trains of one step's grid of reports, without a GPU.
 
 The recipe's script chooses a step's comparison groups and registers the reports of each group as a comparison set.
-These tests run the script as Reef runs a round, and check that its job holds the samples of the job that the recipe
-file of the example makes (``recipes/tttd/examples/tttd/recipe.yaml``, ``TTTDRecipe``), on the same records: the same
-rollouts, rewards and comparison sets. They also check that the recipe's grid is the example's.
+These tests run the script as Reef runs a round, and check the rollouts, rewards and comparison sets of its job. They
+also check the configs with which the examples run the recipe.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
 from pathlib import Path
 
 import pytest
-import yaml
-from tests.support.config_helpers import offline_pipeline
+from tests.support.records import inference, report
 from tests.support.round_scripts import ServedReef, run_round
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
-from reef.testing import OfflinePipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TTTD = REPO_ROOT / "recipes" / "tttd"
@@ -26,22 +23,6 @@ RECIPE = TTTD / "recipe"
 EXAMPLE = TTTD / "examples" / "tttd"
 #: A grid of three groups by three rollouts, for a small job.
 GRID = {"groups_per_step": 3, "rollouts_per_group": 3}
-
-
-def example_recipe() -> dict:
-    return yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())
-
-
-@pytest.fixture
-def reference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflinePipeline:
-    """The example's recipe file of the TTT-Discover classes, on its deployment, with a grid of 3 by 3."""
-    monkeypatch.setenv("TTTD_MAX_TOKENS_PER_GPU", "32768")
-    recipe = example_recipe()
-    recipe["recipe"]["samples"].update({"groups-per-step": 3, "rollouts-per-group": 3})
-    recipe["recipe"]["jobs"]["job-samples"] = 9
-    path = tmp_path / "recipe.yaml"
-    path.write_text(yaml.safe_dump(recipe))
-    return offline_pipeline(EXAMPLE / "serve.yaml", path)
 
 
 def comparison_sets(samples) -> set[frozenset[tuple[str, float]]]:
@@ -55,26 +36,26 @@ def comparison_sets(samples) -> set[frozenset[tuple[str, float]]]:
 
 
 @pytest.mark.integration
-def test_a_round_trains_the_comparison_sets_that_the_recipe_file_of_the_example_trains(
-    reference, reef: ServedReef, tmp_path: Path
+def test_a_round_trains_the_groups_of_a_step_whose_rollouts_have_different_scores(
+    reef: ServedReef, tmp_path: Path
 ) -> None:
-    # Groups 0 and 2 have different scores; group 1's rollouts all score 0.5, so neither job trains it.
+    records = reef.dispatcher.records
+    # Groups 0 and 2 have different scores; group 1's rollouts all score 0.5, so the job does not train it.
     for group, scores in enumerate(((0.1, 0.9, 0.4), (0.5, 0.5, 0.5), (0.0, 0.0, 1.0))):
         for rollout, score in enumerate(scores):
-            receipt = reference.call(
-                [{"role": "user", "content": "Improve the bound."}], f"program {group}{rollout}", artifact_id="v1"
-            )
+            name = f"{group}{rollout}"
+            response = {"choices": [{"message": {"role": "assistant", "content": f"program {name}"}}]}
+            messages = [{"role": "user", "content": "Improve the bound."}]
+            records.accept_record(inference(f"i{name}", scenario="s", messages=messages, response=response))
             metadata = {"step": 0, "group": group, "rollout": rollout, **GRID}
-            reference.report([receipt], score=score, metadata=metadata)
-    job = reference.next_job()
-    assert job is not None
+            records.accept_record(report(f"r{name}", f"i{name}", scenario="s", score=score, metadata=metadata))
 
-    for record in reference.records.values():
-        reef.dispatcher.records.accept_record(replace(record, scenario="s"))
     run_round(tmp_path, reef, "tttd", GRID)
-    made = reef.wait_for_job()
-    assert comparison_sets(made.samples) == comparison_sets(job.data.samples)
-    assert len(comparison_sets(made.samples)) == 2
+
+    assert comparison_sets(reef.wait_for_job().samples) == {
+        frozenset({("program 00", 0.1), ("program 01", 0.9), ("program 02", 0.4)}),
+        frozenset({("program 20", 0.0), ("program 21", 0.0), ("program 22", 1.0)}),
+    }
 
 
 @pytest.mark.unit
@@ -89,11 +70,17 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_grid_is_the_example
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("tttd",)
     assert 'reef-client>=0.15"' in (RECIPE / "environment" / "Dockerfile").read_text()
-    recipe = example_recipe()["recipe"]
     config = manifest.config
-    assert (config["groups_per_step"], config["rollouts_per_group"]) == (
-        recipe["samples"]["groups-per-step"],
-        recipe["samples"]["rollouts-per-group"],
-    )
-    options = recipe["config"]["job-parameters"]["options"]
-    assert config["groups_per_step"] * config["rollouts_per_group"] == int(options["global-batch-size"])
+    example = json.loads((EXAMPLE / "config.json").read_text())
+    grid = (example["groups_per_step"], example["rollouts_per_group"])
+    assert (config["groups_per_step"], config["rollouts_per_group"]) == grid
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("example", ["tttd", "guidance_ttt"])
+def test_an_example_trains_its_whole_grid_as_one_optimizer_step(example: str) -> None:
+    config = json.loads((TTTD / "examples" / example / "config.json").read_text())
+    options = config["job_parameters"]["options"]
+    groups, rollouts = config["groups_per_step"], config["rollouts_per_group"]
+    assert (options["rollout-batch-size"], options["n-samples-per-prompt"]) == (groups, rollouts)
+    assert options["global-batch-size"] == groups * rollouts

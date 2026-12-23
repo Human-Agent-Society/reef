@@ -2,15 +2,23 @@
 # Same method settings as serve.yaml (rank-32 LoRA, Adam lr 4e-5, KL 0.1,
 # temperature 1, thinking, 26,000-token completions); only the grid and step
 # count are the reduced integration smoke the recipe page describes.
-# TTTD_STATE_DIR is the absolute root all durable state hangs off. Start it, then mount recipe-tinker.yaml on the
-# task's scenario before run.py:
+# TTTD_STATE_DIR is the absolute root all durable state hangs off, and REEF_TOKEN the service token. Start it, then
+# run the recipe directory on the task's scenario before run.py:
 #   python -m reef serve -c serve-tinker.yaml
-#   python -m reef scenario mount tttd-erdos-min-overlap recipe-tinker.yaml --token reef-local
+#   python ../start_recipe.py tttd-erdos-min-overlap --model Qwen/Qwen3-8B --config config-tinker.json
 
 reef:
   host: 127.0.0.1
   port: 8900
-  tokens: ["reef-local"]
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps the uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${TTTD_STATE_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here. Docker Desktop gives the
+  # host this name; see the README for Linux.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: ${TTTD_STATE_DIR}/stack
   # The in-process Tinker runtime saves the initial checkpoint and fetches
   # tokenizer files before /healthz answers.
@@ -33,7 +41,7 @@ training:
     lora-rank: 32
     learning-rate: 0.00004
     kl-coef: 0.1
-    # One optimizer step over the whole grid: groups-per-step x rollouts-per-group samples.
+    # One optimizer step over the whole grid: groups_per_step x rollouts_per_group samples.
     batch-size: "6"
 storage:
   artifact-repository: ${TTTD_STATE_DIR}/artifacts.git
