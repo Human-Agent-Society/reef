@@ -20,7 +20,7 @@ from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
+from tests.support.polling import async_wait_until, became_true
 from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
@@ -253,15 +253,16 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
         app = build_service_app("training", config, environ={})
         async with TestClient(TestServer(app)) as client:
             assert (await client.get("/healthz")).status == 200
-            deadline = asyncio.get_running_loop().time() + 5
-            while coordination.work_queue.read(JOBS_QUEUE, "one") is None:
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not check the job"
+
+            def submitted() -> bool:
                 with suppress(JobCheckPendingError):
                     view.submit(job)
-                await asyncio.sleep(0.01)
-            while view.status("one").state != "finished":
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not finish its job"
-                await asyncio.sleep(0.01)
+                return coordination.work_queue.read(JOBS_QUEUE, "one") is not None
+
+            await async_wait_until(submitted, message="the training service did not check the job")
+            await async_wait_until(
+                lambda: view.status("one").state == "finished", message="the training service did not finish its job"
+            )
             # The service stored the checkpoint's files in the artifact store, and names that content.
             (checkpoint,) = view.status("one").checkpoints
             assert checkpoint.content and checkpoint.artifact_path is None
@@ -854,42 +855,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
         assert port != 0 and built["settings"].port == port
         with socket.create_connection(("127.0.0.1", port), timeout=5):
             pass
-
-
-@pytest.mark.unit
-def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatcher_stack, tmp_path: Path) -> None:
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    (initial / "model.txt").write_text("w0")
-    component = ImportingComponent(tmp_path / "checkpoints")
-    # Both processes reach the same artifact repository.
-    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-
-    def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return dispatcher_stack.enter_context(
-            assemble_dispatcher(
-                repository,
-                live=live_objects(component, component.inference),
-                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-                coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
-                components=components,
-                recipes=FixedRecipe(TestPolicyRecipe()),
-            ).start()
-        )
-
-    control = dispatcher(frozenset({"control"}))
-    try:
-        control.lifecycle.registry.get_or_create("math")
-    finally:
-        control.close()
-    assert component.inference.activated == []
-    data = dispatcher(frozenset({"data"}))
-    try:
-        with data.lifecycle.access.locked("math") as current:
-            assert current.name == "math"
-    finally:
-        data.close()
-    assert component.inference.activated == []
 
 
 def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:

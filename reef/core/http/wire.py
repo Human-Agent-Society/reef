@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from email.message import Message
 from typing import Any
 
@@ -102,6 +102,12 @@ class ReportPayload:
     """A report carries feedback about an inference, of which a numeric score is one
     optional, common form.
 
+    Values: ``score`` is a finite number, or None for a report without one. ``feedback`` is a string, a JSON object,
+    or None. ``references`` holds the IDs of the records that the report is about, as ``parse_references`` reads
+    them. ``metadata`` is a JSON object, empty by default. ``from_dict`` makes a payload from the body of
+    ``POST /reef/report`` and checks these conditions; ``ignored_fields`` names the keys of the body that it does not
+    read. ``to_dict`` gives the stored form, without the empty fields.
+
     ``feedback`` is intentionally opaque to reef's core: it can be a plain string for
     simple text feedback, or a structured object (a rubric breakdown, judge output,
     multi-dimensional scores, or whatever a given recipe cares about) when a recipe
@@ -138,6 +144,11 @@ class ReportPayload:
             references=parse_references(payload),
             metadata=dict(metadata),
         )
+
+    @classmethod
+    def ignored_fields(cls, payload: Mapping[str, Any]) -> list[str]:
+        """The keys of ``payload`` that ``from_dict`` does not read, sorted. Reef does not store them."""
+        return sorted(payload.keys() - {known.name for known in fields(cls)})
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {}

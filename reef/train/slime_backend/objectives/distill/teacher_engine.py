@@ -13,12 +13,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
-import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from numbers import Integral, Real
 from typing import Any
+
+import httpx
 
 #: The columns the teacher engine fills in the training component: the top-K representation. The exact
 #: full-vocabulary column stays with the checkpoint teacher, which scores on the actor.
@@ -53,21 +54,25 @@ def validate_teacher_tokenizer(student_path: str, teacher_path: str) -> None:
 
 
 def log_prob_entry(value: Any) -> tuple[float, int]:
-    """One SGLang log-prob entry, ``[log_prob, token_id, text]``, as a finite log-prob and a token id."""
-    if not isinstance(value, list) or len(value) < 2:
+    """Parse one SGLang log-prob entry ``[log_prob, token_id, text]`` into ``(log_prob, token_id)``.
+
+    ``value`` must be an exact ``list`` with at least two elements. Element 0 must be a finite
+    ``float`` or non-boolean ``int`` at most ``1e-5``. Element 1 must be a non-negative non-boolean ``int``.
+    """
+    if type(value) is not list or len(value) < 2:
         raise ValueError("teacher log-prob entry must contain a log-prob and token ID")
-    log_prob, token = value[:2]
-    if (
-        not isinstance(log_prob, Real)
-        or isinstance(log_prob, bool)
-        or not math.isfinite(log_prob)
-        or float(log_prob) > 1e-5
-        or not isinstance(token, Integral)
-        or isinstance(token, bool)
-        or token < 0
-    ):
+    log_prob, token = value[0], value[1]
+    if type(log_prob) is not float and type(log_prob) is not int:
         raise ValueError("teacher returned an invalid log-prob or token ID")
-    return float(log_prob), int(token)
+    try:
+        if not math.isfinite(log_prob) or log_prob > 1e-5:
+            raise ValueError("teacher returned an invalid log-prob or token ID")
+        log_prob_value = float(log_prob)
+    except OverflowError as error:
+        raise ValueError("teacher returned an invalid log-prob or token ID") from error
+    if type(token) is not int or token < 0:
+        raise ValueError("teacher returned an invalid log-prob or token ID")
+    return log_prob_value, token
 
 
 def teacher_vocab_size(model_path: str) -> int:
@@ -117,25 +122,65 @@ def parse_teacher_scores(
         or top_rows[0] is not None
     ):
         raise ValueError("teacher response has an invalid leading prompt-token row")
-    selected_ids, selected_log_probs, sampled_log_probs = [], [], []
+    selected_ids: list[list[int]] = []
+    selected_log_probs: list[list[float]] = []
+    sampled_log_probs: list[float] = []
+    list_types = {list}
+    int_types = {int}
+    float_types = {float}
+    numeric_types = {float, int}
+    isfinite = math.isfinite
     for token, sample, entries in zip(tokens[-response_length:], sampled[1:], top_rows[1:], strict=True):
         log_prob, actual_token = log_prob_entry(sample)
         if actual_token != token and not (actual_token == 0 and token == vocab_size - 1):
             raise ValueError("teacher log-prob token IDs do not match the recorded response")
-        if not isinstance(entries, list) or len(entries) != top_k:
+        if type(entries) is not list or len(entries) != top_k:
             raise ValueError("teacher top-K row has the wrong number of entries")
-        parsed = [log_prob_entry(entry) for entry in entries]
-        ids = [entry[1] for entry in parsed]
+        if not entries:
+            selected_ids.append([])
+            selected_log_probs.append([])
+            sampled_log_probs.append(log_prob)
+            continue
+        if set(map(type, entries)) != list_types:
+            raise ValueError("teacher log-prob entry must contain a log-prob and token ID")
+        try:
+            ids = [entry[1] for entry in entries]
+            log_probs = [entry[0] for entry in entries]
+        except IndexError as error:
+            raise ValueError("teacher log-prob entry must contain a log-prob and token ID") from error
+        if set(map(type, ids)) != int_types or min(ids) < 0:
+            raise ValueError("teacher returned an invalid log-prob or token ID")
         if len(set(ids)) != top_k:
             raise ValueError("teacher top-K row contains duplicate token IDs")
+        lp_types = set(map(type, log_probs))
+        if lp_types != float_types:
+            if not (lp_types <= numeric_types):
+                raise ValueError("teacher returned an invalid log-prob or token ID")
+            try:
+                if max(log_probs) > 1e-5 or not all(map(isfinite, log_probs)):
+                    raise ValueError("teacher returned an invalid log-prob or token ID")
+                if int in lp_types:
+                    log_probs = list(map(float, log_probs))
+            except OverflowError as error:
+                raise ValueError("teacher returned an invalid log-prob or token ID") from error
+        elif max(log_probs) > 1e-5 or not all(map(isfinite, log_probs)):
+            raise ValueError("teacher returned an invalid log-prob or token ID")
         selected_ids.append(ids)
-        selected_log_probs.append([entry[0] for entry in parsed])
+        selected_log_probs.append(log_probs)
         sampled_log_probs.append(log_prob)
     return dict(zip(ENGINE_TEACHER_BATCH_KEYS, (selected_ids, selected_log_probs, sampled_log_probs), strict=True))
 
 
 class TeacherEngine:
-    """A synchronous, bounded client of the teacher engine; the bound distillation family holds one for the run."""
+    """A synchronous, thread-safe client of the teacher engine backed by a pooled ``httpx.Client``.
+
+    ``url`` is the SGLang teacher server origin, without a trailing slash.
+    ``model_path`` is the checkpoint directory used for ``vocab_size`` and ``/model_info`` checks.
+    ``timeout_seconds`` applies to each HTTP request phase.
+    ``top_k`` is the number of top log-probabilities requested per response token.
+    The client ignores environment proxies and does not follow redirects.
+    Call ``close()`` or use a context manager to release pooled connections.
+    """
 
     def __init__(self, *, url: str, model_path: str, timeout_seconds: float, top_k: int) -> None:
         self.url = url.rstrip("/")
@@ -143,6 +188,28 @@ class TeacherEngine:
         self.timeout_seconds = timeout_seconds
         self.top_k = top_k
         self.vocab_size = teacher_vocab_size(model_path)
+        self.close_lock = threading.Lock()
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(timeout_seconds),
+            limits=httpx.Limits(
+                max_connections=SCORING_CONCURRENCY,
+                max_keepalive_connections=SCORING_CONCURRENCY,
+            ),
+            trust_env=False,
+            follow_redirects=False,
+        )
+
+    def close(self) -> None:
+        """Close the pooled HTTP client and release its open connections."""
+        with self.close_lock:
+            if not self.client.is_closed:
+                self.client.close()
+
+    def __enter__(self) -> TeacherEngine:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
 
     def score(self, tokens: list[int], response_length: int) -> dict[str, Any]:
         """Score exact IDs with a prefill-only request; HTTP errors fail the batch."""
@@ -155,22 +222,16 @@ class TeacherEngine:
             "logprob_start_len": len(tokens) - response_length - 1,
             "top_logprobs_num": self.top_k,
         }
-        request = urllib.request.Request(
-            self.url + "/generate",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=self.timeout_seconds) as response:
-            result = json.load(response)
+        response = self.client.post(self.url + "/generate", json=body)
+        response.raise_for_status()
+        result = response.json()
         return parse_teacher_scores(result, tokens, response_length, self.top_k, self.vocab_size)
 
     def validate_model(self) -> None:
         """Refuse an endpoint serving a different model than the validated tokenizer."""
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(self.url + "/model_info", timeout=self.timeout_seconds) as response:
-            info = json.load(response)
+        response = self.client.get(self.url + "/model_info")
+        response.raise_for_status()
+        info = response.json()
         actual = info.get("model_path") if isinstance(info, Mapping) else None
         if not isinstance(actual, str) or os.path.realpath(actual) != os.path.realpath(self.model_path):
             raise ValueError("teacher endpoint model_path does not match teacher_model_path")

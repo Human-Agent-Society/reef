@@ -83,8 +83,11 @@ Each entry of ``requires`` has:
 
 .. container:: config
 
-   ``agent_record_id`` : string
+   ``request_id`` : string
        The ID of the request.
+
+   ``agent_record_id`` : string
+       The same ID.
 
    ``scenario`` : string
        The scenario.
@@ -130,7 +133,7 @@ Each entry of ``requires`` has:
 
    .. code:: json
 
-      {"agent_record_id": "change-001", "scenario": "coding", "request_type": "train",
+      {"request_id": "change-001", "agent_record_id": "change-001", "scenario": "coding", "request_type": "train",
        "page_path": "/reef/harness/requests/change-001/page?scenario=coding&key=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
 
 **When a request is done.** The training commit that uses it has ``training_request`` in its metrics.

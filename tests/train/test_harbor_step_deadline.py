@@ -91,11 +91,8 @@ def test_tinker_parameters_schema_advertises_step_deadline_seconds() -> None:
         {"objective": "grpo", "rollout": {"rollouts_per_task": 2, "step_deadline_seconds": None}},
         schema,
     )
-    try:
+    with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(
             {"objective": "grpo", "rollout": {"rollouts_per_task": 2, "step_deadline_seconds": 0}},
             schema,
         )
-        raise AssertionError("expected ValidationError for step_deadline_seconds=0")
-    except jsonschema.ValidationError:
-        pass

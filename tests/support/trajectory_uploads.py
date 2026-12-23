@@ -160,8 +160,6 @@ def dispatcher_for(
     if live is None and isinstance(recipe, UploadRecipe):
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         live = live_objects(UploadComponent(recipe.batches, recipe.start), runtime)
-    initial = tmp_path / "initial"
-    initial.mkdir(parents=True, exist_ok=True)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     coordination = memory_coordination()
