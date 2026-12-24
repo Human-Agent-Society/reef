@@ -858,6 +858,26 @@ def test_a_release_that_finds_another_owner_raises_also_when_no_stop_reaches_the
     assert list(serving.retiring) == [full(1)] and serving.idle == {} and serving.bindings == {}
 
 
+def test_a_release_that_reaches_no_engines_raises_and_blocks_no_other_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.fail_stops = True
+
+    def unreachable():
+        raise OSError("the component does not answer")
+
+    monkeypatch.setattr(launcher.engines[full(1)].backend, "pause", unreachable)
+    with pytest.raises(ReefError, match="neither paused nor stopped"):
+        serving.release_unreferenced_artifacts(())
+    # The next round of the worker goes on, and the other GPUs serve.
+    serving.release_unreferenced_artifacts(())
+    serving.stop_serving(route)
+    serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and list(serving.groups) == [full(2)]
+
+
 class FailedStartLauncher(GroupLauncher):
     """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all, and
     ``cleanups`` counts the cleanups."""

@@ -2265,7 +2265,8 @@ def test_a_group_whose_start_and_stop_fail_keeps_its_gpus_until_a_later_stop(com
         assert runtime.launcher.unstarted_group_count == 2
         runtime.activate_checkpoint(artifact, scenario="math")
         assert server.control.groups[full(1)].backend is None
-        assert runtime.launcher.unstarted_group_count == 0 and len(runtime.groups) == 1
+        # One stop frees the GPUs that the load needs, so the other group waits for a load that needs its GPUs.
+        assert runtime.launcher.unstarted_group_count == 1 and len(runtime.groups) == 1
         runtime.shutdown()
 
 

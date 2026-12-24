@@ -48,6 +48,10 @@ from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 
+#: Bound on one stop of a group's engines, which kills their processes. A load can wait for it, so a component that does
+#: not answer must not hold the load for the hours of an upload (``CONTROL_TIMEOUT_S``). The stop is sent again later.
+STOP_TIMEOUT_S = 600.0
+
 
 def serving_engine_config(
     engine: str,
@@ -463,13 +467,14 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         return len(self.unstarted)
 
     def stop_unstarted(self) -> None:
-        """Stop each group of ``unstarted``, and forget the ones that stopped; log the error of each other one. Raise
-        ``InferenceOwnerLostError`` when another owner took the engines."""
         for name in tuple(self.unstarted):
             self.stop_unstarted_group(name)
+            if name not in self.unstarted:
+                return
 
     def stop_unstarted_group(self, name: str) -> None:
-        """Stop the group ``name`` of ``unstarted``, as ``stop_unstarted`` does."""
+        """Stop the group ``name`` of ``unstarted`` and forget it, or log why it did not stop. Raise
+        ``InferenceOwnerLostError`` when another owner took the engines."""
         try:
             self.stop_group(name, self.unstarted[name])
         except InferenceOwnerLostError:
@@ -488,7 +493,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
             with closing(self.control(engines.base_url)) as control:
-                control.call(*remote.STOP)
+                control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
             # Only after the stop: until then the component's GPUs are not free for another group.
             self.placements.pop(name, None)
 

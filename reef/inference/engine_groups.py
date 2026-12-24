@@ -142,7 +142,8 @@ class EngineGroupLauncher(ABC):
         """
 
     def stop_unstarted(self) -> None:
-        """Stop again the groups that ``unstarted_group_count`` counts; one that does not stop stays counted.
+        """Stop again the groups that ``unstarted_group_count`` counts, until one stopped, which is enough for one more
+        group; each other one stays counted.
         ``InferenceOwnerLostError`` when another owner took the engines. The default has no such group."""
         return
 
@@ -513,7 +514,9 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def release(self, name: str) -> None:
         """Forget the binding of the group ``name`` and make the group idle, with its engines paused.
 
-        A group whose engines do not pause stops instead (``retire``). ``InferenceOwnerLostError`` when another owner
+        A group whose engines do not pause stops instead (``retire``). ``ReefError`` when they did not stop either:
+        the group's route may still answer, so the caller must not count it as stopped. The group is then in
+        ``retiring``, and no later release tries it again. ``InferenceOwnerLostError`` when another owner
         took the engines: the group then goes to ``retiring``, and this process must serve no more.
         """
         group = self.groups.pop(name)
@@ -525,9 +528,13 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         except InferenceOwnerLostError:
             self.retiring[name] = group
             raise
-        except Exception:
+        except Exception as error:
             logger.exception("the engine group %s did not pause after its release, so it stops", name)
             self.retire(name, group)
+            if name in self.retiring:
+                raise ReefError(
+                    f"the engine group {name} neither paused nor stopped, so its route may still answer"
+                ) from error
         else:
             self.idle[name] = group
 
