@@ -32,7 +32,8 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.api.streaming import frame_for_codex_from_payload, parse_sse_payload
+from reef.inference.api.streaming import frame_for_codex_from_payload
+from reef.inference.chat_streaming import parse_sse_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream

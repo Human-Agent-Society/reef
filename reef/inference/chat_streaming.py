@@ -9,11 +9,14 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
+
+#: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
+RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
 
 UNSET_SSE_PAYLOAD = object()
 
@@ -56,6 +59,41 @@ def payload_failure(parsed: object) -> str | None:
     ):
         return "the provider reported a stream error"
     return None
+
+
+def parse_sse_payload(data: str) -> dict[str, Any] | None:
+    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, or non-objects."""
+    if not data or data == SSE_DONE:
+        return None
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
+    """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
+    if path == "/v1/chat/completions":
+        return data == SSE_DONE
+    if payload is None:
+        return False
+    if path == "/v1/messages":
+        return payload.get("type") == "message_stop"
+    if path == "/v1/responses":
+        return payload.get("type") in RESPONSES_TERMINAL_EVENTS
+    return False
+
+
+def frame_ends_stream(path: str, frame: bytes) -> bool:
+    """Whether the SSE ``frame`` tells a client of the route ``path`` that its stream is over.
+
+    True when a payload of the frame is the terminal event of ``path`` (``is_terminal_sse_payload``), or when the
+    frame reports a failure (``sse_failure``). A stream that ends with no such frame was cut.
+    """
+    return sse_failure(frame) is not None or any(
+        is_terminal_sse_payload(path, data, parse_sse_payload(data)) for data in frame_payloads(frame)
+    )
 
 
 async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:
@@ -557,6 +595,9 @@ __all__ = [
     "_OpenAIChunkWriter",
     "_StreamWriter",
     "argument_text",
+    "frame_ends_stream",
+    "is_terminal_sse_payload",
+    "parse_sse_payload",
     "remaining_tool_arguments",
     "sse_json_events",
     "stream_error_frame",

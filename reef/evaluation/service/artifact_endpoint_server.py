@@ -15,8 +15,9 @@ from contextlib import suppress
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import MODEL_CALL_ROUTES
+from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSEFrameDecoder
 
+from reef.inference.chat_streaming import frame_ends_stream
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
 
@@ -119,19 +120,25 @@ async def relay_opened_stream(
     responder: ArtifactCallResponder,
     opened: OpenedStream,
     *,
+    route: str,
     deadline: float,
 ) -> web.StreamResponse:
-    """Relay ``opened`` over aiohttp ``StreamResponse`` and always close it before returning.
+    """Relay ``opened``, the answer of ``route``, over aiohttp ``StreamResponse`` and always close it before returning.
 
     A stream that fails, passes ``deadline``, or is cut because its rollout ended closes the connection: the client
-    reads a transport error, not a complete answer. A stream whose chunks end normally gets a normal end of the body.
+    reads a transport error, not a complete answer. So does an SSE stream whose chunks end before an event that ends
+    it (``frame_ends_stream``). Any other stream whose chunks end normally gets a normal end of the body.
     """
     stream = opened.stream
     lowered = {name.lower(): value for name, value in stream.headers.items()}
+    content_type = lowered.get("content-type", "text/event-stream")
+    decoder = SSEFrameDecoder()
+    # Only an event stream names its own end.
+    ended = "text/event-stream" not in content_type.lower()
     response = web.StreamResponse(
         status=stream.status,
         headers={
-            "Content-Type": lowered.get("content-type", "text/event-stream"),
+            "Content-Type": content_type,
             "Cache-Control": "no-cache",
         },
     )
@@ -148,8 +155,15 @@ async def relay_opened_stream(
                     if responder.closed.is_set():
                         break
                     await response.write(chunk)
+                    ended = ended or any(frame_ends_stream(route, frame) for frame in decoder.feed(chunk))
                 else:
-                    complete = True
+                    # The last event can lack the empty line that ends it.
+                    complete = ended or frame_ends_stream(route, decoder.finish())
+                    if not complete:
+                        logger.warning(
+                            "a stream of artifact %s ended without its final event",
+                            responder.sampled_artifact.artifact_id,
+                        )
         except TimeoutError:
             logger.warning("a stream of artifact %s timed out", responder.sampled_artifact.artifact_id)
         except asyncio.CancelledError:
@@ -233,7 +247,7 @@ class EndpointRegistration:
                     return json_error_response(504, "the model call timed out")
                 if not isinstance(body, OpenedStream):
                     return json_payload_response(status, body)
-                return await relay_opened_stream(request, self.responder, body, deadline=deadline)
+                return await relay_opened_stream(request, self.responder, body, route=route, deadline=deadline)
 
             task = loop.create_task(run_call(), context=ctx)
             self.inflight_tasks.add(task)
