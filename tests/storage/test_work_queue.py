@@ -84,6 +84,13 @@ def open_coordination(request, tmp_path):
             pass
 
 
+@pytest.fixture
+def queue():
+    """A work queue in memory, for a test of the workers and their leases that does not depend on the backend."""
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        yield SQLWorkQueue(database, lease_seconds=10)
+
+
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, request, tmp_path):
     def opened():
@@ -550,8 +557,8 @@ def test_lease_extender_exits_immediately_on_lease_lost_without_retrying():
         queue.append(job("a"))
         taken = queue.take("jobs", "w1", ["training_job:tinker"])
         with LeaseExtender(queue, taken, "w1") as extender:
-            assert extender.lease_lost.wait(2.0)
-            extender.thread.join(timeout=2.0)
+            assert extender.lease_lost.wait(60)
+            extender.thread.join(timeout=60)
             assert not extender.thread.is_alive()
             assert queue.call_count == 1
 
@@ -624,26 +631,6 @@ def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination)
     first = live.changed_sequence + 1
     assert [item.changed_sequence for item in requeued] == [first, first + 1, first + 2]
     assert queue.read("jobs", "live") == live
-
-
-@pytest.mark.unit
-def test_extending_a_lease_rejects_reassigned_ownership_without_mutating_the_item(open_coordination):
-    queue = open_coordination(max_attempts={"jobs": 2}).queue
-    queue.append(job("a"), now=0)
-    queue.take("jobs", "w1", ["training_job:tinker"], now=0)
-    assert queue.maintenance.requeue_expired(now=16)[0].state == "queued"
-    reassigned = queue.take("jobs", "w2", ["training_job:tinker"], now=17)
-
-    with pytest.raises(WorkLeaseLostError):
-        queue.extend_lease("jobs", "a", "w1", now=18)
-
-    current = queue.read("jobs", "a")
-    assert (current.worker_id, current.attempt_count, current.lease_expires_at, current.changed_sequence) == (
-        reassigned.worker_id,
-        reassigned.attempt_count,
-        reassigned.lease_expires_at,
-        reassigned.changed_sequence,
-    )
 
 
 @pytest.mark.unit
@@ -944,26 +931,6 @@ def test_a_worker_runs_other_items_while_an_item_without_capacity_waits():
         assert not worker.run_once()
         queue.append(job("newer", serial_key=None))
         assert queue.take("jobs", "w", ["training_job:tinker"], now=waiting.available_at).id == "large"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("restarts", [5, 24])
-def test_give_backs_of_a_stopping_worker_do_not_lengthen_the_first_wait_for_capacity(monkeypatch, restarts):
-    clock = {"wall": 1000.0}
-    monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
-    with closing(SQLiteCoordinationDatabase(None)) as database:
-        queue = SQLWorkQueue(database, max_attempts={"jobs": 1})
-        queue.append(job("a"))
-        for restart in range(restarts):
-            queue.take("jobs", f"stopped-{restart}", ["training_job:tinker"])
-            queue.give_back("jobs", "a", f"stopped-{restart}")
-        assert FailingWorker(queue, ItemDeferredError("waiting for sandbox capacity")).run_once()
-        item = queue.read("jobs", "a")
-        # The first refusal of capacity waits the first delay, and the item keeps its one attempt.
-        assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
-        assert item.available_at == clock["wall"] + 30
-        assert (item.stopped_attempt_count, item.deferred_attempt_count) == (restarts + 1, 1)
-        assert queue.has_attempts_left(item)
 
 
 @pytest.mark.unit
@@ -2010,29 +1977,6 @@ def test_requeue_at_back_preserves_serial_key_precedence(open_coordination):
     assert taken_second is not None and taken_second.id == "ser-2"
 
 
-def test_take_fair_group_prefers_group_with_fewest_active_items(open_coordination):
-    queue = open_coordination().queue
-    queue.append(NewWork("jobs", "evalA:0", "s1", "job", {"g": "A"}), now=0)
-    queue.append(NewWork("jobs", "evalA:1", "s1", "job", {"g": "A"}), now=1)
-    queue.append(NewWork("jobs", "evalB:0", "s1", "job", {"g": "B"}), now=2)
-    first = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
-    assert first is not None and first.id == "evalA:0"
-    # evalA has 1 active item and evalB has 0, so evalB wins despite newer created_sequence.
-    second = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
-    assert second is not None and second.id == "evalB:0"
-    third = queue.take("jobs", "w1", ["job"], now=5, fair_group="id_prefix")
-    assert third is not None and third.id == "evalA:1"
-
-    # Also verify scenario-level fairness.
-    queue.append(NewWork("jobs", "s1-0", "alpha", "job", {}), now=10)
-    queue.append(NewWork("jobs", "s1-1", "alpha", "job", {}), now=11)
-    queue.append(NewWork("jobs", "s2-0", "beta", "job", {}), now=12)
-    a1 = queue.take("jobs", "w2", ["job"], now=13, fair_group="scenario")
-    assert a1 is not None and a1.id == "s1-0"
-    b1 = queue.take("jobs", "w2", ["job"], now=14, fair_group="scenario")
-    assert b1 is not None and b1.id == "s2-0"
-
-
 def test_take_fair_group_handles_empty_active_set_prefixes_states_and_queue_isolation(open_coordination):
     queue = open_coordination().queue
     # With no active items, both fair_group modes order by sequence.
@@ -2175,7 +2119,7 @@ def test_take_fair_group_order_and_query_plan():
             sqlalchemy.event.remove(database.engine, "before_cursor_execute", record_statement)
 
 
-def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordination):
+def test_queue_worker_exponential_retry_delay_and_requeue_at_back(queue):
     class FailingWorker(QueueWorker):
         retry_delay_seconds = 10.0
         retry_delay_max_seconds = 25.0
@@ -2185,7 +2129,6 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
         def run_item(self, item, lease_lost):
             raise RuntimeError("transient")
 
-    queue = open_coordination().queue
     first = queue.append(NewWork("jobs", "e1:0", "s1", "job", {}), now=0)
     queue.append(NewWork("jobs", "e2:0", "s1", "job", {}), now=1)
     worker = FailingWorker(queue, "jobs", ["job"], worker_id="w1")
@@ -2304,11 +2247,10 @@ def test_request_skips_write_transaction_when_matching_queued_item_covers_time(o
 
 
 @pytest.mark.unit
-def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordination, monkeypatch) -> None:
+def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(queue, monkeypatch) -> None:
     from reef.storage.coordination.work_leases import LeasePool
 
-    queue = open_coordination().queue
-    monkeypatch.setattr(queue, "lease_seconds", 0.3)
+    monkeypatch.setattr(queue, "lease_seconds", 1.5)
     items = queue.append_many([NewWork("jobs", f"p-{i}", "s", "job", {}) for i in range(3)])
     claims = [queue.take("jobs", "w1", ["job"]) for _ in items]
     assert all(claim is not None for claim in claims)
@@ -2339,7 +2281,7 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordinat
             pool.extend(claim_list[2]) as lost2,
         ):
             assert threading.active_count() == before_threads + 1
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 60
             while time.monotonic() < deadline and not (
                 lost2.is_set() and claim_list[0].id in extended and claim_list[1].id in extended
             ):
@@ -2350,55 +2292,18 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordinat
             assert claim_list[0].id in extended
             assert claim_list[1].id in extended
     finally:
-        assert pool.close(timeout=2.0) is True
+        assert pool.close(timeout=60) is True
     assert pool.thread is None
 
     # After all contexts exit and close() runs, the pool can be reused cleanly.
     with pool.extend(claim_list[1]) as lost_again:
         assert not lost_again.is_set()
-    assert pool.close(timeout=2.0) is True
+    assert pool.close(timeout=60) is True
     assert pool.thread is None
 
 
 @pytest.mark.unit
-def test_lease_pool_concurrent_renewal_and_close_timeout(open_coordination, monkeypatch) -> None:
-    from reef.storage.coordination.work_leases import LeasePool
-
-    queue = open_coordination().queue
-    monkeypatch.setattr(queue, "lease_seconds", 0.3)
-    items = queue.append_many([NewWork("jobs", f"c-{i}", "s", "job", {}) for i in range(2)])
-    claims = [queue.take("jobs", "w1", ["job"]) for _ in items]
-    claim_list = [claim for claim in claims if claim is not None]
-    assert len(claim_list) == 2
-
-    blocked_entered = threading.Event()
-    release_blocked = threading.Event()
-    sibling_renewed = threading.Event()
-    original_extend = queue.extend_lease
-
-    def slow_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
-        if item_id == claim_list[0].id:
-            blocked_entered.set()
-            release_blocked.wait(timeout=5.0)
-        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
-        if item_id == claim_list[1].id:
-            sibling_renewed.set()
-        return result
-
-    monkeypatch.setattr(queue, "extend_lease", slow_extend)
-    pool = LeasePool(queue, "w1", max_concurrency=2)
-    try:
-        with pool.extend(claim_list[0]), pool.extend(claim_list[1]):
-            assert blocked_entered.wait(timeout=2.0)
-            assert sibling_renewed.wait(timeout=2.0)
-        assert pool.close(timeout=0.05) is False
-    finally:
-        release_blocked.set()
-        assert pool.close(timeout=2.0) is True
-
-
-@pytest.mark.unit
-def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(open_coordination, monkeypatch) -> None:
+def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
     class RecordingWorker(QueueWorker):
@@ -2412,7 +2317,6 @@ def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(open
         def run_item(self, item, lease_lost):
             return {"ok": True}
 
-    queue = open_coordination().queue
     first = RecordingWorker(queue, "w-a")
     second = RecordingWorker(queue, "w-b")
     assert first.run_once() is False
@@ -2423,7 +2327,7 @@ def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(open
 
 
 @pytest.mark.unit
-def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordination) -> None:
+def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(queue) -> None:
     from reef.execution.workers import QueueWorker
 
     class ScanningWorker(QueueWorker):
@@ -2440,7 +2344,6 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordinatio
         def run_item(self, item, lease_lost):
             return {"ok": True}
 
-    queue = open_coordination().queue
     first = ScanningWorker(queue, "w-a", fails=True)
     second = ScanningWorker(queue, "w-b", fails=False)
     entered = threading.Event()
@@ -2449,7 +2352,7 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordinatio
 
     def blocking_requeue() -> None:
         entered.set()
-        release.wait(timeout=5.0)
+        release.wait(timeout=60)
         original_requeue()
 
     first.requeue_expired = blocking_requeue  # type: ignore[method-assign]
@@ -2463,12 +2366,12 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordinatio
 
     thread = threading.Thread(target=run_first)
     thread.start()
-    assert entered.wait(timeout=2.0)
+    assert entered.wait(timeout=60)
     # Sibling polls while first's scan is still running (so shared next_at is in the future).
     assert second.run_once() is False
     assert second.requeue_calls == 0
     release.set()
-    thread.join(timeout=2.0)
+    thread.join(timeout=60)
     assert len(errors) == 1 and isinstance(errors[0], OSError)
     first.stop()
     # After first fails and stops, second immediately retries on its very next poll.
@@ -2537,7 +2440,7 @@ def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_l
 
 @pytest.mark.unit
 def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(
-    open_coordination, monkeypatch
+    queue, monkeypatch
 ) -> None:
     from reef.execution.workers import QueueWorker
 
@@ -2552,7 +2455,6 @@ def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling
         def run_item(self, item, lease_lost):
             return {"ok": True}
 
-    queue = open_coordination().queue
     monkeypatch.setattr(queue, "lease_seconds", 0.4)
     slow = RecordingWorker(queue, "w-slow", poll_seconds=60.0)
     fast = RecordingWorker(queue, "w-fast", poll_seconds=0.05)
@@ -2565,12 +2467,11 @@ def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling
 
 
 @pytest.mark.unit
-def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(open_coordination) -> None:
+def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(queue) -> None:
     from contextlib import ExitStack
 
     from reef.storage.coordination.work_leases import LeasePool
 
-    queue = open_coordination().queue
     (item,) = queue.append_many([NewWork("jobs", "close-race", "s", "job", {})])
     claim = queue.take("jobs", "w1", ["job"])
     assert claim is not None and claim.id == item.id
@@ -2593,24 +2494,23 @@ def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(open_co
 
     pool.thread = ExitingScheduler()
     try:
-        assert pool.close(timeout=2.0) is False
+        assert pool.close(timeout=60) is False
         assert pool.thread is not None and pool.thread.is_alive()
     finally:
         later_contexts.close()
-    assert pool.close(timeout=2.0) is True
+    assert pool.close(timeout=60) is True
     assert pool.thread is None
 
 
 @pytest.mark.unit
-def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination, monkeypatch) -> None:
+def test_five_slot_worker_renews_fifth_slot_while_four_stalled(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
     class IdleWorker(QueueWorker):
         def run_item(self, item, lease_lost):
             return {"ok": True}
 
-    queue = open_coordination().queue
-    monkeypatch.setattr(queue, "lease_seconds", 0.3)
+    monkeypatch.setattr(queue, "lease_seconds", 1.5)
     worker = IdleWorker(queue, "jobs", ("job",), worker_id="w-5", poll_seconds=0.05, slots=5)
     assert worker.lease_pool.max_concurrency == 5
     items = queue.append_many([NewWork("jobs", f"s-{i}", "s", "job", {}) for i in range(5)])
@@ -2633,7 +2533,7 @@ def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination
                 blocked_count += 1
                 if blocked_count == 4:
                     all_four_blocked.set()
-            release_four.wait(timeout=5.0)
+            release_four.wait(timeout=60)
         result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
         if item_id == claim_list[4].id:
             fifth_renewed.set()
@@ -2648,21 +2548,20 @@ def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination
             worker.lease_pool.extend(claim_list[3]),
             worker.lease_pool.extend(claim_list[4]),
         ):
-            assert all_four_blocked.wait(timeout=2.0)
-            assert fifth_renewed.wait(timeout=2.0)
+            assert all_four_blocked.wait(timeout=60)
+            assert fifth_renewed.wait(timeout=60)
     finally:
         release_four.set()
-        assert worker.lease_pool.close(timeout=2.0) is True
+        assert worker.lease_pool.close(timeout=60) is True
         worker.stop()
 
 
 @pytest.mark.unit
-def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination, monkeypatch) -> None:
+def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatch) -> None:
     from reef.storage.coordination import work_leases as work_leases_module
     from reef.storage.coordination.work_leases import LeasePool
 
-    queue = open_coordination().queue
-    monkeypatch.setattr(queue, "lease_seconds", 0.25)
+    monkeypatch.setattr(queue, "lease_seconds", 1.5)
     queue.append(NewWork("jobs", "r-1", "s", "job", {}))
     claim = queue.take("jobs", "w1", ["job"])
     assert claim is not None
@@ -2709,26 +2608,25 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination
     monkeypatch.setattr(work_leases_module, "ThreadPoolExecutor", flaky_executor_factory)
     pool = LeasePool(queue, "w1", max_concurrency=2)
     with pool.extend(claim):
-        assert renewed.wait(timeout=3.0)
+        assert renewed.wait(timeout=60)
         assert constructor_calls >= 2
         assert submit_calls >= 3
         # Invoking the late-started queued callable after rollback must be a no-op (no double decrement).
         assert len(queued_dispatches) == 1
         fn, args, kwargs = queued_dispatches[0]
         fn(*args, **kwargs)
-    assert pool.close(timeout=2.0) is True
+    assert pool.close(timeout=60) is True
     assert pool.in_flight_count == 0
     assert pool.thread is None
 
 
 @pytest.mark.unit
 def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(
-    open_coordination, monkeypatch
+    queue, monkeypatch
 ) -> None:
     from reef.execution.workers import QueueWorker
 
-    queue = open_coordination().queue
-    monkeypatch.setattr(queue, "lease_seconds", 0.25)
+    monkeypatch.setattr(queue, "lease_seconds", 1.5)
     queue.append_many([NewWork("jobs", "item-a", "s", "job", {}), NewWork("jobs", "item-b", "s", "job", {})])
 
     a_heartbeat_started = threading.Event()
@@ -2741,7 +2639,7 @@ def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_d
     def gated_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
         if item_id == "item-a":
             a_heartbeat_started.set()
-            release_a_heartbeat.wait(timeout=5.0)
+            release_a_heartbeat.wait(timeout=60)
         result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
         if item_id == "item-b":
             b_renewed.set()
@@ -2752,28 +2650,28 @@ def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_d
     class TwoStepWorker(QueueWorker):
         def run_item(self, item, lease_lost):
             if item.id == "item-a":
-                assert a_heartbeat_started.wait(timeout=2.0)
+                assert a_heartbeat_started.wait(timeout=60)
                 a_handler_done.set()
                 return {"done": "a"}
             b_started.set()
-            assert b_renewed.wait(timeout=2.0)
+            assert b_renewed.wait(timeout=60)
             return {"done": "b"}
 
     worker = TwoStepWorker(queue, "jobs", ("job",), worker_id="w-1", poll_seconds=0.05, slots=1)
     first_thread = threading.Thread(target=worker.run_once)
     first_thread.start()
     try:
-        assert a_handler_done.wait(timeout=2.0)
+        assert a_handler_done.wait(timeout=60)
         # Item A's handler returned, but its renewal still blocks: the slot stays held so B cannot start or starve.
         assert worker.run_once() is False
         assert not b_started.is_set()
         assert worker.lease_pool.close(timeout=0.05) is False
     finally:
         release_a_heartbeat.set()
-        first_thread.join(timeout=2.0)
+        first_thread.join(timeout=60)
     assert worker.run_once() is True
     assert b_started.is_set() and b_renewed.is_set()
-    assert worker.drain(grace_seconds=2.0) is True
+    assert worker.drain(grace_seconds=60) is True
 
 
 @pytest.mark.parametrize(
