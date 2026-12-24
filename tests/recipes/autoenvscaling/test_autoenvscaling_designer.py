@@ -232,7 +232,10 @@ def test_a_repository_snapshot_starts_no_gc_that_could_prune_it_while_it_is_copi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "gitconfig"
-    config.write_text("[gc]\n\tauto = 1\n\tautoDetach = false\n")
+    # Both kinds of upkeep are due at once: the gc, and the maintenance task that packs loose objects.
+    config.write_text(
+        '[gc]\n\tauto = 1\n\tautoDetach = false\n[maintenance "loose-objects"]\n\tenabled = true\n\tauto = 1\n'
+    )
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     (tmp_path / "origin").mkdir()
     # Git counts its loose objects by those of the directory objects/17, where it stores each of these texts.
