@@ -10,16 +10,19 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
+from tests.support.component_trainers import WeightsRecipe, harness_recipe, two_trainer_recipe
 from tests.support.recipe_sources import tar_gz
 from tests.support.round_scripts import TOKEN, bearer
-from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, job_sized_stages
 from tests.support.trajectory_uploads import dispatcher_for, served, upload_trajectories
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import factory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
@@ -29,14 +32,21 @@ from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.harness.adapters import get_adapter
+from reef.harness.tree.tree import HarnessTree
+from reef.samples.base import NoSamples
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.jobs.sft import SFTJobData
+from reef.train.jobs.traces import TraceJobData
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 SCENARIO = {**AUTH, "x-reef-scenario": "s"}
 ROUND = "/reef/scenarios/s/rounds/v1"
 REQUEST = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
+#: The fields of a request that trains the harness.
+HARNESS_REQUEST = {"parameters": {"objective": "reefine"}, "component": "harness"}
 #: A method or an algorithm by its reference: either backend could have it.
 REFERENCE = "tests.support.harness_jobs:IdleMethod"
 
@@ -90,6 +100,8 @@ class Deployment:
         self.harness = HarnessJobs(tmp_path / "trees", adapter)
         self.sources = DirectorySources(tmp_path / "sources")
         self.repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+        #: The recipe that ``s`` runs: none by default. A test changes it between two calls of ``run``, as a mount does.
+        self.recipe: Recipe = Recipe()
 
     def live(self, *components: str) -> LiveObjects:
         """The live objects of the deployment, with the training backends of ``components`` alone."""
@@ -106,7 +118,7 @@ class Deployment:
         returns. Each call is a new process of the deployment on the same stores. The scenario ``s`` exists, and its
         trajectory set ``pick`` holds ``t1``."""
         live = self.live(*(components or ("weights", "harness")))
-        dispatcher = dispatcher_for(self.tmp_path, Recipe(), self.repository, live=live)
+        dispatcher = dispatcher_for(self.tmp_path, self.recipe, self.repository, live=live)
         dispatcher.lifecycle.round_loop.stop()
 
         async def with_scenario(client: TestClient) -> None:
@@ -209,10 +221,38 @@ def starts(dispatcher: Dispatcher) -> dict[str, str]:
     return {component: artifact["training_start"] for component, artifact in artifacts.items()}
 
 
-def lone_trainer(monkeypatch: pytest.MonkeyPatch, component: str) -> None:
+def harness_head(current: Scenario) -> dict[str, str]:
+    """The files that the next harness job of ``current`` builds on, as a round of a recipe reads them."""
+    return dict(
+        ScenarioArtifactFiles(
+            name="s",
+            store=current.store,
+            repository=current.repository,
+            components=current.components,
+            stores=current.commit_artifacts.stores,
+        )
+        .head("harness")
+        .files
+    )
+
+
+def trained_counts(current: Scenario) -> dict[str, int]:
+    """How many times each trainer of ``current`` trained ``t1``, by the trainer's key."""
+    return dict(current.store.training_state.train_counts(["t1"])["t1"])
+
+
+def job_state(current: Scenario, component: str) -> JobLoopState:
+    """The job state of the trainer of ``component``."""
+    return JobLoopState.from_dict(current.trainer_for(component).state)
+
+
+def lone_trainer(monkeypatch: pytest.MonkeyPatch, component: str, *, older: bool = True) -> None:
     """Have a scenario without a recipe train ``component`` alone on requests, as Reef did on a deployment with both
-    backends before each component had a trainer."""
+    backends before each component had a trainer. With ``older``, the scenario also stores no ``TrainerStores``, as
+    before."""
     monkeypatch.setattr(factory, "request_components", lambda recipe, live, settings: (component,))
+    if older:
+        monkeypatch.setattr(SQLiteScenarioStorage, "keep_trainer_stores", lambda storage, name, stores: stores)
 
 
 @pytest.mark.integration
@@ -327,10 +367,7 @@ def test_a_scenario_that_trained_weights_alone_goes_on_beside_its_harness(tmp_pa
         # A weights commit between two harness jobs does not move the tree that the next one builds on.
         await train(client)
         current = await settled(dispatcher, 6)
-        files = ScenarioArtifactFiles(
-            name="s", store=current.store, repository=current.repository, components=current.components
-        )
-        assert files.head("harness").files["rules.md"] == "job 2\n"
+        assert harness_head(current)["rules.md"] == "job 2\n"
 
     deployment.run(restarted)
 
@@ -412,5 +449,227 @@ def test_a_resend_is_the_same_request_whether_it_names_the_component_or_not(tmp_
         await train(client, 409, agent_record_id="one", component="harness")
         await settled(dispatcher, 1)
         assert len(deployment.weights.jobs) == 1 and deployment.harness.jobs == []
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mounted", ["harness", "weights", "both"])
+def test_a_mounted_recipe_goes_on_with_the_stores_of_its_component(tmp_path: Path, mounted: str) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def train_both(client: TestClient, dispatcher: Dispatcher) -> None:
+        await train(client)
+        await train(client, **HARNESS_REQUEST)
+        current = await settled(dispatcher, 2)
+        assert trained_counts(current) == {"": 1, "harness": 1}
+
+    deployment.run(train_both)
+    harness = harness_recipe(job_sized_stages(PipelineSpec(NoSamples, TraceJobData)), training_mode="manual")
+    weights = WeightsRecipe(
+        pipeline_stages=job_sized_stages(PipelineSpec(NoSamples, SFTJobData)), training_mode="manual"
+    )
+    both = two_trainer_recipe(weights=weights, harness=harness, training_mode="manual")
+    deployment.recipe = {"harness": harness, "weights": weights, "both": both}[mounted]
+    component = "weights" if mounted == "weights" else "harness"
+    key = "" if component == "weights" else "harness"
+    request = {"component": component}
+
+    async def go_on(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert len(current.trainers) == (2 if mounted == "both" else 1)
+        before = job_state(current, component)
+        assert before.finished_jobs == 1 and before.last_job is not None
+        consumed = {identifier for record in current.store.history() for identifier in record.consumed_ids}
+        assert current.store.training_state.consumed_record_ids(key) <= consumed
+        assert current.trainer_for(component).consumed_among(sorted(consumed))
+        await train(client, **request)
+        current = await settled(dispatcher, 3)
+        assert trained_counts(current) == {"": 1, "harness": 1, key: 2}
+
+    deployment.run(go_on)
+
+    async def restarted(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert job_state(current, component).finished_jobs == 2
+        assert trained_counts(current) == {"": 1, "harness": 1, key: 2}
+
+    deployment.run(restarted)
+    deployment.recipe = Recipe()
+
+    async def unmounted(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        finished = {name: job_state(current, name).finished_jobs for name in ("weights", "harness")}
+        assert finished == {"weights": 1, "harness": 1, component: 2}
+        await train(client)
+        await train(client, **HARNESS_REQUEST)
+        current = await settled(dispatcher, 5)
+        assert trained_counts(current) == {"": 2, "harness": 2, key: 3}
+
+    deployment.run(unmounted)
+
+
+@pytest.mark.integration
+def test_a_time_with_one_trainer_leaves_the_other_one_its_stores(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def train_weights(client: TestClient, dispatcher: Dispatcher) -> None:
+        await train(client)
+        assert trained_counts(await settled(dispatcher, 1)) == {"": 1}
+
+    async def harness_alone(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert [entry.component for entry in current.trainers] == ["harness"]
+        # The state of the weights trainer is not the harness trainer's.
+        jobs = len(deployment.harness.jobs)
+        assert job_state(current, "harness").finished_jobs == jobs
+        # The scenario has one trainer, so a request needs no component, and it keeps the one that it gets.
+        filed = await train(client, parameters={"objective": REFERENCE})
+        current = await settled(dispatcher, 2 + jobs)
+        assert deployment.harness.jobs[-1].request_id == filed["request_id"]
+        assert trained_counts(current) == {"": 1, "harness": 1 + jobs}
+        assert current.store.history()[-1].component == "harness"
+
+    async def both(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert job_state(current, "weights").finished_jobs == 1
+        assert job_state(current, "harness").finished_jobs == 2
+        assert harness_head(current)["rules.md"] == "job 2\n"
+        await train(client)
+        assert trained_counts(await settled(dispatcher, 4)) == {"": 2, "harness": 2}
+
+    deployment.run(train_weights)
+    with monkeypatch.context() as patch:
+        lone_trainer(patch, "harness", older=False)
+        deployment.run(harness_alone)
+        deployment.run(harness_alone)
+    deployment.run(both)
+
+
+@pytest.mark.integration
+def test_a_deployment_that_lost_a_backend_refuses_the_scenario_and_changes_nothing(tmp_path: Path) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def train_both(client: TestClient, dispatcher: Dispatcher) -> None:
+        await train(client)
+        await train(client, **HARNESS_REQUEST)
+        await settled(dispatcher, 2)
+
+    async def refused(client: TestClient, dispatcher: Dispatcher) -> None:
+        raise AssertionError("the scenario loaded")
+
+    async def go_on(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert [job_state(current, name).finished_jobs for name in ("weights", "harness")] == [1, 1]
+        await train(client)
+        await train(client, **HARNESS_REQUEST)
+        assert trained_counts(await settled(dispatcher, 4)) == {"": 2, "harness": 2}
+
+    deployment.run(train_both)
+    for component in ("harness", "weights"):
+        with pytest.raises(AssertionError, match="a deployment that serves one component cannot reopen it"):
+            deployment.run(refused, component)
+    deployment.run(go_on)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("older", [True, False], ids=["stored by an older release", "stored now"])
+def test_a_harness_that_trained_first_keeps_the_unnamed_stores(tmp_path: Path, monkeypatch, older: bool) -> None:
+    deployment = Deployment(tmp_path)
+    tree = tmp_path / "tree"
+    HarnessTree({"rules.md": "imported\n"}).write(tree)
+    (tmp_path / "stored").mkdir()
+    selected: list[str] = []
+
+    async def select_start(client: TestClient, dispatcher: Dispatcher) -> None:
+        imported = dispatcher.artifacts.import_artifact(
+            "s",
+            DirectorySource(tree, source_version="", link=False),
+            "harness",
+            source={"uri": tree.as_uri(), "version": ""},
+            directory=tmp_path / "stored",
+        ).artifact_id
+        dispatcher.artifacts.train_from("s", imported, "harness")
+        selected.append(imported)
+
+    async def has_start(client: TestClient, dispatcher: Dispatcher) -> None:
+        # No job ran yet: only the start tells what the harness trainer goes on from.
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert starts(dispatcher)["harness"] == selected[0]
+        assert harness_head(current)["rules.md"] == "imported\n"
+
+    async def first_harness_job(client: TestClient, dispatcher: Dispatcher) -> None:
+        await has_start(client, dispatcher)
+        assert trained_counts(await harness_trained(client, dispatcher, 1)) == {"": 1}
+
+    async def both(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert (job_state(current, "harness").finished_jobs, job_state(current, "weights").finished_jobs) == (1, 0)
+        assert harness_head(current)["rules.md"] == "job 1\n"
+        await train(client, component="weights")
+        assert trained_counts(await settled(dispatcher, 2)) == {"": 1, "weights": 1}
+
+    async def harness_again(client: TestClient, dispatcher: Dispatcher) -> None:
+        assert trained_counts(await harness_trained(client, dispatcher, 3)) == {"": 2, "weights": 1}
+
+    with monkeypatch.context() as patch:
+        lone_trainer(patch, "harness", older=older)
+        deployment.run(select_start)
+        deployment.run(has_start)
+    # The start is the harness trainer's also beside a weights trainer.
+    deployment.run(has_start)
+    with monkeypatch.context() as patch:
+        lone_trainer(patch, "harness", older=older)
+        deployment.run(first_harness_job)
+    deployment.run(both)
+    with monkeypatch.context() as patch:
+        lone_trainer(patch, "harness", older=older)
+        deployment.run(harness_again)
+
+
+async def harness_trained(client: TestClient, dispatcher: Dispatcher, jobs: int) -> Scenario:
+    """The scenario after one more harness job, its job ``jobs`` of any trainer."""
+    await train(client, **HARNESS_REQUEST)
+    return await settled(dispatcher, jobs)
+
+
+@pytest.mark.integration
+def test_a_failed_request_does_not_hold_a_trainer_without_a_start(tmp_path: Path) -> None:
+    deployment = Deployment(tmp_path, adapter="python")
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        harness = current.trainer_for("harness")
+        assert job_state(current, "harness").start is None
+        gone = TrainingRequest(text="old", session="", artifact_id="", id="gone", component="harness")
+        waiting = replace(gone, id="waiting")
+        current.training_requests.file(gone)
+        current.training_requests.mark_failed("gone", "the scenario does not train it")
+        current.training_requests.file(waiting)
+        async with asyncio.timeout(20):
+            while not harness.consumed_among(["gone"]):
+                current.refresh_requests()
+                dispatcher.lifecycle.work.local_workers.wake(current)
+                await asyncio.sleep(0.02)
+        # A request that submits a job still waits for a start.
+        assert harness.consumed_among(["waiting"]) == set() and not harness.accepts_job()
+        assert deployment.harness.jobs == []
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_an_older_control_refuses_the_job_state_of_a_trainer_beside_the_owner(tmp_path: Path) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        await train(client)
+        weights = (await settled(dispatcher, 1)).store.history()[-1]
+        await train(client, **HARNESS_REQUEST)
+        harness = (await settled(dispatcher, 2)).store.history()[-1]
+        # An older release accepts these keys alone, and it restores the newest training commit whatever its component.
+        assert set(weights.algorithm_state) == {"start", "jobs", "finished_jobs", "last_job"}
+        assert set(harness.algorithm_state) == {"start", "jobs", "finished_jobs", "last_job", "component"}
+        assert harness.algorithm_state["component"] == "harness"
 
     deployment.run(check)

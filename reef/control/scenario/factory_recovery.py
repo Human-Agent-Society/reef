@@ -11,10 +11,11 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError, artifact_com
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository, selection_digest
-from reef.control.trainers.trainer_types import record_component, unnamed_component
+from reef.control.trainers.trainer_types import job_component, record_component
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import SnapshotComponents
+from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT, SnapshotComponents
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import (
     UNLOCATED_SNAPSHOT,
@@ -169,16 +170,66 @@ class RecoveredTrainerState:
     committed_ids: frozenset[str]
 
 
+def decided_trainer_stores(
+    records: Sequence[CommitRecord], trained: tuple[str, ...], *, named: bool
+) -> tuple[TrainerStores, bool]:
+    """The ``TrainerStores`` of a scenario of several components that stored none, and whether they are certain.
+
+    ``records`` is its commit history, ``trained`` the components that its trainers train now, and ``named`` whether
+    a composite recipe gives each trainer its name. A scenario that an older Reef stored has the first of these as the
+    owner:
+
+    1. The component of the newest unnamed commit that tells one: the backend of its job (``job_component``), or for a
+       training start the component of the record that made the artifact.
+    2. The component of its one trainer.
+    3. ``weights``, which is the one that an older Reef trained on requests alone.
+
+    The owner keeps the key that its newest training commit used. Without such a commit, the key is ``""``, or the
+    owner's name with ``named``. The value is certain when the history tells the owner or a trainer trains: a process
+    without the training backends stores nothing.
+    """
+    owner = next(
+        (found for index in reversed(range(len(records))) if (found := unnamed_owner(records, index)) is not None),
+        None,
+    )
+    certain = owner is not None or bool(trained)
+    if owner is None:
+        owner = trained[0] if trained and WEIGHTS_COMPONENT not in trained else WEIGHTS_COMPONENT
+    stores = TrainerStores(owner)
+    for record in reversed(records):
+        if record.operation == "training" and record_component(record, stores) == owner:
+            return TrainerStores(owner, record.component or ""), certain
+    return TrainerStores(owner, owner if named else ""), certain
+
+
+def unnamed_owner(records: Sequence[CommitRecord], index: int) -> str | None:
+    """The component that the unnamed record ``records[index]`` shows by itself, or None when it names a component or
+    shows none."""
+    record = records[index]
+    if record.component is not None:
+        return None
+    if record.operation != "train_from":
+        return job_component(record)
+    for made in reversed(records[:index]):
+        if made.made_artifact and made.artifact_ids == record.artifact_ids:
+            return made.component or job_component(made)
+    return None
+
+
 def recovered_trainer_states(
-    store: ScenarioStore, records: Sequence[CommitRecord], trainers: Mapping[str, str], components: ScenarioComponents
+    store: ScenarioStore,
+    records: Sequence[CommitRecord],
+    trainer_keys: Mapping[str, str],
+    stores: TrainerStores | None,
 ) -> dict[str, RecoveredTrainerState]:
     """What each trainer of the scenario recovers from its own commits in ``records`` (``committed_records``), by
-    the component that the trainer binds. ``trainers`` maps the component of each trainer to the key of its stores:
-    ``""`` for the trainer whose commits name no component (``ComponentTrainer.unnamed``), else the component.
+    the component that the trainer binds. ``trainer_keys`` maps the component of each trainer to its key in the
+    scenario's stores, and ``stores`` says which component owns the commits that name none.
 
-    The only trainer of a scenario owns every training commit, whether the commit names it or no component. In a
-    scenario that serves several ``components``, a trainer continues the state of its own component's commits alone,
-    also after another recipe trained the scenario (``record_component``).
+    In a scenario of one component, where ``stores`` is None, the only trainer owns every training commit. In a
+    scenario of several, a trainer continues the state of its own component's commits alone, also after another
+    recipe trained the scenario (``record_component``). A trainer of no served component (``RECORDS_COMPONENT``)
+    only reads the records, and takes the newest state.
     Activations and new training starts carry no trainer state, so no
     trainer recovers from them. The records that a trainer's stored samples
     consumed (``TrainingState.consumed_record_ids``) count as consumed too, so a
@@ -188,35 +239,25 @@ def recovered_trainer_states(
     stored (audit-only retention is contract-legal), and pushing one again would
     train it twice. Consumption is permanent, so the union over the whole log
     is the exclusion set; with several trainers each keeps its own share, the rows
-    of its own commits, and the unnamed one those of every commit without a component.
+    of its own commits.
     """
-    unnamed = unnamed_component(records)
-    alone = len(trainers) == 1
-    consumed_by_component: dict[str, set[str]] = {}
-    for record in records:
-        owners = {record_component(record, unnamed)}
-        if record.component is None:
-            owners |= {component for component, key in trainers.items() if not key}
-        for owner in owners:
-            consumed_by_component.setdefault(owner, set()).update(record.consumed_ids)
+    every = frozenset(consumed for record in records for consumed in record.consumed_ids)
     states: dict[str, RecoveredTrainerState] = {}
-    for component, key in trainers.items():
-        every = alone and (components.single or component not in components.names)
-        own = tuple(
+    for component, key in trainer_keys.items():
+        own = [
             record
             for record in records
-            if record.operation == "training" and (every or record_component(record, unnamed) == component)
-        )
-        last = own[-1] if own else None
-        stored = store.training_state.consumed_record_ids(key)
+            if stores is None or component == RECORDS_COMPONENT or record_component(record, stores) == component
+        ]
         committed = (
-            frozenset().union(*consumed_by_component.values())
-            if alone
-            else frozenset(consumed_by_component.get(component, ()))
+            every
+            if len(trainer_keys) == 1
+            else frozenset(consumed for record in own for consumed in record.consumed_ids)
         )
+        last = next((record for record in reversed(own) if record.operation == "training"), None)
         states[component] = RecoveredTrainerState(
             algorithm_state=None if last is None else last.algorithm_state,
-            consumed_ids=stored | committed,
+            consumed_ids=store.training_state.consumed_record_ids(key) | committed,
             committed_ids=committed,
         )
     return states

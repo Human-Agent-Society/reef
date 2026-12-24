@@ -26,6 +26,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
@@ -61,6 +62,7 @@ class Scenario:
     """Scenario aggregate owning one runtime binding, one artifact repository, and one trainer per component.
 
     ``store`` is one session that a ``ScenarioStorage`` opened. Each trainer of ``trainers`` must use its ``records``.
+    ``trainer_stores`` says which component owns the commits that name none; it is None in a scenario of one component.
     """
 
     def __init__(
@@ -79,6 +81,7 @@ class Scenario:
         training_requests: ScenarioTrainingRequests | None = None,
         samples_config: Mapping[str, Mapping[str, Any]] | None = None,
         recipe_setting: Mapping[str, Any] | None = None,
+        trainer_stores: TrainerStores | None = None,
     ) -> None:
         #: The scenario's training requests; None for a scenario built without a training request queue, which takes
         #: no request.
@@ -122,9 +125,9 @@ class Scenario:
         self._repository = repository
         #: Serializes changes to artifacts, serving and training history.
         self.commits = CommitSequence(
-            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record
+            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record, trainer_stores
         )
-        self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers)
+        self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers, trainer_stores)
         self.training_commits = TrainingCommits(
             self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
         )
@@ -483,11 +486,11 @@ class Scenario:
         that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
         request.
 
-        A request goes to the trainer of its component. One that names none goes to the unnamed trainer
-        (``ComponentTrainer.unnamed``), which took every request before the scenario had another trainer, or to every
-        trainer when none is unnamed. A request whose component no trainer trains any more, such as after the mount
-        of another recipe, fails, and a trainer that trains consumes it with a skip row: it does not hold the
-        requests behind it.
+        A request goes to the trainer of its component. One that names none goes to every trainer of a recipe. In a
+        scenario that trains several components on requests alone, it goes to the owner of the unnamed stores
+        (``TrainerStores.owner``), which took every request before the scenario had another trainer. A request whose
+        component no trainer trains any more, such as after the mount of another recipe, fails, and a trainer that
+        trains consumes it with a skip row: it does not hold the requests behind it.
         """
         if self.training_requests is None:
             return
@@ -499,7 +502,8 @@ class Scenario:
         self.training_requests.settle(consumed)
         pending = tuple(request for request in queued if request.id not in consumed)
         failures = self.training_requests.failures()
-        unnamed = next((entry.component for entry in self.trainers if entry.unnamed), None)
+        stores = self.commit_artifacts.stores
+        unnamed = stores.owner if stores is not None and len(self.request_objectives) > 1 else None
         trained = [entry.component for entry in self.trainers if entry.trainer.trains]
         components = {request.id: request.component or unnamed for request in pending}
         for request_id, component in components.items():

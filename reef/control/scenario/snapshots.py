@@ -12,8 +12,10 @@ from typing import Any
 
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.repository import Repository
+from reef.control.trainers.trainer_types import record_component
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
@@ -31,7 +33,10 @@ class ScenarioSnapshots:
         publication_lock: RLock,
         root_source: RootSource,
         root_artifacts: ArtifactSelection,
+        stores: TrainerStores | None = None,
     ) -> None:
+        #: Which component owns the training commits and starts that name none; None in a scenario of one component.
+        self.stores = stores
         self._name = name
         self._repository = repository
         self._store = store
@@ -258,6 +263,8 @@ class ScenarioSnapshots:
                 record.snapshot.revision, components, commit_number, manifests=manifests
             )
             changed = components if record.component is None else (record.component,)
+            if self.stores is not None and record.operation in ("training", "train_from"):
+                changed = (record_component(record, self.stores),)
             if record.made_artifact:
                 for name in changed:
                     artifact_id = bound.get(name)

@@ -14,7 +14,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
 
@@ -51,9 +51,8 @@ class ComponentTrainer:
     """One trainer and the snapshot component that it evolves.
 
     Values: ``component`` is a non-empty component name, and ``trainer`` is a ``Trainer``; the constructor checks both.
-    ``unnamed`` is whether the training commits of the trainer name no component, also beside another trainer: its
-    stores then have the key ``""``, which is the ``train_counts`` key of a commit without a component. A scenario of
-    one trainer names none in any case. At most one trainer of a scenario is unnamed.
+    ``key`` is the trainer's key in the scenario's stores (``TrainerStores.key_of``), and the component that its
+    training commits name: the component's name, or ``""`` for a trainer whose commits name none.
 
     Purpose: ``reef.control.trainers.builder.build_trainers`` makes them, and the scenario's committer reads the
     trainer of each component.
@@ -61,7 +60,7 @@ class ComponentTrainer:
 
     component: str
     trainer: Trainer
-    unnamed: bool = False
+    key: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.component, str) or not self.component:
@@ -210,22 +209,25 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         a trainer has no start: its jobs start from the artifacts that their requests name.
         """
         if algorithm_state is not None:
-            return dict(algorithm_state)
+            state = dict(algorithm_state)
+            if job_loop is not None and state.get("component") != job_loop.state_component:
+                state = replace(JobLoopState.from_dict(state), component=job_loop.state_component).to_dict()
+            return state
         if job_loop is None:
             return {}
         if root is None:
             raise ValueError(f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root")
         if root.source.empty_weights:
-            return JobLoopState(None).to_dict()
+            return JobLoopState(None, component=job_loop.state_component).to_dict()
         try:
             start = job_loop.component.root_start(root)
         except ValueError as exc:
             if not needs_root_start:
-                return JobLoopState(None).to_dict()
+                return JobLoopState(None, component=job_loop.state_component).to_dict()
             raise TrainingStartRefusedError(
                 f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
             ) from exc
-        return JobLoopState(start).to_dict()
+        return JobLoopState(start, component=job_loop.state_component).to_dict()
 
     def __init__(
         self,
@@ -380,11 +382,14 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             return self._job_loop is not None and bool(JobLoopState.from_dict(self._state).jobs)
 
     def accepts_job(self) -> bool:
-        """Whether the trainer submits its next job now (``JobLoop.accepts_job``). The next job continues the
-        training start unless it is the job of a request that names ``train_from``. The caller holds the lock."""
+        """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
+        job of a request that names ``train_from`` (``JobLoop.accepts_job``). A failed request submits no job
+        (``TrainerJobs.skip_failed_request``): it needs no start and waits for no job. The caller holds the lock."""
         if self._job_loop is None:
             return False
         request = self._pipeline.sample_reads.next_request()
+        if request is not None and self._pipeline.requests.failure(request.id) is not None:
+            return True
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
 

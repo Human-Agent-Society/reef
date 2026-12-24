@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.errors import ScenarioDeletedError
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
@@ -408,6 +409,14 @@ class PostgresScenarioStorage(ItemScenarioStorage):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
             database.write_settings(settings)
+
+    def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
+        with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            return database.read_trainer_stores()
+
+    def keep_trainer_stores(self, scenario: str, stores: TrainerStores) -> TrainerStores:
+        with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            return database.keep_trainer_stores(stores)
 
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
         with self.operation(scenario), self._database.transaction() as connection:

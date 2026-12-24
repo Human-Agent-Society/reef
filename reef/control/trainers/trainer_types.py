@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 from reef.core.components import WEIGHTS_COMPONENT
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.training.job_data import JobData
 from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
@@ -144,24 +145,10 @@ def job_component(record: CommitRecord) -> str | None:
     return HARNESS_COMPONENT if backend == HARNESS_COMPONENT else WEIGHTS_COMPONENT
 
 
-def unnamed_component(records: Sequence[CommitRecord]) -> str:
-    """The component of the trainer whose commits name no component, in a scenario of several components whose commit
-    history is ``records``.
-
-    It is the component of the newest job of such a commit (``job_component``), and ``weights`` without one. A
-    scenario that runs no recipe keeps that trainer unnamed, so its train counts, its consumed records and its
-    commits stay those of the one trainer that trained the scenario before.
-    """
-    for record in reversed(records):
-        if record.component is None and (component := job_component(record)) is not None:
-            return component
-    return WEIGHTS_COMPONENT
-
-
-def record_component(record: CommitRecord, unnamed: str) -> str:
+def record_component(record: CommitRecord, stores: TrainerStores) -> str:
     """The component whose trainer ``record`` belongs to, in a scenario of several components: the one that it names,
-    else the one of its job (``job_component``), else ``unnamed`` (``unnamed_component`` of the history)."""
-    return record.component or job_component(record) or unnamed
+    else the one of its job (``job_component``), else the owner of the unnamed commits."""
+    return record.component or job_component(record) or stores.owner
 
 
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
@@ -180,9 +167,9 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         artifact_ids = record.artifact_ids if record.checkpoint else None
         artifact_id = None
         if artifact_ids:
-            # A commit of the unnamed trainer of a scenario of several components names each component's artifact.
-            made = record_component(record, WEIGHTS_COMPONENT)
-            artifact_id = artifact_ids[made] if made in artifact_ids else next(iter(artifact_ids.values()))
+            # A commit that names no component can still name the artifact of each one.
+            made = record.component or job_component(record)
+            artifact_id = artifact_ids.get(made or "") or next(iter(artifact_ids.values()))
         tasks = known.generated_tasks
         if record.consumed_ids and not tasks:
             prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
@@ -217,5 +204,4 @@ __all__ = [
     "committed_jobs",
     "job_component",
     "record_component",
-    "unnamed_component",
 ]

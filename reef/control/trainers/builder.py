@@ -75,6 +75,8 @@ class TrainerSpec:
     #: Whether the trainer must start from the scenario's root. When it is false and the job component refuses the
     #: root, the trainer has no start: it trains the requests that name ``train_from``, until a person sets a start.
     needs_root_start: bool = True
+    #: The component that the trainer's committed states name (``JobLoopState.component``), or None.
+    state_component: str | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -87,8 +89,7 @@ class ComponentTrainerSpecs:
 
     Values: ``specs`` holds the spec of each component's trainer under the component's name, in the order that the
     trainers are built. ``report_type`` is the report contract that the scenario's ingress checks, or None for any
-    report. ``unnamed`` is a component of ``specs``, or None: the trainer of that component keeps the stores of a
-    scenario's only trainer, under the key ``""``, and its commits name no component (``ComponentTrainer.unnamed``).
+    report.
 
     Purpose: the scenario factory reads one from a composite recipe, or makes one for a scenario that trains several
     components on training requests, and ``build_trainers`` builds one trainer for each component.
@@ -96,11 +97,6 @@ class ComponentTrainerSpecs:
 
     specs: Mapping[str, TrainerSpec]
     report_type: type[Report] | None = None
-    unnamed: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.unnamed is not None and self.unnamed not in self.specs:
-            raise ValueError("unnamed is one of the components of specs")
 
 
 def build_trainer(
@@ -143,6 +139,7 @@ def build_trainer(
             scenario_model=model,
             data_store=spec.data_store,
             training_slot=training_slot,
+            state_component=spec.state_component,
         )
     return Trainer.build(
         scenario,
@@ -192,6 +189,7 @@ def build_trainers(
     *,
     components: ScenarioComponents,
     algorithm_states: Mapping[str, Mapping[str, Any] | None],
+    trainer_keys: Mapping[str, str] | None = None,
     experiment_logger: ExperimentLogger | None = None,
     task_storage: TaskStorage | None = None,
     task_reads: TaskReads | None = None,
@@ -209,12 +207,16 @@ def build_trainers(
     ``specs`` is the scenario's one spec, or the specs of its several components:
 
     - ``ComponentTrainerSpecs`` give one trainer for each component, in the order of ``specs``. Each trainer gets its
-      own view of the scenario's objects: the task stores under ``<component>/``, the committed artifacts and the
-      samples of the component, and the component's directory of ``root``. The ``unnamed`` one keeps the task stores
-      and the samples of a scenario's only trainer. Each trainer releases the reports that
+      own view of the scenario's objects: the committed artifacts of the component, and the component's directory of
+      ``root``. Each trainer releases the reports that
       ``ComponentTrainerSpecs.report_type`` admits and its own contract refuses.
     - One ``TrainerSpec`` gives one trainer. It is bound to the scenario's only component, or to ``records`` when
-      the scenario serves none, and it reads the samples as the trainer ``""``.
+      the scenario serves none.
+
+    ``trainer_keys`` gives the key of each trainer in the scenario's stores, by component (``TrainerStores.key_of``).
+    Without one, the key is the component's name with ``ComponentTrainerSpecs``, and ``""`` with one ``TrainerSpec``. A
+    trainer reads the samples of its key, and the task stores under ``<key>/``; with the key ``""``, the task stores
+    without a prefix.
 
     A spec with a ``sample_queue`` has its trainer's stage send its record sets there (``send_samples``).
 
@@ -236,8 +238,7 @@ def build_trainers(
     if isinstance(specs, ComponentTrainerSpecs):
         trainers = []
         for component, spec in specs.specs.items():
-            unnamed = component == specs.unnamed
-            key = "" if unnamed else component
+            key = component if trainer_keys is None else trainer_keys[component]
             trainer = build_trainer(
                 spec,
                 scenario,
@@ -245,9 +246,9 @@ def build_trainers(
                 algorithm_state=algorithm_states.get(component),
                 experiment_logger=experiment_logger,
                 task_storage=(
-                    task_storage if task_storage is None or unnamed else ComponentTaskStorage(task_storage, component)
+                    task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key)
                 ),
-                task_reads=task_reads if task_reads is None or unnamed else ComponentTaskReads(task_reads, component),
+                task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
                 sample_listing=sample_listing,
                 data_service=data_service,
                 artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
@@ -260,21 +261,22 @@ def build_trainers(
                 admitted_report_type=specs.report_type,
             )
             send_samples(spec, trainer, scenario, component, key)
-            trainers.append(ComponentTrainer(component, trainer, unnamed=unnamed))
+            trainers.append(ComponentTrainer(component, trainer, key))
         return tuple(trainers)
     component = trainer_component(specs.component, components)
+    key = "" if trainer_keys is None else trainer_keys[component]
     trainer = build_trainer(
         specs,
         scenario,
         records,
         algorithm_state=algorithm_states.get(component),
         experiment_logger=experiment_logger,
-        task_storage=task_storage,
-        task_reads=task_reads,
+        task_storage=task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key),
+        task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
         sample_listing=sample_listing,
         data_service=data_service,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
-        samples=None if samples is None else samples.for_trainer(""),
+        samples=None if samples is None else samples.for_trainer(key),
         root=(
             root
             if root is None or components.single or component not in components.names
@@ -283,8 +285,8 @@ def build_trainers(
         model=model,
         training_slot=training_slot,
     )
-    send_samples(specs, trainer, scenario, component, "")
-    return (ComponentTrainer(component, trainer),)
+    send_samples(specs, trainer, scenario, component, key)
+    return (ComponentTrainer(component, trainer, key),)
 
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:

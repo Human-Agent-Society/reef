@@ -19,11 +19,12 @@ from reef.artifact.components import ArtifactLayout
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.trainers.trainer import ComponentTrainer
-from reef.control.trainers.trainer_types import record_component, unnamed_component
+from reef.control.trainers.trainer_types import record_component
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
 from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
 from reef.train.types.commits import PreparedCommit
@@ -52,17 +53,23 @@ class CommitArtifacts:
     """Resolve artifacts and report training starts for the component trainers of one scenario.
 
     Binding defines the components of the nonempty trainer tuple. The commit sequence
-    supplies the matching repository, source snapshots and current publication number.
+    supplies the matching repository, source snapshots and current publication number. ``stores`` says which component
+    owns the commits that name none; it is None in a scenario of one component.
     """
 
     def __init__(
-        self, commits: CommitSequence, binding: ScenarioBinding, trainers: tuple[ComponentTrainer, ...]
+        self,
+        commits: CommitSequence,
+        binding: ScenarioBinding,
+        trainers: tuple[ComponentTrainer, ...],
+        stores: TrainerStores | None = None,
     ) -> None:
         if not trainers:
             raise ValueError("a scenario commits through at least one trainer")
         self.commits = commits
         self.binding = binding
         self.trainers = trainers
+        self.stores = stores
 
     def component_trainer(self, component: str | None) -> ComponentTrainer:
         """Return the component trainer of ``component``. ``None`` selects the first, for scenario-wide operations."""
@@ -74,23 +81,20 @@ class CommitArtifacts:
         raise ReefError(f"scenario {self.commits.name!r} has no trainer for component {component!r}")
 
     def component_on_record(self, component: str | None) -> str | None:
-        """The trainer a training record or receipt names: ``component`` with several, none with one, and none for
-        the unnamed one of several (``ComponentTrainer.unnamed``).
-
-        A scenario of one trainer writes its commit records, snapshot metadata,
-        consumption receipts and tracking as it did before components, so
-        every write path names no component for it.
-        """
-        if len(self.trainers) == 1 or component is None or self.component_trainer(component).unnamed:
+        """The component that the training records, the snapshot metadata and the receipts of ``component``'s trainer
+        name: the trainer's key (``ComponentTrainer.key``), or none for the key ``""``. ``None`` is the only trainer,
+        and names none in a scenario of several."""
+        if component is None and len(self.trainers) > 1:
             return None
-        return component
+        return self.component_trainer(component).key or None
 
-    def names_components(self, component: str) -> bool:
-        """Whether the history tells the records of ``component``'s trainer from those of another component
-        (``record_component``): the scenario serves several components, ``component`` among them. In any other
-        scenario, a record without a component is the only trainer's."""
-        components = self.binding.components
-        return not components.single and component in components.names
+    def owns(self, record: CommitRecord, component: str) -> bool:
+        """Whether the training commit or the training start ``record`` belongs to ``component``'s trainer: in a
+        scenario of several components, whether ``component`` is the record's (``record_component``). In any other
+        scenario, and for a trainer of no served component, a record without a component is the only trainer's."""
+        if self.stores is not None and component in self.binding.components.names:
+            return record_component(record, self.stores) == component
+        return record.component is None or (record.operation == "sync" and record.component == component)
 
     def own_records(self, records: Sequence[CommitRecord], component: str) -> list[CommitRecord]:
         """The training records of the commit history ``records`` that ``component``'s trainer made, oldest first.
@@ -98,35 +102,15 @@ class CommitArtifacts:
         An activation or a new training start is no trainer's own record: it
         carries no trainer state.
         """
-        training = [record for record in records if record.operation == "training"]
-        if not self.names_components(component):
-            name = self.component_on_record(component)
-            return [record for record in training if record.component == name]
-        unnamed = unnamed_component(records)
-        return [record for record in training if record_component(record, unnamed) == component]
+        return [record for record in records if record.operation == "training" and self.owns(record, component)]
 
     def start_record(self, records: Sequence[CommitRecord], component: str) -> CommitRecord | None:
         """The newest record of the commit history ``records`` that set the training start of ``component``'s trainer
-        (``CommitRecord.sets_training_start``), or None when none did.
-
-        A ``"train_from"`` record names the component, or no component in a scenario of one trainer. A ``"sync"``
-        record names it, or none in a scenario of one component.
-        """
-        several = self.names_components(component)
-        unnamed = unnamed_component(records) if several else component
-        name = self.component_on_record(component)
-        for record in reversed(records):
-            if not record.sets_training_start:
-                continue
-            if several:
-                owned = record_component(record, unnamed) == component
-            elif record.operation == "sync":
-                owned = record.component in (None, component)
-            else:
-                owned = record.component == name
-            if owned:
-                return record
-        return None
+        (``CommitRecord.sets_training_start``), or None when none did."""
+        return next(
+            (record for record in reversed(records) if record.sets_training_start and self.owns(record, component)),
+            None,
+        )
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start, by ``artifact_id``; ``None`` where none is known.

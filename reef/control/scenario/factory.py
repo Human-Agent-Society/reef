@@ -30,6 +30,7 @@ from reef.control.scenario.factory_recovery import (
     RepositoryCommitSnapshots,
     check_registered_components,
     committed_records,
+    decided_trainer_stores,
     recovered_repository,
     recovered_trainer_states,
 )
@@ -49,7 +50,6 @@ from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.trainer import ComponentTrainer
-from reef.control.trainers.trainer_types import unnamed_component
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.activation import ActivationRule
@@ -59,6 +59,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.any_component import shared_report_type
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.evaluation.activation import activation_setting, build_activation_rule, scenario_activation_reference
 from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
@@ -226,22 +227,30 @@ def request_trainer_spec(recipe: Recipe, live: LiveObjects, component: str) -> T
 
 
 def request_trainer_specs(
-    recipes: Mapping[str, Recipe], live: LiveObjects, *, unnamed: str
+    recipes: Mapping[str, Recipe], live: LiveObjects, stores: TrainerStores | None
 ) -> TrainerSpec | ComponentTrainerSpecs:
     """The trainer specs of a scenario that trains the components of ``recipes`` on training requests alone
     (``request_components``). Each value of ``recipes`` is the recipe of a scenario that mounts none, with the
     component's samples keys (``with_samples_configs``).
 
-    One component gives one spec. Of several, ``unnamed`` keeps the stores and the commits of a scenario's only
-    trainer (``ComponentTrainerSpecs.unnamed``), so a scenario that trained that component alone before goes on.
+    One component gives one spec. ``stores`` is the scenario's ``TrainerStores``, None in a scenario of one component.
+    The report type is that of its owner, whose trainer the scenario had first. The states of any other trainer name
+    their component (``JobLoopState.component``).
     A harness beside a weights component needs no start from the scenario's root: the adapter can refuse the
     deployment's default root, the empty tree, and the scenario then still trains weights.
     """
-    specs = {component: request_trainer_spec(recipe, live, component) for component, recipe in recipes.items()}
+    specs = {
+        component: replace(
+            request_trainer_spec(recipe, live, component),
+            state_component=None if stores is None or component == stores.owner else component,
+        )
+        for component, recipe in recipes.items()
+    }
     if len(specs) == 1:
         return next(iter(specs.values()))
     specs[HARNESS_COMPONENT] = replace(specs[HARNESS_COMPONENT], needs_root_start=False)
-    return ComponentTrainerSpecs(specs, scenario_report_type(recipes[unnamed]), unnamed)
+    first = next(iter(recipes)) if stores is None or stores.owner not in recipes else stores.owner
+    return ComponentTrainerSpecs(specs, scenario_report_type(recipes[first]))
 
 
 def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | ComponentTrainerSpecs:
@@ -332,8 +341,12 @@ class ScenarioFactory:
         served_models: ServedModels | None = None,
         training_requests: TrainingRequestQueue | None = None,
         recipes: RecipeLoader | None = None,
+        runs_control: bool = True,
     ) -> None:
         self.recipes = recipes
+        #: Whether this process runs control, which alone stores the ``TrainerStores`` of a scenario: another process
+        #: can have fewer training backends.
+        self.runs_control = runs_control
         #: The checked recipe that each scenario mounts, with the stored setting it was loaded from, as JSON.
         self._mounted: dict[str, tuple[str, Recipe]] = {}
         self.live = LiveObjects() if live is None else live
@@ -513,14 +526,25 @@ class ScenarioFactory:
             if not store.durable:
                 # Several trainers need durable commits, so such a scenario trains one component on requests.
                 requested = requested[:1]
-            unnamed = unnamed_component(records) if len(requested) > 1 else None
-            if isinstance(recipe, CompositeRecipe) or len(requested) > 1:
-                names = tuple(recipe.components) if isinstance(recipe, CompositeRecipe) else requested
-                trainer_keys = {component: "" if component == unnamed else component for component in names}
+            if isinstance(recipe, CompositeRecipe):
+                names = tuple(recipe.components)
+            elif requested:
+                names = tuple(trainer_component(component, components) for component in requested)
             else:
-                trained = requested[0] if requested else recipe.trained_component
-                trainer_keys = {trainer_component(trained, components): ""}
-            recovered_states = recovered_trainer_states(store, records, trainer_keys, components)
+                names = (trainer_component(recipe.trained_component, components),)
+            stores = None
+            if not components.single:
+                stores = self.trainer_stores(
+                    name,
+                    records,
+                    tuple(component for component in names if component in components.names),
+                    named=isinstance(recipe, CompositeRecipe),
+                )
+            trainer_keys = {
+                component: "" if stores is None or component not in components.names else stores.key_of(component)
+                for component in names
+            }
+            recovered_states = recovered_trainer_states(store, records, trainer_keys, stores)
             repository = recovered_repository(
                 self.local_artifact_dir,
                 backend,
@@ -544,7 +568,8 @@ class ScenarioFactory:
                 root_source=root_source,
                 root_artifacts=root_artifacts,
                 requested=requested,
-                unnamed=unnamed,
+                stores=stores,
+                trainer_keys=trainer_keys,
                 records=records,
                 recovered_states=recovered_states,
             )
@@ -586,6 +611,7 @@ class ScenarioFactory:
                 training_requests=None if self.training_requests is None else self.training_requests.of(name),
                 samples_config=settings.samples_config,
                 recipe_setting=settings.recipe,
+                trainer_stores=stores,
             )
             # Each trainer reads its records from the start again and skips the consumed ones. A commit's record
             # progress is not a cursor here: it can name a sequence of a record store that came before the record
@@ -608,6 +634,17 @@ class ScenarioFactory:
                     store.close()
             raise
 
+    def trainer_stores(
+        self, name: str, records: tuple[CommitRecord, ...], trained: tuple[str, ...], *, named: bool
+    ) -> TrainerStores:
+        """The ``TrainerStores`` of the scenario ``name``, which serves several components: the stored ones, else the
+        ones that this load decides (``decided_trainer_stores``). Control stores them when they are certain."""
+        stored = self.storage.read_trainer_stores(name)
+        if stored is not None:
+            return stored
+        decided, certain = decided_trainer_stores(records, trained, named=named)
+        return self.storage.keep_trainer_stores(name, decided) if certain and self.runs_control else decided
+
     def recovered_trainers(
         self,
         name: str,
@@ -621,7 +658,8 @@ class ScenarioFactory:
         root_source: RootSource,
         root_artifacts: ArtifactSelection,
         requested: tuple[str, ...],
-        unnamed: str | None,
+        stores: TrainerStores | None,
+        trainer_keys: Mapping[str, str],
         records: tuple[CommitRecord, ...],
         recovered_states: Mapping[str, RecoveredTrainerState],
     ) -> tuple[ComponentTrainer, ...]:
@@ -630,8 +668,8 @@ class ScenarioFactory:
 
         Each trainer starts with the algorithm state of its own last training commit (``recovered_states``). The
         recipe takes the scenario's own samples keys (``with_samples_configs``). ``requested`` names the components that
-        the scenario trains on requests alone (``request_components``), and ``unnamed`` the one of several whose
-        trainer names no component (``request_trainer_specs``). The experiment logger names the
+        the scenario trains on requests alone (``request_components``). ``stores`` is the scenario's ``TrainerStores``,
+        None in a scenario of one component, and ``trainer_keys`` the key of each trainer. The experiment logger names the
         training starts that ``records`` leave, from the root's selection ``root_artifacts`` on. The root snapshot is
         ``start_artifact`` of ``repository``, made from ``root_source``; it is read after the trainer specs, so a
         config error comes before a failed read of the root.
@@ -660,7 +698,7 @@ class ScenarioFactory:
         try:
             return build_trainers(
                 (
-                    request_trainer_specs(request_recipes, self.live, unnamed=unnamed or requested[0])
+                    request_trainer_specs(request_recipes, self.live, stores)
                     if requested
                     else read_trainer_specs(trainer_recipe, self.live)
                 ),
@@ -668,12 +706,15 @@ class ScenarioFactory:
                 store.records,
                 components=components,
                 algorithm_states={component: state.algorithm_state for component, state in recovered_states.items()},
+                trainer_keys=trainer_keys,
                 experiment_logger=experiment_logger,
                 task_storage=store.tasks,
                 task_reads=store.tasks if data_service is None else data_service.task_reads(name),
                 sample_listing=None if data_service is None else data_service.sample_listing(name),
                 data_service=data_service,
-                artifacts=ScenarioArtifactFiles(name=name, store=store, repository=repository, components=components),
+                artifacts=ScenarioArtifactFiles(
+                    name=name, store=store, repository=repository, components=components, stores=stores
+                ),
                 samples=self.storage.sample_store(name, store),
                 root=ScenarioRoot(repository.snapshot(start_artifact), root_source),
                 model=root_model(root_source.inputs),

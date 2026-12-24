@@ -132,16 +132,18 @@ def request_start(current: Scenario, artifact_id: str) -> Mapping[str, Any]:
 
 
 def routed_component(current: Scenario, request: TrainingRequest, start_component: str | None) -> str | None:
-    """The component of ``current`` that the new ``request`` trains, or None for a request that names none in a
-    scenario that trains at most one component on requests alone: its trainers then take the request.
+    """The component of ``current`` that the new ``request`` trains, or None for a request that names none where the
+    scenario's trainers take each request: in a scenario of one component, and under a composite recipe.
 
     ``start_component`` is the component of the artifact that the request's ``train_from`` names, or None without
     one. The component is the first of these:
 
     1. The one that the request names. A round's train action names its recipe's target.
-    2. That of ``start_component``: a job starts from an artifact of its own component.
-    3. ``weights`` without ``parameters.objective``: a harness job must name its method.
-    4. The one whose backend has the objective's name (``ScenarioBinding.request_objectives``), else the one whose
+    2. That of the one trainer of a scenario of several components. The request keeps it, so the trainer of another
+       component does not take it later.
+    3. That of ``start_component``: a job starts from an artifact of its own component.
+    4. ``weights`` without ``parameters.objective``: a harness job must name its method.
+    5. The one whose backend has the objective's name (``ScenarioBinding.request_objectives``), else the one whose
        backend states no names.
 
     Raise ``ValueError`` for a component that the scenario does not train, for a ``train_from`` of another component,
@@ -160,7 +162,8 @@ def routed_component(current: Scenario, request: TrainingRequest, start_componen
         return named
     objectives = current.request_objectives
     if len(objectives) < 2:
-        return None
+        served = current.commit_artifacts.stores is not None and len(current.trainers) == 1
+        return trained[0] if served and trained and trained[0] in current.components.names else None
     if start_component in objectives:
         return start_component
     objective = request.parameters.get("objective")

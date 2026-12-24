@@ -8,11 +8,10 @@ from typing import Any
 from reef.artifact.components import ScenarioComponents
 from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.snapshots import ScenarioSnapshots
-from reef.control.trainers.trainer_types import committed_jobs
+from reef.control.trainers.trainer_types import committed_jobs, record_component
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
 #: The keys of a ``ScenarioArtifactCatalog.harness_snapshot_rows`` row that hold private storage locators.
 SNAPSHOT_ROW_KEYS = frozenset({"snapshot", "artifact_snapshot", "parent_snapshot"})
@@ -173,6 +172,13 @@ class ScenarioArtifactCatalog:
                     return None if revision is None else by_snapshot[revision]
                 return by_artifact.get((manifests.get(revision) or {}).get(str(component)))
 
+            stores = self.commit_artifacts.stores
+            # A training commit that names no component made no harness step when another component owns it.
+            owners = {
+                record.commit_number: record_component(record, stores)
+                for record in history
+                if stores is not None and record.operation == "training"
+            }
             kept: list[dict[str, Any]] = []
             for row in self.snapshot_queries.snapshot_rows(commit_number, records=history):
                 metrics = row.get("metrics") or {}
@@ -185,9 +191,7 @@ class ScenarioArtifactCatalog:
                     continue
                 if not row["checkpoint"] and row.get("component") not in (None, component):
                     continue
-                named = self.components.single or row.get("component") is not None
-                if not named and isinstance(job, Mapping) and job.get("backend") != HARNESS_COMPONENT:
-                    # A commit of the unnamed trainer of several names no component: its job's backend tells it.
+                if owners.get(row["commit_number"], component) != component:
                     continue
                 artifact = artifact_of(row["snapshot"].revision)
                 if artifact is None:

@@ -236,7 +236,7 @@ class ArtifactChanges:
                 record = self.append_operation_record(
                     "train_from",
                     snapshot.ref,
-                    component=component_trainer.component if len(self.artifacts.trainers) > 1 else None,
+                    component=self.artifacts.component_on_record(component_trainer.component),
                 )
                 self.commits.advance_to(record)
             return selected
