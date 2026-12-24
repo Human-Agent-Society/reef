@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import MissingResourceError
+from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError
 from reef.core.work.data import ItemKind
 from reef.protocol.base import canonical_json
 from reef.storage.data.tasks import SPLIT_NAMES
@@ -26,6 +26,27 @@ class SetNotFoundError(MissingResourceError):
     """
 
     code = "set_not_found"
+
+
+class SetRevisionConflictError(RequestStatusError):
+    """A stored set's revision does not match the caller's ``expected_revision`` (HTTP 412).
+
+    Its code is ``precondition_failed``, its status is 412, and it is not retryable: the caller reads the set again
+    before sending another change.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="precondition_failed", status=412, retryable=False)
+
+
+class SetInUseError(ResourceConflictError):
+    """A set cannot be deleted because items, holds, or collections still reference it (HTTP 409).
+
+    Its code is ``set_in_use``, and it is not retryable: the caller removes the items, holds, and collection
+    references before retrying the delete.
+    """
+
+    code = "set_in_use"
 
 
 #: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a
@@ -81,6 +102,12 @@ def check_set_key(kind: object, name: object, source_key: object) -> None:
             raise ValueError(f"a set's {label} is a non-empty string")
 
 
+def check_expected_revision(expected_revision: object) -> None:
+    """Raise ``ValueError`` unless ``expected_revision`` is None or a positive int."""
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+        raise ValueError("a set's expected_revision is a positive int or None")
+
+
 @dataclass(frozen=True)
 class StoredSet:
     """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
@@ -92,7 +119,9 @@ class StoredSet:
     nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
     set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
     (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
-    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
+    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch. ``revision`` is a
+    positive int (``type(revision) is int and revision >= 1``): it starts at 1 on create and increases by 1 on each
+    accepted update.
 
     A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
     metadata of its items, as before RFC #2047.
@@ -107,6 +136,7 @@ class StoredSet:
     source_key: str | None
     attributes: Mapping[str, Any]
     created_at: float
+    revision: int = 1
 
     def __post_init__(self) -> None:
         check_set_key(self.kind, self.name, self.source_key)
@@ -115,6 +145,8 @@ class StoredSet:
         check_set_attributes(self.attributes)
         if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
             raise ValueError("a set's created_at is a number of seconds")
+        if type(self.revision) is not int or self.revision < 1:
+            raise ValueError("a set's revision is a positive int")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -123,6 +155,7 @@ class StoredSet:
             "source_key": self.source_key,
             "attributes": dict(self.attributes),
             "created_at": self.created_at,
+            "revision": self.revision,
         }
 
 
@@ -172,8 +205,8 @@ class ListedSet:
             raise ValueError("a listed set with items has the metadata of its first item")
 
     def to_json(self) -> dict[str, Any]:
-        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at}``.
-        The last three are those of ``stored``, or null without it."""
+        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at,
+        revision}``. The last four are those of ``stored``, or null without it."""
         stored = self.stored
         return {
             "kind": self.kind,
@@ -185,6 +218,7 @@ class ListedSet:
             "source_key": None if stored is None else stored.source_key,
             "attributes": None if stored is None else dict(stored.attributes),
             "created_at": None if stored is None else stored.created_at,
+            "revision": None if stored is None else stored.revision,
         }
 
 
@@ -359,6 +393,35 @@ class StoredSets(ABC):
         the one with ``source_key`` when it is given."""
 
     @abstractmethod
-    def update(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
-        """Replace the attributes of the stored set and return it, or return None when the owner has no such
-        stored set."""
+    def update(
+        self,
+        owner: str,
+        kind: str,
+        name: str,
+        attributes: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> StoredSet | None:
+        """Replace the attributes of the stored set, increment its ``revision`` by 1, and return it.
+
+        Return None when the owner has no such stored set. Every accepted update increments ``revision`` by 1,
+        including when ``attributes`` equal the current attributes. When ``expected_revision`` is given, it must be a
+        positive int (``ValueError`` otherwise); raise ``SetRevisionConflictError`` when the stored set exists and
+        its ``revision`` differs from ``expected_revision``."""
+
+    @abstractmethod
+    def delete(
+        self,
+        owner: str,
+        kind: str,
+        name: str,
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        """Delete the stored set when it is empty and unreferenced, and return True; return False when the owner has
+        no stored set, no item, no hold, and no collection reference for it.
+
+        When ``expected_revision`` is given, it must be a positive int (``ValueError`` otherwise). Raise
+        ``SetRevisionConflictError`` when ``expected_revision`` is given and the stored set is absent or its
+        ``revision`` differs from ``expected_revision``. Raise ``SetInUseError`` when items remain in the set, a
+        scenario holds it directly or through a collection, or (for ``benchmark``) a collection names it."""

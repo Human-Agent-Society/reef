@@ -8,6 +8,7 @@ under ``/reef/namespaces/{owner}/deleted-items``, and of its collections (RFC #1
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 import threading
 from collections.abc import Callable
@@ -48,6 +49,7 @@ from reef.control.operations.data import (
 )
 from reef.control.operations.data_sets import (
     create_stored_set,
+    delete_stored_set,
     deleted_listing,
     purge_item,
     read_stored_set,
@@ -79,6 +81,21 @@ TRAJECTORY_LINES_TYPES = frozenset({"application/x-ndjson", "application/jsonl"}
 CHUNK_BYTES = 1024 * 1024
 #: The most bytes of a create body, JSON or JSON Lines: 1000 trajectories of an ATIF upload before RFC #1028.
 MAX_CREATE_BYTES = 10 * 1024 * 1024
+#: A strong quoted positive integer ETag for a stored set revision, such as ``"1"``.
+REVISION_ETAG_PATTERN = re.compile(r'"([1-9][0-9]*)"')
+
+
+def parse_if_match_revision(header: str | None) -> int | None:
+    """Parse an ``If-Match`` header holding one strong quoted positive integer revision, such as ``"1"``.
+
+    Return None when ``header`` is None. Raise ``ValueError`` for weak tags, unquoted values, zero, negative numbers,
+    leading zeros, empty strings, wildcards, or multiple tokens."""
+    if header is None:
+        return None
+    match = REVISION_ETAG_PATTERN.fullmatch(header.strip())
+    if match is None:
+        raise ValueError("If-Match must be a strong quoted positive integer revision")
+    return int(match.group(1))
 
 
 def query_int(request: web.Request, name: str, default: int) -> int:
@@ -358,7 +375,7 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
         if request.method == "POST":
             body = await read_object(request)
             made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
-            return web.json_response(made, status=201 if created else 200)
+            return web.json_response(made, status=201 if created else 200, headers={"ETag": f'"{made["revision"]}"'})
         if "before" in request.query or "before_name" in request.query:
             raise web.HTTPBadRequest(
                 text="the set listing is in name order: give the next_name of a page as after_name"
@@ -377,18 +394,28 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
         return web.json_response(listing)
 
     async def stored_set(request: web.Request) -> web.Response:
-        """Read one stored set, or replace its attributes, by the method."""
+        """Read, update, or delete one stored set, by the method."""
         names = (request.match_info["owner"], request.match_info["kind"], request.match_info["name"])
         if request.method == "PUT":
+            headers = request.headers.getall("If-Match", ())
+            expected = parse_if_match_revision(",".join(headers) if headers else None)
             body = await read_object(request)
-            return web.json_response(await asyncio.to_thread(update_stored_set, data, *names, body))
-        return web.json_response(await asyncio.to_thread(read_stored_set, data, *names))
+            result = await asyncio.to_thread(update_stored_set, data, *names, body, expected_revision=expected)
+            return web.json_response(result, headers={"ETag": f'"{result["revision"]}"'})
+        if request.method == "DELETE":
+            headers = request.headers.getall("If-Match", ())
+            expected = parse_if_match_revision(",".join(headers) if headers else None)
+            result = await asyncio.to_thread(delete_stored_set, data, *names, expected_revision=expected)
+            return web.json_response(result)
+        result = await asyncio.to_thread(read_stored_set, data, *names)
+        return web.json_response(result, headers={"ETag": f'"{result["revision"]}"'})
 
     add_public_route(app, "data.get_groups", groups)
     add_public_route(app, "data.get_sets", sets)
     add_public_route(app, "data.post_sets", sets)
     add_public_route(app, "data.get_stored_set", stored_set, head=False)
     add_public_route(app, "data.put_stored_set", stored_set)
+    add_public_route(app, "data.delete_stored_set", stored_set)
 
 
 def register_one_item_routes(app: web.Application, data: DataAccess) -> None:

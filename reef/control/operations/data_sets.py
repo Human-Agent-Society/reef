@@ -30,7 +30,7 @@ def set_listing(
     """The sets of ``kind`` of ``owner`` in name order (``DataStore.sets``): each set that has an item and each
     stored set, as ``{owner, sets, next_name}``. Each set is ``ListedSet.to_json``. A stored set without an item has
     ``item_count`` 0 and null ``first_sequence``, ``last_sequence`` and ``metadata``. A set that no create made has
-    null ``source_key``, ``attributes`` and ``created_at``.
+    null ``source_key``, ``attributes``, ``created_at`` and ``revision``.
 
     ``names``, when not empty, keeps only the sets of these names, and ``source_key`` only the stored set with it.
     ``scenario`` counts only the items that the scenario uses, and leaves out a set without one. ``next_name`` is
@@ -55,7 +55,7 @@ def set_listing(
 
 def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     """Make a stored set of ``kind`` for ``owner`` from the body ``{name?, source_key?, attributes?}``
-    (``StoredSets.create``). Return ``{owner, kind, name, source_key, attributes, created_at}`` and
+    (``StoredSets.create``). Return ``{owner, kind, name, source_key, attributes, created_at, revision}`` and
     whether the call made the set: False when the owner had a set with this name or this source key, which the
     answer then is. ``ValueError`` for another key, or for a value that ``create_set`` refuses."""
     unknown = sorted(set(body) - {"name", "source_key", "attributes"})
@@ -76,16 +76,45 @@ def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[
     return {"owner": owner, **found[0].to_json()}
 
 
-def update_stored_set(data: DataAccess, owner: str, kind: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def update_stored_set(
+    data: DataAccess,
+    owner: str,
+    kind: str,
+    name: str,
+    body: Mapping[str, Any],
+    *,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
     """Replace the attributes of the stored set ``name`` of ``kind`` of ``owner`` with ``attributes`` of the body
     ``{attributes}`` (``StoredSets.update``), and return the set (``create_stored_set``). ``SetNotFoundError``
-    for an unknown set, and ``ValueError`` for another body."""
+    for an unknown set, ``SetRevisionConflictError`` when ``expected_revision`` does not match the current revision,
+    and ``ValueError`` for another body or an invalid ``expected_revision``."""
     if set(body) != {"attributes"}:
         raise ValueError("an update of a set is {attributes}")
-    stored = data.require_store().stored_sets.update(owner, kind, name, body["attributes"])
+    stored = data.require_store().stored_sets.update(
+        owner, kind, name, body["attributes"], expected_revision=expected_revision
+    )
     if stored is None:
         raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
     return {"owner": owner, **stored.to_json()}
+
+
+def delete_stored_set(
+    data: DataAccess,
+    owner: str,
+    kind: str,
+    name: str,
+    *,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    """Delete the stored set ``name`` of ``kind`` of ``owner`` (``StoredSets.delete``) and return
+    ``{owner, kind, name, deleted: True}``. ``SetNotFoundError`` when the owner has no stored set, item, hold, or
+    collection reference for it, ``SetRevisionConflictError`` when ``expected_revision`` does not match,
+    ``SetInUseError`` when items, holds, or collections still reference it, and ``ValueError`` for an invalid
+    argument."""
+    if not data.require_store().stored_sets.delete(owner, kind, name, expected_revision=expected_revision):
+        raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
+    return {"owner": owner, "kind": kind, "name": name, "deleted": True}
 
 
 def deleted_item_json(deleted: DeletedItem) -> dict[str, Any]:

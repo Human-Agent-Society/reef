@@ -684,7 +684,7 @@ code point. A set has:
    ``metadata`` : object or null
        The metadata of its first item; null for a stored set without an item.
 
-   ``source_key``, ``attributes``, ``created_at`` : string, object, number or null
+   ``source_key``, ``attributes``, ``created_at``, ``revision`` : string, object, number, integer or null
        Those of its `stored set <#create-a-stored-set>`__; null for a set that only the metadata of its items names.
 
 **Errors:**
@@ -709,7 +709,8 @@ code point. A set has:
       {"owner": "my-agent",
        "sets": [{"kind": "benchmark", "name": "math-hard", "item_count": 1, "first_sequence": 1, "last_sequence": 1,
                  "metadata": {"kind": "task", "owner": "my-agent", "benchmarks": ["math-hard"]},
-                 "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}],
+                 "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0,
+                 "revision": 1}],
        "next_name": null}
 
 Create a stored set
@@ -741,7 +742,7 @@ set.
        come from: an object with a non-empty string ``kind``. Reef reads no other key.
 
 **Response:** 201 with the stored set. 200 when the owner already has a set of the kind with this ``name`` or
-``source_key``: Reef then writes nothing and gives that set.
+``source_key``: Reef then writes nothing and gives that set. The response sets ``ETag`` to ``"<revision>"``.
 
 .. container:: config
 
@@ -756,6 +757,9 @@ set.
 
    ``created_at`` : number
        When it was made, in Unix seconds.
+
+   ``revision`` : integer
+       Starts at 1 and increases by 1 on each accepted update.
 
 **Errors:**
 
@@ -777,7 +781,7 @@ set.
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
 
 Read a stored set
 ~~~~~~~~~~~~~~~~~
@@ -792,7 +796,7 @@ Reads one stored set.
 
 **Request:** no body. ``name`` can hold ``/``.
 
-**Response:** 200 with the fields of `Create a stored set`_.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to ``"<revision>"``.
 
 **Errors:**
 
@@ -813,7 +817,7 @@ Reads one stored set.
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
 
 Update a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -824,25 +828,29 @@ Update a stored set
 
    **Served by:** `data <services.rst#data>`__
 
-Replaces the attributes of a stored set. Its name and its source key stay.
+Replaces the attributes of a stored set and increments ``revision`` by 1. Its name and its source key stay.
 
-**Request:** JSON body:
+**Request:** optional header ``If-Match: "<revision>"`` with a strong quoted positive integer revision. JSON body:
 
 .. container:: config
 
    ``attributes`` : object : required
        All attributes of the set, as in `Create a stored set`_.
 
-**Response:** 200 with the fields of `Create a stored set`_.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to ``"<revision>"``.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Invalid attributes.
+       Invalid attributes or a malformed ``If-Match`` header (weak tags, unquoted values, zero, negative numbers, or
+       multiple values).
    404
        An unknown stored set.
+   412
+       The stored set's ``revision`` does not match ``If-Match`` (``precondition_failed``). Read the set again before
+       sending another update.
 
 **Example:**
 
@@ -852,12 +860,56 @@ Replaces the attributes of a stored set. Its name and its source key stay.
 
       curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -d '{"attributes": {"title": "Hard math"}}'
+        -H 'If-Match: "1"' -d '{"attributes": {"title": "Hard math"}}'
 
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2}
+
+Delete a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``DELETE /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Deletes a stored set when it has no items, no scenario holds (direct or through a collection), and (for
+``benchmark``) no collection names it. This operation does not remove items, holds, or collection entries.
+
+**Request:** no body. Optional header ``If-Match: "<revision>"`` with a strong quoted positive integer revision.
+
+**Response:** 200 with ``{"owner": string, "kind": string, "name": string, "deleted": true}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Invalid ``kind`` or ``name``, or a malformed ``If-Match`` header.
+   404
+       No stored set, item, hold, or collection reference exists for this name.
+   409
+       Items remain in the set, a scenario holds it directly or through a collection, or a collection names it
+       (``set_in_use``). Remove those references first.
+   412
+       The stored set is absent while items, holds, or collections still reference it, or its ``revision`` does not
+       match ``If-Match`` (``precondition_failed``).
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X DELETE http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'If-Match: "2"'
+
+   .. code:: json
+
+      {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "deleted": true}
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~
