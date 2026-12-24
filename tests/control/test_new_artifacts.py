@@ -242,12 +242,22 @@ def test_a_new_artifact_waits_for_a_change_of_the_settings_that_can_be_refused(
     )
     new = NewArtifact("s", "art:new", "model", "storage:2")
     worker = threading.Thread(target=evaluations.automatic.evaluate_new, args=(new,))
-    with idle_dispatcher.lifecycle.registry.lock_for("s"):
+    registry = idle_dispatcher.lifecycle.registry
+    lock_for = registry.lock_for
+    at_lock = threading.Event()
+
+    def reported_lock(name: str, *, blocking: bool = True):
+        if threading.current_thread() is worker:
+            at_lock.set()
+        return lock_for(name, blocking=blocking)
+
+    monkeypatch.setattr(registry, "lock_for", reported_lock)
+    with lock_for("s"):
         # A recipe removal stored its settings, and its load is refused: it puts the old ones back.
         settings.artifact_evaluation = None
         worker.start()
-        worker.join(0.2)
-        assert worker.is_alive()
+        # Without the lock, the worker reads the refused settings, returns, and never comes here.
+        assert at_lock.wait(10) and accepted == []
         settings.artifact_evaluation = kept
     worker.join(10)
     assert not worker.is_alive() and accepted == [kept]
