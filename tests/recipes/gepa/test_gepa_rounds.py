@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import random
+import runpy
 import shutil
 import sys
 import tempfile
@@ -26,7 +27,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
 
@@ -38,6 +39,7 @@ from tests.support.recipe_sources import tar_gz
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
@@ -113,15 +115,15 @@ def loaded(name: str, path: Path) -> ModuleType:
     return module
 
 
-#: The replies of a ``SearchModel`` that never end (``SearchHandler.trickle``).
-TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+#: The reply of a ``SearchModel`` that never ends (``SearchHandler.trickle``).
+TRICKLING = "trickling"
 #: The reply of a ``SearchModel`` that ends before the length that it gave.
 BROKEN_OFF = "broken off"
 
 
 class SearchModel(ThreadingHTTPServer):
     """The one model of the scenario. It answers an agent, whose call has a system prompt, with ``output_for``. It
-    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS``, ``TRICKLING_BODY`` or
+    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING`` or
     ``BROKEN_OFF``; without one, a new prompt with the next of
     ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
     each reflection, and ``paths`` its path."""
@@ -141,19 +143,15 @@ class SearchHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def trickle(self, part: str) -> None:
-        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+    def trickle(self) -> None:
+        """Send a body that never ends, in small pieces."""
         self.send_response(200)
-        piece = b"X-Piece: 1\r\n"
-        if part == "body":
-            self.send_header("Content-Length", "1000000")
-            self.end_headers()
-            piece = b" "
+        self.send_header("Content-Length", "1000000")
         self.close_connection = True
         try:
-            self.flush_headers()
+            self.end_headers()
             for _ in range(80):
-                self.wfile.write(piece)
+                self.wfile.write(b" ")
                 time.sleep(0.25)
         except OSError:
             # The client left.
@@ -173,8 +171,8 @@ class SearchHandler(BaseHTTPRequestHandler):
             reply = (
                 self.server.replies.pop(0) if self.server.replies else self.server.known.get(prompt, reflect(prompt))
             )
-        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
-            self.trickle(str(reply).split()[-1])
+        if reply == TRICKLING:
+            self.trickle()
             return
         content = {"choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
         answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
@@ -1133,15 +1131,14 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
-    rounds, model: SearchModel, trickling: str
+    rounds, model: SearchModel
 ) -> None:
     run = rounds(model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    waits = run.passed(trickling)
+    waits = run.passed(TRICKLING)
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
     assert waits.resume is not None and waits.resume.at is not None
@@ -1152,50 +1149,15 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     assert run.state()["step"]["phase"] != "reflect" and len(model.prompts) == 2
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
 @pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: Path) -> None:
-    (tmp_path / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    environ = {
-        "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
-        # A proxy of the developer would take the call.
-        "no_proxy": "*",
-        "NO_PROXY": "*",
-        "REEF_MODELS_URL": "http://two.test",
-    }
-    run = rounds(model="big", model_timeout_s=2)
-    run.script((0.25, 0.25), better=(0.5, 0.5))
-    run.passed()
-    run.passed()
-    waits = run.round(environ=environ)
-    # A call that went on to the second address would say that there is no route.
-    assert run.output.returncode == 0 and "no whole reply in 2 seconds" in run.output.stdout, run.output.stderr
-    assert waits is not None and waits.resume is not None and run.state()["waited"] == [2]
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "model.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.chat("Reflect.")
 
 
 @pytest.mark.integration
@@ -1289,28 +1251,33 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
     assert "the budget of 40 metric calls is spent" in run.finished()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("options", "reason"),
-    [
-        ({"held_out": ("validation",)}, "must use each task of 'aime-validation' for training alone"),
-        ({"train_benchmark": "missing"}, "does not use the benchmark 'missing'"),
-        ({"validation_benchmark": ""}, "set train_benchmark and validation_benchmark"),
-        ({"minibatch_size": 0}, "minibatch_size and validation_rollouts must be at least 1"),
-        ({"minibatch_size": "three"}, "the config value minibatch_size cannot be 'three'"),
-        ({"perfect_score": None}, "the config value perfect_score cannot be None"),
-        ({"components": None}, "the config value components cannot be None"),
-        ({"seed": "x"}, "the config value seed cannot be 'x'"),
-        ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
-        ({"base_rules": ""}, "holds no file of rules"),
-        ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
-        ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
-    ],
+#: Configs that GEPA cannot run with, and the reason that ends the run.
+REFUSED_CONFIGS = (
+    ({"train_benchmark": "missing"}, "does not use the benchmark 'missing'"),
+    ({"validation_benchmark": ""}, "set train_benchmark and validation_benchmark"),
+    ({"minibatch_size": 0}, "minibatch_size and validation_rollouts must be at least 1"),
+    ({"minibatch_size": "three"}, "the config value minibatch_size cannot be 'three'"),
+    ({"perfect_score": None}, "the config value perfect_score cannot be None"),
+    ({"components": None}, "the config value components cannot be None"),
+    ({"seed": "x"}, "the config value seed cannot be 'x'"),
+    ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
+    ({"base_rules": ""}, "holds no file of rules"),
+    ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
+    ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
 )
-def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:
-    run = rounds(**options)
-    assert reason in run.finished()
-    assert run.lab.runs == []
+
+
+@pytest.mark.integration
+def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds) -> None:
+    held_out = rounds(held_out=("validation",))
+    assert "must use each task of 'aime-validation' for training alone" in held_out.finished()
+    # A scenario runs one recipe at a time, and a new run starts with an empty state.
+    run = rounds(**REFUSED_CONFIGS[0][0])
+    assert REFUSED_CONFIGS[0][1] in run.finished()
+    for config, reason in REFUSED_CONFIGS[1:]:
+        run.run = run.start(**config)
+        assert reason in run.finished(), config
+    assert held_out.lab.runs == run.lab.runs == []
 
 
 def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate() -> None:

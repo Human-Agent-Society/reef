@@ -69,7 +69,6 @@ from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessJobSettings
@@ -104,10 +103,6 @@ def from_config(
 
 def artifacts_for(recipe: HarnessEvolutionRecipe) -> ComponentArtifacts:
     return ComponentArtifacts(TreeArtifacts(recipe.seed), COMPONENT)
-
-
-def backend_of(recipe: HarnessEvolutionRecipe, live: LiveObjects) -> HarnessBackend:
-    return build_harness_backend(recipe, live)
 
 
 def write_task(root: Path, name: str) -> Path:

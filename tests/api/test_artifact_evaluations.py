@@ -481,9 +481,22 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             trajectories_route = f"{rollouts_route}/0/0/trajectories"
             [agent] = (await (await client.get(trajectories_route, headers=AUTH)).json())["trajectories"]
             assert agent["extra"]["reef"]["reward"] == 1.0
+            [numbered] = (await (await client.get(f"{calls_route}?conversations=true", headers=AUTH)).json())["calls"]
+            assert numbered == {**agent_calls[0], "conversation": 0}
+            judge_calls = await client.get(f"{calls_route}?caller=verifier&conversations=true", headers=AUTH)
+            assert [call["conversation"] for call in (await judge_calls.json())["calls"]] == [0, None]
+            one = await client.get(f"{trajectories_route}?attempt=1&conversation=0", headers=AUTH)
+            assert (await one.json())["trajectories"] == [agent]
+            none = await client.get(f"{trajectories_route}?attempt=1&conversation=1", headers=AUTH)
+            assert (await none.json())["trajectories"] == []
+            for query in ("attempt=1", "conversation=0", "attempt=0&conversation=0", "attempt=1&conversation=-1"):
+                assert (await client.get(f"{trajectories_route}?{query}", headers=AUTH)).status == 400
+            assert (await client.get(f"{calls_route}?conversations=1", headers=AUTH)).status == 400
             written, stitched = (
                 await (await client.get(f"{trajectories_route}?caller=verifier", headers=AUTH)).json()
             )["trajectories"]
+            chosen = await client.get(f"{trajectories_route}?caller=verifier&attempt=1&conversation=0", headers=AUTH)
+            assert (await chosen.json())["trajectories"] == [stitched], "a file of the verifier has no conversation"
             assert written["agent"] == {"name": "judge"}
             assert written["extra"]["reef"]["evaluation"] == {
                 "evaluation_id": accepted["evaluation_id"],

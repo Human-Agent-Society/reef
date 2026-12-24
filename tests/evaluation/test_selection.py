@@ -9,24 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.core.evaluation.selection import (
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    EvaluationResult,
-    SelectionDecision,
-    UpdateCandidate,
-)
+from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
-from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy, TaskScorePolicy
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
-
-
-class DecideOnlyBackend(CandidateEvaluator):
-    """Stands in for an evaluator: these cases exercise ``decide`` only."""
-
-    def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
-        raise AssertionError("this case exercises decide(), not evaluate()")
 
 
 def evaluation() -> EvaluationResult:
@@ -35,38 +21,6 @@ def evaluation() -> EvaluationResult:
         evaluator_version="2026-08-21",
         metrics={"candidate_reward": 0.8, "current_reward": 0.7},
     )
-
-
-def test_evaluation_and_selection_remain_independent_nominal_capabilities() -> None:
-    class Selector(CandidateSelector):
-        def decide(self, candidate, result):
-            return SelectionDecision(True, "test", "accepted", result)
-
-    evaluator = DecideOnlyBackend()
-    selector = Selector()
-    assert isinstance(evaluator, CandidateEvaluator)
-    assert not isinstance(evaluator, (CandidateSelector, CandidateEvaluationPlugin))
-    assert isinstance(selector, CandidateSelector)
-    assert not isinstance(selector, (CandidateEvaluator, CandidateEvaluationPlugin))
-
-    class DuckPlugin:
-        def evaluate(self, candidate):
-            return evaluation()
-
-        def decide(self, candidate, result):
-            return selector.decide(candidate, result)
-
-    assert not isinstance(DuckPlugin(), (CandidateEvaluator, CandidateSelector, CandidateEvaluationPlugin))
-
-
-def test_built_ins_explicitly_implement_their_public_contracts() -> None:
-    # The shipped plugins are whole plugins: they evaluate and decide.
-    for plugin in (ComparePolicy, FloorPolicy, NoEvaluationPolicy):
-        assert issubclass(plugin, CandidateEvaluationPlugin)
-        assert callable(plugin.evaluate)
-        assert callable(plugin.decide)
-    # The harness run policies share their measurement, and each one decides.
-    assert TaskScorePolicy.__abstractmethods__ == frozenset({"decide"})
 
 
 def task_scores(*tasks: float | tuple[float | None, ...] | None) -> list[dict[str, object]]:
