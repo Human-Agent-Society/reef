@@ -222,7 +222,7 @@ Reef checks the files against `the layout of the component <#layouts>`__ before 
        An unknown scenario or item.
    409
        A training commit waits. Try again after the commit. Or the scenario got another owner during an ``item``
-       import, so the item is not one of its owner.
+       import, so the item does not belong to the scenario's new owner.
    503
        The Hub or S3 failed: try again. Or the deployment has no data store, which ``item`` needs.
 

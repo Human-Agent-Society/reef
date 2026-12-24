@@ -18,6 +18,7 @@ from reef.artifact.artifact import (
     MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
+    ArtifactError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
@@ -438,8 +439,13 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     carried_from=None if parent is None else self._workspace.cache_dir / parent,
                 )
                 commit = self.commit_snapshot_files(changes, files, parent)
-                self._workspace.upload_objects(object_ids)
-                published = self.push_snapshot(commit, refs, self.publication_target(commit, parent, advance_head))
+                try:
+                    self._workspace.upload_objects(object_ids)
+                    published = self.push_snapshot(commit, refs, self.publication_target(commit, parent, advance_head))
+                except (ArtifactError, OSError):
+                    # The clone's ref of the commit keeps its objects. A later read fetches the commit again.
+                    self._workspace.forget_commits((commit,))
+                    raise
             if source == directory:
                 self.cache_snapshot(commit, source, paths, files)
         return published
@@ -513,9 +519,14 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             changes = self.part_changes(parts, commits)
             files = own_files(expected_parent.revision, metadata)
             commit = self.commit_snapshot_files(changes, files, expected_parent.revision)
-            return self.push_snapshot(
-                commit, refs, self.publication_target(commit, expected_parent.revision, advance_head)
-            )
+            try:
+                return self.push_snapshot(
+                    commit, refs, self.publication_target(commit, expected_parent.revision, advance_head)
+                )
+            except (ArtifactError, OSError):
+                # The clone's ref of the commit keeps its objects. A later read fetches the commit again.
+                self._workspace.forget_commits((commit,))
+                raise
 
     def stored_ref(self, files: StoredFiles) -> str:
         """The ref whose commit holds ``files``: of the stored content, or the binding ref of the artifact."""

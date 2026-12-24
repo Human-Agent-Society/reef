@@ -1238,6 +1238,36 @@ def test_a_store_whose_push_fails_keeps_no_ref_of_the_clone(
     assert files_of(backend.contents.materialize("staged:1")) == {"AGENTS.md": "staged"}
 
 
+@pytest.mark.parametrize("by_name", [False, True])
+def test_a_publication_whose_push_fails_keeps_no_ref_of_the_clone(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, by_name: bool
+) -> None:
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    root = backend.register(root_tree(tmp_path / "root"), metadata={})
+    files = root_tree(tmp_path / "files", {"AGENTS.md": "published"}).local_path
+    assert files is not None
+    backend.contents.store("staged:1", files)
+    clone = backend._workspace.clone_dir
+    kept = run_git("for-each-ref", "refs/reef-commits/", cwd=clone)
+
+    def refused(self: GitWorkspace, *updates: RefUpdate, atomic: bool = True) -> None:
+        raise ArtifactPublicationError("push refused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GitWorkspace, "push", refused)
+        with pytest.raises(ArtifactPublicationError, match="push refused"):
+            if by_name:
+                backend.publish_stored(
+                    StoredFiles(content="staged:1"), metadata={"artifact_id": "a1"}, expected_parent=root
+                )
+            else:
+                backend.publish(Artifact.local(files), expected_parent=root)
+    assert run_git("for-each-ref", "refs/reef-commits/", cwd=clone) == kept
+    assert backend.current() == root
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("kind", ["memory", "git"])
 def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by_name(
