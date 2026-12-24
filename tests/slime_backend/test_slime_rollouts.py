@@ -23,6 +23,7 @@ import pytest
 from harbor.agents.terminus_2 import Terminus2
 from harbor.utils.import_path import import_class
 
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
@@ -807,13 +808,16 @@ def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -
         "error": "legacy failure",
     }
     modern_line = {**legacy_line, "error": "no credit", "cause": "provider_credit"}
+    # A later Reef can name a cause that this one does not know: it reads as the other failures.
+    later_line = {**legacy_line, "error": "a later cause", "cause": "a_cause_of_a_later_reef"}
     (tmp_path / TASK_ROLLOUTS_FILE).write_text(
-        json.dumps(legacy_line) + "\n" + json.dumps(modern_line) + "\n",
+        "".join(json.dumps(line) + "\n" for line in (legacy_line, modern_line, later_line)),
         encoding="utf-8",
     )
     assert read_task_rollout_results(tmp_path) == (
         TaskRolloutResult("t", "add", 0, None, False, "legacy failure", None),
         TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
+        TaskRolloutResult("t", "add", 0, None, False, "a later cause", OTHER_FAILURE_CAUSE),
     )
 
 

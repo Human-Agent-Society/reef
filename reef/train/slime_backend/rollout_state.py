@@ -513,11 +513,20 @@ class TaskRolloutResult:
 
 
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
+    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
+
+    A cause outside ``ROLLOUT_FAILURE_CAUSES``, which a later Reef can write, reads as ``OTHER_FAILURE_CAUSE``.
+    """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
         return ()
-    return tuple(TaskRolloutResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines())
+    results: list[TaskRolloutResult] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        if record.get("cause") is not None and record["cause"] not in ROLLOUT_FAILURE_CAUSES:
+            record = {**record, "cause": OTHER_FAILURE_CAUSE}
+        results.append(TaskRolloutResult(**record))
+    return tuple(results)
 
 
 def check_rollout_failure_rate(

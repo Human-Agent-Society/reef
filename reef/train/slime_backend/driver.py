@@ -74,18 +74,26 @@ def main(argv: Sequence[str] | None = None) -> None:
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
     signal.signal(signal.SIGTERM, stop)
     runner = start_slime_runner(settings, job, directory, serving=serving)
+    error_payload: dict[str, Any] | None = None
     try:
         try:
             metrics = runner.run(job, directory)
         except JobFailedWithMetricsError as exc:
-            error_payload: dict[str, Any] = {"error": str(exc), "metrics": dict(exc.metrics)}
+            error_payload = {"error": str(exc), "metrics": dict(exc.metrics)}
             if isinstance(exc, TooManyRolloutsFailedError):
                 error_payload["error_type"] = TOO_MANY_ROLLOUTS_FAILED
             write_json(directory / DRIVER_RESULT_FILE, error_payload)
             raise
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})
     finally:
-        runner.close()
+        try:
+            runner.close()
+        except Exception as cleanup:
+            # The component reports a recorded error in place of the end of the log, so the error names the failure.
+            if error_payload is not None:
+                error_payload["error"] = f"{error_payload['error']}; then closing the Slime runner failed: {cleanup}"
+                write_json(directory / DRIVER_RESULT_FILE, error_payload)
+            raise
 
 
 if __name__ == "__main__":

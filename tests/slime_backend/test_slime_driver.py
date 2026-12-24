@@ -585,6 +585,32 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
 
 
 @pytest.mark.unit
+def test_a_close_that_fails_after_a_recorded_error_joins_that_error(tmp_path, monkeypatch) -> None:
+    metrics = {"failed_rollouts": 1, "trained_steps": 0}
+    calls: dict[str, Any] = {}
+
+    class RefusingRunner(Runner):
+        def run(self, job, directory):
+            raise TooManyRolloutsFailedError("too many rollouts failed", metrics)
+
+        def close(self) -> None:
+            raise RuntimeError("the GPUs stayed held")
+
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: RefusingRunner(settings, calls)
+    )
+    directory = job_directory(tmp_path, batch_for(0), False)
+    with pytest.raises(RuntimeError, match="the GPUs stayed held"):
+        driver.main([str(directory)])
+    # The component reports the recorded error, so the cleanup failure is part of it.
+    assert read_json(directory / DRIVER_RESULT_FILE) == {
+        "error": "too many rollouts failed; then closing the Slime runner failed: the GPUs stayed held",
+        "error_type": "too_many_rollouts_failed",
+        "metrics": metrics,
+    }
+
+
+@pytest.mark.unit
 def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tmp_path, parsed, monkeypatch) -> None:
     metrics = {"rollout_rewards": {"task-0": [1.0]}, "failed_rollouts": 3, "trained_steps": 1}
     component = Component(SETTINGS)
