@@ -366,7 +366,8 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
     controller.state = "ready"
     router = RouterConfigServer((controller.directory / "router.yaml").read_text())
     router.controller = controller
-    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=1)
+    # A slow machine must not turn a change into a refused one. The tests of a timeout set their own.
+    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=10)
     # The child already serves the verified startup runtime.
     control.router_config_hash = controller.policy_updates.check_router_policy()
     control.accepting = True
