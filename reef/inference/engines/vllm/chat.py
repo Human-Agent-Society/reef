@@ -241,7 +241,8 @@ class IncrementalTokenDecoder:
     not start with ``prefix_text``. It advances the anchor to the newest token when that token decodes on its own
     to non-whitespace text without ``\\ufffd``, keeping SentencePiece-style leading spaces intact. When the trailing
     window exceeds ``MAX_DECODE_WINDOW_TOKENS``, it trims the window to ``MAX_DECODE_WINDOW_TOKENS // 2`` tokens
-    only when the trimmed suffix decodes without ``\\ufffd`` and matches the tail of the current window.
+    only when the trimmed suffix decodes without ``\\ufffd`` and matches the tail of the current window; without an
+    anchor, the suffix is non-empty unless the whole window decodes to empty text.
     Purpose: ``VLLMInferenceHandler`` creates one for each stream to feed decoded deltas to
     ``ReasoningStreamSplitter``.
     """
@@ -288,7 +289,8 @@ class IncrementalTokenDecoder:
                         if new_tail <= self.prefix_offset:
                             continue
                         candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
-                        if candidate and "\ufffd" not in candidate and window.endswith(candidate):
+                        # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
+                        if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
                             self.prefix_offset = new_tail
                             self.tail_offset = new_tail
                             self.prefix_text = candidate

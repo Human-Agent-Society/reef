@@ -32,7 +32,7 @@ class StreamQueueReader(io.RawIOBase):
     ``closed_event`` unblocks ``read()`` on abort or cancellation. ``stream_error`` stores an upload failure
     reported by the producer under ``lock``. ``remainder`` holds unread bytes from the last popped chunk.
     Purpose: ``RemoteInferenceWeights.load_weights`` passes incoming bytes straight to
-    ``tarfile.open(..., mode="r|")`` without writing a temporary ``.tar`` file on disk.
+    ``tarfile.open(..., mode="r|*")`` without writing a temporary ``.tar`` file on disk.
     """
 
     def __init__(self, loop: asyncio.AbstractEventLoop, space_event: asyncio.Event) -> None:
@@ -100,12 +100,21 @@ class StreamQueueReader(io.RawIOBase):
 
 
 def unpack_archive(archive: Path | StreamQueueReader, directory: Path) -> None:
-    """Unpack an uploaded tar; the ``data`` filter refuses absolute paths and links that leave ``directory``."""
+    """Unpack an uploaded tar, plain or compressed; the ``data`` filter refuses absolute paths and links that leave
+    ``directory``."""
     directory.mkdir(parents=True)
     if isinstance(archive, (str, Path)):
         with tarfile.open(archive) as tar:
             tar.extractall(directory, filter="data")
     else:
+        # ``tarfile`` detects compression from its first read alone: give it a whole block, not a short first chunk.
+        head = b""
+        while len(head) < tarfile.BLOCKSIZE:
+            data = archive.read(tarfile.BLOCKSIZE - len(head))
+            if not data:
+                break
+            head += data
+        archive.remainder = head + archive.remainder
         with tarfile.open(fileobj=archive, mode="r|*") as tar:
             tar.extractall(directory, filter="data")
 

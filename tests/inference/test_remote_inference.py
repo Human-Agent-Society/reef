@@ -2665,7 +2665,7 @@ def test_check_health_calls_health_once_when_request_pinning_enabled(monkeypatch
     assert calls == [remote.HEALTH]
 
 
-def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path):
+def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path, monkeypatch):
     from reef.inference.remote.service import TarUploadStream
 
     url, events, work_dir, _ = component
@@ -2674,19 +2674,52 @@ def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tm
     weights = tmp_path / "weights"
     weights.mkdir()
     (weights / "config.json").write_text('{"ok": true}')
-    (weights / "model.bin").write_bytes(b"weights" * 1024)
+    (weights / "model.bin").write_bytes(b"weights" * 3 * 1024 * 1024)
+    unpacked_from: list[object] = []
+    unpack = server_weights.unpack_archive
+
+    def recording_unpack(archive, directory):
+        unpacked_from.append(archive)
+        unpack(archive, directory)
+
+    monkeypatch.setattr(server_weights, "unpack_archive", recording_unpack)
 
     backend.load_weight_files(WeightFiles(weights, "full"), adapter_name=None, runtime_load_id=None)
+    # The component unpacks the incoming stream itself, not a staged file.
+    assert [type(archive) for archive in unpacked_from] == [server_weights.StreamQueueReader]
     assert list(work_dir.glob("*.tar")) == []
     loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
     assert len(loaded_events) == 1
 
+    # The archive (about 21 MiB) outgrows the bounded queue, so the producer is still writing when it is closed.
     stream = TarUploadStream(weights)
     chunks = stream.iter_chunks()
-    first = next(chunks)
-    assert first
+    assert next(chunks)
+    producer = stream.producer
+    assert producer is not None and producer.is_alive()
     stream.close()
+    assert not producer.is_alive()
     assert stream.producer is None
+
+
+def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        info = tarfile.TarInfo("config.json")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"{}"))
+    body = archive.getvalue()
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        for chunk in (body[:1], body[1:2], body[2:], None):
+            reader.chunks.put_nowait(chunk)
+        unpack_archive(reader, tmp_path / "out")
+    finally:
+        loop.close()
+    assert (tmp_path / "out" / "config.json").read_bytes() == b"{}"
 
 
 def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):

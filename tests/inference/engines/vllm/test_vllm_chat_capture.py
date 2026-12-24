@@ -1105,6 +1105,13 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
     assert sp_out == "a" + (" " * 200) + "b"
     assert sp_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
 
+    # Without a first anchor, a long run that decodes to empty text still trims its window.
+    unanchored_tokenizer = TrackingSentencePieceTokenizer()
+    unanchored_decoder = IncrementalTokenDecoder(unanchored_tokenizer, threading.Lock())
+    unanchored_out = "".join(unanchored_decoder.push([token]) for token in [*([2] * 200), 3])
+    assert unanchored_out == "b"
+    assert unanchored_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
+
     class TrackingByteTokenizer:
         def __init__(self) -> None:
             self.max_len = 0
