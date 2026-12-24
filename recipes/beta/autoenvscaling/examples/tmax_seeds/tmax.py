@@ -2,7 +2,8 @@
 
 TMax (Ivison et al., 2026) releases TMax-15K as ``tasks.zip`` (``allenai/TMax-15K``). Unzip it yourself, then run::
 
-    python -m recipes.beta.autoenvscaling.tmax --tasks <extracted dir> --out <seed dir> [--select ids.json]
+    python -m recipes.beta.autoenvscaling.examples.tmax_seeds.tmax \
+      --tasks <extracted dir> --out <seed dir> [--select ids.json]
 
 Reimplemented from AutoEnvScaling's ``baselines/tmax.py`` (Apache 2.0) on reef's task writer. It reads only the
 extracted directory and downloads nothing. Each task directory with a ``task.json`` becomes one Harbor task:
@@ -28,7 +29,8 @@ original image, or one with a binary file is refused.
 
 A task with a binary fixture (a reef task holds text files only), a fixture that no file or several files of the
 task directory match, two fixtures with the same name under ``fixtures/``, no ``From:`` image, no description or no
-final-state tests is refused. So is a task whose environment a variant's reply could not hold.
+final-state tests is refused. So is a task with an environment file that the recipe refuses in a variant,
+which starts with its seed's environment.
 ``test_initial_state.py`` is not used. ``conversion.json`` in the output directory lists the converted tasks with the
 sections of ``container.def`` they leave out, and the refused tasks with the reason.
 """
@@ -44,8 +46,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from recipes.beta.autoenvscaling.recipe.src.admission import FILE_PATTERN
 from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, write_harbor_task
-from reef.samples.generator.designer import checked_harbor_files
 
 #: The verifier of a converted task: the fraction of its tests that pass.
 VERIFIER = Path(__file__).with_name("tmax_verifier.sh")
@@ -61,14 +63,14 @@ HANDLED_SECTIONS = ("files", "post", "environment")
 TASK_JSON_KEYS = ("domain", "tier", "skill_type")
 #: The most characters of a converted task's name.
 MAX_NAME_CHARS = 100
-#: The most parts of a fixture's path in the task directory that its name under fixtures/ keeps: a reply's file name
-#: has at most four parts.
+#: The most parts of a fixture's path in the task directory that its name under fixtures/ keeps: a file name of a
+#: variant has at most four parts.
 FIXTURE_PARTS = 3
-#: A run of characters that a reply's file name cannot hold.
+#: A run of characters that a file name of a variant cannot hold.
 FIXTURE_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
-#: The start that each part of a reply's file name needs.
+#: The start that each part of a file name of a variant needs.
 FIXTURE_START = re.compile(r"\.?[A-Za-z0-9_]")
-#: Upstream's budgets: the build and the verifier stay inside the generator's bound on one oracle trial.
+#: Upstream's limits of the agent, the verifier and the build.
 TASK_CONFIG: dict[str, dict[str, object]] = {
     "agent": {"timeout_sec": 1200},
     "verifier": {"timeout_sec": 600},
@@ -203,8 +205,8 @@ def fixture_file(task_dir: Path, source: str) -> Path:
 
 def fixture_name(relative: Path) -> str:
     """The environment file of a fixture at ``relative`` in the task directory: ``fixtures/`` and the last
-    :data:`FIXTURE_PARTS` parts of that path, each run of characters a reply's file name cannot hold made one
-    underscore, so that a variant's reply can keep the file."""
+    :data:`FIXTURE_PARTS` parts of that path, each run of characters a variant's file name cannot hold made one
+    underscore, so that a variant can keep the file."""
     parts = []
     for part in relative.parts[-FIXTURE_PARTS:]:
         safe = FIXTURE_UNSAFE.sub("_", part)
@@ -252,11 +254,10 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
         )
         + "\n"
     )
-    try:
-        # A variant's workspace starts with this environment, and its reply must hold every file of it.
-        checked_harbor_files(environment, "environment")
-    except ValueError as exc:
-        raise ValueError(f"a variant could not keep the environment: {exc}") from exc
+    # A variant starts with this environment, and the recipe checks the name of each of its files.
+    for name in environment:
+        if not FILE_PATTERN.fullmatch(name):
+            raise ValueError(f"a variant could not keep the environment: the recipe refuses the file name {name!r}")
     metadata: dict[str, object] = {"tmax_task": task_dir.name}
     metadata.update({key: task_json[key] for key in TASK_JSON_KEYS if isinstance(task_json.get(key), str)})
     try:
