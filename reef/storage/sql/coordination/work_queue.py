@@ -101,6 +101,19 @@ class SQLWorkQueue(SQLWorkQueueBase):
                     raise ReefError("a failed queue operation cannot commit its request transaction")
             finally:
                 database.close()
+        # The operations of the transaction are stored now: wake the workers that wait for their queues.
+        for queue in bound.announced:
+            self.announce(queue)
+
+    @contextmanager
+    def changes(self, *queues: str) -> Iterator[tuple[Connection, SequenceCounter]]:
+        """A write transaction under the work counter that can give ``queues`` an item to take. After it is
+        stored, the workers of this process that wait for one of them look again (``WorkQueue.announce``). In a
+        queue of ``transaction``, the outer transaction stores the change and wakes them."""
+        with self.database.write(WORK_SEQUENCE) as opened:
+            yield opened
+        for queue in queues:
+            self.announce(queue)
 
     @contextmanager
     def read_transaction(self) -> Iterator[SQLWorkQueue]:
@@ -161,7 +174,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
             by_queue.setdefault(work.queue, []).append(work.id)
         seen: dict[tuple[str, str], tuple[str, WorkItem]] = {}
         results: list[WorkItem] = []
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(*by_queue) as (connection, counter):
             for queue_name, ids in by_queue.items():
                 for batch in batches(dict.fromkeys(ids)):
                     rows = (
@@ -282,7 +295,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 queued_read = item_from_row(found_read)
                 if queued_read.available_at <= wanted:
                     return queued_read
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             if owner is not None:
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
@@ -582,7 +595,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         now: float | None = None,
     ) -> WorkItem:
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
             return self.finish_item(connection, counter, item, moment, result)
 
@@ -629,7 +642,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             again = retryable and self.has_attempts_left(item)
             changes: dict[str, object] = {
@@ -666,7 +679,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             # The count grows from the stored row in the give-back's own change, so a deferral counts once, and an
             # attempt that no longer holds the item counts none.
@@ -699,7 +712,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
             if item is None or not item.final:
                 return item
@@ -747,7 +760,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         require_text(error, "error")
         moment = self.database.current_time()
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
             if item is None or item.final:
                 return item
@@ -791,7 +804,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         # batch of items and not for all of them.
         for batch in batches(dict.fromkeys(item_ids)):
             moment = self.database.current_time()
-            with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            with self.changes(queue) as (connection, counter):
                 found = set(connection.execute(open_items.where(self.table.c.item_id.in_(batch))).scalars())
                 changes = [
                     {"cancelled_item_id": item_id, "cancel_sequence": counter.next(), "cancel_time": moment}

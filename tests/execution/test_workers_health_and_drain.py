@@ -232,6 +232,42 @@ def worker_with_busy_slots(tmp_path, *, items: int) -> Iterator[_NoopQueueWorker
         worker.stop()
 
 
+@contextmanager
+def idle_worker(tmp_path) -> Iterator[_NoopQueueWorker]:
+    """A running worker that found no item and waits, and looks at the queue by itself only every minute."""
+    worker = _make_worker(tmp_path)
+    worker.poll_seconds = 60.0
+    worker.release_item.set()
+    worker.start()
+    try:
+        wait_until(lambda: worker.last_poll_at is not None)
+        yield worker
+    finally:
+        worker.stop()
+
+
+def test_a_waiting_worker_takes_an_item_that_its_process_adds_at_once(tmp_path) -> None:
+    with idle_worker(tmp_path) as worker:
+        worker.queue.append(NewWork("evaluations", "item-1", "scenario-1", "rollout", {}))
+        wait_until(lambda: worker.finished_items == ["item-1"], timeout_seconds=10.0)
+        # The worker waits again after the item, and takes the next one in the same way.
+        worker.queue.append(NewWork("evaluations", "item-2", "scenario-1", "rollout", {}))
+        wait_until(lambda: worker.finished_items == ["item-1", "item-2"], timeout_seconds=10.0)
+
+
+@pytest.mark.parametrize("stop", ["begin_stop", "stopped.set"])
+def test_a_stop_ends_the_wait_of_a_worker_without_an_item(tmp_path, stop) -> None:
+    with idle_worker(tmp_path) as worker:
+        polls = worker.thread
+        # A subclass can set the event itself, without ``QueueWorker.begin_stop``.
+        if stop == "begin_stop":
+            worker.begin_stop()
+        else:
+            worker.stopped.set()
+        polls.join(timeout=4.0)
+        assert not polls.is_alive()
+
+
 def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
     with worker_with_busy_slots(tmp_path, items=3) as worker:
         worker.release_item.set()
