@@ -91,8 +91,9 @@ class ProviderConnections:
     starts and closes it after the app's requests end. ``while_call_runs`` is a context manager for one call and the
     read of its stream: inside it ``REQUEST_PROVIDER_CONNECTIONS`` is this value, and after it, also after an error or
     a cancellation, the earlier value. A task that starts inside it keeps this value, so its later calls also use the
-    session until ``close``. ``session_on_running_loop`` is the session when it is open and the running loop is
-    ``loop``, else None.
+    session until ``close``. ``close`` does not wait for such a task: it ends a call of the task that still uses the
+    session, and a later call of the task makes a session of its own. ``session_on_running_loop`` is the session when
+    it is open and the running loop is ``loop``, else None.
     """
 
     def __init__(self, connection_limit: int | None = None) -> None:

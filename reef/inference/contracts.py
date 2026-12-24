@@ -76,6 +76,9 @@ class InferenceHandler(Plugin, ABC):
         service's session when it got no connections itself, until the call ends and its stream is read
         (``ProviderConnections.while_call_runs``). This holds on the service's event loop only. To use other
         connections, open them and give them to the inner handler with its ``use_connections``: they come first.
+        The calls of the inner handler count against the limit of the service's pool (``inference.connection-limit``).
+        A handler that keeps a stream open while it waits for a second call holds two connections, so with a limit it
+        reads or closes the first stream before it waits.
         """
 
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
