@@ -18,15 +18,17 @@ if their ``i``-th prefix hashes are equal.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import pickle
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from reef.core.trajectory.atif_calls import call_shape, plain_message
 from reef.core.trajectory.payloads import ELEMENTS, atif_message, reply_messages, step
-from reef.protocol.base import canonical_json
+from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
 
@@ -103,6 +105,58 @@ class RequestValues:
         if found is None:
             found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
         return found
+
+
+@dataclass
+class RecentRequestValues(RequestValues):
+    """The request values that a writer of calls used last, within a limit of memory.
+
+    Values: ``made`` is as in ``RequestValues``, in the order of the last use of each value, the oldest first. The
+    form of each kept value shares no object with the provider value that made it. ``max_bytes`` is a positive int.
+    ``held_bytes`` is the sum of the lengths of the ``value_bytes`` in the keys of ``made``; after each ``value``
+    call it is at most ``max_bytes``. A kept value takes about twice its ``value_bytes`` of memory, for the key and
+    the form. ``lock`` guards ``made`` and ``held_bytes``.
+
+    Purpose: a store keeps one for its lifetime and gives it to ``call_key`` for each record that it writes. An
+    agent sends its whole conversation again in each call, so the store converts and hashes only the messages that
+    a call adds. A value that left ``made`` is made again when a call sends it, so the limit changes the work, not
+    a key.
+    """
+
+    max_bytes: int = 16 * 2**20
+    held_bytes: int = field(default=0, init=False)
+    lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.max_bytes <= 0:
+            raise ValueError("max_bytes is a positive int")
+        if self.made:
+            raise ValueError("a new RecentRequestValues holds no value")
+
+    def value(self, value: JsonValue, provider: str, *, system: bool = False) -> RequestValue:
+        """The ``RequestValue`` of the provider value ``value``: the kept one for the same bytes, which becomes the
+        value used last, else a new one. It keeps a new one unless its bytes alone pass ``max_bytes``, and then drops
+        the values used longest ago until ``held_bytes`` is at most ``max_bytes``. Threads may call it at once."""
+        name = (provider, system, value_bytes(value))
+        with self.lock:
+            found = self.made.pop(name, None)
+            if found is not None:
+                self.made[name] = found
+                return found
+        # The writer's caller can change ``value`` after the write. The kept form must not change with it.
+        made = RequestValue(copy.deepcopy(atif_form(value, provider, system=system)))
+        size = len(name[2])
+        if size > self.max_bytes:
+            return made
+        with self.lock:
+            if name not in self.made:
+                self.made[name] = made
+                self.held_bytes += size
+                while self.held_bytes > self.max_bytes:
+                    oldest = next(iter(self.made))
+                    self.made.pop(oldest)
+                    self.held_bytes -= len(oldest[2])
+        return made
 
 
 @dataclass(frozen=True)
@@ -461,6 +515,7 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
 __all__ = [
     "CallKey",
     "ParentCandidate",
+    "RecentRequestValues",
     "RecordLink",
     "RequestValue",
     "RequestValues",

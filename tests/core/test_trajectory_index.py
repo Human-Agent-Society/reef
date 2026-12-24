@@ -11,13 +11,16 @@ from tests.support.conversations import conversation, turn
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
     CallKey,
+    RecentRequestValues,
     RequestValues,
     TrajectoryIndex,
     call_key,
     conversations,
     sha256_text,
     trajectory_calls,
+    value_bytes,
 )
+from reef.core.trajectory.payloads import OPENAI_CHAT
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -98,6 +101,34 @@ def test_a_key_checks_its_hashes() -> None:
         CallKey(key.trajectory_sha256, key.request, key.prefix_sha256, 1, None)
     with pytest.raises(TypeError, match="JSON-serializable"):
         call_key({"messages": [object()]})
+
+
+def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
+    """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
+    messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
+    sizes = [len(value_bytes(message)) for message in messages]
+    values = RecentRequestValues(max_bytes=sum(sizes[:3]))
+    grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
+    keys = [call_key(payload, values) for payload in grown]
+    assert keys == [call_key(payload) for payload in grown], "the limit changes the work, not a key"
+    assert keys[1] is not None and keys[2] is not None
+    assert keys[1].request[1] is keys[2].request[1], "a resent message has one request value"
+    # The fourth message passed the limit, so the value used longest ago left.
+    assert values.held_bytes == sum(sizes[1:]) <= values.max_bytes
+    assert [name[2] for name in values.made] == [value_bytes(message) for message in messages[1:]]
+
+    # A caller that changes a message after the write does not change the kept form.
+    kept = values.value(messages[3], OPENAI_CHAT)
+    form = RequestValues().value(messages[3], OPENAI_CHAT).form
+    messages[3]["content"] = "changed"
+    assert kept.form == form
+
+    # A value whose bytes alone pass the limit is made, and not kept.
+    large = RecentRequestValues(max_bytes=1)
+    assert large.value(messages[0], OPENAI_CHAT).sha256 == RequestValues().value(messages[0], OPENAI_CHAT).sha256
+    assert not large.made and large.held_bytes == 0
+    with pytest.raises(ValueError, match="max_bytes is a positive int"):
+        RecentRequestValues(max_bytes=0)
 
 
 def test_kept_request_values_change_the_work_and_not_the_keys() -> None:
