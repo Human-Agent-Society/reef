@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -754,8 +753,7 @@ def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
     queue = dispatcher.coordination.work_queue
     assert became_true(lambda: queue.read(JOBS_QUEUE, job.job_id).final)
     sweeper = dispatcher.lifecycle.sweeper
-    after_retention = SimpleNamespace(time=lambda: time.time() + sweeper.retention_seconds + 60)
-    monkeypatch.setattr("reef.control.workers.work_retention.time", after_retention)
+    monkeypatch.setattr(sweeper.queue, "current_time", lambda: time.time() + sweeper.retention_seconds + 60)
     # The request is consumed: only the trainer's stored state names the job.
     scenario.refresh_requests()
     assert queue.items(TRAINING_REQUESTS_QUEUE)[0].final
@@ -793,8 +791,7 @@ def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
     queue = dispatcher.coordination.work_queue
     assert became_true(lambda: (item := queue.read(JOBS_QUEUE, job.job_id)) is not None and item.final)
     sweeper = dispatcher.lifecycle.sweeper
-    after_retention = SimpleNamespace(time=lambda: time.time() + sweeper.retention_seconds + 60)
-    monkeypatch.setattr("reef.control.workers.work_retention.time", after_retention)
+    monkeypatch.setattr(sweeper.queue, "current_time", lambda: time.time() + sweeper.retention_seconds + 60)
     sweeper.sweep()
     assert queue.items(JOBS_QUEUE) == ()
 
