@@ -41,8 +41,17 @@ def _sao_backend_args(**overrides):
 
 
 @pytest.mark.unit
-def test_sao_backend_contract_accepts_the_exact_objective() -> None:
-    resolve_loss_family(SAO).validate_backend_args(_sao_backend_args())
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"eps_clip_high_explicit": True},
+        # The alpha is not used.
+        {"sao_length_adaptive_lambda": False, "sao_lambda_alpha": 0.0},
+    ],
+)
+def test_sao_backend_contract_accepts_the_objective(args) -> None:
+    resolve_loss_family(SAO).validate_backend_args(_sao_backend_args(**args))
 
 
 @pytest.mark.unit
@@ -65,13 +74,6 @@ def test_sao_backend_contract_rejects_objective_drift(args, message) -> None:
 
 
 @pytest.mark.unit
-def test_sao_backend_contract_ignores_adaptive_alpha_when_disabled() -> None:
-    resolve_loss_family(SAO).validate_backend_args(
-        _sao_backend_args(sao_length_adaptive_lambda=False, sao_lambda_alpha=0.0)
-    )
-
-
-@pytest.mark.unit
 def test_sao_backend_contract_rejects_the_eps_clip_high_fallback() -> None:
     # Slime's parser falls an unset --eps-clip-high back to --eps-clip
     # (symmetric narrow band); slime_validate_args records the fallback in
@@ -79,11 +81,6 @@ def test_sao_backend_contract_rejects_the_eps_clip_high_fallback() -> None:
     args = _sao_backend_args(eps_clip_high_explicit=False)
     with pytest.raises(RuntimeError, match=r"explicit --eps-clip-high.*0\.3/5\.0.*0\.8/3\.0"):
         resolve_loss_family(SAO).validate_backend_args(args)
-
-
-@pytest.mark.unit
-def test_sao_backend_contract_accepts_an_explicitly_recorded_eps_clip_high() -> None:
-    resolve_loss_family(SAO).validate_backend_args(_sao_backend_args(eps_clip_high_explicit=True))
 
 
 @pytest.mark.unit

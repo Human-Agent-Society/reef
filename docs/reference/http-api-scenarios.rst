@@ -46,13 +46,18 @@ Creates a scenario, or returns the existing one of that name.
    ``serves`` : boolean : true
        ``false``: the scenario trains but serves nothing until an update sets ``served``.
 
+   ``activation`` : object : ``always``
+       Which new artifacts become active, such as ``{"module": "never"}``. See `Activation rules
+       <#activation-rules>`__. Reef stores it with the scenario, so no artifact becomes active under another rule first.
+       ``evaluated`` needs ``artifact_evaluation``, so set both with an `update <#update-settings>`__.
+
    ``recipe_run`` : object : none
        A `recipe run <http-api-recipe-runs.rst#start-a-recipe-run>`__ to start on the scenario, ``{source, config}``:
        the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
        starts one.
 
-An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe_run``.
-A ``model`` must be its own model.
+An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``activation``, and applies ``owner`` and
+``recipe_run``. A ``model`` must be its own model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -92,8 +97,9 @@ The first artifacts are also the training starts. The `artifact list
        "artifact_id": "artifact:a1"}
 
 **Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
-scenario exists, with its start, ``owner`` and ``serves``. Correct the cause and send the request again: Reef loads the
-scenario, starts ``recipe_run``, and answers 200. You can also delete the scenario, but its name is then not free again.
+scenario exists, with its start, ``owner``, ``serves`` and ``activation``. Correct the cause and send the request again:
+Reef loads the scenario, starts ``recipe_run``, and answers 200. You can also delete the scenario, but its name is then
+not free again.
 
 A refused ``recipe_run`` changes nothing of an existing scenario either.
 
@@ -101,8 +107,8 @@ A refused ``recipe_run`` changes nothing of an existing scenario either.
 
    400
        An unknown key or a wrong type; ``model`` with ``artifact_id``; an item that is not an artifact or has no
-       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe_run``; no ``model``
-       when a provider proxy needs one; or a ``model`` that the deployment cannot train or serve.
+       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``activation`` or ``recipe_run``; no
+       ``model`` when a provider proxy needs one; or a ``model`` that the deployment cannot train or serve.
    403
        ``recipe_run`` without the service token.
    404
@@ -415,6 +421,9 @@ When a key fails, the keys before it stay changed.
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
+       ``training_job_running``: a new ``recipe`` or ``samples_config`` while a job is being submitted, or a ``recipe``
+       that does not train the component of a running job. That setting stays as it was; the keys before it stay
+       changed. Try again later, or cancel the job.
 
 Activation rules
 ~~~~~~~~~~~~~~~~

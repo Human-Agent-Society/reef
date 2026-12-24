@@ -105,11 +105,17 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
         artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
         target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
         with dispatcher.lifecycle.access.locked("s") as scenario:
-            started = scenario_recipe_runs(scenario).start("0" * 64, target, {}, actions=("train",))
+            started = scenario_recipe_runs(scenario).start(
+                "0" * 64, target, {}, actions=("train",), objectives=("sft",)
+            )
             scenario_recipe_rounds(scenario, started.run_id).open(0, 1, None, None)
         src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
 
-        train = {"key": "tasks-0", "sets": [{"benchmark": "coding"}], "parameters": {"rollout": ROLLOUT}}
+        train = {
+            "key": "tasks-0",
+            "sets": [{"benchmark": "coding"}],
+            "parameters": {"objective": "sft", "rollout": ROLLOUT},
+        }
         for key, benchmark in (("eval-0", "held-out"), ("none-0", "unknown")):
             refused = await client.post(
                 f"{ROUND}/train", headers=src, json={**train, "key": key, "sets": [{"benchmark": benchmark}]}

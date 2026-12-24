@@ -33,14 +33,8 @@ from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySa
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.samples.base import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.reports import (
-    GroupDecision,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    ReportStage,
-    SkippedReport,
-)
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples, ReportStage, SkippedReport
 from reef.samples.service.worker import Selection
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.staleness import ServedArtifacts

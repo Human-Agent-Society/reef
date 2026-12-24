@@ -58,7 +58,7 @@ from typing import Any
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.control.recipe.interface.algorithm import RecipeAlgorithm
-from reef.control.recipe.interface.decisions import RecipeDecision
+from reef.control.recipe.interface.decisions import RecipeAnswer
 from reef.control.recipe.interface.events import (
     CallFinished,
     JobEnded,
@@ -418,7 +418,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         artifact judged before is a new judgment, and so is a new rule."""
         return not served.artifact_ids or self.store.judged_commit(self.staleness_rule) >= served.commit_number
 
-    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
+    def give(self, event: RecipeEvent) -> tuple[RecipeAnswer, ...]:
         """Finish pending writes, give the recipe fresh reads for ``event``, and return its decisions.
 
         Carry out the decisions in order. The caller handles any ``StartJob``.

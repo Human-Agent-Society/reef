@@ -63,6 +63,9 @@ Values and shared parts:
 * ``ServedArtifacts``, ``sampling_artifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario
   served, the ones that produced training data, and whether that data lags more than a given number of them behind the
   served one.
+* ``report_context.py``: one report and the calls that it scores (``ReportContext``), and the readers of its score
+  and its task.
+* ``student_call.py``: the last call of a trajectory as chat messages, for a request that a teacher reads.
 * ``recorded.py``: readers of recorded inferences and the policy sample builders. Its ``SampleAssembly`` makes a
   report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
   sample.

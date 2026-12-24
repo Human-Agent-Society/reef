@@ -13,7 +13,6 @@ inference is in two candidates: a report whose trajectories hold an inference of
 from __future__ import annotations
 
 import logging
-import math
 import time
 from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -28,6 +27,7 @@ from reef.protocol.reports import Report, ReportValidationError, validate_report
 from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
 from reef.samples.base import Samples, SampleStage, is_unfinished_call
 from reef.samples.context import PipelineContext
+from reef.samples.report_context import ReportContext, report_score, reported_task
 from reef.samples.sets import RecordSet, RecordSetUnit
 
 logger = logging.getLogger(__name__)
@@ -39,69 +39,6 @@ class GroupDecision(Enum):
     READY = "ready"
     INCOMPLETE = "incomplete"
     DISCARD = "discard"
-
-
-@dataclass(frozen=True)
-class ReportContext:
-    """A valid report and the calls of the trajectories that it scores.
-
-    Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
-    in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
-    (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
-    Purpose: ``ReportSamples`` makes it, and its ``make_sample`` reads it.
-    """
-
-    report: AgentRecord
-    score: float | None
-    inferences: tuple[AgentRecord, ...]
-    parsed_report: Report | None = None
-
-    @property
-    def references(self) -> tuple[str, ...]:
-        """The IDs of the calls of the report's trajectories, as ``inferences`` holds them."""
-        return tuple(record.agent_record_id for record in self.inferences)
-
-    @property
-    def ends(self) -> tuple[AgentRecord, ...]:
-        """The last call of each trajectory, in reference order: the calls that the report references. A method
-        that trains one call trains an end, whose request holds its whole trajectory."""
-        by_id = {record.agent_record_id: record for record in self.inferences}
-        return tuple(by_id[reference] for reference in self.report.references if reference in by_id)
-
-    def require_score(self) -> float:
-        """Read a finite reward for a training method that needs one. Raise ``ValueError`` when the report has none."""
-        if self.score is None or not math.isfinite(self.score):
-            raise ValueError("training data requires a finite report score")
-        return self.score
-
-
-def reported_task(metadata: object) -> dict[str, Any] | None:
-    """The task a report names, so a recipe can group samples by task; None when the report names none.
-
-    ``metadata.task`` is a mapping with at least a ``name`` (the rollout runner also sends ``path`` and
-    ``digest``); a Harbor report from the shipped harness names the task as ``metadata.harbor.task_name``.
-    """
-    if not isinstance(metadata, Mapping):
-        return None
-    task = metadata.get("task")
-    if isinstance(task, Mapping) and isinstance(task.get("name"), str) and task["name"]:
-        return dict(task)
-    harbor = metadata.get("harbor")
-    if isinstance(harbor, Mapping) and isinstance(harbor.get("task_name"), str) and harbor["task_name"]:
-        return {"name": harbor["task_name"]}
-    return None
-
-
-def report_score(report: AgentRecord) -> float | None:
-    """Return the report's numeric score, or ``None`` when absent or non-numeric.
-
-    Bool is not a score. Callers layer their own selection policy (windows,
-    finiteness, minimums) on top of this one shared reading of the payload.
-    """
-    score = report.payload.get("score")
-    if not isinstance(score, (int, float)) or isinstance(score, bool):
-        return None
-    return float(score)
 
 
 def accepted_by(report_type: type[Report], payload: Mapping[str, Any]) -> bool:
@@ -267,6 +204,18 @@ class SkippedReport:
     after it train. The process that called ``make_sample`` logs ``reason`` as a warning with the report's ID."""
 
     reason: str
+
+
+def last_call_sample(context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
+    """The one call that a report references, as a trajectory with ``score`` whose last step is the recorded reply.
+    ``SkippedReport`` when the report references several calls, or when the call has no recorded reply."""
+    if len(context.ends) != 1:
+        return SkippedReport(f"it must reference one recorded request, and it references {len(context.ends)}")
+    sample = make_trajectory(context.ends, score)
+    last = sample.trajectory["steps"][-1]
+    if last["source"] != "agent" or last.get("is_copied_context"):
+        return SkippedReport("the recorded request that it references has no reply")
+    return sample
 
 
 class ReportSamples(Samples):

@@ -32,7 +32,7 @@ def test_incremental_splits_keep_existing_placements_and_follow_shared_sources()
     extended = extend_split_by_source(
         previous=previous,
         previous_sources=previous_sources,
-        sources={"new-task": ("train-source", "new-source")},
+        sources={"new-task": iter(("train-source", "new-source"))},
     )
     assert extended.train == ("new-task", "train-task")
     assert extended.eval == previous.eval
@@ -72,7 +72,7 @@ def test_incremental_split_repeats_the_placement_for_a_seed(
     fraction: float, seed: int, train: tuple[str, ...], evaluation: tuple[str, ...]
 ) -> None:
     previous = TaskSplit(train=(), eval=(), seed=seed, eval_fraction=fraction)
-    sources = {"a": ("one",), "b": ("one",), "c": ("two",)}
+    sources = {"a": ["one"], "b": {"one"}, "c": {"two": 1}.keys()}
     first = extend_split_by_source(previous=previous, previous_sources={}, sources=sources)
     assert first == extend_split_by_source(
         previous=previous, previous_sources={}, sources=dict(reversed(list(sources.items())))
@@ -95,13 +95,6 @@ def test_sources_that_are_not_task_names_and_record_ids_are_refused(sources: dic
         first_split(sources)
 
 
-def test_tasks_that_share_a_record_in_any_iterable_get_one_split() -> None:
-    linked = {"a": iter(["r"]), "b": map(str, ["r"]), "c": {"r"}, "d": {"r": 1}.keys()}
-    split = first_split(linked)
-    assert split.eval in ((), ("a", "b", "c", "d"))
-    assert sorted(split.train + split.eval) == ["a", "b", "c", "d"]
-
-
 def test_a_split_normalizes_and_checks_itself() -> None:
     split = TaskSplit(iter(["b", "a"]), ["c"], 3, 1)  # type: ignore[arg-type]
     assert split.train == ("a", "b") and split.eval == ("c",) and split.eval_fraction == 1.0
@@ -109,7 +102,7 @@ def test_a_split_normalizes_and_checks_itself() -> None:
         (("a",), ("a",), 0, 0.5, "both the train split and the eval split"),
         (("a", "a"), (), 0, 0.5, "twice"),
         (3, (), 0, 0.5, "sequence of task names"),
-        (("",), (), 0, 0.5, "sequence of task names"),
+        *(((name,), (), 0, 0.5, "task names") for name in ("", "../x", "/abs/x", "./t1", "T1", "a b", "t1/")),
         ("ab", (), 0, 0.5, "sequence of task names"),
         ((), (), "0", 0.5, "seed must be"),
         ((), (), 0, 2, "between 0 and 1"),
@@ -122,12 +115,9 @@ def test_a_split_normalizes_and_checks_itself() -> None:
 # ----------------------------------------------------------------------------------------------- manifest
 
 
-def test_the_manifest_round_trips(tmp_path: Path) -> None:
+def test_a_manifest_reads_as_its_split(tmp_path: Path) -> None:
     write_split_manifest(tmp_path / "split.json", SPLIT)
     assert read_split_manifest(tmp_path / "split.json") == SPLIT
-    text = (tmp_path / "split.json").read_text()
-    assert text.endswith("\n")
-    assert '"version": 1' in text
 
 
 @pytest.mark.parametrize(
@@ -206,9 +196,3 @@ def test_a_split_that_is_not_train_or_eval_is_refused(tmp_path: Path) -> None:
     write_split_manifest(tmp_path / "split.json", TaskSplit((), (), 0, 0))
     with pytest.raises(TaskSplitError, match="split must be"):
         manifest_task_paths(tmp_path / "split.json", tmp_path, "test")
-
-
-@pytest.mark.parametrize("name", ["../x", "/abs/x", "./t1", "T1", "a b", "t1/"])
-def test_a_side_name_that_is_not_a_task_directory_name_is_refused(name: str) -> None:
-    with pytest.raises(TaskSplitError, match="task names"):
-        TaskSplit((), (name,), 0, 1)

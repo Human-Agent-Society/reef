@@ -221,28 +221,30 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
     assert len(requests) == 1
 
 
-def test_a_backlog_counts_the_open_items_of_every_page_without_their_payloads():
-    stored = tuple(replace(queued_item(sequence), available_at=float(sequence)) for sequence in range(1, 252))
+def test_a_backlog_reads_the_counts_of_the_data_service_and_refuses_an_invalid_answer():
+    answers = [
+        {"ready": 2, "waiting": 1, "held": 3, "oldest_ready_age_seconds": 4.5},
+        {"ready": 0, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0},
+        {},
+    ]
     requests = []
 
     def respond(request):
-        assert request.url.path == "/internal/v1/training/jobs/search"
-        body = json.loads(request.content)
-        requests.append(body)
-        remaining = [item for item in stored if item.created_sequence > body["after_sequence"]]
-        return httpx.Response(
-            200,
-            json={
-                "items": [task_response(item) for item in remaining[: body["limit"]]],
-                "has_more": len(remaining) > body["limit"],
-            },
-        )
+        assert request.url.path == "/internal/v1/training/jobs/backlog"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=answers[len(requests) - 1])
 
     with remote_queue(respond) as queue:
-        assert queue.backlog("jobs", now=250.0) == WorkBacklog(250, 1, 0, 249.0)
-    assert [body["after_sequence"] for body in requests] == [0, 200]
-    assert all(set(body["states"]) == {"queued", "assigned", "running"} for body in requests)
-    assert all(body["payload"] is False for body in requests)
+        assert queue.backlog("jobs") == WorkBacklog(2, 1, 3, 4.5)
+        assert queue.backlog("jobs", kinds=["training_job:tinker"]) == WorkBacklog(0, 0, 0, None)
+        for _ in answers[2:]:
+            with pytest.raises(ValueError):
+                queue.backlog("jobs")
+        with pytest.raises(ValueError, match="not a string"):
+            queue.backlog("jobs", kinds="training_job:tinker")
+    assert requests == [{}, {"operations": ["tinker"]}, {}, {}, {}]
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():
