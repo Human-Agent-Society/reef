@@ -78,6 +78,7 @@ from reef.core.work.queue import NewWork
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
@@ -632,6 +633,30 @@ def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkey
     StoreChangesWatcher(registry, queue, Changes(), round_loop).run_round()
     assert round_loop.woken.is_set()
     assert sum(read_counts) == round_count and max(read_counts) == ROUNDS_PER_READ
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
+def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_training_request(
+    monkeypatch, failed_queue
+) -> None:
+    # An idle trainer waits for this wake alone. The workers that wait for a job check or a round also poll.
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
+    queue = memory_coordination().work_queue
+    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
+    read_changes = queue.read_changes
+
+    def failing(name: str, after_sequence: int, **options: int):
+        if name == failed_queue:
+            raise OSError("the store did not answer")
+        return read_changes(name, after_sequence, **options)
+
+    monkeypatch.setattr(queue, "read_changes", failing)
+    changes = Changes()
+    watcher = StoreChangesWatcher(registry, queue, changes, RoundLoop(registry, queue, None, RefusedActivation()))
+    with pytest.raises(OSError):
+        watcher.run_round()
+    assert changes.woken == ["math"]
 
 
 @pytest.mark.unit
