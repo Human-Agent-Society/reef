@@ -113,8 +113,8 @@ files in `reef/`, each with the service that runs it.
 
 Most examples are a self-contained Harbor task and a Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).
-Copy `recipes/basic/` as a starting point: it is the minimal valid structure. The examples of a recipe or an
-algorithm live under `recipes/<directory>/examples/<example>/`.
+Copy `recipes/basic/` as a starting point: it has the smallest recipe and the
+smallest example. The examples of a recipe or an algorithm live under `recipes/<directory>/examples/<example>/`.
 
 ## Directory layout
 

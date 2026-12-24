@@ -24,7 +24,7 @@ from reef_client import ReefClient
 
 from .report import post_report
 
-#: The Reef ``run.sh`` starts from ``external-provider.yaml``.
+#: The Reef ``run.sh`` starts from ``serve.yaml``.
 SERVICE_URL = "http://127.0.0.1:8900"
 TOKEN = "reef-local"
 #: This workload's isolated lane.

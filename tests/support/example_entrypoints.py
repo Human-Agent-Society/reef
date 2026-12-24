@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # An example lives beside its method under recipes/<method>/examples/; the
 # record-only ``basic`` example has no method package.
 EXAMPLE_DIRS = {
-    "basic": ROOT / "recipes" / "basic",
+    "basic": ROOT / "recipes" / "basic" / "examples" / "arithmetic",
     "sao": ROOT / "recipes" / "sao" / "examples" / "imo_answerbench",
     "tttd": ROOT / "recipes" / "tttd" / "examples" / "tttd",
     "guidance_ttt": ROOT / "recipes" / "tttd" / "examples" / "guidance_ttt",
