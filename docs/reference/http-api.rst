@@ -101,7 +101,7 @@ A client token names one scenario and the time at which it expires. It opens the
 - **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
   repeated or other scenario returns 403.
 - **Records.** The token cannot turn recording off: a call with ``x-reef-rollout`` or ``x-reef-client-records-cut``
-  returns 403. As with a service token, a call that is not streamed has no record when the client disconnects before the
+  returns 403. As with a service token, a call that is not streamed may have no record when the client disconnects before the
   answer, though the engine may have done work.
 - **Reads.** The token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
   need separate scenarios.
