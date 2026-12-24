@@ -167,7 +167,7 @@ def build_assembly_context(
         served_models=coordination.served_models,
         training_requests=TrainingRequestQueue(coordination.work_queue),
     )
-    registry = ScenarioRegistry(factory, lifecycle=target)
+    registry = ScenarioRegistry(factory, lifecycle=target, queue=coordination.work_queue, work_retention_seconds=60.0)
     access = ScenarioAccess(registry, runs_control=services.runs_control)
     local_workers = LocalTrainingWorkers(registry, TrainingErrors(), held=True)
     return AssemblyContext(
