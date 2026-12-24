@@ -243,6 +243,24 @@ def test_a_storage_closes_each_resource_and_reports_each_failed_close(storage, m
     assert logged == ["data close failed", "task files close failed"]
 
 
+def test_a_storage_closes_each_observer_also_after_an_interrupt_of_another(storage, monkeypatch):
+    closed: list[str] = []
+
+    class InterruptedObserver(CommitObserver):
+        def close(self) -> None:
+            raise KeyboardInterrupt
+
+    class RecordingObserver(CommitObserver):
+        def close(self) -> None:
+            closed.append("observer")
+
+    monkeypatch.setattr(storage, "observers", (InterruptedObserver(), RecordingObserver()))
+    storage.open("math").close()
+    with pytest.raises(KeyboardInterrupt):
+        storage.close()
+    assert closed == ["observer"]
+
+
 def sqlite_session(*, database=None, initial_commit_number=0):
     opened = SQLiteScenarioDatabase(database)
     files = LocalTaskFileStore()
