@@ -67,7 +67,8 @@ def parse_sse_payload(data: str) -> dict[str, Any] | None:
         return None
     try:
         payload = json.loads(data)
-    except json.JSONDecodeError:
+    except ValueError:
+        # Not JSON, or an integer with more digits than Python converts.
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -96,7 +97,12 @@ def frame_ends_stream(path: str, frame: bytes) -> bool:
     """
     if is_error_event(frame):
         return True
-    for data in frame_payloads(frame):
+    try:
+        payloads = frame_payloads(frame)
+    except ValueError:
+        # Data of several lines with an integer that Python does not convert: one payload, which parses to None.
+        payloads = [frame_data(frame)]
+    for data in payloads:
         payload = parse_sse_payload(data)
         if payload_failure(payload) is not None or is_terminal_sse_payload(path, data, payload):
             return True
