@@ -271,13 +271,19 @@ class ArtifactChanges:
         ``component``'s layout checked (``ScenarioComponents.validate``), and store its files as content of the
         artifact store. Return the artifact of that content (``Artifact.content``), which has the ID of ``imported``.
 
-        The content is for one ``commit_import``. The caller discards it afterwards (``discard_import``)."""
+        The content is for one ``commit_import``. The caller discards it afterwards (``discard_import``). A store that
+        fails can still have made the content, as when the answer of a push is lost, so this call discards it then."""
         if imported.local_path is None:
             raise ReefError(f"scenario {self.commits.name!r}: an import needs its local files")
         self.artifacts.binding.components.validate(imported.local_path, component)
         name = f"staged:{imported.artifact_id}:{uuid.uuid4().hex}"
-        self.commits.repository.backend.contents.store(name, imported.local_path)
-        return Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
+        stored = Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
+        try:
+            self.commits.repository.backend.contents.store(name, imported.local_path)
+        except ArtifactError:
+            self.discard_import(stored)
+            raise
+        return stored
 
     def discard_import(self, stored: Artifact) -> None:
         """Discard the content of ``store_import``; a snapshot made of it keeps its files. A failure is logged."""

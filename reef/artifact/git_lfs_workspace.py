@@ -59,6 +59,9 @@ COMMITTER = "Reef Repository Backend <reef-artifacts@localhost>"
 #: The prefix of the clone's own refs, one for each commit that the clone fetched or made. They keep the commits in the
 #: clone, and tell the remote which history a fetch need not send. No remote has them.
 CLONE_COMMIT_REFS = "refs/reef-commits/"
+#: A part of a ref name that ``git check-ref-format`` refuses: a control character, a space, one of ``~^:?*[\``,
+#: ``..``, ``@{``, an empty component, a component that starts with a dot or ends with ``.lock``, or a dot at the end.
+INVALID_REF_PART = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(?:/|$)|[/.]$")
 #: The lock file of a local repository's LFS objects (``LocalLFSObjects``).
 OBJECTS_LOCK_FILE = "reef-objects.lock"
 #: The directory beside the LFS objects of one host that holds each object until all its bytes are written.
@@ -302,9 +305,10 @@ def initialize_local_repository(repository: Path, git: GitClient) -> None:
 class RefUpdate:
     """One change of a remote ref.
 
-    Values: ``name`` is a full ref name. ``commit`` is the full ID of the commit that the ref gets, or None to delete
-    the ref. ``expected`` is a condition on the ref when the change is made: a full commit ID for a ref at that
-    commit, "" for a ref that does not exist, or None for no condition.
+    Values: ``name`` is a full ref name that ``git check-ref-format`` accepts. ``commit`` is the full ID of the commit
+    that the ref gets, or None to delete the ref. ``expected`` is a condition on the ref when the change is made: a
+    full commit ID for a ref at that commit, "" for a ref that does not exist, or None for no condition. The
+    constructor checks these and raises ``ValueError``.
     Purpose: ``GitWorkspace.push`` makes the updates of one operation in one push.
     """
 
@@ -313,8 +317,12 @@ class RefUpdate:
     expected: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.name.startswith("refs/"):
+        if not self.name.startswith("refs/") or INVALID_REF_PART.search(self.name):
             raise ValueError(f"a ref update needs a full ref name, not {self.name!r}")
+        if self.commit is not None and not COMMIT_SHA.fullmatch(self.commit):
+            raise ValueError(f"a ref update needs a full commit ID, not {self.commit!r}")
+        if self.expected and not COMMIT_SHA.fullmatch(self.expected):
+            raise ValueError(f"a ref update expects a full commit ID, not {self.expected!r}")
 
     @property
     def refspec(self) -> str:

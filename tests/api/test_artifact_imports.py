@@ -424,6 +424,28 @@ def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot
 
 
 @pytest.mark.unit
+def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    store_files = InMemoryContents.store
+
+    def _answer_lost(contents: InMemoryContents, name: str, directory: Path) -> None:
+        store_files(contents, name, directory)
+        raise ArtifactPublicationError("the answer of the push was lost")
+
+    monkeypatch.setattr(InMemoryContents, "store", _answer_lost)
+    try:
+        with pytest.raises(ArtifactPublicationError, match="answer of the push was lost"):
+            value.artifacts.import_artifact(
+                "math", opened(files), None, source=source(files), directory=store(tmp_path)
+            )
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
 def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")

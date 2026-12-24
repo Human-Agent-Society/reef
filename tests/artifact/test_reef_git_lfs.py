@@ -113,6 +113,40 @@ def test_the_default_batch_lookup_leaves_out_an_id_without_a_binding(tmp_path: P
     assert backend.artifact_snapshots({root.artifact_id, "artifact:missing"}) == {root.artifact_id: stored}
 
 
+COMMIT = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("name", "commit", "expected"),
+    [
+        ("refs/bad name", COMMIT, None),
+        ("refs/reef/a..b", COMMIT, None),
+        ("refs/reef/x.lock", COMMIT, None),
+        ("refs/reef/.hidden", COMMIT, None),
+        ("refs/reef/", COMMIT, None),
+        ("refs/reef/a:b", COMMIT, None),
+        ("heads/main", COMMIT, None),
+        ("refs/reef/x", "HEAD", None),
+        ("refs/reef/x", COMMIT[:12], None),
+        ("refs/reef/x", COMMIT, "invalid"),
+        ("refs/reef/x", None, "HEAD"),
+    ],
+)
+def test_a_ref_update_refuses_a_name_or_commit_that_is_not_full(
+    name: str, commit: str | None, expected: str | None
+) -> None:
+    with pytest.raises(ValueError, match="a ref update"):
+        RefUpdate(name, commit, expected)
+
+
+@pytest.mark.parametrize("expected", [None, "", COMMIT, "b" * 64])
+def test_a_ref_update_takes_a_full_name_and_full_commit_ids(expected: str | None) -> None:
+    for name in ("refs/reef/scenarios/bWF0aA", "refs/tags/reef/releases/" + COMMIT, "refs/reef-commits/" + COMMIT):
+        assert RefUpdate(name, COMMIT, expected).name == name
+        subprocess.run(("git", "check-ref-format", name), check=True)
+    assert RefUpdate("refs/reef/x", None, expected).commit is None
+
+
 @pytest.mark.parametrize("storage", ["memory", "git"])
 def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
     tmp_path: Path, fake_git_lfs: None, storage: str
