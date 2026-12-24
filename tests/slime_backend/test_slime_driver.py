@@ -9,11 +9,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 import types
 from argparse import Namespace
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ from reef.core.training_jobs import JobStatus
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
 from reef.core.work.training import JOBS_QUEUE, job_kind
+from reef.execution.workers import ItemDeferredError
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -56,7 +58,6 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train import local_jobs
-from reef.train.component import ScenarioBusyError
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
@@ -838,7 +839,7 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
             job_id = "job-0"
         component.start_jobs()
         wait_until(lambda: f"job {job_id} waits" in caplog.text)
-        with pytest.raises(ScenarioBusyError, match="another training service still runs"):
+        with pytest.raises(ItemDeferredError, match="another training service still runs"):
             component.archive_scenario("s")
 
         if moment != "the driver is idle":
@@ -848,7 +849,7 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
             os.kill(int(driver_events(component)[0][0]), signal.SIGTERM)
         # The end of its input stops an idle driver. The release began, and the driver still has the workers.
         wait_until(lambda: driver_events(component)[-1][1] == "closing")
-        with pytest.raises(ScenarioBusyError, match="another training service still runs"):
+        with pytest.raises(ItemDeferredError, match="another training service still runs"):
             component.archive_scenario("s")
         assert save_root.is_dir()
         assert [event for _, event in driver_events(component)] == ["start", "train job-0", "closing"]
@@ -939,7 +940,7 @@ def test_a_waiting_service_trains_nothing_after_a_driver_that_did_not_release_it
         with pytest.raises(RuntimeError, match=failure) as raised:
             waiting.archive_scenario("s")
         # No wait ends this failure, so the archive must not wait in the queue.
-        assert not isinstance(raised.value, ScenarioBusyError)
+        assert not isinstance(raised.value, ItemDeferredError)
         with pytest.raises(RuntimeError, match=failure):
             waiting.close()
     finally:
@@ -1010,6 +1011,95 @@ def test_a_waiting_job_that_is_cancelled_just_before_the_lock_is_free_starts_no_
     assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
     assert not (stepped.job_directory("job-0") / DRIVER_LOG).exists()
     assert stepped.driver_lock is None and stepped.driver_request is None
+
+
+def stop_at(
+    component: SlimeTrainingComponent, monkeypatch: pytest.MonkeyPatch, step: str, stop: Callable[[], None]
+) -> None:
+    """Let ``component`` call ``stop`` in each job: before ``run``, when ``run_job`` already looked for a cancel, or
+    after another method ``step``."""
+    call = getattr(component, step)
+
+    def call_and_stop(*arguments):
+        if step == "run":
+            stop()
+            return call(*arguments)
+        result = call(*arguments)
+        stop()
+        return result
+
+    monkeypatch.setattr(component, step, call_and_stop)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("step", ["run", "take_driver_lock", "wait_for_archive"])
+def test_a_job_that_is_cancelled_before_it_has_a_driver_writes_nothing_and_keeps_no_lock(stepped, monkeypatch, step):
+    stop_at(stepped, monkeypatch, step, lambda: stepped.cancel("job-0"))
+    cancelled = ran(stepped, sft_job(stepped))
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
+    assert not (stepped.job_directory("job-0") / DRIVER_LOG).exists()
+    assert not scenario_save_root(stepped.root, "s").exists() and not (stepped.root / "driver-events").exists()
+    assert stepped.driver_lock is None and stepped.driver_request is None
+    assert not is_driver_lock_taken(stepped.root) and not is_lock_taken(stepped.root / DRIVER_REQUEST_FILE)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["cancel", "close"])
+@pytest.mark.parametrize(
+    ("step", "scenario", "is_idle_kept"),
+    [
+        # A job of another scenario would replace the idle driver, and a job of its scenario would train in it.
+        ("run", "other", True),
+        ("take_driver_lock", "other", True),
+        ("write_driver_files", "s", True),
+        # The job of another scenario already stopped the idle driver.
+        ("stop_idle_driver", "other", False),
+        ("wait_for_archive", "other", False),
+        ("continued_driver", "other", False),
+    ],
+)
+def test_a_job_that_stops_before_it_has_a_driver_starts_none(
+    reusing, monkeypatch, step, scenario, is_idle_kept, ending
+):
+    assert ended(reusing, sft_job(reusing)).state == "finished"
+    job = continuing_job(reusing, "job-0", "job-1")
+    if scenario == "other":
+        job = replace(sft_job(reusing, "job-1"), scenario=scenario)
+    driver_command, launched = reusing.driver_command, []
+    closes: list[threading.Thread] = []
+
+    def record_launch(directory):
+        # A driver that a stop ends during its imports leaves no event.
+        launched.append(directory.name)
+        return driver_command(directory)
+
+    def stop() -> None:
+        if ending == "cancel":
+            reusing.cancel("job-1")
+        elif not closes:
+            # The close waits for the job thread, which runs this function.
+            close = threading.Thread(target=reusing.close)
+            close.start()
+            closes.append(close)
+            wait_until(lambda: reusing.closed)
+
+    monkeypatch.setattr(reusing, "driver_command", record_launch)
+    stop_at(reusing, monkeypatch, step, stop)
+    reusing.submit(job)
+    if ending == "cancel":
+        wait_until(lambda: reusing.status("job-1").state != "running")
+        following = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
+        assert following.state == "finished" and reusing.status("job-1").error == "cancelled", following.error
+        events = ["train job-2"] if is_idle_kept else ["close", "start", "train job-2"]
+    else:
+        wait_until(lambda: bool(closes))
+        closes[0].join()
+        assert reusing.status("job-1").state == "running" and not is_driver_lock_taken(reusing.root)
+        events = ["close"]
+    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", *events]
+    assert launched == (["job-2"] if "start" in events else [])
+    # Of the jobs of the other scenario, only the one that reached ``continued_driver`` wrote its files.
+    assert scenario_save_root(reusing.root, "other").exists() is (step == "continued_driver")
 
 
 @pytest.mark.unit
@@ -1125,44 +1215,168 @@ def test_a_job_that_no_longer_waits_takes_no_driver_from_another_service(reusing
 
 
 @pytest.mark.unit
-def test_a_service_archives_a_scenario_after_another_one_gave_up_its_idle_driver(reusing, monkeypatch):
+@pytest.mark.parametrize("moment", ["while the driver starts", "while the job trains", "while the driver is idle"])
+def test_an_archive_leaves_the_driver_of_another_scenario_to_its_service(reusing, monkeypatch, moment):
     # The other service trained the scenario once. Its driver then trains a scenario that stays.
     assert ended(reusing, replace(sft_job(reusing), scenario="other")).state == "finished"
-    hanging, save_root = reusing.job_directory("job-1") / "hanging", scenario_save_root(reusing.root, "other")
-    hanging.parent.mkdir()
-    hanging.touch()
-    archiving = new_service()
+    directory, save_root = reusing.job_directory("job-1"), scenario_save_root(reusing.root, "other")
+    held_start, hanging = directory / "held-start", directory / "hanging"
+    directory.mkdir()
+    (held_start if moment == "while the driver starts" else hanging).touch()
+    archiving, archiving_thread, waits = new_service(), threading.get_ident(), []
 
-    def is_archived() -> bool:
-        # The queue gives a deferred archive to a service again, here always to the one without the driver.
-        with suppress(ScenarioBusyError):
-            archiving.archive_scenario("other")
-        return not save_root.exists()
+    def start_driver(seconds):
+        if threading.get_ident() != archiving_thread:
+            time.sleep(seconds)
+            return
+        # Nothing tells yet which scenario the driver trains, so the archive waits. It asks no service for its driver.
+        waits.append(seconds)
+        assert save_root.is_dir() and not is_lock_taken(reusing.root / DRIVER_REQUEST_FILE)
+        held_start.unlink()
+        wait_until(lambda: driver_events(reusing)[-1][1] == "train job-1")
 
     try:
         reusing.submit(sft_job(reusing, "job-1"))
-        wait_until(lambda: driver_events(reusing)[-1][1] == "train job-1")
+        if moment == "while the driver starts":
+            wait_until((directory / "starting").exists)
+        else:
+            wait_until(lambda: driver_events(reusing)[-1][1] == "train job-1")
+        if moment == "while the driver is idle":
+            hanging.unlink()
+            wait_until(lambda: reusing.status("job-1").state != "running")
         with monkeypatch.context() as patch:
-            patch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
-            with pytest.raises(ScenarioBusyError, match="another training service still runs"):
-                archiving.archive_scenario("other")
-        # The archive interrupts no job, and its request ends with the call.
-        assert save_root.is_dir() and archiving.driver_request is None
-        assert driver_events(reusing)[-1][1] == "train job-1" and reusing.status("job-1").state == "running"
-
-        hanging.unlink()
-        wait_until(lambda: reusing.status("job-1").state != "running")
-        assert reusing.status("job-1").state == "finished", reusing.status("job-1").error
-        wait_until(is_archived)
+            patch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
+            patch.setattr(slime_component, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=start_driver))
+            archiving.archive_scenario("other")
+        assert len(waits) == (1 if moment == "while the driver starts" else 0) and not save_root.exists()
         assert archiving.driver_lock is None and archiving.driver_request is None
-        assert reusing.idle_driver is None and scenario_save_root(reusing.root, "s").is_dir()
-        # The service without its idle driver still trains the scenario that stays.
-        assert ended(reusing, continuing_job(reusing, "job-1", "job-2")).state == "finished"
+
+        hanging.unlink(missing_ok=True)
+        wait_until(lambda: reusing.status("job-1").state != "running")
+        # The driver keeps the optimizer state, which can be only in its memory.
+        reused = ended(reusing, continuing_job(reusing, "job-1", "job-2"))
+        assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
     finally:
+        held_start.unlink(missing_ok=True)
         hanging.unlink(missing_ok=True)
         archiving.close()
-    events = ["start", "train job-0", "close", "start", "train job-1", "close", "start", "train job-2"]
+    events = ["start", "train job-0", "close", "start", "train job-1", "train job-2"]
     assert [event for _, event in driver_events(reusing)] == events
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moment", ["while the job trains", "while the driver is idle"])
+def test_an_archive_moves_a_scenario_once_another_service_stopped_its_idle_driver(reusing, monkeypatch, moment):
+    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
+    directory, save_root = reusing.job_directory("job-0"), scenario_save_root(reusing.root, "s")
+    events, hanging, held_close = reusing.root / "driver-events", directory / "hanging", directory / "held-close"
+    directory.mkdir()
+    held_close.touch()
+    if moment == "while the job trains":
+        hanging.touch()
+    archiving, scenario_lock = new_service(), slime_component.scenario_lock_file(reusing.root, "s")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            reusing.submit(sft_job(reusing))
+            wait_until(lambda: events.exists() and "train job-0" in events.read_text())
+            if moment == "while the driver is idle":
+                wait_until(lambda: reusing.status("job-0").state != "running")
+            archive = pool.submit(archiving.archive_scenario, "s")
+            if moment == "while the job trains":
+                wait_until(lambda: is_lock_taken(scenario_lock))
+                # The archive interrupts no job, and the end of the job stops the driver.
+                reusing.hand_over_idle_driver()
+                assert reusing.status("job-0").state == "running" and save_root.is_dir()
+                hanging.unlink()
+            wait_until(lambda: driver_events(reusing)[-1][1] == "closing")
+            # The driver still runs, so it can still write.
+            assert save_root.is_dir() and not archive.done()
+            held_close.unlink()
+            archive.result()
+        finally:
+            hanging.unlink(missing_ok=True)
+            held_close.unlink(missing_ok=True)
+    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "closing", "close"]
+    assert reusing.status("job-0").state == "finished" and reusing.idle_driver is None
+    # An archive that comes second has nothing to move, and no call left a lock.
+    for service in (reusing, archiving):
+        service.archive_scenario("s")
+    assert not save_root.exists() and len(list((reusing.root / ARCHIVED_SCENARIO_ROOTS).iterdir())) == 1
+    assert not is_driver_lock_taken(reusing.root) and not is_lock_taken(scenario_lock)
+    archiving.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["the archive ends", "the job is cancelled"])
+def test_a_job_writes_nothing_while_another_service_archives_its_scenario(stepped, monkeypatch, ending):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    save_root, job_thread = scenario_save_root(stepped.root, "other"), threading.get_ident()
+    # The archive of the other service began while the driver of the scenario "s" was idle.
+    archives = [slime_component.locked_file(slime_component.scenario_lock_file(stepped.root, "other"))]
+
+    def end_wait(seconds):
+        if threading.get_ident() != job_thread or not archives:
+            time.sleep(seconds)
+            return
+        assert not save_root.exists()
+        if ending == "the job is cancelled":
+            stepped.cancel("job-1")
+        else:
+            os.close(archives.pop())
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(slime_component, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=end_wait))
+            status = ran(stepped, replace(sft_job(stepped, "job-1"), scenario="other"))
+    finally:
+        is_waiting_over = not archives
+        for archive in archives:
+            os.close(archive)
+    if ending == "the job is cancelled":
+        assert status.error == "cancelled" and not save_root.exists()
+        assert not is_driver_lock_taken(stepped.root)
+    else:
+        assert status.state == "finished" and is_waiting_over and save_root.is_dir(), status.error
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("record", ["missing", "unreadable", "of an unknown job"])
+def test_an_archive_moves_nothing_while_a_driver_of_an_unknown_scenario_runs(stepped, monkeypatch, record):
+    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
+    save_root, path = scenario_save_root(stepped.root, "s"), stepped.root / UNRELEASED_DRIVER_FILE
+    save_root.mkdir(parents=True)
+    if record != "missing":
+        write_json(path, {"job": "job-9"})
+    if record == "unreadable":
+        path.chmod(0)
+    driver_lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+    try:
+        with pytest.raises(ItemDeferredError, match="another training service still runs"):
+            stepped.archive_scenario("s")
+    finally:
+        os.close(driver_lock)
+    assert save_root.is_dir() and stepped.release_failure is None
+    assert not is_lock_taken(slime_component.scenario_lock_file(stepped.root, "s"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_service_lost", [False, True])
+def test_no_archive_moves_files_that_the_workers_of_a_killed_driver_can_write(stepped, monkeypatch, is_service_lost):
+    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
+    assert ran(stepped, replace(sft_job(stepped), scenario="other")).state == "finished"
+    assert ran(stepped, sft_job(stepped, "job-1")).state == "finished"
+    process = stepped.idle_driver.process
+    process.kill()
+    process.wait()
+    if is_service_lost:
+        lose_service(stepped)
+    # The service of the driver learns of its end when the archive asks for the driver. Without that service, the
+    # record of the driver refuses each archive.
+    for scenario in ("s", "other"):
+        with pytest.raises(RuntimeError, match="driver of job job-1 did not confirm the release of its workers"):
+            new_service().archive_scenario(scenario)
+        assert scenario_save_root(stepped.root, scenario).is_dir()
+    assert (stepped.release_failure is None) is is_service_lost
 
 
 @pytest.mark.unit
@@ -1214,9 +1428,10 @@ def test_the_umask_decides_who_can_open_a_new_lock_file_and_an_existing_one_stay
 
 @pytest.mark.unit
 @pytest.mark.skipif(os.geteuid() == 0, reason="root opens every file")
-@pytest.mark.parametrize("name", [DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE])
+@pytest.mark.parametrize("name", [DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE, "the lock of the scenario"])
 def test_a_service_that_cannot_open_a_lock_file_starts_no_driver_and_leaves_the_file(stepped, name):
-    path, save_root = stepped.root / name, scenario_save_root(stepped.root, "s")
+    is_scenario_lock, save_root = name == "the lock of the scenario", scenario_save_root(stepped.root, "s")
+    path = slime_component.scenario_lock_file(stepped.root, "s") if is_scenario_lock else stepped.root / name
     save_root.mkdir(parents=True)
     path.touch()
     path.chmod(0o444)
@@ -1224,8 +1439,10 @@ def test_a_service_that_cannot_open_a_lock_file_starts_no_driver_and_leaves_the_
     try:
         refused = ran(stepped, sft_job(stepped))
         assert refused.state == "failed" and "PermissionError" in refused.error and str(path) in refused.error
-        with pytest.raises(PermissionError):
-            stepped.archive_scenario("s")
+        # An archive opens no request of a job.
+        if name != DRIVER_REQUEST_FILE:
+            with pytest.raises(PermissionError):
+                stepped.archive_scenario("s")
         assert stepped.driver_lock is None and stepped.driver_request is None
         assert (path.stat().st_ino, path.stat().st_mode) == (created.st_ino, created.st_mode)
     finally:
@@ -2317,12 +2534,17 @@ service.close()
 """
 
 
-def is_driver_lock_taken(root: Path) -> bool:
-    """Whether a component, a driver or a disposal of the save root ``root`` holds the lock of the drivers."""
-    lock = slime_component.locked_file(root / DRIVER_LOCK_FILE)
+def is_lock_taken(path: Path) -> bool:
+    """Whether another open file holds the lock of the file ``path``."""
+    lock = slime_component.locked_file(path)
     if lock is not None:
         os.close(lock)
     return lock is None
+
+
+def is_driver_lock_taken(root: Path) -> bool:
+    """Whether a component, a driver or a disposal of the save root ``root`` holds the lock of the drivers."""
+    return is_lock_taken(root / DRIVER_LOCK_FILE)
 
 
 @pytest.mark.unit
@@ -3036,14 +3258,25 @@ def test_the_retry_of_a_refused_stop_reports_how_the_release_ended_since(stepped
 
 
 @pytest.mark.unit
-def test_an_idle_driver_stops_only_for_a_service_that_waits_and_a_refused_stop_is_tried_again(stepped, monkeypatch):
+@pytest.mark.parametrize("waiting", ["a job", "an archive of its scenario"])
+def test_an_idle_driver_stops_only_for_a_service_that_waits_and_a_refused_stop_is_tried_again(
+    stepped, monkeypatch, waiting
+):
     process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"))
     monkeypatch.setattr(os, "killpg", process.signal_group)
     stepped.idle_driver = slime_component.IdleDriver(process, process.stdin, sft_job(stepped))
     stepped.hand_over_idle_driver()
-    assert process.steps == []
+    unrelated = slime_component.locked_file(slime_component.scenario_lock_file(stepped.root, "other"))
+    try:
+        stepped.hand_over_idle_driver()
+    finally:
+        os.close(unrelated)
+    assert process.steps == [] and stepped.idle_driver is not None
 
-    request = slime_component.locked_file(stepped.root / DRIVER_REQUEST_FILE)
+    path = stepped.root / DRIVER_REQUEST_FILE
+    if waiting == "an archive of its scenario":
+        path = slime_component.scenario_lock_file(stepped.root, "s")
+    request = slime_component.locked_file(path)
     try:
         stepped.hand_over_idle_driver()
         assert "refused SIGKILL" in process.steps

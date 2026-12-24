@@ -46,6 +46,7 @@ from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRe
 from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
+from reef.execution.workers import ItemDeferredError
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -54,7 +55,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobCheckPendingError, ScenarioBusyError, ScenarioRoot, SnapshotStart
+from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -1279,7 +1280,7 @@ def test_an_archive_waits_while_the_scenario_is_busy_and_fails_after_another_err
     data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     checks = TrainingCheckWorker(component, queue, data_store, None, worker_id="checks-1")
     archive = component.archive_scenario
-    errors = {"busy": ScenarioBusyError("another service trains"), "broken": RuntimeError("the disk is full")}
+    errors = {"busy": ItemDeferredError("another service trains"), "broken": RuntimeError("the disk is full")}
 
     def archive_or_raise(scenario: str) -> None:
         if scenario in errors:

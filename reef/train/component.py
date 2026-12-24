@@ -57,11 +57,6 @@ class JobCheckPendingError(ReefError):
     the job yet. A later ``submit`` of a job with the same ID reads the answer."""
 
 
-class ScenarioBusyError(InternalError, RuntimeError):
-    """``TrainingComponent.archive_scenario`` moved nothing, because another training service still uses the
-    component's files. A later call can pass, so the check worker defers the archive (``TrainingCheckWorker``)."""
-
-
 @dataclass(frozen=True)
 class SnapshotStart:
     """A job's start that names a snapshot of the job's scenario, for the training service to resolve.
@@ -628,8 +623,7 @@ class TrainingComponent(ABC):
         new scenario of that name starts with none of it. The default keeps nothing for one scenario.
 
         Only the process that runs the component's jobs moves its directories: control asks through the
-        ``training_checks`` queue (``JobQueueComponent.archive_scenario``). ``ScenarioBusyError``: another training
-        service still uses the files, and a later call can move them.
+        ``training_checks`` queue (``JobQueueComponent.archive_scenario``).
         """
         return
 
