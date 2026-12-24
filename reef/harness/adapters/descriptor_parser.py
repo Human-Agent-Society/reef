@@ -12,6 +12,7 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.harness.adapters.descriptor import (
     _INSTALL_COMMAND_PATH_PATTERN,
     _INSTALL_COMMAND_PATTERN,
+    _INSTALL_EXTRA_PATTERN,
     _INSTALL_PACKAGE_PATTERN,
     _INSTALL_PACKAGE_SPEC_PATTERN,
     _INSTALL_REPOSITORY_PATTERN,
@@ -380,6 +381,13 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    extras = raw.get("extras", [])
+    if extras and kind != "git":
+        raise DescriptorError(f"{where} install 'extras' is only for the git kind")
+    if not isinstance(extras, list) or not all(
+        isinstance(extra, str) and _INSTALL_EXTRA_PATTERN.fullmatch(extra) for extra in extras
+    ):
+        raise DescriptorError(f"{where} install 'extras' must be a list of names of optional dependency groups")
     packages = raw.get("packages", [])
     commands = raw.get("commands", {})
     if (packages or commands) and kind != "npm":
@@ -408,6 +416,7 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref=ref,
         packages=tuple(packages),
         commands=dict(commands),
+        extras=tuple(extras),
     )
 
 

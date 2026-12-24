@@ -1192,6 +1192,8 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
         ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
         ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
         ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
+        ("pi", {"extras": ["mcp"]}, "'extras' is only for the git kind"),
+        ("hermes", {"extras": ["mcp]; x"]}, "'extras' must be a list of names"),
     ],
 )
 def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:
