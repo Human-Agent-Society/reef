@@ -253,10 +253,12 @@ def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iter
     """Open ``preparation`` and give its ``PreparedRollout``; close it with the end of the attempt.
 
     An attempt that ends without a failure and gives its rollout back to the queue keeps that end when the close
-    raises: the worker stops (``WorkerStoppedError``), hands the rollout back (``ItemHandedBackError``), or lost its
-    lease (``WorkLeaseLostError``). The worker logs the error of the close. A counted failure in place of a stop could
-    end the rollout for good while a record of sandboxes to stop stays in it, and no attempt then stops them. Any
-    other end of the attempt, a score included, is replaced by the error of the close."""
+    raises an ``Exception``: the worker stops (``WorkerStoppedError``), hands the rollout back
+    (``ItemHandedBackError``), or lost its lease (``WorkLeaseLostError``). The worker logs the error of the close. A
+    counted failure in place of a stop could end the rollout for good while a record of sandboxes to stop stays in it,
+    and no attempt then stops them. Any other end of the attempt, a score included, is replaced by the error of the
+    close. A ``BaseException`` of the close that is no ``Exception``, such as ``KeyboardInterrupt``, replaces each end,
+    as it does at every other step of the attempt."""
     with contextlib.ExitStack() as opened:
         prepared = opened.enter_context(preparation)
         try:
@@ -265,8 +267,10 @@ def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iter
             try:
                 opened.__exit__(type(end), end, end.__traceback__)
             except Exception as close_error:
-                if close_error is not end:
-                    logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
+                if close_error is end:
+                    raise
+                logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
+                raise end from close_error
             raise
 
 

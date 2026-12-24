@@ -457,15 +457,26 @@ def test_a_preparer_that_gives_1_for_a_true_serving_setting_fails_the_rollout_fo
 
 @pytest.mark.unit
 def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
+    trials: list[tuple[int, str]] = []
+
+    class RecordedObserver(TrialObserver):
+        def observe(self, trial: EvaluationTrial) -> None:
+            trials.append((trial.attempt, trial.error))
+
+    prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
+    preparer = RecordingPreparer({"agent": prepared_agent}, close_error=RuntimeError("the cleanup failed"))
     worker = ServedWorker(
         memory_coordination().work_queue,
         AnsweringEndpoints(tmp_path / "tasks"),
         worker_id="w",
         lab=EnvironmentLab(),
-        rollout_preparer=RecordingPreparer(close_error=RuntimeError("the cleanup failed")),
+        trial_observer=RecordedObserver(),
+        rollout_preparer=preparer,
     )
     with pytest.raises(RuntimeError, match="the cleanup failed"):
         worker.score(rollout(), threading.Event(), 1)
+    # The trial ended without an error, and the block closed after it.
+    assert trials == [(1, "")] and preparer.events[-1] == "close"
 
 
 @pytest.mark.unit
