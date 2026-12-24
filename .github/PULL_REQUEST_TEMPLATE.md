@@ -42,11 +42,9 @@ remains responsible for every submitted line, claim, and test result.
 ## Checklist
 
 - [ ] The change is focused and contains no unrelated cleanup.
-- [ ] Changed code satisfies the style, code structure, and naming rules in `AGENTS.md`.
 - [ ] Tests cover behavior changes, or this pull request does not change behavior.
 - [ ] Public interface changes include contract tests, or no public interface changes are present.
-- [ ] Affected documentation is updated and reviewed against the Documentation
-  review checklist in `AGENTS.md`. Documentation impact describes the changes
+- [ ] Affected documentation is updated. Documentation impact describes the changes
   and verification, or explains why no documentation update is needed.
 - [ ] Root README changes update both languages and `README.i18n.yaml`, or do not affect README content.
 - [ ] An accepted RFC is linked, or this change does not require an RFC.

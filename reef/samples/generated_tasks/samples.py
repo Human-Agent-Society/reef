@@ -41,6 +41,7 @@ import logging
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from itertools import pairwise
 from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
@@ -69,6 +70,7 @@ from reef.samples.generated_tasks.generation import (
     task_counts,
 )
 from reef.samples.generated_tasks.generator import TaskGenerator, check_rewards
+from reef.samples.generated_tasks.pool import TrainingPool
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
 from reef.samples.generated_tasks.settings import (
     GeneratedTaskSettings,
@@ -87,10 +89,59 @@ from reef.samples.generated_tasks.training import (
     published_train_tasks,
     sample_name,
     task_items,
+    train_task_names,
 )
 from reef.samples.generator.client import Generator, HttpGenerator
 from reef.samples.reports import ReportSamples, ReportStage
-from reef.storage.data.tasks import TaskStore, TaskStoreError, TaskStoreReads
+from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskStore, TaskStoreError, TaskStoreReads
+
+
+class SnapshotTaskStoreReads(TaskStoreReads):
+    """In-memory snapshot of one task store's generations, train tasks, and documents.
+
+    Values: ``snapshot_generations`` holds the generations, each one later than the one before.
+    ``snapshot_train_tasks`` holds published tasks of the split ``train`` with distinct names, and
+    ``snapshot_documents`` maps document keys to text. ``source`` answers any other read method. Other generations or
+    tasks raise ``TaskStoreError``, because they come from the answer of a store.
+    Purpose: ``GeneratedTaskStage.start`` reads the remote task store twice and reuses existing helpers on the snapshot.
+    """
+
+    def __init__(
+        self,
+        source: TaskStoreReads,
+        snapshot_generations: tuple[GenerationState, ...],
+        snapshot_train_tasks: tuple[StoredTask, ...],
+        snapshot_documents: Mapping[str, str],
+    ) -> None:
+        numbers = [state.generation for state in snapshot_generations]
+        if any(later <= earlier for earlier, later in pairwise(numbers)):
+            raise TaskStoreError(f"the task store answered generations out of order: {numbers}")
+        if any(stored.split != "train" for stored in snapshot_train_tasks):
+            raise TaskStoreError("the task store answered a task of another split as a train task")
+        if len({stored.name for stored in snapshot_train_tasks}) != len(snapshot_train_tasks):
+            raise TaskStoreError("the task store answered two train tasks of one name")
+        self.source = source
+        self.snapshot_generations = snapshot_generations
+        self.snapshot_train_tasks = snapshot_train_tasks
+        self.snapshot_documents = snapshot_documents
+
+    def generations(self) -> tuple[GenerationState, ...]:
+        return self.snapshot_generations
+
+    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
+        if split == "train":
+            return self.snapshot_train_tasks
+        return self.source.tasks(split=split)
+
+    def documents(self) -> Mapping[str, str]:
+        return self.snapshot_documents
+
+    def state_document(self, key: str) -> str | None:
+        return self.source.state_document(key)
+
+    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        return self.source.state_document_keys(prefix=prefix)
+
 
 logger = logging.getLogger(__name__)
 
@@ -408,16 +459,22 @@ class GeneratedTaskStage(ReportStage):
             self.started = True
             return True
         try:
-            self.task_training.refresh()
-            next_round = next_generation(store)
-            completed_rounds = complete_generation_count(store)
-            has_incomplete = newest_incomplete_generation(store) is not None
-            ended = ended_generations(store)
-            saved = rollout_results(store)
+            generations, train_tasks = store.generations_and_tasks(split="train")
+            documents = store.documents()
+            snapshot = SnapshotTaskStoreReads(store, generations, train_tasks, documents)
+            published = published_train_tasks(snapshot)
+            if isinstance(self.task_training, TrainingPool):
+                self.task_training.refresh(documents=documents, published_tasks=published)
+            else:
+                self.task_training.refresh()
+            next_round = next_generation(snapshot)
+            completed_rounds = complete_generation_count(snapshot)
+            has_incomplete = newest_incomplete_generation(snapshot) is not None
+            ended = ended_generations(snapshot)
+            saved = rollout_results(snapshot)
             stored = self.task_items()
-            published = published_train_tasks(store)
             start_samples = self.task_training.start_samples(stored, frozenset(saved))
-            deliverable = bool(deliverable_generations(store))
+            deliverable = bool(deliverable_generations(snapshot))
         except TaskStoreError as exc:
             self.store_failed(exc)
             return False
@@ -555,7 +612,8 @@ class GeneratedTaskStage(ReportStage):
         # With no task that waits or trains, no job end comes to count toward the next round.
         if not (self.follow_at_once or self.trained_jobs >= self.jobs_per_round or training.is_idle(self.unfinished)):
             return False
-        return training.has_room(self.unfinished, self.task_items(), self.trainer)
+        items = self.task_items() if training.needs_items_for_room(self.unfinished) else {}
+        return training.has_room(self.unfinished, items, self.trainer)
 
     def advance(self, now: float) -> None:
         """Start the stage when it has not (``start``), end the job ends that waited for it, end the rounds that
@@ -669,13 +727,34 @@ class GeneratedTaskStage(ReportStage):
         found: dict[str, AgentRecord] = {}
         if incomplete is None or incomplete.candidates is None:
             completed = completed_source_record_ids(self.task_store)
+            # Batch all needed stored call reads across every source session in one read_many call.
+            needed_stored = [
+                call
+                for source in generation_round.sources
+                for call in source.calls
+                if call not in completed and self.source_calls[call]
+            ]
+            prefetched = (
+                {}
+                if self.trainer_records is None or not needed_stored
+                else self.trainer_records.read_many(list(dict.fromkeys(needed_stored)))
+            )
             for source in generation_round.sources:
-                calls = self.session_calls(
-                    [call for call in source.calls if call not in completed and call not in found]
-                )
-                if calls is None:
+                needed = [call for call in source.calls if call not in completed and call not in found]
+                bodies = {
+                    call: prefetched.get(call) if self.source_calls[call] else self.inferences[call] for call in needed
+                }
+                missing = [call for call, body in bodies.items() if body is None]
+                if missing:
+                    logger.warning(
+                        "scenario %r leaves a source session out of its round: %d of its calls, such as %r, are no "
+                        "longer stored",
+                        self.scenario,
+                        len(missing),
+                        missing[0],
+                    )
                     continue
-                found.update(calls)
+                found.update({call: body for call, body in bodies.items() if body is not None})
                 if source.report.agent_record_id not in completed:
                     found.setdefault(source.report.agent_record_id, source.report)
         if incomplete is None:
@@ -823,7 +902,27 @@ class GeneratedTaskStage(ReportStage):
         store = self.task_store
         if store is not None and self.sample_listing is not None:
             items = self.task_items()
-            uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
+            documents = store.documents()
+            if isinstance(self.task_training, TrainingPool):
+                generations, train_tasks = store.generations_and_tasks(split="train")
+                published_by_name = {stored.name: stored for stored in train_tasks}
+                published = tuple(
+                    (state.generation, published_by_name[name])
+                    for state in generations
+                    if state.is_complete
+                    for name in train_task_names(state)
+                    if name in published_by_name
+                )
+                uses = self.task_training.ended_uses(
+                    outcome.job_id,
+                    rewards,
+                    items,
+                    self.trainer,
+                    documents=documents,
+                    published_tasks=published,
+                )
+            else:
+                uses = self.task_training.ended_uses(outcome.job_id, rewards, items, self.trainer)
             if len(self.waiting_job_ends) > 1:
                 # A later job's explicit rewards take precedence over inferred cancellations.
                 later = {
@@ -833,7 +932,7 @@ class GeneratedTaskStage(ReportStage):
                     for name in pending.metrics.get("rollout_rewards", {})
                 }
                 uses = tuple(use for use in uses if use.task_name in rewards or use.task_name not in later)
-            saved = rollout_results(store)
+            saved = rollout_results(SnapshotTaskStoreReads(store, (), (), documents))
             for use in uses:
                 if use.task_name in saved or use.task_name in self.results_to_save:
                     continue

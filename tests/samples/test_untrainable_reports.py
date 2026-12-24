@@ -14,7 +14,8 @@ from tests.support.records import inference, report
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.serving import wait_for_serving
 from tests.support.stale_samples import trained_calls
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+from tests.support.trajectory_uploads import UploadComponent
+from tests.support.upload_recipes import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 

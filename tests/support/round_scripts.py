@@ -26,7 +26,6 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_sets import MAX_SET_RECORDS
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -58,17 +57,17 @@ class SavingComponent(UploadComponent):
 
 class ServedReef:
     """A Reef app with a stub trainer, served on a port of this host: its ``dispatcher``, and the jobs that its
-    trainer ran, in ``batches``. The engine at ``model_url`` answers the calls to the served model; the default is an
+    trainer, the ``component``, ran, in ``batches``. The engine at ``model_url`` answers the calls to the served model; the default is an
     address that no engine answers at. ``named_models`` are the models of ``inference.models``."""
 
     def __init__(
         self, tmp_path: Path, *, model_url: str = "http://inference-runtime", named_models: NamedModels | None = None
     ) -> None:
         self.batches: list[RecordedJob] = []
-        component = SavingComponent(self.batches, DefaultStart())
+        self.component = component = SavingComponent(self.batches, DefaultStart())
         component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(model_url, shared_by_training_scenarios=True)
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+        self.dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, named_models=named_models))
 
