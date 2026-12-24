@@ -125,56 +125,36 @@ class ScenarioTrainingRequests:
 
         The requests of one serial key (``request_work``) train in the order they came, so the consumed ones are its
         oldest queued: a queued request that is not consumed keeps the later ones of its serial key, and no other.
-
-        A take gives the oldest item that waits for no earlier one of its serial key, whatever its component. The
-        request of another component that comes first is held until the consumed ones are finished, and then given
-        back as it was. Without a consumed request that can finish, nothing is taken.
+        The take names only serial keys whose oldest request is consumed, so it assigns no request that still waits.
         """
         consumed_ids = set(consumed)
-        waiting_keys: set[str | None] = set()
-        finishing: set[str] = set()
-        for queued_item in self.queued_items():
-            if queued_item.id not in consumed_ids:
-                waiting_keys.add(queued_item.serial_key)
-            elif queued_item.serial_key not in waiting_keys:
-                finishing.add(queued_item.id)
-        held: list[WorkItem] = []
-        try:
-            while finishing:
-                item = self.queue.take(
-                    TRAINING_REQUESTS_QUEUE, self.worker_id, (training_request_kind(self.scenario),)
+        waiting_keys: set[str] = set()
+        finishing: dict[str, list[str]] = {}
+        for item in self.queued_items():
+            serial_key = item.serial_key or self.scenario
+            if item.id not in consumed_ids:
+                waiting_keys.add(serial_key)
+            elif serial_key not in waiting_keys:
+                finishing.setdefault(serial_key, []).append(item.id)
+        # A data service from before the filter takes no serial keys, so a scenario with one key does not send them.
+        several = len(waiting_keys | finishing.keys()) > 1
+        for serial_key, request_ids in finishing.items():
+            for request_id in request_ids:
+                taken = self.queue.take(
+                    TRAINING_REQUESTS_QUEUE,
+                    self.worker_id,
+                    (training_request_kind(self.scenario),),
+                    serial_keys=(serial_key,) if several else None,
                 )
-                if item is None:
-                    # Another control holds them; their leases return them, and the next settle finishes them.
+                if taken is None or taken.id != request_id:
+                    # Another control holds it; its lease returns it, and the next settle finishes it.
                     logger.warning(
-                        "scenario %r: requests %s are held elsewhere; they settle later",
-                        self.scenario,
-                        sorted(finishing),
+                        "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request_id
                     )
-                    return
-                if item.id not in finishing:
-                    held.append(item)
-                    continue
+                    break
                 self.queue.finish(
-                    TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+                    TRAINING_REQUESTS_QUEUE, taken.id, self.worker_id, RequestConsumed().to_json(), claim=taken
                 )
-                finishing.remove(item.id)
-        finally:
-            for item in held:
-                self.give_back(item)
-
-    def give_back(self, item: WorkItem) -> None:
-        """Queue ``item`` again, which ``settle`` held and no commit consumed. When that fails, its lease returns it."""
-        try:
-            self.queue.give_back(
-                TRAINING_REQUESTS_QUEUE,
-                item.id,
-                self.worker_id,
-                error="a request of another component settled first",
-                claim=item,
-            )
-        except Exception:
-            logger.exception("scenario %r: request %s returns when its lease ends", self.scenario, item.id)
 
 
 __all__ = ["ScenarioTrainingRequests", "TrainingRequestQueue"]

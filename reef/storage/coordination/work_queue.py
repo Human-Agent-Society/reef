@@ -248,11 +248,13 @@ class WorkQueue(ABC):
         now: float | None = None,
         run_scope: str | None = None,
         fair_group: FairGroup | None = None,
+        serial_keys: Collection[str] | None = None,
     ) -> WorkItem | None:
         """Assign a queued item of ``queue`` that ``worker_id`` can take and return it, or None when there is none.
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
-        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. When ``fair_group``
+        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. With ``serial_keys``,
+        its ``serial_key`` must also be one of them. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
         or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest

@@ -32,6 +32,7 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
+from reef.core.work.training_requests import request_failure
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.samples import TrajectorySample
@@ -437,6 +438,22 @@ def test_a_request_whose_component_is_gone_fails_and_holds_no_other(tmp_path: Pa
         skipped = [record for record in current.store.history() if "gone" in record.consumed_ids]
         assert len(skipped) == 1 and "removed" in str(skipped[0].metrics)
         assert [job.request_id for job in deployment.weights.jobs] == [filed["request_id"]]
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_request_whose_component_is_gone_fails_where_nothing_trains(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        monkeypatch.setattr(type(current.trainers[0].trainer), "trains", False)
+        gone = TrainingRequest(text="old", session="", artifact_id="", id="gone", component="removed")
+        item = current.training_requests.file(gone)
+        current.refresh_requests()
+        failure = request_failure(current.training_requests.get(item.id))
+        assert failure == "the scenario does not train the component 'removed' any more"
 
     deployment.run(check)
 

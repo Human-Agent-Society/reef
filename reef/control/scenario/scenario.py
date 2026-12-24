@@ -490,7 +490,8 @@ class Scenario:
         scenario that trains several components on requests alone, it goes to the owner of the unnamed stores
         (``TrainerStores.owner``), which took every request before the scenario had another trainer. A request whose
         component no trainer trains any more, such as after the mount of another recipe, fails, and a trainer that
-        trains consumes it with a skip row: it does not hold the requests behind it.
+        trains consumes it with a skip row: it does not hold the requests behind it. Without such a trainer, the
+        failed request stays queued.
         """
         if self.training_requests is None:
             return
@@ -510,9 +511,10 @@ class Scenario:
         trained = [entry.component for entry in self.trainers if entry.trainer.trains]
         components = {request.id: request.component or unnamed for request in pending}
         for request_id, component in components.items():
-            if component is None or component in trained or not trained:
+            if component is None or component in trained:
                 continue
-            components[request_id] = trained[0]
+            if trained:
+                components[request_id] = trained[0]
             if request_id not in failures:
                 failures[request_id] = f"the scenario does not train the component {component!r} any more"
                 self.training_requests.mark_failed(request_id, failures[request_id])

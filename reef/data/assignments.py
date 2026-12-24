@@ -251,15 +251,15 @@ def worker_operation(
 
 def parse_claim_request(
     queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any]
-) -> tuple[str, list[str], int, str | None, FairGroup | None]:
-    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group)``."""
+) -> tuple[str, list[str], int, str | None, FairGroup | None, tuple[str, ...] | None]:
+    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group, serial_keys)``."""
     name = contract.name
     resource = RESOURCES[name]
     body = object_value(body, "request")
     closed_fields(
         body,
         {"worker_id", resource.filter_field},
-        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
+        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group", "ordering_keys"},
     )
     worker = read_text(body, "worker_id")
     kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
@@ -278,7 +278,8 @@ def parse_claim_request(
     fair_group_text = read_optional_text(body, "fair_group")
     if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
         raise ValueError(f"unknown fair_group {fair_group_text!r}")
-    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text)
+    serial_keys = read_texts(body, "ordering_keys") if "ordering_keys" in body else None
+    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text), serial_keys
 
 
 def claim_work(
@@ -287,12 +288,12 @@ def claim_work(
     """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
 
     The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
+    ``exclude_item_ids``. With ``ordering_keys`` in the body, each has one of these ordering keys. Each taken task's payload is validated by its kind. The response holds the task
     responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
     unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
     other than the queue's lease."""
     name = contract.name
-    worker, kinds, limit, run_scope, fair_group = parse_claim_request(queue, contract, body)
+    worker, kinds, limit, run_scope, fair_group, serial_keys = parse_claim_request(queue, contract, body)
     assignments: list[dict[str, JsonValue]] = []
     excluded = set(exclude_item_ids)
     while len(assignments) < limit:
@@ -303,6 +304,7 @@ def claim_work(
             run_scope=run_scope,
             exclude_item_ids=excluded,
             fair_group=fair_group,
+            serial_keys=serial_keys,
         )
         if taken is None:
             break

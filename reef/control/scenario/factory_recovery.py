@@ -250,10 +250,9 @@ def recovered_trainer_states(
     Rehydration must skip consumed rows: retention may keep a consumed row
     stored (audit-only retention is contract-legal), and pushing one again would
     train it twice. Consumption is permanent, so the union over the whole log
-    is the exclusion set; with several trainers each keeps its own share, the rows
-    of its own commits.
+    is the exclusion set. In a scenario of several components each trainer keeps
+    its own share, the rows of its own commits, also while it is the only trainer.
     """
-    every = frozenset(consumed for record in records for consumed in record.consumed_ids)
     states: dict[str, RecoveredTrainerState] = {}
     for component, key in trainer_keys.items():
         own = [
@@ -261,10 +260,14 @@ def recovered_trainer_states(
             for record in records
             if stores is None or component == RECORDS_COMPONENT or record_component(record, stores) == component
         ]
-        committed = (
-            every
-            if len(trainer_keys) == 1
-            else frozenset(consumed for record in own for consumed in record.consumed_ids)
+        # A record that a commit of an unknown trainer consumed counts for each trainer: none may train it twice.
+        committed = frozenset(
+            consumed
+            for record in records
+            if stores is None
+            or component == RECORDS_COMPONENT
+            or record_component(record, stores) in (None, component)
+            for consumed in record.consumed_ids
         )
         last = next((record for record in reversed(own) if record.operation == "training"), None)
         states[component] = RecoveredTrainerState(

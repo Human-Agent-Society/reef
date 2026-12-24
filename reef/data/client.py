@@ -418,6 +418,7 @@ class RemoteWorkQueue(WorkQueue):
         now: float | None = None,
         run_scope: str | None = None,
         fair_group: FairGroup | None = None,
+        serial_keys: Collection[str] | None = None,
     ) -> WorkItem | None:
         resource = self.resource(queue)
         body: dict[str, object] = {
@@ -430,6 +431,8 @@ class RemoteWorkQueue(WorkQueue):
         }
         if fair_group is not None:
             body["fair_group"] = fair_group
+        if serial_keys is not None:
+            body["ordering_keys"] = sorted(serial_keys)
         value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
         items = self.response_items(value, "assignments")
         return items[0] if items else None

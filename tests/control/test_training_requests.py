@@ -86,7 +86,11 @@ def test_a_waiting_request_keeps_only_the_later_ones_of_its_component() -> None:
     training_requests.settle({"h1", "h2", "w2"})
     # The requests that wait stay queued in their order, and no worker holds them.
     assert [item.id for item in training_requests.queued()] == ["w1", "none1", "w2", "h3"]
-    assert {training_requests.get(name).state for name in ("w1", "none1", "w2", "h3")} == {"queued"}
+    waiting = [training_requests.get(name) for name in ("w1", "none1", "w2", "h3")]
+    # A worker that stops while it holds a request costs it an attempt, so a settle takes none that waits.
+    assert {(item.state, item.attempt_count, item.changed_sequence == item.created_sequence) for item in waiting} == {
+        ("queued", 0, True)
+    }
     # Nothing can finish, so a settle changes no item: it would wake control again.
     changed = queue.read_changes(TRAINING_REQUESTS_QUEUE, 0)
     training_requests.settle({"w2"})
