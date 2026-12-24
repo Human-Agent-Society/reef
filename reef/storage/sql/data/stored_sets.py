@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection
 from reef.core.work.data import check_owner
 from reef.protocol.base import canonical_json
 from reef.storage.data.sets import (
+    HOLD_ITEM_KINDS,
     RECIPE_ROUND_SOURCE_KEY_PREFIX,
     SetInUseError,
     SetRevisionConflictError,
@@ -23,6 +24,7 @@ from reef.storage.data.sets import (
     check_set_attributes,
     check_set_key,
     existing_set,
+    held_sets,
 )
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
@@ -33,9 +35,9 @@ class SQLStoredSets(StoredSets):
 
     Values: ``database`` is the data store's database. Its table ``data_set`` has one row for each ``StoredSet``
     with its positive integer ``revision`` and incarnation ``instance_id``. ``item_sets`` is the store's ``ItemSets``:
-    ``delete`` checks item membership, holds, and collections with it. Creates, updates, and deletes hold
-    ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``), so two writers of one source make one set,
-    validator checks serialize, and delete guards see a consistent state.
+    ``delete`` checks item membership, restorable deleted items, holds, and collections with it. Creates, updates, and
+    deletes hold ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``), so two writers of one source make one
+    set, validator checks serialize, and delete guards see a consistent state.
 
     Purpose: ``SQLDataStore`` gives it as ``DataStore.stored_sets``.
     """
@@ -219,16 +221,34 @@ class SQLStoredSets(StoredSets):
                     "and cannot be deleted"
                 )
             item_count = self.item_sets.set_count(connection, owner, kind, name)
+            deleted = self.database.deleted_table
+            deleted_item_count = 0
+            for (metadata_json,) in connection.execute(
+                select(deleted.c.metadata_json).where(
+                    deleted.c.owner == owner, deleted.c.kind == HOLD_ITEM_KINDS[kind]
+                )
+            ):
+                found_sets = held_sets(json.loads(metadata_json))
+                if found_sets is not None and found_sets[0] == kind and name in found_sets[1]:
+                    deleted_item_count += 1
             collections = self.item_sets.collections_of(connection, owner) if kind == "benchmark" else {}
             referencing_collections = sorted(
                 collection_name for collection_name, collection in collections.items() if name in collection.benchmarks
             )
             holds = self.item_sets.holds_of_set_in(connection, owner, kind, name, collections=collections)
-            if current is None and item_count == 0 and not holds and not referencing_collections:
+            if (
+                current is None
+                and item_count == 0
+                and deleted_item_count == 0
+                and not holds
+                and not referencing_collections
+            ):
                 return False
             reasons: list[str] = []
             if item_count:
                 reasons.append(f"{item_count} item(s)")
+            if deleted_item_count:
+                reasons.append(f"{deleted_item_count} restorable deleted item(s) (purge them first)")
             direct_holders = sorted({scenario for scenario, _, via in holds if via is None})
             if direct_holders:
                 reasons.append(f"held by scenario(s) {', '.join(direct_holders)}")

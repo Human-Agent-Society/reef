@@ -1120,6 +1120,12 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         non_empty_error = (await non_empty.json())["error"]
         assert non_empty_error["code"] == "set_in_use" and non_empty_error["retryable"] is False
         assert (await client.delete(f"{base}/t2", headers=AUTH)).status == 200
+        soft_deleted_block = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
+        assert soft_deleted_block.status == 409
+        soft_deleted_error = (await soft_deleted_block.json())["error"]
+        assert soft_deleted_error["code"] == "set_in_use" and soft_deleted_error["retryable"] is False
+        assert "restorable deleted item" in soft_deleted_error["message"]
+        assert (await client.delete("/reef/namespaces/acme/deleted-items/t2", headers=AUTH)).status == 200
         deleted = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
         assert deleted.status == 200
         assert await deleted.json() == {"owner": "acme", "kind": "trajectory_set", "name": "day/1", "deleted": True}

@@ -467,7 +467,8 @@ Delete an item
 
 Deletes an item. It leaves queries, sets and scenarios. `Restore deleted items`_ brings it back for 30 days.
 
-**Request:** no body.
+**Request:** no body. An ID that starts with ``sets/<x>`` reaches `Delete a stored set`_. Delete such an item with
+`Delete several items`_.
 
 **Response:** 200 with ``{"owner": string, "id": string, "deleted": true, "synced": boolean}``.
 
@@ -880,12 +881,14 @@ Delete a stored set
 
    **Served by:** `data <services.rst#data>`__
 
-Deletes a stored set when it has no items, no scenario holds (direct or through a collection), no collection names it
-(for ``benchmark``), and it does not record a completed recipe action (``source_key`` starting with
-``recipe-round:``). This operation does not remove items, holds, or collection entries.
+Deletes a stored set when it has no items, no restorable deleted items, no scenario holds (direct or through a
+collection), no collection names it (for ``benchmark``), and it does not record a completed recipe action
+(``source_key`` starting with ``recipe-round:``). This operation does not remove items, deleted items, holds, or
+collection entries.
 
 **Request:** no body. Optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
-(``"<instance_id>:<revision>"``).
+(``"<instance_id>:<revision>"``). Because this route matches ``sets/``, delete an item whose ID starts with ``sets/``
+with `Delete several items`_ (``POST /reef/namespaces/{owner}/data/delete``).
 
 **Response:** 200 with ``{"owner": string, "kind": string, "name": string, "deleted": true}``.
 
@@ -896,12 +899,14 @@ Deletes a stored set when it has no items, no scenario holds (direct or through 
    400
        Invalid ``kind`` or ``name``, or a malformed or duplicate ``If-Match`` header.
    404
-       Unconditional ``DELETE`` (no ``If-Match`` header) when no stored set, item, hold, or collection reference
-       exists for this name.
+       Unconditional ``DELETE`` (no ``If-Match`` header) when no stored set, item, restorable deleted item, hold, or
+       collection reference exists for this name.
    409
-       Items remain in the set, a scenario holds it directly or through a collection, a collection names it, or its
-       ``source_key`` starts with ``recipe-round:`` (``set_in_use``). Remove items, holds, and collection references
-       first; completed recipe action sets cannot be deleted.
+       Items remain in the set, restorable deleted items still name the set, a scenario holds it directly or through a
+       collection, a collection names it, or its ``source_key`` starts with ``recipe-round:`` (``set_in_use``). Remove
+       items, purge restorable deleted items with `Remove a deleted item for good`_
+       (``DELETE /reef/namespaces/{owner}/deleted-items/{item_id}``), and remove holds and collection references first;
+       completed recipe action sets cannot be deleted.
    412
        ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
        recreate (``precondition_failed``). Read the set again before sending another delete.
@@ -918,6 +923,10 @@ Deletes a stored set when it has no items, no scenario holds (direct or through 
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "deleted": true}
+
+Schema v12 requires a coordinated upgrade. Stop older writers that share the database before upgrading, and route
+conditional ``If-Match`` requests (``PUT`` and ``DELETE``) only to upgraded services. The startup version check refuses
+new opens by older binaries, but it does not fence processes that are already open.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~

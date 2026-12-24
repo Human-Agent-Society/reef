@@ -2913,6 +2913,14 @@ def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store
         store.stored_sets.delete("acme", "benchmark", "implicit", expected_revision=1)
     with pytest.raises(SetInUseError, match=r"1 item\(s\)"):
         store.stored_sets.delete("acme", "benchmark", "implicit")
+    # Soft-deleting the last item of an implicit set still blocks deletion until purged (412 still precedes 409).
+    assert store.delete("acme", "t1")
+    with pytest.raises(SetRevisionConflictError, match="absent"):
+        store.stored_sets.delete("acme", "benchmark", "implicit", expected_revision=1)
+    with pytest.raises(SetInUseError, match=r"1 restorable deleted item\(s\) \(purge them first\)"):
+        store.stored_sets.delete("acme", "benchmark", "implicit")
+    assert store.deleted_items.purge("acme", "t1") is True
+    assert store.stored_sets.delete("acme", "benchmark", "implicit") is False
 
     # Implicit set held directly with no items is still protected.
     store.holds.hold("acme", "coding", "benchmark", "held-only", "eval")
@@ -2936,13 +2944,18 @@ def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store
     assert "indirect-s (via outer)" in message
     assert "inner" in message
 
-    # Removing items and holds still leaves the collection reference blocking delete.
+    # Soft-deleting the item and removing holds still leave both the deleted item and collection reference blocking.
     assert store.delete("acme", "t2")
     assert store.holds.release("acme", "direct-s", "benchmark", "bench", "eval")
     assert store.holds.release("acme", "indirect-s", "collection", "outer", "eval")
-    with pytest.raises(SetInUseError, match="named by collection"):
+    with pytest.raises(SetInUseError) as blocked:
         store.stored_sets.delete("acme", "benchmark", "bench")
+    assert "restorable deleted item" in str(blocked.value)
+    assert "named by collection" in str(blocked.value)
     store.task_collections.write("acme", TaskCollection("inner", benchmarks=()))
+    with pytest.raises(SetInUseError, match=r"1 restorable deleted item\(s\) \(purge them first\)"):
+        store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=1)
+    assert store.deleted_items.purge("acme", "t2") is True
     assert store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=1) is True
 
     # Collections only reference benchmarks, not trajectory sets of the same name.

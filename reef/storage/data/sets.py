@@ -41,10 +41,12 @@ class SetRevisionConflictError(RequestStatusError):
 
 
 class SetInUseError(ResourceConflictError):
-    """A set cannot be deleted because items, holds, collections, or a completed recipe action still use it (HTTP 409).
+    """A set cannot be deleted because items, restorable deleted items, holds, collections, or a completed recipe
+    action still use it (HTTP 409).
 
-    Its code is ``set_in_use``, and it is not retryable: the caller removes items, holds, and collection references
-    before retrying the delete; a stored set recording a completed recipe action cannot be deleted.
+    Its code is ``set_in_use``, and it is not retryable: the caller removes items, purges restorable deleted items,
+    and removes holds and collection references before retrying the delete; a stored set recording a completed recipe
+    action cannot be deleted.
     """
 
     code = "set_in_use"
@@ -447,14 +449,15 @@ class StoredSets(ABC):
         expected_instance_id: str | None = None,
     ) -> bool:
         """Delete the stored set when it is empty and unreferenced, and return True; return False on an unconditional
-        delete when the owner has no stored set, no item, no hold, and no collection reference for it.
+        delete when the owner has no stored set, no item, no restorable deleted item, no hold, and no collection
+        reference for it.
 
         Validate ``expected_revision`` and ``expected_instance_id`` with ``check_expected_version``. Check that
         precondition first: raise ``SetRevisionConflictError`` when ``expected_revision`` is given and the stored set
         is absent, its ``revision`` differs from ``expected_revision``, or ``expected_instance_id`` is given and
         differs from ``instance_id``. Raise ``SetInUseError`` when ``source_key`` starts with
-        ``RECIPE_ROUND_SOURCE_KEY_PREFIX``, items remain in the set, a scenario holds it directly or through a
-        collection, or (for ``benchmark``) a collection names it."""
+        ``RECIPE_ROUND_SOURCE_KEY_PREFIX``, items remain in the set, any restorable deleted item still names the set,
+        a scenario holds it directly or through a collection, or (for ``benchmark``) a collection names it."""
 
 
 __all__ = [
