@@ -276,7 +276,11 @@ class SamplesWorker(QueueWorker):
         if produced.background:
             delay = background_poll_seconds(item, changed=produced.changed)
             next_item = request_selection(
-                self.queue, item.scenario, component, trigger="background", available_at=time.time() + delay
+                self.queue,
+                item.scenario,
+                component,
+                trigger="background",
+                available_at=self.queue.current_time() + delay,
             )
             self.queue.write_metadata(SAMPLES_QUEUE, next_item.id, BACKGROUND_POLL_METADATA_KEY, delay)
         elif produced.due_in_seconds is not None:
@@ -285,7 +289,7 @@ class SamplesWorker(QueueWorker):
                 item.scenario,
                 component,
                 trigger="due",
-                available_at=time.time() + produced.due_in_seconds,
+                available_at=self.queue.current_time() + produced.due_in_seconds,
             )
 
 

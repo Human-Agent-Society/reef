@@ -329,7 +329,7 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
     with pytest.raises(WorkLeaseLostError):
         queue.give_back("jobs", "a", "w", now=102, deferred=True, attempt=expired.attempt_count)
     # A late refusal at the retry cutoff must also leave the new lease with its worker.
-    monkeypatch.setattr(workers.time, "time", lambda: 102.0)
+    monkeypatch.setattr(queue.database, "current_time", lambda: 102.0)
     worker = FailingWorker(queue, ItemDeferredError("waiting for capacity"))
     worker.defer(expired, "waiting for capacity")
     held = queue.read("jobs", "a")

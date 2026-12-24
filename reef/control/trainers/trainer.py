@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
 
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -357,6 +357,24 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         with self._lock:
             self._pipeline.queue_requests(requests, failures)
 
+    @property
+    def reserved_request_id(self) -> str | None:
+        """The ID of the request whose job data is reserved for a submission, or None."""
+        with self._lock:
+            pending = self.pending_commit
+            if not isinstance(pending, JobDataReservation) or pending.data.request is None:
+                return None
+            return pending.data.request.id
+
+    @property
+    def submitted_request_id(self) -> str | None:
+        """The ID of the request whose submitted job, or whose failure, waits for its commit, or None."""
+        with self._lock:
+            pending = self.pending_commit
+            if not isinstance(pending, PendingTrainingResult) or pending.data is None or pending.data.request is None:
+                return None
+            return pending.data.request.id
+
     def fail_pending_request(self, error: str) -> str | None:
         """Mark the reserved request as failed, so its next job data is a skip row; return its ID, or None when no
         request is reserved. ``Scenario.fail_pending_request`` stores the failure."""
@@ -381,10 +399,15 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         return self._job_loop is not None
 
     @property
+    def running_jobs(self) -> tuple[RunningJob, ...]:
+        """The running jobs that this trainer's committed state names."""
+        with self._lock:
+            return () if self._job_loop is None else JobLoopState.from_dict(self._state).jobs
+
+    @property
     def job_running(self) -> bool:
         """Whether this trainer's committed state names a running job, which its worker polls."""
-        with self._lock:
-            return self._job_loop is not None and bool(JobLoopState.from_dict(self._state).jobs)
+        return bool(self.running_jobs)
 
     def accepts_job(self) -> bool:
         """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
