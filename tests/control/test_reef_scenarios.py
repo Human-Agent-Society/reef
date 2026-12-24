@@ -85,7 +85,7 @@ def test_dispatcher_restores_agent_record_from_configured_directory(dispatcher_s
     assert second.lifecycle.registry.get_or_create("math").records.replay("math") == (record,)
 
 
-def test_dispatcher_close_closes_the_processor_of_a_scenario_before_its_records() -> None:
+def test_dispatcher_close_closes_the_trainer_of_a_scenario_before_its_records() -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
     ).start()
@@ -99,15 +99,14 @@ def test_dispatcher_close_closes_the_processor_of_a_scenario_before_its_records(
 
         return wrapped
 
-    scenario.trainer._pipeline.close = _spy("processor", scenario.trainer._pipeline.close)
+    scenario.trainer.close = _spy("trainer", scenario.trainer.close)
     scenario.records.close = _spy("records", scenario.records.close)
 
     dispatcher.close()
     scenario.close()
 
-    # Processor teardown strictly precedes the store closing (a processor
-    # worker must never observe a closed store), and close is idempotent.
-    assert calls == ["processor", "records"]
+    # The trainer closes before the store that it reads, and close is idempotent.
+    assert calls == ["trainer", "records"]
 
 
 def test_dispatcher_reload_closes_the_dropped_scenario_instance(dispatcher_stack) -> None:

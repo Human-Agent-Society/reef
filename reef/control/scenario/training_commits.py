@@ -146,11 +146,6 @@ class TrainingCommits:
         if observer is None:
             return None
         job_loop = trainer.job_loop
-        backend_config: dict[str, Any] | None = None
-        if job_loop is not None:
-            # A non-secret description of the jobs: their parameters, which control holds.
-            parameters = trainer.pipeline.context.job_parameters
-            backend_config = {"job_parameters": {kind: dict(values) for kind, values in parameters.items()}}
         backend_name = None if job_loop is None else job_loop.component.facts.name
         context = TrainingExperimentContext(
             scenario=self.commits.name,
@@ -160,7 +155,6 @@ class TrainingCommits:
             run_segment=observer.run_segment,
             run_step=observer.run_step,
             backend=backend_name,
-            backend_config=backend_config,
             component=self.artifacts.component_on_record(component),
         )
         return observer.prepare(context, repository=None if result.artifact is None else self.commits.repository)
@@ -351,8 +345,8 @@ class TrainingCommits:
             checkpoint=checkpoint,
             activated=activated,
             algorithm_state=prepared.algorithm_state,
-            high_water_sequence=prepared.high_water_sequence,
-            high_water_offset=prepared.high_water_offset,
+            high_water_sequence=0,
+            high_water_offset=0,
             consumed_ids=prepared.consumed_ids,
             metrics=prepared.metrics,
             training_job_id=prepared.training_job_id,
@@ -372,8 +366,8 @@ def record_matches_prepared(record: CommitRecord, prepared: PreparedCommit) -> b
     as JSON values."""
     return (
         record.algorithm_state == to_json_value(prepared.algorithm_state)
-        and record.high_water_sequence == prepared.high_water_sequence
-        and record.high_water_offset == prepared.high_water_offset
+        and record.high_water_sequence == 0
+        and record.high_water_offset == 0
         and record.consumed_ids == prepared.consumed_ids
         and record.metrics == to_json_value(prepared.metrics)
         and record.training_job_id == prepared.training_job_id

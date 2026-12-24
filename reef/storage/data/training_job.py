@@ -32,7 +32,7 @@ class TrainingJob(JobSource):
     even if that job saved no checkpoint.
 
     Reef makes the value and names the job: ``request_job_id`` for the job of a request, so a retry of the same
-    request has the same ID, and ``job_id_for`` for an automatic job. A component reads it in ``submit``.
+    request has the same ID, and ``job_id_for`` for data without a request. A component reads it in ``submit``.
     """
 
     job_id: str

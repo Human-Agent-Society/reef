@@ -569,24 +569,24 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
 
 
 @pytest.mark.unit
-def test_recovery_skips_consumption_after_processor_release_failure(tmp_path, monkeypatch) -> None:
-    """A committed batch cannot train twice even if processor cleanup fails."""
+def test_recovery_skips_consumption_after_the_trainer_failed_to_release(tmp_path, monkeypatch) -> None:
+    """A committed batch cannot train twice even if the trainer fails after the commit."""
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = repository_factory(tmp_path)
     first_component = SourceRecordingComponent(tmp_path / "first")
     first = build_training_dispatcher(first_component, tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     scenario = first.lifecycle.registry.get_or_create("math")
 
-    original_release = scenario.trainer.pipeline.requests.release
+    original_release = scenario.trainer.job_data.requests.release
     crash = {"armed": True}
 
     def exploding_release(*args, **kwargs) -> None:
         if crash["armed"]:
             crash["armed"] = False
-            raise RuntimeError("simulated crash between record append and buffer release")
+            raise RuntimeError("simulated crash between record append and request release")
         original_release(*args, **kwargs)
 
-    monkeypatch.setattr(scenario.trainer.pipeline.requests, "release", exploding_release)
+    monkeypatch.setattr(scenario.trainer.job_data.requests, "release", exploding_release)
     # The failed cycle does not wake its worker again; the worker polls the recovered running job.
     monkeypatch.setattr(training_workers, "POLL_SECONDS", 0.01)
     train_item(first, 1)
@@ -937,8 +937,8 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
     assert result is not None
     pending = scenario.trainer.pending_job_data
     assert pending is not None
-    pipeline = scenario.trainer.pipeline
-    original = pipeline.requests.release
+    requests = scenario.trainer.job_data.requests
+    original = requests.release
     should_fail = True
 
     def fail_after_effect(*args, **kwargs):
@@ -946,14 +946,14 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
         outcome = original(*args, **kwargs)
         if should_fail:
             should_fail = False
-            raise RuntimeError("injected release_requests failure")
+            raise RuntimeError("injected release failure")
         return outcome
 
-    monkeypatch.setattr(pipeline.requests, "release", fail_after_effect)
+    monkeypatch.setattr(requests, "release", fail_after_effect)
     initial_state = dict(scenario.trainer.state)
 
-    # The job's submission consumes the batch, so its commit releases the batch's records.
-    with pytest.raises(RuntimeError, match="injected release_requests failure"):
+    # The job's submission consumes the request.
+    with pytest.raises(RuntimeError, match="injected release failure"):
         scenario.training_commits.commit(result)
 
     assert scenario.commit_number == 0
@@ -1061,9 +1061,8 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
         assert allow_reload.wait(synchronization_timeout_seconds)
         return reload_scenario(scenario)
 
-    original.trainer.pipeline.requests.release = fail_release.__get__(
-        original.trainer.pipeline.requests, type(original.trainer.pipeline.requests)
-    )
+    requests = original.trainer.job_data.requests
+    requests.release = fail_release.__get__(requests, type(requests))
     dispatcher.lifecycle.registry.reload = blocking_reload
     dispatcher.records.accept_record(trace_inference("i1"))
     dispatcher.records.accept_record(trace_report("r1", "i1"))

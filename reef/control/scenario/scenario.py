@@ -323,7 +323,7 @@ class Scenario:
             return None
         component = component_trainer.component
         request = data.request
-        failure = None if request is None else trainer.pipeline.requests.failure(request.id)
+        failure = None if request is None else trainer.request_failure(request.id)
         if request is not None and failure is not None and self.training_requests is not None:
             # A submission can add the job and lose the answer, so the job of a failed request may be in the queue.
             recorded = {job.job_id for each in self.trainers for job in each.trainer.running_jobs}
@@ -468,7 +468,7 @@ class Scenario:
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
-        return self.stepping_trainers()[0].trainer.data.used_record(record_id)
+        return self.stepping_trainers()[0].trainer.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start; see :meth:`CommitArtifacts.artifact_status`."""
@@ -495,9 +495,8 @@ class Scenario:
         """Tear down what this scenario instance owns: trainers, then its storage session.
 
         The dispatcher calls this on shutdown and when a durable reload
-        replaces the instance — the one guarantee stages with background
-        workers rely on (see :meth:`TrainingPipeline.close`). Safe to call more
-        than once; the trainers close first so no stage thread can touch
+        replaces the instance. Safe to call more
+        than once; the trainers close first so no training thread can touch
         the record store after it closes.
         """
         with self.commits.lock:

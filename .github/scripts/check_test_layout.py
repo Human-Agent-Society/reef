@@ -27,7 +27,7 @@ TEST_DIRECTORIES = {
     "recipes": "tests/recipes/<recipe>/: a cookbook recipe and its examples, also for a beta recipe",
     "reef_client": "the separate reef_client package",
     "routing": "the Semantic Router integration: policy, lifecycle, and the routing deployment",
-    "samples": "the samples classes of the training pipeline and the generated tasks",
+    "samples": "the samples that Reef makes from recorded calls",
     "sandbox": "execution in a sandbox: environment contracts, isolation, file transfer, and cleanup",
     "slime_backend": "contracts of the Slime training backend",
     "smoke": "opt-in runs against real harnesses and external services",

@@ -165,9 +165,8 @@ def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class)
     assert loss_family_reference(algorithm) == objective
     assert resolve_loss_family(objective) is resolve_loss_family(BUILTIN_ALGORITHMS[objective])
     assert algorithm.worker_function_problems() == []
-    # A distillation teacher scores the weights that a job starts with: one pass over the data, and on-policy data.
+    # A distillation teacher scores the weights that a job starts with: one pass over the data.
     assert not algorithm.supports_multiple_epochs
-    assert algorithm_class.max_artifact_lag == 0
 
 
 @pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "opsd", "sdpo", "tttd", "openclawrl"])

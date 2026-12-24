@@ -682,15 +682,13 @@ class WandbExperimentTracker(ExperimentTracker):
             "run_segment": context.run_segment,
             "source_artifact_ids": context.source_artifacts.artifact_ids,
         }
-        backend: dict[str, Any] = _safe_mapping(context.backend_config or {})
         if context.component is not None:
             with self._lock:
                 components = self.run_components.setdefault(run_id, {})
-                components[context.component] = {"backend": context.backend, "config": backend}
+                components[context.component] = {"backend": context.backend}
                 reef["backend"] = None
-                reef["components"] = {name: {"backend": entry["backend"]} for name, entry in components.items()}
-                backend = {name: entry["config"] for name, entry in components.items()}
-        return {"reef": reef, "backend": backend}
+                reef["components"] = {name: dict(entry) for name, entry in components.items()}
+        return {"reef": reef}
 
     def _update_run_config(self, run: Any, run_id: str, context: TrainingExperimentContext) -> None:
         values = self.config_values(run_id, context)

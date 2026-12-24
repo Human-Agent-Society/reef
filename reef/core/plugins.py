@@ -40,14 +40,8 @@ OLDER_PLUGIN_CLASSES = {
     "reef.evaluation.harness:FloorPolicy": "reef.evaluation.harness.policy:FloorPolicy",
     "reef.evaluation.harness:NoEvaluationPolicy": "reef.evaluation.harness.policy:NoEvaluationPolicy",
     "reef.evaluation.harness:VerifierRewardScorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
-    "reef.samples.generated_tasks:GeneratedTaskSamples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
-    "reef.samples:NoSamples": "reef.samples.base:NoSamples",
-    "reef.samples:ReportSamples": "reef.samples.reports:ReportSamples",
-    "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
     "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     "reef.train.harness_backend:AgentMethod": "reef.train.harness_backend.agent.method:AgentMethod",
-    "reef.train.jobs:DistillJobData": "reef.train.jobs.distill:DistillJobData",
-    "reef.train.jobs:NoJobData": "reef.train.jobs.base:NoJobData",
 }
 
 

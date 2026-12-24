@@ -395,7 +395,6 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert event.context.scenario == "math"
     assert event.context.recipe == "recipe"
     assert event.context.backend == "stub"
-    assert event.context.backend_config == {"job_parameters": {"trajectory": {}, "task": {}}}
     assert event.context.source_artifacts.components == {
         "weights": scenario.repository.materialize(
             scenario.repository.backend.resolve_snapshot(produced.parent_revision)
@@ -404,8 +403,8 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert event.produced_artifacts.components == {"weights": scenario.repository.materialize(produced).artifact_id}
     assert event.metrics["train/loss"] == pytest.approx(0.25)
     assert event.training_job_id == tracker.events[0].training_job_id
-    assert scenario.trainer.pipeline.context.experiment_logger is tracker.loggers["math"]
-    scenario.trainer.pipeline.context.experiment_logger.log({"accepted": 1}, namespace="processor")
+    assert scenario.trainer.experiment_logger is tracker.loggers["math"]
+    scenario.trainer.experiment_logger.log({"accepted": 1}, namespace="processor")
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
@@ -420,8 +419,7 @@ def test_periodic_metrics_report_a_running_job_without_status_reads(start_dispat
     sample = wait_for_operational_sample(tracker, {"training/execution/active": 1})
     assert sample["training/execution/elapsed_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1
-    # The pipeline status is exported too.
-    assert "pipeline/ready_samples" in sample
+    assert "pipeline/queued_requests" in sample
     assert not tracker.events
     release.set()
     _wait_for_jobs(dispatcher, 1)

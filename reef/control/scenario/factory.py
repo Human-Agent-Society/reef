@@ -17,7 +17,6 @@ from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.factory_recovery import (
     RecoveredTrainerState,
@@ -42,6 +41,7 @@ from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.request_job_data import RequestInputs
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.control.trainers.trainer_types import owns_record, record_component
 from reef.control.trainers.training_slot import TrainingSlot
@@ -62,15 +62,11 @@ from reef.evaluation.activation import (
 from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
-from reef.samples.base import NoSamples
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
-from reef.train.jobs.base import Jobs, NoJobData
-from reef.train.jobs.sft import SFTJobData
-from reef.train.jobs.traces import TraceJobData
 
 logger = logging.getLogger(__name__)
 
@@ -94,30 +90,22 @@ def request_components(live: LiveObjects) -> tuple[str, ...]:
 
 
 def records_trainer_spec(live: LiveObjects) -> TrainerSpec:
-    """The spec of the trainer of a scenario that trains nothing: it reads the records and makes no job."""
-    return TrainerSpec(
-        stages=PipelineSettings(PluginReference(NoSamples), PluginReference(NoJobData)), data_store=live.data_store
-    )
+    """The spec of the trainer of a scenario that trains nothing."""
+    return TrainerSpec(data_store=live.data_store)
 
 
 def request_trainer_spec(live: LiveObjects, component: str) -> TrainerSpec:
     """The spec of the trainer of ``component``, one of ``request_components``, which trains on training requests.
 
-    Its jobs hold each request's samples in order, uploaded trajectories and imported train tasks among them:
-    ``SFTJobData`` on the weights training component, ``TraceJobData`` on the harness component, where each request
-    names its method in ``parameters.objective``.
+    Its jobs hold each request's samples in the order of the store. A request of the weights component names uploaded
+    trajectories or imported train tasks. One of the harness component names trajectories or nothing, and its job
+    reads the request: ``parameters.objective`` names its method.
     """
-    jobs_class: type[Jobs]
     if component == WEIGHTS_COMPONENT:
-        jobs_class, job_component = SFTJobData, live.training_component
+        inputs, job_component = RequestInputs(imported_tasks=True), live.training_component
     else:
-        jobs_class, job_component = TraceJobData, live.harness_component
-    return TrainerSpec(
-        stages=PipelineSettings(PluginReference(NoSamples), PluginReference(jobs_class)),
-        component=component,
-        job_component=job_component,
-        data_store=live.data_store,
-    )
+        inputs, job_component = RequestInputs(request_text=True), live.harness_component
+    return TrainerSpec(component=component, inputs=inputs, job_component=job_component, data_store=live.data_store)
 
 
 def request_trainer_specs(
@@ -311,7 +299,7 @@ class ScenarioFactory:
         2. Open the scenario's store and recover the head record of its commit history (``ScenarioStore.recover``).
         3. Build the artifact repository as the commit history leaves it (``recovered_repository``).
         4. Build the trainers with the state of their own commits (``recovered_trainers``), and check them.
-        5. Build the ``Scenario``. Each trainer then skips the records that its commits consumed, and takes again
+        5. Build the ``Scenario``. Each trainer then skips the requests that its commits consumed, and takes again
            the training start that its last training commit does not hold.
 
         Raise ``ValueError`` for registration metadata that is no mapping or names another scenario. Raise
@@ -362,7 +350,7 @@ class ScenarioFactory:
                 component: "" if stores is None or component not in components.names else stores.key_of(component)
                 for component in names
             }
-            recovered_states = recovered_trainer_states(store, records, trainer_keys, stores)
+            recovered_states = recovered_trainer_states(records, trainer_keys, stores)
             repository = recovered_repository(
                 self.local_artifact_dir,
                 backend,
@@ -414,14 +402,10 @@ class ScenarioFactory:
                 training_requests=None if self.training_requests is None else self.training_requests.of(name),
                 trainer_stores=stores,
             )
-            # Each trainer reads its records from the start again and skips the consumed ones. A commit's record
-            # progress is not a cursor here: it can name a sequence of a record store that came before the record
-            # items (RFC #1219).
             for component_trainer in trainers:
                 # Scenario() checked that every trainer names a component the scenario serves: each has a state.
                 recovered = recovered_states[component_trainer.component]
-                component_trainer.trainer.data.restore_committed_records(recovered.committed_ids)
-                component_trainer.trainer.data.restore_consumed_records(recovered.consumed_ids)
+                component_trainer.trainer.restore_consumed_records(recovered.consumed_ids)
             resume_training_starts(scenario.commit_artifacts)
             return scenario
         except BaseException:
@@ -498,7 +482,6 @@ class ScenarioFactory:
             source_artifacts=training_artifacts,
             run_segment=store.training_run_position()[0] if store.durable else 0,
         )
-        data_service = self.live.data_service
         # ``resume_training_starts`` gives these trainers the start that a person chose.
         chosen = {
             component
@@ -517,10 +500,6 @@ class ScenarioFactory:
                 algorithm_states={component: state.algorithm_state for component, state in recovered_states.items()},
                 trainer_keys=trainer_keys,
                 experiment_logger=experiment_logger,
-                task_storage=store.tasks,
-                task_reads=store.tasks if data_service is None else data_service.task_reads(name),
-                sample_listing=None if data_service is None else data_service.sample_listing(name),
-                data_service=data_service,
                 artifacts=ScenarioArtifactFiles(
                     name=name, store=store, repository=repository, components=components, stores=stores
                 ),

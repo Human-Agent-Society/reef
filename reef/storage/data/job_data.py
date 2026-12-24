@@ -98,9 +98,8 @@ class WrittenSamples:
     Values: ``kind`` is the one kind of every sample, or None when the job has no sample. ``count`` is their
     number, a non-negative int, and it is 0 exactly when ``kind`` is None.
 
-    Purpose: the training pipeline sets ``StoredJobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.control.trainers.pipeline``). ``Jobs.job_parameters`` reads the kind
-    from it, since it cannot read the samples.
+    Purpose: control's trainer sets ``StoredJobData.written_samples`` when it writes a job's samples in batches, so
+    that it holds one batch and not the job (``reef.control.trainers.request_job_data``).
     """
 
     kind: SampleKind | None
@@ -379,7 +378,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
 
     The function holds one row at a time, so its memory does not grow with the number of rows. It reads ``rows``
     once, and writes the lines and the key of the directory in that one pass. A caller that selects a job's samples
-    in batches gives an iterator of them and holds one batch (``reef.control.trainers.pipeline``).
+    in batches gives an iterator of them and holds one batch.
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
     ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not
@@ -421,7 +420,7 @@ class SampleBatches(ABC):
     ``read_repeats(index)`` returns the number of times that the job trains each of them, in the same order, or None
     when it trains each once. Reads of different batches can run at once, each in its own thread.
 
-    Purpose: the training pipeline makes it from the plan of a job (``reef.control.trainers.pipeline``), and
+    Purpose: control's trainer makes it from the samples of a request (``RequestBatches``), and
     ``write_job_data_batches`` reads each batch once.
     """
 

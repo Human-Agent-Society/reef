@@ -1,98 +1,15 @@
-"""Tasks split by the records they came from: shared sources stay in one split, the seed fixes the draw."""
+"""The split of tasks into train and eval tasks, and its manifest file."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-
 from tests.support.task_split import write_split_manifest
-from reef.core.tasks.split import (
-    TaskSplit,
-    TaskSplitConflictError,
-    TaskSplitError,
-    extend_split_by_source,
-    manifest_task_paths,
-    read_split_manifest,
-)
+
+from reef.core.tasks.split import TaskSplit, TaskSplitError, manifest_task_paths, read_split_manifest
 
 SPLIT = TaskSplit(train=("t1", "t2", "t6"), eval=("t3", "t4", "t5"), seed=11, eval_fraction=0.5)
-
-
-def first_split(sources: dict[str, object], eval_fraction: float = 0.5) -> TaskSplit:
-    """Split new tasks when no task has a split yet."""
-    previous = TaskSplit(train=(), eval=(), seed=0, eval_fraction=eval_fraction)
-    return extend_split_by_source(previous=previous, previous_sources={}, sources=sources)
-
-
-@pytest.mark.unit
-def test_incremental_splits_keep_existing_placements_and_follow_shared_sources() -> None:
-    previous = TaskSplit(train=("train-task",), eval=("eval-task",), seed=7, eval_fraction=0.5)
-    previous_sources = {"train-task": ("train-source",), "eval-task": ("eval-source",)}
-    extended = extend_split_by_source(
-        previous=previous,
-        previous_sources=previous_sources,
-        sources={"new-task": iter(("train-source", "new-source"))},
-    )
-    assert extended.train == ("new-task", "train-task")
-    assert extended.eval == previous.eval
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "sources",
-    [
-        {"bridge": ("train-source", "eval-source")},
-        {"first": ("train-source", "shared"), "second": ("shared", "eval-source")},
-    ],
-    ids=["direct", "transitive"],
-)
-def test_incremental_split_refuses_a_train_eval_bridge_without_changing_placements(
-    sources: dict[str, tuple[str, ...]],
-) -> None:
-    previous = TaskSplit(train=("train-task",), eval=("eval-task",), seed=7, eval_fraction=0.5)
-    previous_sources = {"train-task": ("train-source",), "eval-task": ("eval-source",)}
-    with pytest.raises(TaskSplitConflictError, match="split conflict"):
-        extend_split_by_source(previous=previous, previous_sources=previous_sources, sources=sources)
-    assert (previous.train, previous.eval) == (("train-task",), ("eval-task",))
-    assert previous_sources == {"train-task": ("train-source",), "eval-task": ("eval-source",)}
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("fraction", "seed", "train", "evaluation"),
-    [
-        (0.0, 7, ("a", "b", "c"), ()),
-        (0.5, 7, ("c",), ("a", "b")),
-        (0.5, 0, ("a", "b"), ("c",)),
-        (1.0, 7, (), ("a", "b", "c")),
-    ],
-)
-def test_incremental_split_repeats_the_placement_for_a_seed(
-    fraction: float, seed: int, train: tuple[str, ...], evaluation: tuple[str, ...]
-) -> None:
-    previous = TaskSplit(train=(), eval=(), seed=seed, eval_fraction=fraction)
-    sources = {"a": ["one"], "b": {"one"}, "c": {"two": 1}.keys()}
-    first = extend_split_by_source(previous=previous, previous_sources={}, sources=sources)
-    assert first == extend_split_by_source(
-        previous=previous, previous_sources={}, sources=dict(reversed(list(sources.items())))
-    )
-    assert (first.train, first.eval) == (train, evaluation)
-
-
-@pytest.mark.parametrize(
-    ("sources", "message"),
-    [
-        ({"": ["r"]}, "non-empty task names"),
-        ({"t": "r1"}, "sequence of non-empty record ids"),
-        ({"t": None}, "sequence of non-empty record ids"),
-        ({"t": [""]}, "sequence of non-empty record ids"),
-        ({"t": [1]}, "sequence of non-empty record ids"),
-    ],
-)
-def test_sources_that_are_not_task_names_and_record_ids_are_refused(sources: dict[str, object], message: str) -> None:
-    with pytest.raises(TaskSplitError, match=message):
-        first_split(sources)
 
 
 def test_a_split_normalizes_and_checks_itself() -> None:

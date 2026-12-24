@@ -28,7 +28,6 @@ class TrainingExperimentContext:
     run_segment: int = 0
     run_step: int = 0
     backend: str | None = None
-    backend_config: Mapping[str, Any] | None = None
     #: The snapshot component whose trainer made the step, when the scenario runs several trainers.
     component: str | None = None
 

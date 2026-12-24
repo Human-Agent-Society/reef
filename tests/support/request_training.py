@@ -18,19 +18,16 @@ from reef.control import ingest
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoop
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.request_job_data import RequestInputs
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.training_request import TrainingRequest
 from reef.storage.data.items import NewItem
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskStorage
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
 from reef.train.component import ScenarioRoot, TrainingComponent
-from reef.train.jobs.base import Jobs
-from reef.train.jobs.sft import SFTJobData
 
 
 def atif(text: str) -> dict[str, Any]:
@@ -77,7 +74,9 @@ def queue_request(scenario: Scenario, *item_ids: str, request_id: str | None = N
     """``file_request`` for an open ``scenario`` without a dispatcher: no worker wakes, so the test makes the commits
     of the job (``Scenario.next_commit``)."""
     request_id = request_id or uuid.uuid4().hex
-    samples = scenario.trainer.pipeline.store.store
+    trainer_samples = scenario.trainer.samples
+    assert trainer_samples is not None
+    samples = trainer_samples.store
     add_trajectories(
         samples, scenario.name, *(item_ids or (f"trajectory-{request_id}",)), trajectory_sets=[request_id]
     )
@@ -126,6 +125,10 @@ def trained_sessions(job: TrainingJob) -> list[str]:
     return [sample.trajectory["session_id"] for sample in job.data.read().samples]
 
 
+#: The requests of a scenario without a recipe name trajectories or imported tasks.
+REQUEST_INPUTS = RequestInputs(imported_tasks=True)
+
+
 def request_trainer(
     scenario: str,
     component: TrainingComponent,
@@ -134,33 +137,29 @@ def request_trainer(
     records: RecordStore | None = None,
     state: Mapping[str, Any] | None = None,
     root: ScenarioRoot | None = None,
-    task_storage: TaskStorage | None = None,
     data_store: DataStore | None = None,
-    jobs: type[Jobs] = SFTJobData,
+    inputs: RequestInputs = REQUEST_INPUTS,
 ) -> Trainer:
-    """The trainer of a scenario without a recipe, as the scenario factory builds it: ``manual``, with jobs of the
+    """The trainer of a scenario without a recipe, as the scenario factory builds it, with jobs of the
     samples that each request names (``queue_trainer_request``). ``component`` runs its jobs on the trainer's own
     thread. ``state`` is the state of an earlier trainer's last commit; a trainer without one starts from ``root``,
     or from ``STUB_ROOT``."""
     return Trainer.build(
         scenario,
         memory_records(scenario) if records is None else records,
-        pipeline_factory=lambda context, stores: TrainingPipeline(
-            context, stores=stores, jobs=jobs(context, None, None)
-        ),
         job_loop=JobLoop(component, scenario=scenario, data_store=data_store),
         algorithm_state=state,
         root=STUB_ROOT if root is None and state is None else root,
-        training_mode="manual",
         samples=samples.for_trainer(""),
-        task_storage=task_storage,
+        inputs=inputs,
     )
 
 
 def queue_trainer_request(trainer: Trainer, *item_ids: str, request_id: str = "r1", **fields: Any) -> None:
     """Upload ``item_ids`` to the scenario of ``trainer`` and give the trainer a request that names them, as control
     gives it the queued requests."""
-    samples = trainer.pipeline.store.store
+    assert trainer.samples is not None
+    samples = trainer.samples.store
     add_trajectories(samples, trainer.scenario, *item_ids)
     body = {"text": "train", "session": "", "artifact_id": "", "samples": list(item_ids), **fields}
     trainer.queue_requests([TrainingRequest.from_json(body, request_id=request_id)], {})

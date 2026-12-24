@@ -119,13 +119,13 @@ def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tm
     asyncio.run(run())
 
 
-def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack, tmp_path) -> None:
+def test_scenario_contract_returns_the_request_types(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
     dispatcher.lifecycle.registry.get_or_create("math")
     contract = dispatcher.settings.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
-    assert contract["jobs"] == "NoJobData"
+    assert "jobs" not in contract
     assert contract["required_request_types"] == ["inference", "report"]
     assert contract["parameters_schema"] == {}, "a scenario without a training component declares no schema"
     assert contract["report_schema"] is None, "a scenario without a report type takes any report body"

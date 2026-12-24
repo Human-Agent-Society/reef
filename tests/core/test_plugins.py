@@ -17,7 +17,6 @@ from reef.core.plugins import (
     warn_older_plugin_class,
 )
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
-from reef.samples.base import NoSamples, Samples
 
 MODULE = "tests.core.test_plugins"
 
@@ -146,8 +145,6 @@ def test_a_name_that_selects_no_class_is_refused(monkeypatch, name, match) -> No
 def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: pytest.LogCaptureFixture) -> None:
     older_scorer = "reef.evaluation.harness:VerifierRewardScorer"
     current_scorer = "reef.evaluation.harness.scoring:VerifierRewardScorer"
-    older_samples = "reef.samples:NoSamples"
-    current_samples = "reef.samples.base:NoSamples"
     warn_older_plugin_class.cache_clear()
     try:
         with caplog.at_level(logging.WARNING, logger="reef.core.plugins"):
@@ -158,13 +155,6 @@ def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: py
             assert first.levelno == logging.WARNING
             assert older_scorer in first.getMessage()
             assert current_scorer in first.getMessage()
-
-            assert import_plugin_class(older_samples, Samples, setting="samples") is NoSamples
-            assert len(caplog.records) == 2
-            second = caplog.records[1]
-            assert second.levelno == logging.WARNING
-            assert older_samples in second.getMessage()
-            assert current_samples in second.getMessage()
 
             caplog.clear()
             assert import_plugin_class(current_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer

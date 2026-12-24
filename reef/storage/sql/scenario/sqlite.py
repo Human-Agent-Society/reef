@@ -75,7 +75,7 @@ _SCENARIO_SETTING = Table(
 )
 TASK_TABLES = task_tables(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
-STAGE_RECORD_LOG_TABLE = ScopedTable(stage_record_log_table(_METADATA))
+stage_record_log_table(_METADATA)
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
@@ -283,7 +283,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of the scenario in this database."""
-        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE, STAGE_RECORD_LOG_TABLE)
+        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE)
 
     def evaluation_store(self) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""

@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from reef.core.training_request import TrainingRequest
 
 
-class PipelineRequests:
+class TrainerRequests:
     """Keep queued requests in arrival order for one trainer.
 
     ``queued`` maps each request ID to its request, oldest first. ``selected`` caches this trainer's
@@ -15,14 +15,15 @@ class PipelineRequests:
     A failed request can have a cached selection, but its failure takes precedence.
     ``consumed`` holds IDs awaiting a durable commit and is disjoint from ``queued``.
     A consumed ID stays out of the queue until its commit is durable, even if a refresh still lists it.
-    Job preparation consumes a request after acknowledgement or discard.
+    Purpose: ``RequestJobData`` owns one as ``requests``, and consumes a request when a commit takes its job data or
+    skips it.
     """
 
     def __init__(self) -> None:
-        #: The queued requests that this pipeline did not consume, by ID, oldest first.
+        #: The queued requests that this trainer did not consume, by ID, oldest first.
         self.queued: dict[str, TrainingRequest] = {}
-        #: Whether this trainer takes each queued request, by ID. ``count_request_entries`` decides it once: it reads
-        #: every sample of the request, and ``holds_job_data`` runs on each poll.
+        #: Whether this trainer takes each queued request, by ID. ``RequestJobData.next_request`` decides it once: it lists
+        #: every sample of the request, and the trainer asks on each poll.
         self.selected: dict[str, bool] = {}
         #: What the failed step of each failed request said, by request ID.
         self.failures: dict[str, str] = {}
@@ -30,19 +31,17 @@ class PipelineRequests:
         #: (``release``).
         self.consumed: set[str] = set()
 
-    def refresh(self, requests: Iterable[TrainingRequest], failures: Mapping[str, str] | None = None) -> bool:
+    def refresh(self, requests: Iterable[TrainingRequest], failures: Mapping[str, str] | None = None) -> None:
         """Replace the queue from storage's requests, each ID once, oldest first.
 
         Omit consumed IDs. Keep selections and failures only for remaining IDs, with supplied
-        failures taking precedence. Return whether any remaining ID was absent from the previous queue.
+        failures taking precedence.
         """
         queued = {request.id: request for request in requests if request.id not in self.consumed}
-        added = bool(queued.keys() - self.queued.keys())
         self.queued = queued
         self.selected = {key: value for key, value in self.selected.items() if key in queued}
         held = {**self.failures, **(failures or {})}
         self.failures = {key: value for key, value in held.items() if key in queued}
-        return added
 
     def failure(self, request_id: str) -> str | None:
         """What the request's failed step said, when it failed at all."""

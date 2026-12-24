@@ -10,12 +10,10 @@ its ``JobLoop``; a training worker runs it here, and control commits the selecte
   offline job.
 - ``component`` and ``previous_job_id``, the fields of every ``TrainingJob``: the scenario component that the job
   evolves, and the last job whose end the trainer committed, whose harness state the job continues.
-- ``parameters``: ``harness``, what the scenario's recipe gives each job (``HarnessJobSettings``): the method, the
-  evaluation and the limits. The harness stage adds (``TraceJobData.job_parameters``) ``evaluation_tasks``, the eval
-  split of the scenario's imported tasks, which the job evaluates on instead of its configured tasks, when the
-  stage names it; and ``request``, the training request that the job runs
-  (``reef.core.training_request.request_parameter``), or ``None``. A job that an earlier Reef queued holds
-  ``component`` and ``previous_job`` in its parameters instead.
+- ``parameters``: ``objective``, the job's method, and ``algorithm_options``, the method's config
+  (``HarnessJobSettings.of_parameters``); and ``request``, the training request that the job runs
+  (``reef.core.training_request.request_parameter``), or ``None``. A job that an earlier Reef queued can hold
+  ``evaluation_tasks``, the eval split of the scenario's imported tasks, and ``component`` and ``previous_job``.
 
 A job's directory keeps ``outcome.json``: the job's outcome, with the count of jobs that ended and the
 ``HarnessState`` after it; and ``tree/``, its selected tree. A job continues the state after ``previous_job_id``,
@@ -28,10 +26,10 @@ the job's queue item (``job_progress``) and stores an ended job's record directo
 
 The component builds itself (RFC #1390). ``HarnessTrainingComponent.from_settings`` builds the run executor and the
 agent settings that the deployment's ``harness`` section names. For each job, the component builds the method, the
-scorer and the collector that the job's ``harness`` parameter names (``JobObjects``); the method by its built-in
+scorer and the collector of the job's settings (``JobObjects``); the method by its built-in
 name (``reef.train.harness_backend.methods``) or its reference. It also builds the backend of the job's scenario
 component with its history, its evaluator, its tasks and its bound agent. It keeps both while the next jobs name
-the same settings. No recipe takes part.
+the same settings.
 """
 
 from __future__ import annotations
@@ -118,7 +116,7 @@ def previous_job(submitted: Mapping[str, Any]) -> str | None:
 
 @dataclass(frozen=True)
 class JobObjects:
-    """The objects that a harness job's ``harness`` parameter names, built.
+    """The objects of the settings of a harness job, built.
 
     Values: ``settings`` are the job's ``HarnessJobSettings``. ``method`` is the ``HarnessAlgorithm`` of
     ``settings.method``. ``scorer`` scores each run, ``None`` only when the evaluation policy is ``none`` and the
@@ -254,8 +252,8 @@ class HarnessTrainingComponent(LocalJobComponent):
 
         Raise ``ValueError`` for a method, a scorer, a collector or an evaluation class that ``settings`` cannot
         build, for a method whose own check (``HarnessAlgorithm.check_recipe``) refuses the evaluation or the adapter, for a policy that ``build_policy`` cannot build with the settings, for a method that runs a coding
-        agent when the deployment has none, and for a job that needs a scorer and names none: a job with that
-        ``harness`` parameter fails its check.
+        agent when the deployment has none, and for a job that needs a scorer and names none: a job with these
+        settings fails its check.
         """
         key = settings.key()
         built = self.built_objects.get(key)
@@ -264,8 +262,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         evaluation = settings.evaluation
         try:
             reference = method_reference(settings.method, setting="evolution.method")
-            # The method's own check of the evaluation and the adapter, which a recipe runs when it loads: a job that
-            # names its method by objective has no recipe that ran it.
+            # The method's own check of the evaluation and the adapter.
             method_class = HarnessAlgorithm.referenced_class(reference)
             try:
                 method_class.check_recipe(reference.config, self.descriptor, evaluation)
@@ -327,7 +324,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         return built
 
     def add_job_objects(self, objects: JobObjects) -> None:
-        """Make the jobs whose ``harness`` parameter is ``objects.settings`` run with ``objects``, in place of the
+        """Make the jobs whose settings are ``objects.settings`` run with ``objects``, in place of the
         objects that ``job_objects`` would build: for code that holds the method or the scorer as Python objects,
         such as an example's driver.
 

@@ -11,7 +11,7 @@ from tests.support.request_training import add_trajectories, give_requests, requ
 from tests.support.runtime_stubs import RecordingComponent
 from tests.support.samples import open_sample_store
 
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer_requests import TrainerRequests
 from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork
@@ -26,7 +26,6 @@ from reef.core.work.training_requests import (
     training_request_kind,
 )
 from reef.protocol.base import MessageError
-from reef.samples.context import PipelineContext
 from reef.storage.scenario.records import RecordConflictError
 
 
@@ -110,7 +109,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
             body = {"text": name, "session": "s-1", "artifact_id": "r-1", "samples": [name]}
             training_requests.file(TrainingRequest.from_json(body, request_id=name))
         give_requests(training_requests, trainer)
-        assert len(trainer.pipeline.requests.queued) == 2
+        assert len(trainer.job_data.requests.queued) == 2
         # The commit that submits a job consumes its request; the job's end is the next commit.
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
@@ -121,29 +120,29 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         give_requests(training_requests, trainer)
         assert [batch.request_id for batch in component.batches] == ["one", "two"] and training_requests.queued() == ()
-        assert trainer.pipeline.requests.queued == {}
+        assert trainer.job_data.requests.queued == {}
     finally:
         trainer.close()
         session.close()
 
 
-def test_a_new_pipeline_reads_a_stored_request_failure_and_a_consumed_request_leaves_with_it() -> None:
+def test_a_new_trainer_reads_a_stored_request_failure_and_a_consumed_request_leaves_with_it() -> None:
     requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
     requests.file(request("poison"))
     requests.file(request("fine"))
     requests.mark_failed("poison", "RuntimeError: poison method")
     assert requests.failures() == {"poison": "RuntimeError: poison method"}
 
-    restarted = TrainingPipeline(PipelineContext("s"))
-    restarted.queue_requests(requests.queued(), requests.failures())
-    assert restarted.requests.failure("poison") == "RuntimeError: poison method"
-    assert restarted.requests.failure("fine") is None
+    restarted = TrainerRequests()
+    restarted.refresh(requests.queued(), requests.failures())
+    assert restarted.failure("poison") == "RuntimeError: poison method"
+    assert restarted.failure("fine") is None
 
     requests.settle(["poison"])
     assert requests.failures() == {}
-    restarted.queue_requests(requests.queued(), requests.failures())
-    restarted.requests.mark_failed("poison", "late failure")
-    assert restarted.requests.failure("poison") is None
+    restarted.refresh(requests.queued(), requests.failures())
+    restarted.mark_failed("poison", "late failure")
+    assert restarted.failure("poison") is None
 
 
 def test_retrying_a_request_written_before_artifact_identity_keeps_its_item():

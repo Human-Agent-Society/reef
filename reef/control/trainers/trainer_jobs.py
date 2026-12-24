@@ -9,8 +9,8 @@ from threading import Lock
 from typing import Any
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
+from reef.control.trainers.request_job_data import RequestJobData
+from reef.control.trainers.trainer_types import JobDataReservation, PendingTrainingResult
 from reef.observability.operations import OperationMetrics
 from reef.protocol.training.job_data import JobData
 from reef.storage.scenario.records import RecordStore
@@ -23,7 +23,7 @@ class TrainerJobsBase(ABC):
     """The trainer that ``TrainerJobs`` runs the jobs of.
 
     Values: a trainer with these attributes and with the abstract members below: its lock, its algorithm state, its
-    job loop, its pipeline and its record store, its commit bookkeeping, and the reservation or the result that waits
+    job loop, its job data and its record store, its commit bookkeeping, and the reservation or the result that waits
     for its commit (``pending_commit``).
 
     Purpose: ``Trainer`` implements it for its ``TrainerJobs`` collaborator.
@@ -32,17 +32,11 @@ class TrainerJobsBase(ABC):
     _lock: Lock
     _state: dict[str, Any]
     _job_loop: JobLoop | None
-    _pipeline: TrainingPipeline
     _records: RecordStore
-    _data_sequence: int
-    _data_offset: int
     operations: OperationMetrics
     pending_commit: JobDataReservation | PendingTrainingResult | None
     recorded_result: TrainingCommit | None
-    committed_jobs: Mapping[str, CommittedJob]
     consumed_record_ids: set[str]
-    committed_record_ids: set[str]
-    job_samples: int | None
     job_check_waits: bool
 
     @property
@@ -66,6 +60,14 @@ class TrainerJobsBase(ABC):
     @abstractmethod
     def job_loop_required(self) -> JobLoop:
         """The trainer's job loop; raise ``RuntimeError`` for a trainer that does not train."""
+
+    @abstractmethod
+    def job_data_required(self) -> RequestJobData:
+        """The trainer's job data; raise ``RuntimeError`` for a trainer that does not train."""
+
+    @abstractmethod
+    def request_failure(self, request_id: str) -> str | None:
+        """What the failed step of the queued request ``request_id`` said, or None when it did not fail."""
 
 
 class TrainerJobs:
@@ -135,7 +137,7 @@ class TrainerJobs:
         # Submitting a job writes its data directory, which can take a while.
         # Keep the job data reserved, but release the trainer lock so status remains live.
         with self.trainer.operations.measure("execution"):
-            failure = None if data.request is None else self.trainer._pipeline.requests.failure(data.request.id)
+            failure = None if data.request is None else self.trainer.request_failure(data.request.id)
             if data.request is not None and failure is not None:
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
                 result = self.skip_failed_request(data, data.request.id, failure)
@@ -172,7 +174,7 @@ class TrainerJobs:
         reservation of ``data`` is released, and ``job_check_waits`` becomes True. Any other failure sets
         ``job_check_waits`` to False and propagates.
         """
-        held = self.trainer._pipeline.job_data.reservation(data.data_id)
+        held = self.trainer.job_data_required().reservation(data.data_id)
         try:
             committed = self.trainer.job_loop_required().submit(
                 JobLoopState.from_dict(observed_state),
@@ -185,13 +187,13 @@ class TrainerJobs:
             )
             if committed.trains_whole_request:
                 with self.trainer._lock:
-                    self.trainer._pipeline.job_data.reserve_whole_request(data.data_id)
+                    self.trainer.job_data_required().reserve_whole_request(data.data_id)
             return committed.result
         except JobCheckPendingError:
             with self.trainer._lock:
                 reservation = self.trainer.pending_commit
                 if isinstance(reservation, JobDataReservation) and reservation.data_id == data.data_id:
-                    self.trainer._pipeline.job_data.release(data.data_id)
+                    self.trainer.job_data_required().release(data.data_id)
                     self.trainer.pending_commit = None
                 self.trainer.job_check_waits = True
             return None
@@ -206,23 +208,21 @@ class TrainerJobs:
             pending = self.trainer.pending_commit
             if not isinstance(pending, JobDataReservation) or pending.data_id != data.data_id:
                 raise RuntimeError("trainer reservation changed while its request was being skipped")
-            self.trainer._pipeline.job_data.release(data.data_id)
+            self.trainer.job_data_required().release(data.data_id)
             self.trainer.pending_commit = replace(
-                pending, consumed_ids=self.trainer._pipeline.job_data.discard_request(request_id)
+                pending, consumed_ids=self.trainer.job_data_required().discard_request(request_id)
             )
         return TrainingCommit(dict(self.trainer._state), {"skipped": "request failed", "error": error})
 
     def reserve_job_data(self) -> JobData | None:
-        """Return the reserved job data, or reserve the next data when the pipeline is ready. The caller holds the
-        lock."""
+        """Return the reserved job data, or reserve the data of the next request. The caller holds the lock."""
         if self.trainer.pending_commit is not None:
             return self.trainer.pending_commit.data
-        sample_count = self.trainer.job_samples
-        if not (self.trainer.trains and self.trainer._pipeline.ready(sample_count)):
+        data = self.trainer.job_data_required().build()
+        if data is None:
             # The data of a job that waited for its check is gone, such as after its request was cancelled.
             self.trainer.job_check_waits = False
             return None
-        data = self.trainer._pipeline.build_job_data(sample_count)
         self.trainer.pending_commit = JobDataReservation(data)
         return data
 
@@ -233,7 +233,7 @@ class TrainerJobs:
 
         ``correlation_metrics`` are the experiment tracker's fields, which join the result's metrics in the commit.
 
-        Acknowledging a pipeline mutates its in-memory job data bookkeeping, so
+        Acknowledging job data mutates the trainer's in-memory bookkeeping, so
         the prepared value is cached and reused after a publication retry. The
         trainer's algorithm state and pending reservation remain unchanged
         until :meth:`commit` is called after the scenario's artifact and commit
@@ -243,11 +243,7 @@ class TrainerJobs:
             if self.trainer.pending_commit is None:
                 if result is not None and result is self.trainer.recorded_result:
                     raise RuntimeError("training result is on record already: committing it again is a second commit")
-                return PreparedCommit(
-                    algorithm_state=self.trainer.algorithm_state_dict(),
-                    high_water_sequence=self.trainer._data_sequence,
-                    high_water_offset=self.trainer._data_offset,
-                )
+                return PreparedCommit(algorithm_state=self.trainer.algorithm_state_dict())
             pending = self.trainer.pending_commit
             if isinstance(pending, JobDataReservation):
                 if result is not None:
@@ -263,16 +259,12 @@ class TrainerJobs:
             consumed = pending.consumed_ids
             if consumed is None:
                 # A commit about a running job consumes no job data.
-                consumed = frozenset() if data_id is None else self.trainer._pipeline.job_data.acknowledge(data_id)
-            released = frozenset(self.trainer._pipeline.requests.consumed)
-            # The records that the stages ended since the last commit, in whichever process the stages run.
-            ended_records = self.trainer._pipeline.store.ended_record_ids() - self.trainer.committed_record_ids
+                consumed = frozenset() if data_id is None else self.trainer.job_data_required().acknowledge(data_id)
+            released = frozenset(self.trainer.job_data_required().requests.consumed)
             metrics = self.commit_metrics(result, pending.data, correlation_metrics)
             prepared = PreparedCommit(
                 algorithm_state=dict(result.state),
-                high_water_sequence=self.trainer._data_sequence,
-                high_water_offset=self.trainer._data_offset,
-                consumed_ids=frozenset(consumed | released | ended_records),
+                consumed_ids=frozenset(consumed | released),
                 released_ids=released,
                 metrics=metrics or None,
                 training_job_id=result.training_job_id,
@@ -308,10 +300,9 @@ class TrainerJobs:
                 or self.trainer.pending_commit.prepared_commit is not prepared
             ):
                 raise RuntimeError("prepared commit does not match the pending training commit")
-            self.trainer._pipeline.requests.release(prepared.released_ids)
+            self.trainer.job_data_required().requests.release(prepared.released_ids)
             self.trainer._state = dict(prepared.algorithm_state)
             self.trainer.consumed_record_ids.update(prepared.consumed_ids)
-            self.trainer.committed_record_ids.update(prepared.consumed_ids)
             self.trainer.recorded_result = self.trainer.pending_commit.result
             self.trainer.pending_commit = None
 

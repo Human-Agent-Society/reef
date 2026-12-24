@@ -23,6 +23,7 @@ from tests.support.component_deployment import (
 )
 from tests.support.recipe_sources import tar_gz
 from tests.support.round_scripts import bearer
+from tests.support.samples import store_older_samples
 
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
@@ -548,12 +549,12 @@ def test_samples_of_an_unknown_trainer_go_to_no_trainer(tmp_path: Path, monkeypa
     deployment = Deployment(tmp_path)
 
     async def leave_samples(client: TestClient, dispatcher: Dispatcher) -> None:
-        # The stages of a recipe that an older release ran made a sample, and no job trained it yet.
+        # The trainer of an older release made a sample from records, and no job trained it yet.
         store = dispatcher.lifecycle.registry.get_or_create("s").store
-        samples = dispatcher.storage.sample_store("s", store).for_trainer("")
+        samples = dispatcher.storage.sample_store("s", store)
         steps = [{"step_id": 1, "source": "agent", "message": "left"}]
         trajectory = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": steps}
-        samples.write_record_samples("group", ["r1"], [("left", TrajectorySample(trajectory))])
+        store_older_samples(samples, "", {"s.left": TrajectorySample(trajectory, None, ("r1",))}, group="group")
 
     with monkeypatch.context() as patch:
         lone_trainer(patch, "weights")
@@ -564,9 +565,10 @@ def test_samples_of_an_unknown_trainer_go_to_no_trainer(tmp_path: Path, monkeypa
         assert dispatcher.storage.read_trainer_stores("s") is None
         for entry in current.trainers:
             assert entry.key == entry.component
-            samples = dispatcher.storage.sample_store("s", current.store).for_trainer(entry.key)
-            assert [sample.sample_id for sample in samples.page()] == ["t1"]
-            assert samples.consumed_record_ids() == frozenset()
+            samples = entry.trainer.samples
+            assert samples.trainer == entry.key
+            trained = [sample.sample_id for sample in samples.store.listing() if entry.trainer.job_data.trains(sample)]
+            assert trained == ["t1"]
         jobs = len(committed_jobs(current.store.history()))
         await train(client, **(HARNESS_REQUEST if component == "harness" else {"component": "weights"}))
         assert trained_counts(await settled(dispatcher, jobs + 1)) == {component: jobs + 1}

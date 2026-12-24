@@ -1,11 +1,11 @@
-"""Readers of recorded inferences, and the policy sample builders that samples classes use.
+"""Readers of recorded inferences, and the builders of policy samples.
 
 The report reader ``report_score`` lives in ``reef.samples.report_context``.
 ``recorded_response_message`` reads the final assistant message of a
 recorded inference; the sample builders turn one inference
 record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
-tensors the training component requires. ``SampleAssembly`` uses these builders: the report samples classes call
-it in ``make_sample``, and a training component's task rollouts (``reef.train.task_rollouts``) call it for the
+tensors the training component requires. ``SampleAssembly`` uses these builders: a recipe round's
+``register_set`` calls it for its reports, and a training component's task rollouts (``reef.train.task_rollouts``) call it for the
 calls of each rollout.
 """
 
@@ -357,10 +357,10 @@ def make_multi_turn_policy_trajectory(
 
 @dataclass(frozen=True)
 class SampleAssemblySettings(PluginSettings):
-    """The sample-assembly keys of a samples class's config. A stage's settings extend this class.
+    """How ``SampleAssembly`` makes samples.
 
     Values: ``realign_threshold`` and ``scaffold_tolerance`` are non-negative; the constructor refuses other values.
-    Purpose: a stage that builds policy samples parses it and gives it to ``SampleAssembly``.
+    Purpose: the code that builds policy samples gives it to ``SampleAssembly``.
     """
 
     accept_multi_turn_policy_samples: bool = config_option(

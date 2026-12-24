@@ -100,7 +100,6 @@ def _context(
         run_segment=run_segment,
         run_step=run_step,
         backend="ExampleTrainingBackend",
-        backend_config={"runtime": "custom", "optimizer": "adamw"},
     )
 
 
@@ -201,11 +200,9 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {"runtime": "custom", "optimizer": "adamw"},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
-    assert client.runs[0].config["backend"] == {"runtime": "custom", "optimizer": "adamw"}
     logged, step = client.runs[0].logged[0]
     assert step is None
     assert logged["train/step"] == 0
@@ -518,10 +515,9 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
     assert (("harness/*",), {"step_metric": "train/step"}) in run.defined
     assert run.config["reef"]["backend"] is None
     assert run.config["reef"]["components"] == {"harness": {"backend": "ExampleTrainingBackend"}}
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}}
     weights = dataclasses.replace(
         event,
-        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend", backend_config={}),
+        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend"),
     )
     tracker.record(weights)
     tracker.record(weights)
@@ -531,7 +527,6 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
         "harness": {"backend": "ExampleTrainingBackend"},
         "weights": {"backend": "WeightsBackend"},
     }
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}, "weights": {}}
     # Optimizer step rows keep the component too, on the component's own counter.
     stepped = dataclasses.replace(weights, metrics={**weights.metrics, "train_steps": [{"train/loss": 0.9}]})
     tracker.record(stepped)

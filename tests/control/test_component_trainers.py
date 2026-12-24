@@ -47,7 +47,6 @@ from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario, validate_component_trainers
 from reef.control.trainers.job_loop import JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.workers import training as local_training
 from reef.core.components import RECORDS_COMPONENT
@@ -1053,7 +1052,7 @@ def test_commit_record_carries_its_component() -> None:
 @pytest.mark.unit
 def test_component_trainers_must_match_the_components() -> None:
     def trainer() -> Trainer:
-        return Trainer.build("agent", memory_records("agent"), pipeline_factory=TrainingPipeline)
+        return Trainer.build("agent", memory_records("agent"))
 
     flat = ScenarioComponents(components={HARNESS: ComponentSpec(files=TextFileTree())})
     composed = ScenarioComponents(components={WEIGHTS: ComponentSpec(), HARNESS: ComponentSpec(files=TextFileTree())})

@@ -105,7 +105,6 @@ any-annotation|reef/train/harness_backend/agent/settings.py|1
 any-annotation|reef/train/harness_backend/calls.py|1
 any-annotation|reef/train/harness_backend/methods/reefine/answer_formatting.py|8
 any-annotation|reef/train/harness_backend/records.py|1
-any-annotation|reef/train/harness_backend/settings.py|1
 any-annotation|reef/train/harness_backend/workspace.py|2
 any-annotation|reef/train/slime_backend/dataset_source.py|3
 any-annotation|reef/train/slime_backend/engine_chat.py|5
@@ -223,7 +222,6 @@ broad-except|reef/observability/open_telemetry.py|1
 broad-except|reef/observability/wandb.py|12
 broad-except|reef/routing/lifecycle_app.py|1
 broad-except|reef/routing/managed/deployment_controller.py|7
-broad-except|reef/samples/generated_tasks/generation.py|4
 broad-except|reef/storage/coordination/work_queue.py|4
 broad-except|reef/storage/scenario/observer.py|3
 broad-except|reef/storage/sql/data/writes.py|2
@@ -258,7 +256,6 @@ class-docstring|reef/harness/gateway.py|1
 class-docstring|reef/harness/runners/native/serve.py|2
 class-docstring|reef/protocol/records.py|1
 class-docstring|reef/protocol/reports.py|1
-class-docstring|reef/samples/generator/client.py|1
 class-docstring|reef/train/slime_backend/reef_adapters/training_job/storage.py|2
 class-docstring|reef/train/task_rollouts.py|1
 suppression|recipes/openclawrl/examples/openclawrl/user_sim/personas.py|2
@@ -298,8 +295,6 @@ suppression|tests/control/test_evaluation_activation_order.py|10
 suppression|tests/control/test_job_loop.py|5
 suppression|tests/control/test_new_artifacts.py|2
 suppression|tests/control/test_pending_activation_recovery.py|1
-suppression|tests/control/test_pipeline_held_listings.py|4
-suppression|tests/control/test_recipe_state.py|1
 suppression|tests/control/test_requested_weight_jobs.py|3
 suppression|tests/control/test_served_models_publisher.py|1
 suppression|tests/core/test_declarative_messages.py|11
@@ -335,7 +330,6 @@ suppression|tests/recipes/continual_envs/test_continual_envs_round_script.py|7
 suppression|tests/recipes/gepa/test_gepa_aime_tasks.py|1
 suppression|tests/routing/test_containers.py|5
 suppression|tests/routing/test_replica_routing.py|4
-suppression|tests/samples/test_record_sets.py|1
 suppression|tests/slime_backend/test_dataset_source_cursor.py|7
 suppression|tests/slime_backend/test_distill_parity.py|2
 suppression|tests/slime_backend/test_inference_resources.py|1
@@ -365,7 +359,6 @@ suppression|tests/train/test_job_queue.py|3
 suppression|tests/train/test_reef_trainer_contracts.py|2
 suppression|tutorials/semantic-router/qwen2.5/hot_update.py|1
 test-module-import|tests/api/inference/test_converted_calls.py|2
-test-module-import|tests/api/test_manual_training.py|1
 test-module-import|tests/api/test_report_schema.py|2
 uncommon-word|reef/execution/sandbox/environment.py|1
 uncommon-word|reef/harness/runners/native/__init__.py|2
@@ -425,9 +418,8 @@ underscore-name|reef/control/api/request_handling.py|2
 underscore-name|reef/control/scenario/registry.py|7
 underscore-name|reef/control/scenario/scenario.py|11
 underscore-name|reef/control/scenario/snapshots.py|3
-underscore-name|reef/control/trainers/trainer.py|13
-underscore-name|reef/control/trainers/trainer_data.py|12
-underscore-name|reef/control/trainers/trainer_jobs.py|7
+underscore-name|reef/control/trainers/trainer.py|6
+underscore-name|reef/control/trainers/trainer_jobs.py|4
 underscore-name|reef/control/trainers/training_slot.py|4
 underscore-name|reef/control/workers/training.py|5
 underscore-name|reef/core/config.py|1
@@ -497,7 +489,6 @@ underscore-name|reef/observability/wandb.py|56
 underscore-name|reef/protocol/reports.py|8
 underscore-name|reef/routing/managed/deployment_controller_policy.py|1
 underscore-name|reef/storage/scenario/commit_history.py|23
-underscore-name|reef/storage/scenario/samples.py|2
 underscore-name|reef/storage/sql/coordination/work_queue.py|1
 underscore-name|reef/storage/sql/scenario/commits.py|11
 underscore-name|reef/storage/sql/scenario/database.py|3
@@ -626,6 +617,4 @@ underscore-name|tests/support/executor_helpers.py|4
 underscore-name|tests/support/native_serve.py|1
 underscore-name|tests/support/openai_stub.py|1
 underscore-name|tests/tinker_backend/test_tinker_backend.py|1
-underscore-name|tests/train/test_computed_feedback_pipeline.py|6
-underscore-name|tests/train/test_harness_evolve_stages.py|4
 underscore-name|tests/train/test_trainer.py|1

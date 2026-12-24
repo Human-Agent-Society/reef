@@ -6,20 +6,15 @@ import pytest
 from tests.support.records import memory_records
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.factory_recovery import decided_trainer_stores
 from reef.control.trainers import builder
 from reef.control.trainers.builder import TrainerSpec
 from reef.control.trainers.job_loop import JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.plugins import PluginReference
 from reef.core.snapshot import SnapshotRef
 from reef.core.trainer_stores import TrainerStores
-from reef.samples.base import NoSamples
 from reef.storage.scenario.commits import CommitRecord
-from reef.train.jobs.base import NoJobData
 
 
 def commit(
@@ -110,7 +105,7 @@ def test_a_job_state_keeps_the_component_that_it_names() -> None:
 
 
 def test_a_trainer_has_no_key_of_another_component() -> None:
-    trainer = Trainer.build("s", memory_records("s"), pipeline_factory=TrainingPipeline)
+    trainer = Trainer.build("s", memory_records("s"))
     try:
         assert [ComponentTrainer("harness", trainer, key).key for key in ("", "harness")] == ["", "harness"]
         with pytest.raises(ValueError, match="must be empty or that name"):
@@ -138,9 +133,8 @@ def test_a_trainer_that_fails_to_build_closes_the_others(monkeypatch) -> None:
 
     monkeypatch.setattr(builder, "build_trainer", build_one)
     monkeypatch.setattr(Trainer, "close", close_one)
-    stages = PipelineSettings(PluginReference(NoSamples), PluginReference(NoJobData))
     names = ("weights", "harness", "other")
-    specs = builder.ComponentTrainerSpecs({name: TrainerSpec(stages=stages) for name in names})
+    specs = builder.ComponentTrainerSpecs({name: TrainerSpec() for name in names})
     # The error of the build is raised, also when a close fails.
     with pytest.raises(RuntimeError, match="no third trainer"):
         builder.build_trainers(

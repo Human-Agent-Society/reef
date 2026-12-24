@@ -461,9 +461,9 @@ Run one training job on the named training component, and record each checkpoint
    ``parameters`` : object
        the job's training parameters.
    ``sources`` : list of object
-       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for automatic jobs, old jobs and requests with no samples.
+       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for old jobs and requests with no samples.
    ``request`` : object, a ``JobRequestSummary``, or null
-       the training request that the job trains; null for a job that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
+       the training request that the job trains; null for a job that an older Reef made without a request, and in a job check. Missing reads as null.
    ``component`` : string or null
        the non-empty name of the scenario component that the job trains. Missing reads as null.
    ``previous_job_id`` : string or null

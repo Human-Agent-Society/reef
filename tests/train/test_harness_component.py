@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, IdleMethod, changed_rules, harness_jobs
+from tests.support.harness_jobs import (
+    COMPONENT,
+    PI_SEED,
+    TEST_METHOD,
+    UNCHANGED,
+    IdleMethod,
+    changed_rules,
+    harness_jobs,
+)
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
@@ -28,6 +36,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.component import HarnessTrainingComponent
+from reef.train.harness_backend.settings import HarnessJobSettings
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 
@@ -58,22 +67,15 @@ def seed_start(component: HarnessTrainingComponent, tmp_path: Path) -> str:
     return component.import_start(artifact_dir)
 
 
-def harness_parameter(component: HarnessTrainingComponent) -> dict[str, Any]:
-    """The ``harness`` parameter of the jobs whose objects ``component_of`` gave ``component``."""
-    # The objects are registered for the whole parameters and for the objective alone.
-    (objects,) = {id(built): built for built in component.built_objects.values()}.values()
-    return objects.settings.to_json()
-
-
 def job(component: HarnessTrainingComponent, name: str, *, start: str, previous: str | None = None):
-    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the component's
-    ``harness`` parameter."""
+    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the method
+    whose objects ``component_of`` gave the component."""
     return TrainingJob(
         name,
         component.facts.name,
         start,
         job_data_ref(JobData(name, (recorded_trajectory(f"{name}-trace", {"messages": []}, 0.0),))),
-        {"evaluation_tasks": None, "harness": harness_parameter(component)},
+        {"evaluation_tasks": None, "objective": TEST_METHOD},
         scenario="demo",
         component=COMPONENT,
         previous_job_id=previous,
@@ -197,19 +199,15 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     for broken_job, message in (
         (replace(valid, component=None), "names the scenario component"),
         (replace(valid, parameters={"evaluation_tasks": None}), "names its method: parameters.objective"),
-        (
-            replace(
-                valid, parameters={**valid.parameters, "harness": {**valid.parameters["harness"], "method": "x:Y"}}
-            ),
-            "x",
-        ),
+        (replace(valid, parameters={"objective": "x:Y"}), "x"),
+        (replace(valid, parameters={**valid.parameters, "harness": {}}), "take no harness"),
         (replace(valid, parameters={**valid.parameters, "evaluation_tasks": "t"}), "evaluation_tasks"),
         (replace(valid, parameters={**valid.parameters, "request": "r"}), "training request"),
     ):
         with pytest.raises(ValueError, match=message):
             component.check_job(broken_job)
-    # A job of a scenario with no harness recipe names its method, and runs no evaluation. Each method runs its own
-    # check of the job: one that evaluates its candidates needs a recipe's comparison.
+    # A job names its method, and runs no evaluation. Each method runs its own check of the job: one that evaluates its
+    # candidates needs an evaluation, which code gives with the job's objects.
     for method in sorted(component.facts.builtin_algorithms or frozenset()):
         component.check_job(replace(valid, parameters={"objective": method}))
     comparing = f"{__name__}:ComparingMethod"
@@ -217,8 +215,8 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
         component.check_job(replace(valid, parameters={"objective": comparing}))
     scorer = {"module": "tests.support.harness_jobs:FixedScorer", "config": {"score": 0.5}}
     evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}
-    compared = {**valid.parameters["harness"], "evaluation": evaluation}
-    component.check_job(replace(valid, parameters={"objective": comparing, "harness": compared}))
+    compared = HarnessJobSettings(comparing, EvaluationSettings.from_config(evaluation, setting="evaluation"))
+    assert component.job_objects(compared).settings == compared
     component.close()
 
 

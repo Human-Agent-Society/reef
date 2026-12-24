@@ -142,8 +142,6 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
             # The older key processor was removed (RFC #1918).
             assert "processor" not in block
             assert pipeline["pending_requests"] == 9
-            # A request takes its own samples, so no sample waits; the buffer holds the data of one job.
-            assert (pipeline["ready_samples"], pipeline["job_samples"], pipeline["buffer_size"]) == (0, 1, 1)
             assert len(scenario.training_requests.queued()) == 9
             # Retrying an accepted request does not add another pending request.
             retry = await _post(client, {**train_request("request 0", jobs), "agent_record_id": ids[0]})

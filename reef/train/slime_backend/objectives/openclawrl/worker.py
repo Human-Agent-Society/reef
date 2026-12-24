@@ -11,7 +11,7 @@
    ``OpenclawrlAlgorithm.prepare_job`` stay as they are.
 4. ``openclawrl_loss``, for each micro-batch, with the logits of the training forward pass.
 
-A sample is one judged turn (the samples stage of the OpenClaw-RL recipe). It holds two signals, and the loss has
+A sample is one judged turn (the script of the OpenClaw-RL recipe registers it). It holds two signals, and the loss has
 one term for each:
 
 - the reward term: the judge's score of the turn, +1, -1 or 0, is the advantage of the tokens of the reply;

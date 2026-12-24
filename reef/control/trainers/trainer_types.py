@@ -9,9 +9,7 @@ from typing import Literal
 from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.training.job_data import JobData
-from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
@@ -21,7 +19,7 @@ from reef.train.types.results import TrainingCommit
 class JobDataReservation:
     """Job data held while submission runs outside the trainer lock.
 
-    Values: ``data`` is JobData. ``consumed_ids`` is None while the pipeline holds the reservation. Otherwise,
+    Values: ``data`` is JobData. ``consumed_ids`` is None while ``RequestJobData`` holds the reservation. Otherwise,
     ``data.request`` exists and ``consumed_ids == frozenset({data.request.id})``: a failed request released
     its samples and consumed only that request.
     Purpose: Trainer.reserve_job_data makes this phase; submit_job replaces it with PendingTrainingResult once
@@ -97,25 +95,21 @@ class PendingTrainingResult:
 class CommittedJob:
     """What a trainer's commits say of one of its jobs.
 
-    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
-    automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
+    Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None
+    for a job that an older Reef started without one. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
     published, or None while the job published none. ``outcome`` is ``finished`` or ``failed`` once control
     committed the job's end, and None before: control commits each checkpoint of a job before its end, so a job with
     an outcome has its newest checkpoint committed. ``error`` is the non-empty error of a failed job, and None
-    otherwise. ``generated_tasks`` contains the non-empty task names of the generated samples the submission
-    consumed, without their pool use indices. It is empty for
-    other samples or when no submission is available.
+    otherwise.
 
-    Purpose: ``committed_jobs`` reads them from a trainer's commit records; the trainer gives the recipe the values of
-    a job with the job's end (``JobEnded``), and a recipe round reads where its training stands
-    (``reef.control.recipe.rounds.training``).
+    Purpose: ``committed_jobs`` reads them from a trainer's commit records. A recipe round reads where its training
+    stands (``reef.control.recipe.rounds.training``), and the scenario which request made an artifact.
     """
 
     request_id: str | None = None
     artifact_id: str | None = None
     outcome: Literal["finished", "failed"] | None = None
     error: str | None = None
-    generated_tasks: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         for value in (self.request_id, self.artifact_id):
@@ -128,10 +122,6 @@ class CommittedJob:
                 raise ValueError("a failed job needs a non-empty error")
         elif self.error is not None:
             raise ValueError("only a failed job has an error")
-        if not isinstance(self.generated_tasks, frozenset) or any(
-            not isinstance(name, str) or not name for name in self.generated_tasks
-        ):
-            raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
 def job_component(record: CommitRecord) -> str | None:
@@ -180,12 +170,6 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
             # A commit that names no component can still name the artifact of each one.
             made = record.component or job_component(record)
             artifact_id = artifact_ids.get(made or "") or next(iter(artifact_ids.values()))
-        tasks = known.generated_tasks
-        if record.consumed_ids and not tasks:
-            prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
-            tasks = frozenset(
-                item.removeprefix(prefix).partition("@")[0] for item in record.consumed_ids if item.startswith(prefix)
-            )
         # The commit of a job's end names its outcome (``JobLoop.end``); the others name ``submitted`` or
         # ``checkpoint``.
         event = (record.metrics or {}).get("training_job")
@@ -202,7 +186,6 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
             artifact_id or known.artifact_id,
             outcome,
             error,
-            tasks,
         )
     return jobs
 

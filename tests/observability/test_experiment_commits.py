@@ -104,7 +104,6 @@ def test_only_successful_storage_notifications_report_and_retries_preserve_conte
         source_artifacts=ArtifactSelection({"weights": seed.revision}),
         component="weights",
         backend="stub",
-        backend_config={"objective": "policy"},
     )
     repository = NoFiles()
     correlation = observer.prepare(context, repository=repository)

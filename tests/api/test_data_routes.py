@@ -46,7 +46,6 @@ from reef.core.work.queue import WorkItem
 from reef.data.http_client import DataClient
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
@@ -1455,18 +1454,6 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
         assert [sample.sample_id for sample in listed] == ["t1"]
         refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
         assert refused.status == 400
-        # The records that a stage reads again come from the data service as the trainer reads them.
-        records = dispatcher.storage.open("math").records
-        written = [
-            records.append(
-                AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={"score": float(index)})
-            )
-            for index in range(3)
-        ]
-        ids = [record.agent_record_id for record in written]
-        reader = ServiceRecordReader(url, StaticDataServiceCredentials(TOKEN), "math")
-        local = TrainerRecords(records, dispatcher.storage.sample_store("math", session))
-        assert await asyncio.to_thread(reader.read_many, [*ids, "missing"]) == local.read_many([*ids, "missing"])
         too_many = [("record_id", f"r{index}") for index in range(101)]
         assert (await client.get("/reef/scenarios/math/record-reads", headers=AUTH, params=too_many)).status == 400
         session.close()
@@ -1534,31 +1521,6 @@ def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_crede
         asyncio.run(run())
     finally:
         dispatcher.close()
-
-
-def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
-    live = replace(
-        upload_live(),
-        data_service=DataServiceReads(
-            url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
-        ),
-    )
-    dispatcher = dispatcher_for(tmp_path, live=live)
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        with dispatcher.lifecycle.access.locked("math") as scenario:
-            reads = scenario.trainer.pipeline.context.task_reads
-        assert isinstance(reads, ServiceTaskReads)
-        opened = reads.open("generated-tasks")
-        assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
-            "https://data.internal:8000",
-            "data-token",
-            "math",
-        )
-        assert isinstance(scenario.trainer.pipeline.context.records, ServiceRecordReader)
-
-    served(dispatcher, check)
 
 
 class ScenarioCredentials(DataServiceCredentials):
@@ -1689,7 +1651,6 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     from reef.control.operations.data import delete_item, delete_items, sync_touched
     from reef.control.operations.data_transfer import run_export
     from reef.core.work.data import DataExportRequest
-    from reef.protocol.records import AgentRecord, RequestType
     from reef.storage.data.items import NewItem
     from reef.storage.data.local_tasks import LocalTaskFileStore
     from reef.storage.scenario.record_items import record_item

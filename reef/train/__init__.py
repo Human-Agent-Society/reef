@@ -1,8 +1,8 @@
 """Training domain: the loop, and the pluggable backends that execute it.
 
 One package, mirroring how a well-scoped training subsystem is usually
-organized. Control's trainer (``reef.control.trainers.trainer``) turns a
-scenario's records into job data and submits each job's data to a training
+organized. Control's trainer (``reef.control.trainers.trainer``) writes
+the samples of a training request as job data and submits it to a training
 component through ``reef.control.trainers.job_loop.JobLoop``; a harness evolution step is a
 job of the harness training component (``reef.train.harness_backend.component``).
 The GPU stack is reached by full path so importing ``reef.train`` itself stays light.
@@ -25,7 +25,6 @@ A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 
 The package does not import recipes, service assembly or ``reef.inference``.
-The harness evolution recipe lives in ``reef.control.recipe.harness``.
 ``reef.train.component`` defines ``TrainingComponent`` and
 builds a component from its config. ``slime_backend.component``,
 ``tinker_backend.component`` and ``spindle_backend.component`` are training

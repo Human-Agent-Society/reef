@@ -295,7 +295,7 @@ requests.
        The scenario name.
 
    ``required_request_types`` : list of strings
-       The records that the scenario reads: ``inference``, ``report``.
+       The records that the scenario stores: ``inference``, ``report``.
 
    ``report_schema`` : object or null
        The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the `running recipe
@@ -308,7 +308,8 @@ requests.
        The JSON Schema of the job parameters, by sample kind.
 
    ``status`` : object
-       The state of the trainer, as ``pipeline`` of `GET /reef/status <http-api-status.rst#get-reef-status>`__.
+       The records that retention removed, as in ``pipeline`` of `GET /reef/status
+       <http-api-status.rst#get-reef-status>`__; empty when it removed none.
 
 **Example:**
 
@@ -320,7 +321,7 @@ requests.
 
    .. code:: json
 
-      {"scenario": "hello-reef", "status": {"ready_samples": 0, "buffer_size": null, "job_samples": null},
+      {"scenario": "hello-reef", "status": {},
        "required_request_types": ["inference", "report"], "parameters_schema": {}, "report_schema": null}
 
 **Errors:**

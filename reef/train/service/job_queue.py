@@ -197,7 +197,7 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
       None for data with no sample.
     - ``request``: ``{id, text, parameters}`` of the training request (``POST /reef/train``) that the job
       trains, where ``parameters`` is the JSON object that the request gave, ``{}`` when it gave none; None for
-      a job that the training mode ``auto`` made without a request.
+      a job that an older Reef made without a request.
     - ``train_from_artifact_id``: the artifact that the job started from.
     - ``created_at``, ``started_at`` and ``ended_at``: ISO 8601 UTC times of the item, when control added the job,
       when a worker first took it, and when it finished or failed. ``started_at`` is None until a worker takes the

@@ -1,44 +1,33 @@
 from __future__ import annotations
 
-from dataclasses import fields
-
 import pytest
 from sqlalchemy import select
 from tests.support.component_trainers import advance_job
 from tests.support.harbor_tasks import task_for
 from tests.support.records import memory_records
 from tests.support.request_training import queue_trainer_request, request_trainer
-from tests.support.runtime_stubs import RecordingComponent
+from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples import open_sample_store
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
-from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest
-from reef.samples.base import NoSamples
-from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot
-from reef.train.jobs.base import NoJobData
-from reef.train.jobs.sft import SFTJobData
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
 
 @pytest.mark.unit
 def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
-    stages = PipelineSettings(PluginReference(NoSamples), PluginReference(NoJobData))
-    spec = TrainerSpec(stages=stages)
+    spec = TrainerSpec()
 
     def components(*names: str) -> ScenarioComponents:
         return ScenarioComponents({name: ComponentSpec() for name in names})
@@ -54,7 +43,7 @@ def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records(
     (records,) = build(components("weights", "harness"))
     assert records.component == "records"
     records.trainer.close()
-    spec = TrainerSpec(stages=stages, component="harness")
+    spec = TrainerSpec(component="harness")
     (harness,) = build(components("weights", "harness"))
     assert harness.component == "harness"
     harness.trainer.close()
@@ -110,11 +99,7 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
         Trainer.build(
             "math",
             memory_records("math"),
-            pipeline_factory=lambda context, stores: TrainingPipeline(
-                context, stores=stores, jobs=SFTJobData(context, None, None)
-            ),
             job_loop=JobLoop(RecordingComponent(), scenario="math"),
-            training_mode="manual",
         )
     with pytest.raises(
         TrainingStartRefusedError, match=r"from its root snapshot local:.*: the root holds other weights"
@@ -150,32 +135,37 @@ def test_a_restored_trainer_trains_the_next_request_from_its_committed_state() -
     session.close()
 
 
-def test_the_trainer_gives_the_stores_to_its_pipeline_and_only_their_reads_to_the_stages(tmp_path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "math")
-    trainer_samples = samples.for_trainer("agent")
-    contexts: list[PipelineContext] = []
-
-    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
-        contexts.append(context)
-        return TrainingPipeline(context, stores=stores, jobs=SFTJobData(context, None, None))
-
+def test_a_trainer_that_trains_needs_the_samples_and_a_lone_job_loop_gets_them_in_memory() -> None:
+    with pytest.raises(ValueError, match="needs the scenario's samples"):
+        Trainer(
+            scenario="math",
+            records=memory_records("math"),
+            state={},
+            job_loop=JobLoop(RecordingComponent(), scenario="s"),
+        )
     trainer = Trainer.build(
-        "math", memory_records("math"), pipeline_factory=pipeline, task_storage=session.tasks, samples=trainer_samples
+        "math", memory_records("math"), job_loop=JobLoop(RecordingComponent(), scenario="math"), root=STUB_ROOT
     )
-    [context] = contexts
-    assert (context.task_reads, context.sample_listing, context.trainer) == (
-        session.tasks,
-        trainer_samples.store,
-        "agent",
+    assert trainer.samples is not None and trainer.samples.data is trainer.memory_store
+    trainer.close()
+    # A trainer without a job loop holds no request.
+    idle = Trainer.build("math", memory_records("math"))
+    request = TrainingRequest.from_json({"text": "t", "session": "", "artifact_id": ""}, request_id="r1")
+    idle.queue_requests([request], {"r1": "failed"})
+    assert (idle.samples, idle.job_data, idle.request_failure("r1"), idle.job_data_ready()) == (
+        None,
+        None,
+        None,
+        False,
     )
-    assert not {"task_storage", "samples"} & {field.name for field in fields(PipelineContext)}
-    assert trainer.pipeline.stores == PipelineStores(session.tasks, trainer_samples)
-    assert trainer.pipeline.store is trainer_samples
+    with pytest.raises(ValueError, match="trains nothing"):
+        idle.check_request(request)
+    idle.close()
 
 
 @pytest.mark.unit
 def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_data_store(tmp_path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "math")
+    _session, samples = open_sample_store(tmp_path / "records", "math")
     job_store = SQLiteDataStore(
         tmp_path / "jobs",
         samples.data.task_files,
@@ -193,18 +183,15 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
             ],
         )
 
-        trainer = request_trainer(
-            "math", RecordingComponent(), samples, data_store=job_store, task_storage=session.tasks
-        )
-        assert trainer.pipeline.facts.builds_job_data_in_batches
+        trainer = request_trainer("math", RecordingComponent(), samples, data_store=job_store)
         request = TrainingRequest.from_json(
             {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["t1"]},
             request_id="req-1",
         )
-        trainer.pipeline.queue_requests([request])
-        trainer.pipeline.build_job_data(None)
+        trainer.queue_requests([request])
+        trainer.job_data.build()
 
-        pending = trainer.pipeline.job_data.pending
+        pending = trainer.job_data.pending
         assert pending is not None and pending.directory is not None
         assert pending.directory.reader is job_store.job_directories
         with job_store.transaction() as connection:
@@ -219,7 +206,7 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
 
 @pytest.mark.unit
 def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "math")
+    _session, samples = open_sample_store(tmp_path / "records", "math")
     job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")
     job_store = SQLiteDataStore(tmp_path / "jobs", job_tasks)
     try:
@@ -234,17 +221,15 @@ def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_pa
             ],
         )
 
-        trainer = request_trainer(
-            "math", RecordingComponent(), samples, data_store=job_store, task_storage=session.tasks
-        )
+        trainer = request_trainer("math", RecordingComponent(), samples, data_store=job_store)
         request = TrainingRequest.from_json(
             {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["task-a"]},
             request_id="req-task",
         )
-        trainer.pipeline.queue_requests([request])
-        trainer.pipeline.build_job_data(None)
+        trainer.queue_requests([request])
+        trainer.job_data.build()
 
-        pending = trainer.pipeline.job_data.pending
+        pending = trainer.job_data.pending
         assert pending is not None and pending.directory is not None
         assert pending.directory.reader is job_store.job_directories
         assert pending.directory.read().sample_count == 1

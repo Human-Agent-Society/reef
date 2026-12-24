@@ -1,15 +1,14 @@
 """The control plane's side of training jobs: one trainer's job loop.
 
-A trainer does not drive training steps. When a job's data is ready, the
-pipeline's jobs class gives the job's data and parameters
-(``Jobs.make_job_data`` and ``Jobs.job_parameters``), and the
+A trainer does not drive training steps. When the data of a training request is written
+(``reef.control.trainers.request_job_data``), the
 ``JobLoop`` submits the job to the trainer's ``TrainingComponent``. The trainer commits the
-submission, which consumes the records of the job's data. While the job runs, the
+submission, which consumes the request and the samples of the job's data. While the job runs, the
 trainer commits each checkpoint that it saves as an artifact. Training never
 activates an artifact: the scenario's activation rule decides whether it
 serves. The training component only trains; it evaluates no artifact. When the
 job ends, the trainer commits its outcome. A failed job ends like a finished
-one, so the records of its data do not train again.
+one, so its request does not train again.
 
 A job continues the trainer's training start unless its request names another start (``train_from``, RFC #1324).
 A job that continues the training start begins there and moves it to each checkpoint that it saves, so the next such
@@ -283,8 +282,8 @@ class JobLoop:
         (``request_job_id``). A request has one job for each component, whatever changed between two submissions, so a
         repeated submission finds the job that the component accepted before.
 
-        The ID of an automatic job is a hash of the scenario, the start, the key of the data's rows, the parameters
-        that the recipe gives, and the job's ordinal (``state.finished_jobs``). Two automatic jobs of one trainer never
+        The ID of a job without a request is a hash of the scenario, the start, the key of the data's rows, the parameters
+        of ``submit``, and the job's ordinal (``state.finished_jobs``). Two such jobs of one trainer never
         share an ID, even with the same data from the same start, and a repeated submission names the same job, also
         after the service restarts. The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the
         hash, although ``submit`` sends them with the job: a change of the deployment's defaults must not make a
@@ -302,7 +301,7 @@ class JobLoop:
             "scenario": self.scenario,
             "job": state.finished_jobs,
             "samples": job_data_key(data) if rows_key is None else rows_key,
-            # An automatic job has no request. The key stays, so that the IDs of the queued jobs stay the same.
+            # The data has no request. The key stays, so that the IDs of the queued jobs stay the same.
             "request": None,
         }
         return job_id_for(backend, start, identity, parameters)
@@ -333,10 +332,10 @@ class JobLoop:
 
         A job whose request names a start gives the artifact's ID as ``train_from`` and what the component imported
         of it as ``start``. Any other job gives neither, and continues ``state.start``. The job runs under
-        ``job_id``. ``parameters`` is the mapping that the pipeline's jobs class gives for ``data``, which encodes as
+        ``job_id``. ``parameters`` is the job's own mapping (``RequestJobData.job_parameters``), which encodes as
         JSON; the job trains with the component's own defaults of the data's kind under them
         (``TrainingBackendFacts.job_defaults``). The loop writes ``data`` as the job's data directory first, or takes
-        ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
+        ``directory``, the one that the trainer wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None.
 

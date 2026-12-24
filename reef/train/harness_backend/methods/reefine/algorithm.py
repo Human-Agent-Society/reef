@@ -72,15 +72,15 @@ class ReefineMethod(HarnessAlgorithm):
 
     def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
-        # Step 1: read the job. The head tree, one trace for each report of the job (samples: ReportSamples),
-        # the person's request when the job has one (control: TraceJobData), and the adapter of the tree.
+        # Step 1: read the job. The head tree, one trace for each trajectory of the job,
+        # the person's request when the job has one, and the adapter of the tree.
         head = workspace.tree()
         traces = workspace.traces()
         request = workspace.request()
         adapter = str(workspace.host()["adapter"])
         if request is None:
-            # Step 2, a job without a request (training_mode auto): the served model writes one skill from the
-            # job's traces. The method reads each trace as a failure: no stage labels a report by its score.
+            # Step 2, a job without a request: the served model writes one skill from the
+            # job's traces. The method reads each trace as a failure: nothing labels one by its score.
             layout = get_adapter(adapter).layout
             patch = None if not traces else learn_from_failures(head, traces, services.models, layout)
             if patch is None:

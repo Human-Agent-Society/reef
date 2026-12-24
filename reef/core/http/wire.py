@@ -111,7 +111,7 @@ class ReportPayload:
     multi-dimensional scores, or whatever a given recipe cares about) when a recipe
     wants richer content. Reef's core only validates that it is a string or a JSON
     object — never a specific internal shape. Interpretation is left to whichever
-    recipe's samples class reads ``report.payload["feedback"]``, the same way ``metadata``,
+    recipe's script reads ``report.payload["feedback"]``, the same way ``metadata``,
     ``TrainingSignal.metrics`` are opaque payloads
     interpreted by consumers rather than validated centrally.
     """

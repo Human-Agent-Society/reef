@@ -3,7 +3,7 @@
 ``GET /reef/harness/requests/{record_id}/page`` renders it from the request's
 agent record, the catalog and the running step's progress, and a browser opens
 it by a link that carries the scenario and a page key as query parameters. The
-live chain here runs in ``training_mode: manual`` with a method that holds
+live chain here has a method that holds
 its step open until the test has read the page mid-step.
 """
 

@@ -152,10 +152,15 @@ class HarnessJobs:
     @property
     def parameters(self) -> dict[str, Any]:
         """The ``parameters`` of a training request of these jobs. A request names only the method: the test's
-        component runs a job of ``TEST_METHOD`` with the objects of ``settings`` (``add_test_objects``)."""
-        if self.settings.method == TEST_METHOD:
-            return {"objective": TEST_METHOD}
-        return {"harness": self.settings.to_json()}
+        component runs a job of that method with the objects of ``settings`` (``add_test_objects``)."""
+        return method_parameters(self.settings)
+
+
+def method_parameters(settings: HarnessJobSettings) -> dict[str, Any]:
+    """The parameters of a job that name the method of ``settings``, and its config when it has one."""
+    if isinstance(settings.method, str):
+        return {"objective": settings.method}
+    return {"objective": settings.method["module"], "algorithm_options": dict(settings.method["config"])}
 
 
 def harness_jobs(
@@ -256,11 +261,10 @@ def harness_live(
 
 def add_test_objects(component: HarnessTrainingComponent, objects: JobObjects) -> None:
     """Have ``component`` run the jobs of the settings of ``objects`` with ``objects``. A request's
-    ``parameters.objective`` names a method without an evaluation, so a job of ``TEST_METHOD`` that names nothing else
-    gets the same objects, with their evaluation."""
+    ``parameters.objective`` names a method without an evaluation, so a job that names the method alone gets the same
+    objects, with their evaluation."""
     component.add_job_objects(objects)
-    if objects.settings.method == TEST_METHOD:
-        component.built_objects[HarnessJobSettings.of_parameters({"objective": TEST_METHOD}).key()] = objects
+    component.built_objects[HarnessJobSettings.of_parameters(method_parameters(objects.settings)).key()] = objects
 
 
 def rebuilt_live(
@@ -347,14 +351,15 @@ def deployed_live(
 
 
 def job_settings(evaluation: Mapping[str, Any] | None = None, **fields: Any) -> HarnessJobSettings:
-    """The settings of a job, read from their JSON as a training request gives them: ``IdleMethod`` on one task that
-    ``FixedScorer`` scores. ``evaluation`` sets further keys of the evaluation, and ``fields`` replaces keys of the
-    settings' JSON."""
-    plain = HarnessJobSettings(TEST_METHOD, EvaluationSettings(tasks=("t",), scorer=f"{__name__}:FixedScorer"))
-    value = plain.to_json()
-    return HarnessJobSettings.from_json(
-        {**value, "evaluation": {**value["evaluation"], **dict(evaluation or {})}, **fields}
+    """The settings of a job of ``IdleMethod`` on one task that ``FixedScorer`` scores. ``evaluation`` sets further
+    keys of the evaluation as a config writes them, and ``fields`` replaces fields of the settings; ``limits`` is a
+    mapping of the fields of ``JobLimits``."""
+    given = {"tasks": ["t"], "scorer": f"{__name__}:FixedScorer", **dict(evaluation or {})}
+    limits = JobLimits(**fields.pop("limits", {}))
+    settings = HarnessJobSettings(
+        TEST_METHOD, EvaluationSettings.from_config(given, setting="evolution.evaluation"), limits
     )
+    return replace(settings, **fields)
 
 
 def harness_component(live: LiveObjects) -> HarnessTrainingComponent:

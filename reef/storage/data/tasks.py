@@ -402,8 +402,8 @@ def check_task_store_name(name: str) -> None:
 class TaskReads(ABC):
     """Opens the reads of the task stores of one scenario by name.
 
-    Purpose: control gives one to the stages of a scenario's trainers (``PipelineContext.task_reads``): the
-    scenario's ``TaskStorage`` in one process, or the data service's reads of the stores
+    Purpose: the readers of task stores take one: the scenario's ``TaskStorage`` in one process, or the data
+    service's reads of the stores
     (``reef.storage.scenario.data_service.ServiceTaskReads``).
     """
 
@@ -421,33 +421,6 @@ class TaskStorage(TaskReads):
 
         Each samples class uses its own ``name``.
         """
-
-
-class ComponentTaskReads(TaskReads):
-    """Opens the reads of the task stores of one component under ``<component>/<name>``, as
-    ``ComponentTaskStorage`` opens the stores."""
-
-    def __init__(self, reads: TaskReads, component: str) -> None:
-        self.reads = reads
-        self.component = component
-
-    def open(self, name: str) -> TaskStoreReads:
-        return self.reads.open(f"{self.component}/{name}")
-
-
-class ComponentTaskStorage(TaskStorage):
-    """Opens the task stores of one component under ``<component>/<name>``, so components never share a store.
-
-    The scenario's imported tasks are not a task store: every component reads them from the scenario's sample
-    store.
-    """
-
-    def __init__(self, storage: TaskStorage, component: str) -> None:
-        self.storage = storage
-        self.component = component
-
-    def open(self, name: str) -> TaskStore:
-        return self.storage.open(f"{self.component}/{name}")
 
 
 class TaskFileStore(Plugin, ABC):
@@ -537,8 +510,6 @@ __all__ = [
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_LIMIT_CODES",
-    "ComponentTaskReads",
-    "ComponentTaskStorage",
     "GenerationState",
     "SplitName",
     "StoredTask",

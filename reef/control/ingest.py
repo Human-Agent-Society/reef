@@ -332,9 +332,9 @@ def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator
         content=False,
     ):
         for item in page:
-            # Only a stage of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
-            stage_group = None if samples.own_origin(item) is None else item.metadata.get("group")
-            group = item.metadata.get("group_id") or stage_group
+            # Only a trainer of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
+            made_group = None if samples.own_origin(item) is None else item.metadata.get("group")
+            group = item.metadata.get("group_id") or made_group
             yield item.item_id, f"group:{group}" if group else f"item:{item.item_id}"
         after = page[-1].sequence
 
@@ -430,12 +430,10 @@ def append_records(current: Scenario, items: Sequence[AgentRecord]) -> tuple[tup
 def check_use(current: Scenario, trajectories: bool) -> None:
     """Raise ``ValueError`` unless ``current`` can train on the data items that it is to use.
 
-    ``trajectories`` says whether one or more trajectory item is new to it. A trajectory needs a trainer that accepts
-    uploaded trajectories (``RecipeFacts.accepts_trajectories``). The check does not read the trajectories: a job
+    ``trajectories`` says whether one or more trajectory item is new to it. A trajectory needs a trainer that
+    trains. The check does not read the trajectories: a job
     renders each one when it reads it, and skips one that cannot train. A task is always welcome: a recipe run and an
     evaluation read the scenario's tasks, whatever its trainers read.
     """
-    if trajectories and not any(
-        component_trainer.trainer.pipeline.facts.accepts_trajectories for component_trainer in current.trainers
-    ):
+    if trajectories and not any(component_trainer.trainer.trains for component_trainer in current.trainers):
         raise ValueError(f"scenario {current.name!r} does not accept uploaded trajectories: it trains nothing")

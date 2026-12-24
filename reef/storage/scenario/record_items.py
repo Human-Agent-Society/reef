@@ -14,7 +14,7 @@ appends each record as its record item and reads the record items that ``s`` mad
 
 Another scenario ``t`` of ``o`` uses a record item ``i`` whose ``scenarios`` names ``t``. A trainer of ``t`` reads it from
 the data store as ``copied_record(i, t)``, with the record ID ``i.item_id``, and each reference ``x`` of ``i`` becomes
-``<origin>/x`` (``used_records``). Nothing is stored in ``t``, so when ``i`` leaves ``t``, the read stops
+``<origin>/x`` (``used_records_named``). Nothing is stored in ``t``, so when ``i`` leaves ``t``, the read stops
 giving it (RFC #1219).
 
 An evaluation of ``s`` keeps each model call of its rollouts as an evaluation call: a record item of ``o`` whose
@@ -61,7 +61,7 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
-#: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
+#: The most record items that a read by ID reads at once.
 RECORD_PAGE_SIZE = 256
 #: The calls of a run's session whose bodies ``run_session_trajectories`` holds at a time. Each body holds the whole
 #: conversation of its call.
@@ -349,22 +349,6 @@ def origin_of(item: StoredItem) -> str:
     return item.metadata["origin"]["scenario"]
 
 
-def used_records(
-    data: DataStore, owner: str, scenario: str, *, after_sequence: int = 0, limit: int = RECORD_PAGE_SIZE
-) -> tuple[int, tuple[AgentRecord, ...]]:
-    """The next record items of ``owner`` that another scenario made and that ``scenario`` uses, read as records of
-    ``scenario`` (``copied_record``), with the cursor of the next call. The cursor is a use sequence. It moves past the
-    scenario's own record items too, so a later call does not read them again."""
-    newest = data.uses.last_sequence(owner, scenario)
-    uses = data.uses.page(
-        owner, scenario, kinds=("record",), after=after_sequence, limit=limit, excluding_origin=scenario
-    )
-    records = tuple(read_as(use.item, scenario) for use in uses)
-    if len(uses) == limit:
-        return uses[-1].sequence, records
-    return max(newest, uses[-1].sequence if uses else after_sequence), records
-
-
 def used_record(data: DataStore, owner: str, scenario: str, record_id: str) -> AgentRecord | None:
     """The record ``record_id`` when it names a record item of another scenario that ``scenario`` uses, else None."""
     return used_records_named(data, owner, scenario, [record_id]).get(record_id)
@@ -517,7 +501,7 @@ class ItemRecordStore(RecordStore):
 
     def records_filter(self, request_type: RequestType | None) -> ItemFilter:
         """The record items that the scenario made and uses, only those of ``request_type`` when it is given: the
-        items of ``page``, ``count``, ``has_records`` and ``last_sequence``."""
+        items of ``page``, ``count`` and ``last_sequence``."""
         return ItemFilter(
             kind="record",
             scenario=self.scenario,
@@ -622,15 +606,6 @@ class ItemRecordStore(RecordStore):
             return 0
         return self.data.count(self.owner, self.records_filter(request_type), after=after_sequence)
 
-    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
-        if scenario != self.scenario:
-            return False
-        return bool(
-            self.data.query(
-                self.owner, self.records_filter(request_type), after=after_sequence, limit=1, content=False
-            )
-        )
-
     def last_sequence(self, scenario: str) -> int:
         if scenario != self.scenario:
             return 0
@@ -725,6 +700,5 @@ __all__ = [
     "scenario_records_named",
     "stored_evaluation_call",
     "used_record",
-    "used_records",
     "used_records_named",
 ]

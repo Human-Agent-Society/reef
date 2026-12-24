@@ -21,7 +21,7 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
-from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.request_job_data import RequestInputs
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.tasks.harbor import write_harbor_task
@@ -34,8 +34,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
-from reef.train.jobs.base import Jobs
-from reef.train.jobs.sft import SFTJobData
 
 
 class FakeFacts(LocalFacts):
@@ -87,7 +85,7 @@ def component():
     return FakeComponent()
 
 
-#: The parameters that the tests submit with each job, as a recipe's stage gives them.
+#: The parameters that the tests submit with each job.
 PARAMETERS = {"objective": "sft"}
 
 
@@ -472,7 +470,7 @@ def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
 def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_job_with_its_own_start(component):
     named = RunningJob("job-2", "fake:a1", train_from="a1")
     trainer = job_trainer(JobLoopState("/start", (RunningJob("job-1", "/start"), named), 1, FINISHED), component)
-    trainer.data.start_from(trainer.data.import_start(Artifact.local(Path("/snapshots/old"))))
+    trainer.start_from(trainer.import_start(Artifact.local(Path("/snapshots/old"))))
     assert component.imported == [Path("/snapshots/old")]
     assert component.cancelled == ["job-1"]
     # The job with its own start runs on, and the jobs that ended stay counted. The cancelled job stays until its
@@ -492,17 +490,13 @@ def test_an_import_is_refused_without_a_change_when_the_trainer_cannot_start(com
 
     monkeypatch.setattr(component, "import_start", refuse)
     with pytest.raises(TrainingStartRefusedError, match="these weights cannot train"):
-        trainer.data.start_from(trainer.data.import_start(Artifact.local(Path("/snapshots/old"))))
+        trainer.start_from(trainer.import_start(Artifact.local(Path("/snapshots/old"))))
     assert component.cancelled == []
     assert JobLoopState.from_dict(trainer.state) == running
     # A trainer that trains nothing has no start to set.
-    observer = Trainer.build(
-        "math",
-        memory_records("math"),
-        pipeline_factory=lambda context, stores: TrainingPipeline(context, stores=stores),
-    )
+    observer = Trainer.build("math", memory_records("math"))
     with pytest.raises(TrainingStartRefusedError, match="trains nothing"):
-        observer.data.import_start(Artifact.local(Path("/snapshots/old")))
+        observer.import_start(Artifact.local(Path("/snapshots/old")))
 
 
 @pytest.mark.unit
@@ -514,7 +508,7 @@ def test_start_from_is_refused_while_a_commit_is_pending(component):
     assert advance_job(pending.jobs) is not None
     assert pending.has_pending_commit
     with pytest.raises(CommitPendingError, match="waits for its commit"):
-        pending.data.start_from("fake:old")
+        pending.start_from("fake:old")
     assert component.cancelled == [] and JobLoopState.from_dict(pending.state) == running
 
 
@@ -527,7 +521,7 @@ def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tm
 
         def status(self, job_id: str) -> JobStatus:
             # A new training start lands while the trainer waits on the component.
-            self.trainer.data.start_from("fake:old")
+            self.trainer.start_from("fake:old")
             return JobStatus(job_id, "running", (saved,))
 
     component = StartDuringStatus()
@@ -596,28 +590,23 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context, stores: TrainingPipeline(
-            context, stores=stores, jobs=SFTJobData(context, None, None)
-        ),
         # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
         job_loop=JobLoop(component, scenario="math", data_store=samples.data),
-        training_mode="manual",
         samples=samples.for_trainer(""),
-        # The recipe gives trajectory jobs SFT; task jobs take their parameters from their training request.
-        job_parameters={"trajectory": {"objective": "sft", "learning_rate": 1e-5}},
+        inputs=RequestInputs(imported_tasks=True),
         root=STUB_ROOT,
     )
-    pipeline = trainer.pipeline
 
     def train(record: TrainingRequest) -> dict:
-        pipeline.queue_requests([record])
+        trainer.queue_requests([record])
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         job = component.jobs[-1]
         component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         return dict(job.parameters)
 
-    assert train(train_record("sft", {"learning_rate": 2e-5}, "t1")) == {"objective": "sft", "learning_rate": 2e-5}
+    sft = {"objective": "sft", "learning_rate": 2e-5}
+    assert train(train_record("sft", sft, "t1")) == sft
     rl = {"objective": "provided:Objective", "rollout": {"rollouts_per_task": 4}}
     assert train(train_record("rl", rl, "task-a")) == rl
     assert [type(sample).__name__ for job in component.jobs for sample in job.data.read().samples] == [
@@ -643,20 +632,8 @@ def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
         assert given.read("acme", "item") is None
 
 
-# Automatic training: these tests end with the ``auto`` training mode.
-
-
-class TrajectoryAndTaskJobData(Jobs):
-    """Takes uploaded trajectories and imported train tasks, as the SFT stage does."""
-
-    accepts_trajectories = True
-    accepts_imported_tasks = True
-
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
-
-
-def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component, tmp_path):
+@pytest.mark.unit
+def test_a_task_in_two_train_benchmarks_and_an_eval_benchmark_is_one_row_of_a_job(component, tmp_path):
     session, samples = open_sample_store(tmp_path / "records", "math")
     task = write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path)
     data, owner = samples.data, samples.owner
@@ -667,22 +644,13 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context, stores: TrainingPipeline(
-            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
-        ),
         job_loop=JobLoop(component, scenario="math", data_store=data),
         samples=samples.for_trainer(""),
-        job_parameters={"task": {"objective": "provided:Objective"}},
+        inputs=RequestInputs(imported_tasks=True),
         root=STUB_ROOT,
     )
+    trainer.queue_requests([train_record("rl", {"objective": "provided:Objective"}, "task-a")])
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
     (job,) = component.jobs
     # The later eval use does not take the task from the trainer, and the job holds the task once.
     assert [sample.metadata["task"]["name"] for sample in job.data.read().samples] == ["task-a"]
-    component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
-    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
-    # A new train use of the trained task starts no second job.
-    data.update(owner, ["task-a"], {"benchmarks": ["suite", "more", "held", "again"]})
-    data.holds.hold(owner, "math", "benchmark", "again", "train")
-    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
-    assert len(component.jobs) == 1

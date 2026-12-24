@@ -17,8 +17,7 @@ class ReportContext:
     Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
     in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
     (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
-    Purpose: ``ReportSamples`` makes it, and its ``make_sample`` reads it. A recipe round's ``register_set`` makes one for
-    each record of its set, and ``SampleAssembly.with_report`` reads it.
+    Purpose: a recipe round's ``register_set`` makes one for each record of its set, and ``SampleAssembly.with_report`` reads it.
     """
 
     report: AgentRecord

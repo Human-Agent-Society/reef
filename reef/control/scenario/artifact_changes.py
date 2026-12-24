@@ -229,7 +229,7 @@ class ArtifactChanges:
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             component_trainer = self.artifacts.component_trainer(selected.component)
             self.artifacts.require_no_pending_commit("set the training start")
-            component_trainer.trainer.data.start_from(
+            component_trainer.trainer.start_from(
                 training_start(component_trainer, snapshot, single=self.artifacts.binding.components.single)
             )
             with self.commits.publication_lock:
@@ -402,7 +402,7 @@ class ArtifactChanges:
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
-                component_trainer.trainer.data.start_from(
+                component_trainer.trainer.start_from(
                     training_start(component_trainer, published, single=self.artifacts.binding.components.single)
                 )
                 record = self.append_operation_record(
