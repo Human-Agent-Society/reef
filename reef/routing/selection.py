@@ -36,7 +36,10 @@ class TargetSelector(ABC):
       are what the client gets. A cancelled ``select`` raises ``CancelledError`` and leaves no background
       work.
     - ``check_ready(routing)`` selects one fixed request (``READINESS_TEXT``) for each Scenario of
-      ``routing.snapshot`` and raises the first ``RoutingRequestError``.
+      ``routing.snapshot``, at most ``readiness_concurrency()`` at once, and raises a ``RoutingRequestError``
+      of a failed selection.
+    - ``readiness_concurrency()`` is an int of at least 1: how many readiness selections may run at once
+      without exceeding what the selector accepts. It is 1 unless a subclass knows a larger capacity.
 
     Purpose: ``RoutedInference`` asks a selector for the target of each automatic request. The Reef app
     and the replica router run ``check_ready`` before they serve under a routing snapshot. One service
@@ -63,6 +66,10 @@ class TargetSelector(ABC):
             RuntimeError: The selector is not started.
         """
 
+    def readiness_concurrency(self) -> int:
+        """How many readiness selections ``check_ready`` runs at once."""
+        return 1
+
     async def check_ready(self, routing: RoutingAdapter) -> None:
         """Select one fixed request for each Scenario; any decision valid for that Scenario passes.
 
@@ -73,7 +80,7 @@ class TargetSelector(ABC):
             "model": routing.snapshot.automatic_model,
             "messages": [{"role": "user", "content": READINESS_TEXT}],
         }
-        semaphore = asyncio.Semaphore(8)
+        semaphore = asyncio.Semaphore(self.readiness_concurrency())
 
         async def check_one(scenario: RoutingScenario) -> None:
             async with semaphore:

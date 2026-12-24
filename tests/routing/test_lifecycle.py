@@ -1477,8 +1477,12 @@ def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_crede
             expected, deadline = str(before["snapshot_version"]), time.monotonic() + 5
             await asyncio.to_thread(client.check_candidate, str(path), version, expected, deadline=deadline)
             # A variable present at startup is usable although no earlier policy named it; only its provider sees it.
-            assert sorted(child.checks) == ["student", "teacher", "teacher"]
-            assert sorted(child.authorizations) == ["", "", "Bearer spare-secret"]
+            # The checks run concurrently, so compare each provider with the credential that its request carried.
+            assert sorted(zip(child.checks, child.authorizations, strict=True)) == [
+                ("student", ""),
+                ("teacher", ""),
+                ("teacher", "Bearer spare-secret"),
+            ]
             # Not a command: no revision, publication, admission change or preview, and nothing kept.
             assert client.revision == 0 and child.acceptance.status() == before
             assert child.acceptance.publisher.current() is current and child.router.previews == []

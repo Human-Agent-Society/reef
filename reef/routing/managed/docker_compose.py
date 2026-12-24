@@ -15,7 +15,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Buffer, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -44,11 +44,40 @@ from reef.routing.managed.registry import DeploymentOwnership, RoutingOwnershipE
 from reef.storage.durable_files import fsync_dir
 
 
-class DockerUnixHTTPConnection(http.client.HTTPConnection):
-    """One keep-alive HTTP connection to a local Docker daemon Unix socket with deadline timeouts.
+class DeadlineUnixSocket(socket.socket):
+    """A Unix stream socket whose every send and receive ends by one absolute deadline.
 
-    Values: ``socket_path`` is the Unix socket path; ``deadline`` is the finite ``time.monotonic()`` end time
-    updated before each request.
+    Values: ``deadline`` is a finite ``time.monotonic()`` end time. Before each send or receive, the socket sets its
+    timeout to the time that remains, or raises ``TimeoutError`` when no time remains. A slow peer that sends a
+    response in small parts thus cannot keep the exchange open after ``deadline``.
+    Purpose: ``DockerUnixHTTPConnection`` connects with it, and ``http.client`` reads and writes through it.
+    """
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.deadline = deadline
+
+    def wait_until_deadline(self) -> None:
+        remaining_seconds = self.deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutError("Docker operation exceeded its deadline")
+        self.settimeout(remaining_seconds)
+
+    def recv_into(self, buffer: Buffer, nbytes: int = 0, flags: int = 0, /) -> int:
+        self.wait_until_deadline()
+        return super().recv_into(buffer, nbytes, flags)
+
+    def sendall(self, data: Buffer, flags: int = 0, /) -> None:
+        self.wait_until_deadline()
+        super().sendall(data, flags)
+
+
+class DockerUnixHTTPConnection(http.client.HTTPConnection):
+    """One keep-alive HTTP connection to a local Docker daemon Unix socket, bounded by one deadline.
+
+    Values: ``socket_path`` is the Unix socket path; ``deadline`` is the finite ``time.monotonic()`` end time of
+    every request on the connection. ``http.client`` closes the socket when a response asks for it; the next
+    request then connects again.
     Purpose: ``DockerComposeRuntime.inspect`` reads container and network inventory without spawning CLI
     subprocesses.
     """
@@ -57,32 +86,20 @@ class DockerUnixHTTPConnection(http.client.HTTPConnection):
         super().__init__("docker")
         self.socket_path = socket_path
         self.deadline = deadline
-        self.connected_socket: socket.socket | None = None
-
-    def remaining_seconds(self) -> float:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise ContainerCommandError("Docker operation exceeded its deadline")
-        return remaining
 
     def connect(self) -> None:
-        timeout_seconds = self.remaining_seconds()
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(timeout_seconds)
+        connection = DeadlineUnixSocket(self.deadline)
         try:
+            connection.wait_until_deadline()
             connection.connect(str(self.socket_path))
         except OSError as exc:
             connection.close()
             raise ContainerCommandError("could not connect to local Docker daemon socket") from exc
-        self.sock = self.connected_socket = connection
+        self.sock = connection
 
     def get_json(self, path: str, *, allow_not_found: bool = False) -> object:
-        if self.connected_socket is not None:
-            self.connected_socket.settimeout(self.remaining_seconds())
         try:
             self.request("GET", path, headers={"Host": "docker"})
-            if self.connected_socket is not None:
-                self.connected_socket.settimeout(self.remaining_seconds())
             response = self.getresponse()
             body = response.read()
         except (OSError, http.client.HTTPException) as exc:
@@ -347,15 +364,29 @@ class DockerComposeRuntime(ContainerRuntime):
         return frozenset(digests)
 
     def inspect_socket_path(self) -> Path | None:
-        if type(self).run is not DockerComposeRuntime.run or "run" in self.__dict__:
+        """The Docker daemon socket that the CLI uses, or None when inspection must run the CLI.
+
+        A replaced ``run``, on the instance or on a class, keeps inspection on ``run``. A Docker context that
+        ``DOCKER_CONTEXT`` selects, or without ``DOCKER_HOST`` the current context of the CLI configuration, can
+        name another daemon, so inspection then also runs the CLI, as mutations do.
+        """
+        if type(self).run is not CLI_RUN or "run" in self.__dict__:
             return None
         if os.environ.get("DOCKER_CONTEXT") or self.compose_environment.get("DOCKER_CONTEXT"):
             return None
-        host = (
-            self.compose_environment.get("DOCKER_HOST")
-            or os.environ.get("DOCKER_HOST")
-            or "unix:///var/run/docker.sock"
-        )
+        host = self.compose_environment.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST")
+        if not host:
+            config_directory = self.compose_environment.get("DOCKER_CONFIG") or os.environ.get("DOCKER_CONFIG")
+            config_path = Path(config_directory or Path.home() / ".docker") / "config.json"
+            try:
+                config = json.loads(config_path.read_bytes())
+            except FileNotFoundError:
+                config = {}
+            except (OSError, ValueError):
+                return None
+            if not isinstance(config, dict) or config.get("currentContext", "default") not in ("", "default"):
+                return None
+            host = "unix:///var/run/docker.sock"
         if not host.startswith("unix://"):
             return None
         socket_path = Path(host.removeprefix("unix://"))
@@ -610,3 +641,7 @@ class DockerComposeRuntime(ContainerRuntime):
                 "event=health_status",
             ]
         )
+
+
+#: The CLI ``run`` of ``DockerComposeRuntime``, kept so that ``inspect_socket_path`` sees a replacement of it.
+CLI_RUN = DockerComposeRuntime.run

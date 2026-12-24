@@ -735,6 +735,10 @@ def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_fini
         rotation.join(timeout=5.0)
     assert not write.is_alive() and not rotation.is_alive()
     # The write went to the run it picked before that run finished; the next segment opened once and starts clean.
+    assert len(client.init_calls) == 2
+    first, second = client.runs
+    assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
+    assert not second.finished and second.logged == []
 
 
 @pytest.mark.unit

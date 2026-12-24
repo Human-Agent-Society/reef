@@ -29,6 +29,9 @@ CLOSED_ERROR = "the evaluation endpoint closed: its rollout ended"
 #: The longest wait for one step of an endpoint's start or stop, and for one call with its stream, in seconds.
 LOOP_STEP_TIMEOUT_SECONDS = 5.0
 CALL_TIMEOUT_SECONDS = 3600.0
+#: The largest request body that a listener reads, for aiohttp's ``client_max_size``. 0 sets no limit, as the
+#: earlier server had: a model call with a long conversation or images can be larger than aiohttp's 1 MiB default.
+REQUEST_BODY_MAX_BYTES = 0
 
 
 class OpenedStream:
@@ -396,7 +399,9 @@ class ArtifactEndpointServer:
     def start(self) -> None:
         """Start the event loop, open ``connections``, and bind the aiohttp loopback server."""
         self.responder.closed.clear()
-        app = web.Application()
+        # The abort event of an earlier start belongs to that start's loop, which is closed.
+        self.registration.abort_event = None
+        app = web.Application(client_max_size=REQUEST_BODY_MAX_BYTES)
 
         async def handle(request: web.Request) -> web.StreamResponse:
             return await self.registration.handle_http_request(request, request.path, self.runtime.connections)
@@ -438,7 +443,7 @@ class SharedArtifactEndpointHost:
         with self.lock:
             if self.runtime.loop is not None:
                 return
-            app = web.Application()
+            app = web.Application(client_max_size=REQUEST_BODY_MAX_BYTES)
 
             async def handle(request: web.Request) -> web.StreamResponse:
                 endpoint_id = request.match_info["endpoint_id"]
@@ -485,6 +490,8 @@ class SharedArtifactEndpointHost:
                     "timed out draining artifact endpoint tasks for %s",
                     registration.responder.sampled_artifact.artifact_id,
                 )
+                # The waiting handlers of this rollout alone answer 503; sibling rollouts keep running.
+                loop.call_soon_threadsafe(registration.signal_abort)
 
     def close(self) -> None:
         """Cancel every active rollout registration and tear down the shared server and connection pool."""

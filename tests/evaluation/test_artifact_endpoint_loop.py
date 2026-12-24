@@ -423,3 +423,65 @@ def test_local_candidate_endpoints_share_one_port_and_pool_across_rollouts(monke
         endpoints.close()
     assert endpoints.shared_host is None
     assert service_endpoints.SharedArtifactEndpointHost is not None
+
+
+def test_an_endpoint_answers_calls_after_it_starts_again() -> None:
+    endpoint = open_endpoint()
+
+    async def answer(path: str, payload: dict):
+        return 200, {"ok": True}
+
+    endpoint.answer = answer  # type: ignore[method-assign]
+    for _ in range(2):
+        with endpoint:
+            assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
+            assert endpoint.server.registration.inflight_tasks == set()
+
+
+def test_an_endpoint_reads_a_request_body_larger_than_one_mebibyte() -> None:
+    endpoint = open_endpoint()
+    sizes: list[int] = []
+
+    async def answer(path: str, payload: dict):
+        sizes.append(len(payload["text"]))
+        return 200, {"ok": True}
+
+    endpoint.answer = answer  # type: ignore[method-assign]
+    text = "x" * (2 * 1024 * 1024)
+    host = artifact_endpoint_server.SharedArtifactEndpointHost()
+    host.start()
+    try:
+        with endpoint:
+            assert post_json(endpoint.url, {"text": text})[0] == 200
+        _, base_url = host.register(endpoint)
+        assert post_json(base_url, {"text": text})[0] == 200
+    finally:
+        host.close()
+    assert sizes == [len(text), len(text)]
+
+
+def test_a_shared_host_refuses_the_call_of_a_rollout_that_does_not_drain(monkeypatch) -> None:
+    endpoint = open_endpoint()
+    started = threading.Event()
+
+    async def ignores_cancellation(path: str, payload: dict):
+        started.set()
+        while True:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(60.0)
+
+    endpoint.answer = ignores_cancellation  # type: ignore[method-assign]
+    host = artifact_endpoint_server.SharedArtifactEndpointHost()
+    host.start()
+    try:
+        endpoint_id, base_url = host.register(endpoint)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(post_json, base_url, {})
+            assert started.wait(timeout=5.0)
+            monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 0.5)
+            host.unregister(endpoint_id)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                call.result(timeout=5.0)
+        assert refused.value.code == 503
+    finally:
+        host.close()

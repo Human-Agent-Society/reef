@@ -1124,6 +1124,10 @@ def test_inspect_reads_docker_unix_socket_and_checks_ownership(
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(encoded)))
+            if len(requests) == 1:
+                # The daemon may close a connection after a response: the next request connects again.
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(encoded)
 
@@ -1165,3 +1169,67 @@ def test_inspect_reads_docker_unix_socket_and_checks_ownership(
             server.shutdown()
             server.server_close()
             worker.join()
+
+
+def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
+    ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SlowDockerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            # Each part comes before a per-read timeout would end, but the whole body comes after the deadline.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                for part in (b"[", b" ", b" ", b"]"):
+                    self.wfile.write(part)
+                    self.wfile.flush()
+                    time.sleep(0.25)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class UnixServer(ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    with tempfile.TemporaryDirectory(prefix="reef-dkr-") as directory:
+        socket_path = Path(directory) / "docker.sock"
+        server = UnixServer(str(socket_path), SlowDockerHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+            monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+            started = time.monotonic()
+            with pytest.raises(ContainerCommandError):
+                DockerComposeRuntime().inspect(ownership, timeout_seconds=0.3)
+            assert time.monotonic() - started < 0.6
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+
+def test_inspect_runs_the_cli_for_a_replaced_run_or_a_selected_docker_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket_path = tmp_path / "docker.sock"
+    socket_path.touch()
+    config_directory = tmp_path / "docker-config"
+    config_directory.mkdir()
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setenv("DOCKER_CONFIG", str(config_directory))
+    runtime = DockerComposeRuntime()
+    with monkeypatch.context() as patched:
+        patched.setenv("DOCKER_HOST", f"unix://{socket_path}")
+        assert runtime.inspect_socket_path() == socket_path
+        patched.setattr(DockerComposeRuntime, "run", lambda *args, **kwargs: "")
+        assert runtime.inspect_socket_path() is None
+    # ``docker context use`` writes the current context to the CLI configuration, not to the environment.
+    (config_directory / "config.json").write_text(json.dumps({"currentContext": "colima"}))
+    assert runtime.inspect_socket_path() is None
+    runtime.use_environment({"DOCKER_HOST": f"unix://{socket_path}"})
+    assert runtime.inspect_socket_path() == socket_path

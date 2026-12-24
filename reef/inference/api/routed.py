@@ -166,6 +166,7 @@ def add_replica_routing(
             f"http://127.0.0.1:{policy.sr_management_port}",
             environment[SELECTION_TOKEN_ENV],
             policy.selection_timeout_seconds,
+            policy.preview_max_concurrency,
         )
     )
     writes = PendingWrites()
