@@ -177,8 +177,9 @@ class SizeLimitedSpanExporter(SpanExporter):
             started_at = time.monotonic()
             try:
                 request_result = self.exporter.export(request)
-            except Exception:
-                # Some versions of the OTLP exporter raise the error of a lost connection.
+            except OSError:
+                # Some versions of the OTLP exporter raise the error of a lost connection. Each error of ``requests``
+                # is an ``OSError``. The batch processor logs any other error, and the rest of the batch is lost.
                 logger.exception("could not export %d OpenTelemetry spans", len(request))
                 request_result = SpanExportResult.FAILURE
             if request_result is not SpanExportResult.SUCCESS:
