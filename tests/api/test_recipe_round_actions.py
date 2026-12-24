@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import sqlalchemy.event
 from aiohttp.test_utils import TestClient
 from tests.support.polling import became_true
 from tests.support.records import inference, report
@@ -20,6 +22,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, se
 
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import recipe_sets
 from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
@@ -516,6 +519,55 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
         # r2 gives no trajectory without i1, so its other call is not read. No read holds the scenario's lock.
         assert "i0" in read_ids and "i2" not in read_ids
         assert lock_was_free and all(lock_was_free)
+
+    in_round(dispatcher, check)
+
+
+@pytest.mark.integration
+def test_the_reads_of_a_set_registration_do_not_grow_with_the_depth_of_its_trajectories(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path)
+    # The thread of each statement: other threads of the service write at the same time.
+    statements: list[int] = []
+    read_statements: list[int] = []
+    read_calls = recipe_sets.set_calls
+
+    def counted_read_calls(*args):
+        start = len(statements)
+        read = read_calls(*args)
+        read_statements.append(statements[start:].count(threading.get_ident()))
+        return read
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(threading.get_ident())
+
+    async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
+        # One conversation of six calls: each call asks again after the reply of the call before it.
+        messages = [{"role": "user", "content": "q1"}]
+        for depth in range(1, 7):
+            if depth > 1:
+                messages = [*messages, {"role": "assistant", "content": "4"}, {"role": "user", "content": f"q{depth}"}]
+            dispatcher.records.accept_record(inference(f"c{depth}", scenario="s", messages=messages, response=REPLY))
+        for record_id, ended in (("short", "c2"), ("long", "c6")):
+            dispatcher.records.accept_record(report(record_id, ended, scenario="s", score=1.0))
+        monkeypatch.setattr(recipe_sets, "set_calls", counted_read_calls)
+        engine = dispatcher.data.store.engine
+        sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
+        try:
+            replies = []
+            for record_id in ("short", "long"):
+                made = await client.post(f"{ROUND}/sets", headers=src, json={"key": record_id, "records": [record_id]})
+                assert made.status == 200, await made.text()
+                (item,) = dispatcher.data.store.query(
+                    "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+                )
+                replies.append(trained_replies(item.content))
+        finally:
+            sqlalchemy.event.remove(engine, "before_cursor_execute", capture)
+        # Each trajectory has every call, and its reads take as many statements at depth 6 as at depth 2.
+        assert [len(given) for given in replies] == [2, 6]
+        assert len(read_statements) == 2 and read_statements[0] == read_statements[1]
 
     in_round(dispatcher, check)
 

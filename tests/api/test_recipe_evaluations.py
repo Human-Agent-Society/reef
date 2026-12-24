@@ -251,6 +251,18 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             ]
             assert earlier and sorted(item.item_id for item in stayed) == sorted(earlier)
 
+            # A group that fails where each of its rollouts does not, as a segment write can, writes each rollout.
+            def failing_group(owner, items):
+                if len({rollout_of_item(item.item_id) for item in items}) > 1:
+                    raise OSError("the segment file is not writable")
+                return original_create(owner, items)
+
+            monkeypatch.setattr(store, "create", failing_group)
+            grouped = {"evaluation_id": evaluation_id, "name": "grouped"}
+            await asyncio.to_thread(processor.start, "s", "s", "run-group", grouped)
+            monkeypatch.undo()
+            assert processor.end("s", "s", "run-group")["trajectory_count"] == 3
+
             # A failed read of a later rollout also keeps the rollouts read before it.
             reconstruct = reads.iter_rollout_trajectories
             reconstructed: list[int] = []

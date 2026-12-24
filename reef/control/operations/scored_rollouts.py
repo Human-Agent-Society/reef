@@ -24,7 +24,7 @@ from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.protocol.base import JsonValue, ReefError
-from reef.storage.data.items import ItemConflictError, NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.data.sets import RECIPE_RUN_SOURCE_KEY_PREFIX
 from reef.storage.data.store import DataStore
 
@@ -34,15 +34,16 @@ TRAJECTORY_SET = "trajectory_set"
 
 
 def write_rollouts(store: DataStore, owner: str, rollouts: list[list[NewItem]]) -> None:
-    """Create the items of ``rollouts`` of ``owner`` in one ``create``. When it raises ``ItemConflictError``, create
-    the items of each rollout alone, in order: the rollouts before the one that conflicts stay, as when each rollout
-    had a ``create`` of its own, and the error of that one is raised."""
+    """Create the items of ``rollouts`` of ``owner`` in one ``create``. When it fails, create the items of each
+    rollout alone, in order, as when each rollout had a ``create`` of its own: the rollouts before one that fails
+    alone stay, and its error is raised. A group can fail where its rollouts do not: an ``ItemConflictError`` of one
+    rollout, or an ``OSError`` of the segment file that the size of the group asks for."""
     items = [item for rollout in rollouts for item in rollout]
     if not items:
         return
     try:
         store.create(owner, items)
-    except ItemConflictError:
+    except (ReefError, OSError):
         for rollout in rollouts:
             store.create(owner, rollout)
 
@@ -133,6 +134,8 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                     # A failed write is not tried again below: the group leaves ``pending`` first.
                     group, pending, pending_items = pending, [], 0
                     write_rollouts(store, owner, group)
+                    # The next reads must not hold the written items.
+                    group.clear()
         except Exception:
             # A failed read of a later rollout keeps the rollouts read before it, as when each had a create of its own.
             write_rollouts(store, owner, pending)
