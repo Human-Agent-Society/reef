@@ -12,17 +12,12 @@ import gzip
 import io
 import tarfile
 import zlib
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.storage.data.local_tasks import task_limit_errors
-from reef.storage.data.tasks import TaskStoreReads, check_task_store_name
-from reef.storage.scenario.record_items import scenario_records_named
 
 #: The most tasks in one upload.
 MAX_TASKS_PER_UPLOAD = 1000
@@ -135,78 +130,3 @@ def list_imported_tasks(dispatcher: Dispatcher, scenario: str) -> dict[str, Any]
             for task in dispatcher.records.listed_imported_tasks(scenario)
         ],
     }
-
-
-@contextmanager
-def opened_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> Iterator[TaskStoreReads]:
-    """The task store ``name`` of ``scenario``, read from a session of the scenario's storage that closes when the
-    block ends; the scenario is not loaded. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
-    ``ValueError`` for an empty ``name``."""
-    if not name:
-        raise ValueError("name the task store, such as generated-tasks")
-    check_task_store_name(name)
-    if not dispatcher.scenarios.has(scenario):
-        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-    session = dispatcher.storage.open(scenario)
-    try:
-        yield session.tasks.open(name)
-    finally:
-        session.close()
-
-
-def read_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> dict[str, Any]:
-    """The generations and published tasks of the task store ``name`` of ``scenario``: ``{scenario, store,
-    generations, tasks}``. A generation is ``GenerationState.to_json``, in generation order; a task is
-    ``StoredTask.to_json``, in publication order. A store that holds nothing yet is empty."""
-    with opened_task_store(dispatcher, scenario, name) as store:
-        return {
-            "scenario": scenario,
-            "store": name,
-            "generations": [state.to_json() for state in store.generations()],
-            "tasks": [task.to_json() for task in store.tasks()],
-        }
-
-
-def read_task_store_documents(
-    dispatcher: Dispatcher, scenario: str, name: str, *, state: bool, prefix: str = ""
-) -> dict[str, Any]:
-    """The documents of the task store ``name`` of ``scenario`` whose keys start with ``prefix``, in increasing key
-    order: ``{scenario, store, documents}``, ``documents`` mapping each key to its text. ``state`` reads the state
-    documents (``S``) instead of the documents (``D``)."""
-    with opened_task_store(dispatcher, scenario, name) as store:
-        if state:
-            documents = dict(store.state_documents(prefix=prefix))
-        else:
-            documents = {key: text for key, text in sorted(store.documents().items()) if key.startswith(prefix)}
-        return {"scenario": scenario, "store": name, "documents": documents}
-
-
-#: The most record IDs that one read of ``read_trainer_records`` names.
-MAX_RECORD_READS = 100
-
-
-def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequence[str]) -> dict[str, Any]:
-    """The records ``record_ids`` of ``scenario`` as its trainers read them again (``scenario_records_named``): a
-    record of the scenario, else a record item of another scenario that it uses. ``{scenario, records}``, each record
-    as ``AgentRecord.to_json``, in the order of ``record_ids``, without the IDs that the scenario no longer holds. It
-    reads from a session of the scenario's storage and does not load the scenario. Raise ``ScenarioNotFoundError``
-    for an unknown scenario, and ``ValueError`` for no ID or more than ``MAX_RECORD_READS``."""
-    if not record_ids or len(record_ids) > MAX_RECORD_READS:
-        raise ValueError(f"name 1 to {MAX_RECORD_READS} record IDs")
-    if not dispatcher.scenarios.has(scenario):
-        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-    session = dispatcher.storage.open(scenario)
-    try:
-        samples = dispatcher.storage.sample_store(scenario, session)
-        ids = list(dict.fromkeys(record_ids))
-        found = (
-            session.records.read_many(scenario, ids)
-            if samples is None
-            else scenario_records_named(session.records, samples.data, samples.owner, scenario, ids)
-        )
-        return {
-            "scenario": scenario,
-            "records": [found[record_id].to_json() for record_id in ids if record_id in found],
-        }
-    finally:
-        session.close()

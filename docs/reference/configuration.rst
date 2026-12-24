@@ -77,7 +77,7 @@ A deployment file can have these sections:
    * - ``storage``
      - The artifact store, the record store and the data store.
    * - ``data``
-     - The size limit of a task archive upload, and the address of a separate data service.
+     - The size limit of a task archive upload.
    * - ``evaluation``
      - The evaluation service.
    * - ``task-import``

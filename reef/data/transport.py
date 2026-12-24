@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServingRequests
-from reef.execution.workers import QUEUE_ROLES, SERVICE_NAMES
+from reef.execution.workers import SERVICE_NAMES
 from reef.storage.coordination.store import Coordination, CoordinationResource
 
 
@@ -108,7 +108,8 @@ def data_queue_settings(
     """Read the split Data queue deployment and distinct role credentials.
 
     With no queue variables return None. Otherwise require a deployment and a
-    nonempty JSON object mapping known service roles to distinct nonempty tokens.
+    JSON object mapping at least one service role to distinct nonempty tokens.
+    A role that is no service of this Reef gets no access: its token is left out.
     Duplicate role keys, public credentials and client configuration are invalid.
     Secrets never appear in configuration errors.
     """
@@ -134,10 +135,12 @@ def data_queue_settings(
         raise ValueError("REEF_QUEUE_TOKENS must be a nonempty JSON object")
     tokens: dict[str, str] = {}
     for role, token in decoded.items():
-        if role not in QUEUE_ROLES:
-            raise ValueError("REEF_QUEUE_TOKENS contains an unknown service role")
+        if role not in SERVICE_NAMES:
+            continue
         token = queue_header_value(token, "REEF_QUEUE_TOKENS values")
         if token in public_tokens or token in tokens.values():
             raise ValueError("queue role tokens must be distinct from each other and public service credentials")
         tokens[role] = token
+    if not tokens:
+        raise ValueError("REEF_QUEUE_TOKENS names no service role")
     return deployment, tokens

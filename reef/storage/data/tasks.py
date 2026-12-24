@@ -220,8 +220,7 @@ class TaskStoreReads(ABC):
     """The reads of one named task store of a scenario: its generations, published tasks and documents.
 
     Operations: each read returns the store's current value and changes nothing, as ``TaskStore`` defines it.
-    Purpose: ``TaskStore`` is one; a process that only reads a store, such as recipe code, reads through one that the
-    data service answers (``GET /reef/scenarios/{scenario}/task-store``) instead of opening the store.
+    Purpose: ``TaskStore`` is one; code that only reads a store takes this type.
     """
 
     @abstractmethod
@@ -402,9 +401,7 @@ def check_task_store_name(name: str) -> None:
 class TaskReads(ABC):
     """Opens the reads of the task stores of one scenario by name.
 
-    Purpose: control gives one to the stages of a scenario's trainers (``PipelineContext.task_reads``): the
-    scenario's ``TaskStorage`` in one process, or the data service's reads of the stores
-    (``reef.storage.scenario.data_service.ServiceTaskReads``).
+    Purpose: ``TaskStorage`` is one; ``ScenarioStorage.task_reads`` gives one for a read without a loaded scenario.
     """
 
     @abstractmethod

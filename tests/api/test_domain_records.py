@@ -122,7 +122,7 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
         async with TestClient(TestServer(record_app(data))) as client:
             item = record("first")
             denied = await client.post(
-                "/internal/v1/records", headers=headers("samples"), json={"record": item.to_json()}
+                "/internal/v1/records", headers=headers("harness"), json={"record": item.to_json()}
             )
             assert denied.status == 403
             no_auth = await client.get("/internal/v1/records", params={"scenario": "s"})

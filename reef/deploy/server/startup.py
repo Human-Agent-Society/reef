@@ -60,7 +60,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
 from reef.storage.scenario.observer import CommitObserver, close_observers
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage, StoredRecipeError
@@ -194,15 +193,6 @@ def open_service_coordination(settings: ServiceSettings) -> Coordination:
     )
 
 
-def data_credentials(settings: ServiceSettings, environ: Mapping[str, str]) -> DataServiceCredentials:
-    """The source of the bearer tokens of the data service reads: the plugin that ``data.credentials`` names, else
-    the deployment's first service token (``StaticDataServiceCredentials``)."""
-    if settings.data_credentials is None:
-        return StaticDataServiceCredentials(settings.tokens[0] if settings.tokens else None)
-    reference = DataServiceCredentials.reference(settings.data_credentials, setting=setting_name("data_credentials"))
-    return DataServiceCredentials.referenced_class(reference).from_config(reference.config, environ=environ)
-
-
 def build_task_files(settings: ServiceSettings) -> TaskFileStore:
     """The task file store that ``storage.task_file_backend`` names, in ``storage.task_file_dir``."""
     task_file_directory = Path(settings.task_file_dir)
@@ -278,38 +268,21 @@ def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
 def with_service_connections(
     live: LiveObjects,
     settings: ServiceSettings,
-    env: Mapping[str, str],
     *,
     evaluation_token: str | None,
     recipe_sources: RecipeSources | None,
-    runs_control: bool = True,
 ) -> LiveObjects:
     """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
 
     The result holds the served endpoint of a deployment of several components (``composes_components``): this
     service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds
-    ``recipe_sources`` and the setting ``recipe_api_url``. When ``runs_control`` is true and
-    ``data.url`` is set, it holds the reads of the data service, with the tokens of ``data_credentials``. Raise what
-    ``data_credentials`` raises for a bad setting.
+    ``recipe_sources`` and the setting ``recipe_api_url``.
     """
     if composes_components(settings):
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    live = replace(
-        live,
-        recipe_sources=recipe_sources,
-        recipe_api_url=settings.recipe_api_url,
-    )
-    if runs_control and settings.data_url is not None:
-        # The trainers read the scenarios' stores through the data service, not in this process.
-        reads = DataServiceReads(
-            url=settings.data_url,
-            credentials=data_credentials(settings, env),
-            http_hosts=frozenset(settings.data_plain_http_hosts),
-        )
-        live = replace(live, data_service=reads)
-    return live
+    return replace(live, recipe_sources=recipe_sources, recipe_api_url=settings.recipe_api_url)
 
 
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
@@ -379,10 +352,8 @@ def build_dispatcher(
         live = with_service_connections(
             live,
             settings,
-            env,
             evaluation_token=evaluation_token,
             recipe_sources=sources,
-            runs_control=services.runs_control,
         )
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
         live = harness_components(live, settings, env, runs_training=services.runs_training)

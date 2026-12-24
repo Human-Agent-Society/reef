@@ -469,8 +469,7 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
     for path in sorted((REPO_ROOT / "reef/control/scenario").rglob("*.py")):
         imported = module_imports(path)
         # Scenario state and served routes enter through injected storage readers. The data store of the job data
-        # directories, the queue of the samples service and the data service's reads are injected too: the process
-        # gives them in its ``LiveObjects``.
+        # directories and the work queue are injected too: the process gives them in its ``LiveObjects``.
         storage_imports = set(_imports_of(imported, "reef.storage")) - set(
             _imports_of(imported, "reef.storage.scenario.records")
             + _imports_of(imported, "reef.storage.scenario.store")
@@ -479,7 +478,6 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
                 "reef.storage.coordination.served_models.ServedModels",
                 "reef.storage.data.store.DataStore",
                 "reef.storage.coordination.work_queue.WorkQueue",
-                "reef.storage.scenario.data_service.DataServiceReads",
             ]
         )
         assert storage_imports == set(), str(path.relative_to(REPO_ROOT))
@@ -752,7 +750,7 @@ def test_work_registry_is_independent_of_http_and_service_implementations() -> N
                 "import sys; "
                 "from reef.core.work.catalog import QUEUES, CONTRACTS; "
                 "assert not any(m.startswith('reef.core.http') for m in sys.modules); "
-                "from reef.core.http import data, generator, public, records, remote, scenarios; "
+                "from reef.core.http import data, public, records, remote, scenarios; "
                 "assert tuple(CONTRACTS.values()) == QUEUES; "
                 "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
                 "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "

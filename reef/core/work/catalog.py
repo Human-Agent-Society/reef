@@ -12,7 +12,6 @@ from reef.core.work.evaluation import EVALUATIONS_CONTRACT, RECIPE_ROUNDS_CONTRA
 from reef.core.work.harness import HARNESS_SYNC_CONTRACT
 from reef.core.work.inference import INFERENCE_OWNER_CONTRACT, SERVING_CONTRACT
 from reef.core.work.queue import QueueContract
-from reef.core.work.samples import SAMPLES_CONTRACT
 from reef.core.work.scenario import SCENARIO_DELETES_CONTRACT
 from reef.core.work.training import CHECKS_CONTRACT, JOBS_CONTRACT
 from reef.core.work.training_requests import TRAINING_REQUESTS_CONTRACT
@@ -20,7 +19,6 @@ from reef.core.work.training_requests import TRAINING_REQUESTS_CONTRACT
 QUEUES: tuple[QueueContract, ...] = (
     SERVING_CONTRACT,
     INFERENCE_OWNER_CONTRACT,
-    SAMPLES_CONTRACT,
     TRAINING_REQUESTS_CONTRACT,
     JOBS_CONTRACT,
     CHECKS_CONTRACT,
