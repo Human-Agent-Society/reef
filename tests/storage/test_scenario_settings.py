@@ -460,3 +460,11 @@ def test_sqlite_read_settings_reuses_cached_db_and_keeps_wal_with_full_sync(tmp_
         data.transaction(read_only=True) as conn,
     ):
         assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+
+
+@pytest.mark.parametrize(
+    "values", [{}, {"activation": {"module": "never"}, "recipe": {"implementation": "example.recipes:Recipe"}}]
+)
+def test_a_rule_kept_from_a_recipe_needs_an_activation_and_no_mounted_recipe(values) -> None:
+    with pytest.raises(ValueError, match="requires an activation and no recipe"):
+        ScenarioSettings(activation_from_recipe=True, **values)
