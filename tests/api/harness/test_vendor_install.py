@@ -179,7 +179,7 @@ def test_a_vendor_install_that_lands_no_binary_points_at_the_manual_escape_hatch
 @pytest.mark.unit
 def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp_path, monkeypatch) -> None:
     """``--version`` reports the package version, which a ref moves independently
-    of, so the recorded ``repository@ref`` gates the git kind too."""
+    of, so the recorded ``repository@ref`` with its extras gates the git kind too."""
     descriptor = get_adapter("hermes")
     prefix = tmp_path / "prefix"
     binary = _write_executable(prefix / descriptor.install.binary_path, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
@@ -199,8 +199,9 @@ def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp
         [str(prefix / "venv/bin/python"), "-m"],
     ]
     assert prefix.joinpath(PIN_FILE).read_text(encoding="utf-8").strip() == (
-        f"{descriptor.install.repository}@{descriptor.install.ref}"
+        f"{descriptor.install.repository}@{descriptor.install.ref}[mcp]"
     )
+    assert steps[-1][-2:] == ["-e", f"{prefix / 'src'}[mcp]"]
     assert resolve_binary(descriptor, prefix=prefix) == str(binary)
     assert len(steps) == 3
 
