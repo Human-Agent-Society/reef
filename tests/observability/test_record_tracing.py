@@ -546,27 +546,33 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "name, attributes",
+    "name, attributes, link_attributes",
     [
-        ("commit", {f"reef.metrics.{'k' * 1024}-{index}": 0.5 for index in range(64)}),
-        ("chat " + "m" * 4096, {"gen_ai.request.model": "m" * 4096}),
-        ("tags", {"reef.tags": ("",) * 12288}),
-        ("texts", {"text": "é" * 2048, "flag": True, "count": 2**62}),
+        ("commit", {f"reef.metrics.{'k' * 1024}-{index}": 0.5 for index in range(64)}, ()),
+        ("chat " + "m" * 4096, {"gen_ai.request.model": "m" * 4096}, ()),
+        ("tags", {"reef.tags": ("",) * 12288}, ()),
+        ("texts", {"text": "é" * 2048, "flag": True, "count": 2**62}, ()),
+        ("feedback", {"reef.references": ("r" * 8192,) * 2}, ({"reef.agent_record_id": "r" * 8192},) * 2),
     ],
-    ids=["long attribute keys", "a long name", "a list of empty texts", "texts and numbers"],
+    ids=["long attribute keys", "a long name", "a list of empty texts", "texts and numbers", "long link references"],
 )
-def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(name: str, attributes: dict[str, object]) -> None:
+def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
+    name: str, attributes: dict[str, object], link_attributes: tuple[dict[str, object], ...]
+) -> None:
     # A batch of spans that each fit would otherwise go in one request that a backend refuses.
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
     from opentelemetry.sdk.trace import ReadableSpan
 
-    from opentelemetry.trace import SpanContext
+    from opentelemetry.trace import Link, SpanContext
 
     from reef.observability.open_telemetry import span_bytes
 
     context = SpanContext(trace_id=2**128 - 1, span_id=2**64 - 1, is_remote=False)
-    span = ReadableSpan(name=name, context=context, attributes=attributes, start_time=2**63, end_time=2**63)
+    links = [Link(context, attributes) for attributes in link_attributes]
+    span = ReadableSpan(
+        name=name, context=context, attributes=attributes, links=links, start_time=2**63, end_time=2**63
+    )
     assert span_bytes(span) >= encode_spans([span]).ByteSize()
 
 

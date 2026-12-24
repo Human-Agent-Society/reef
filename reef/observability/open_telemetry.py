@@ -122,12 +122,13 @@ class PlannedIdGenerator(IdGenerator):
 
 def span_bytes(span: ReadableSpan) -> int:
     """About the bytes of ``span`` in an export request, not fewer than its encoded bytes: its name, the key of each
-    attribute and each value of it, lists included, and a fixed size for the rest. A text counts its UTF-8 bytes and
+    attribute of the span and of its links and each value of it, lists included, and a fixed size for the rest. A text counts its UTF-8 bytes and
     ``TEXT_OVERHEAD_BYTES``; a number or a boolean counts ``TEXT_OVERHEAD_BYTES``."""
     texts: list[object] = [span.name]
-    for key, value in (span.attributes or {}).items():
-        texts.append(key)
-        texts.extend(value if isinstance(value, Sequence) and not isinstance(value, str) else (value,))
+    for attributes in (span.attributes, *(link.attributes for link in span.links)):
+        for key, value in (attributes or {}).items():
+            texts.append(key)
+            texts.extend(value if isinstance(value, Sequence) and not isinstance(value, str) else (value,))
     text_bytes = TEXT_OVERHEAD_BYTES * len(texts)
     for text in texts:
         if isinstance(text, str):
