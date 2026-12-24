@@ -41,10 +41,12 @@ DRIVER_FILE = "driver.json"
 ROLE_CONFIG_FILE = "role-config.json"
 #: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
-#: The error and metrics of a job whose driver failed, in the job's directory.
+#: The metrics of a job whose driver failed, in the job's directory, always with ``trained_steps``. It has the error too
+#: when that is a ``JobFailedWithMetricsError``.
 DRIVER_ERROR_FILE = "driver-error.json"
-#: The ``error_type`` of a ``DRIVER_ERROR_FILE`` whose driver refused the job (``TooManyRolloutsFailedError``).
-TOO_MANY_ROLLOUTS_FAILED = "too_many_rollouts_failed"
+#: The error and metrics of a job that a driver refused (``TooManyRolloutsFailedError``), in the job's directory. A
+#: refusal is final, so it has its own file: no other failure writes it, and no restart removes it.
+DRIVER_REFUSAL_FILE = "driver-refusal.json"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
@@ -52,12 +54,19 @@ SLIME_NATIVE_FAMILY = "slime"
 
 
 def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
-    """The refusal that ``DRIVER_ERROR_FILE`` in the job directory ``directory`` records, with its message and
-    metrics, or None when the file is missing or records another failure."""
-    recorded = read_json(directory / DRIVER_ERROR_FILE)
-    if recorded is None or recorded.get("error_type") != TOO_MANY_ROLLOUTS_FAILED:
+    """The refusal that a driver of the job in ``directory`` recorded, or None when no driver refused the job.
+
+    The message is that of ``DRIVER_REFUSAL_FILE``, and so are the metrics. ``trained_steps`` is the larger count of
+    that file and ``DRIVER_ERROR_FILE``: the drivers of a job continue from the same checkpoints, so the counts overlap.
+    """
+    refusal = read_json(directory / DRIVER_REFUSAL_FILE)
+    if refusal is None:
         return None
-    return TooManyRolloutsFailedError(recorded["error"], recorded["metrics"])
+    metrics = refusal["metrics"]
+    failure = read_json(directory / DRIVER_ERROR_FILE)
+    if failure is not None:
+        metrics["trained_steps"] = max(metrics["trained_steps"], failure["metrics"]["trained_steps"])
+    return TooManyRolloutsFailedError(refusal["error"], metrics)
 
 
 class SlimeJobs(LocalJobComponent):

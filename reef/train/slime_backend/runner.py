@@ -78,6 +78,7 @@ from reef.train.slime_backend.rollout_state import (
     read_task_rollout_results,
     read_task_rollout_results_since,
     task_job_metrics,
+    untrained_rollout_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
@@ -382,6 +383,8 @@ class SlimeJobRunner(SlimeJobs):
                     # The job records that checkpoint instead of training the same data a second time.
                     rollout = replace(rollout, rollout_id=started["rollout_id"])
                     owned = self.storage.check_rollout_owner(job.job_id, rollout.rollout_id)
+                    # The workers hold the trained rollout, also when the recording of its checkpoint fails.
+                    self.job_trained_steps = last
                     schedule_state = self.recovered_schedule(rollout, owned)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
                     self.storage.complete(job.job_id, rollout.rollout_id, reward=math.fsum(rewards) / len(rewards))
@@ -589,8 +592,13 @@ class SlimeJobRunner(SlimeJobs):
             metrics: dict[str, Any] = {"resumed": 1}
             if reward is not None:
                 metrics["rollout/raw_reward"] = reward
-            self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
-            self.record_rollout(directory, rollout, None, metrics)
+            try:
+                self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
+                self.record_rollout(directory, rollout, None, metrics)
+            except Exception:
+                # The workers hold the trained rollout, also when the recording of its checkpoint fails.
+                write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": started["step"]}})
+                raise
             return started["step"]
         held = SlimeStart.read(Path(saved[-1].path if saved else job.start))
         self.check_held_weights(held.rollout_id, job.start)
@@ -617,7 +625,7 @@ class SlimeJobRunner(SlimeJobs):
         ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
         completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``; on any
         other ``Exception``, the loop writes ``{"metrics": {"trained_steps": trained_steps}}`` to
-        ``DRIVER_ERROR_FILE`` before re-raising, unless that file records a refusal.
+        ``DRIVER_ERROR_FILE`` before re-raising. A recorded refusal keeps its own ``trained_steps`` when that is larger.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.
@@ -665,7 +673,9 @@ class SlimeJobRunner(SlimeJobs):
                         check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
                     except RuntimeError as exc:
                         # The job stops on its rollouts, not on a failure of its processes: it reports what it trained.
-                        raise JobFailedWithMetricsError(str(exc), {}) from exc
+                        raise JobFailedWithMetricsError(
+                            str(exc), untrained_rollout_metrics([name for name, _ in tasks.tasks], all_results)
+                        ) from exc
                     task_reward = fmean(result.reward for result in new_results if result.reward is not None)
                     # An earlier driver of the job can still run after a restart and refuse the job meanwhile.
                     refusal = recorded_refusal(directory)
@@ -705,13 +715,13 @@ class SlimeJobRunner(SlimeJobs):
                 if refusal is not None:
                     raise refusal
         except TooManyRolloutsFailedError as exc:
+            # A refusal of another driver has the steps that the other driver trained.
+            trained_steps = max(trained_steps, exc.metrics.get("trained_steps", 0))
             raise TooManyRolloutsFailedError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
         except JobFailedWithMetricsError as exc:
             raise JobFailedWithMetricsError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
         except Exception:
-            # A refusal that another driver recorded stays the job's result.
-            if recorded_refusal(directory) is None:
-                write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
+            write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
             raise
         metrics["trained_steps"] = trained_steps
         return metrics

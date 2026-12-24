@@ -555,7 +555,7 @@ def check_rollout_failure_rate(
 
     Returns without raising when ``max_failed_fraction`` is None or ``results`` is empty. Otherwise counts results
     with ``reward is None`` and raises when ``failed / len(results) > max_failed_fraction``. The error carries the
-    metrics from ``task_job_metrics(task_names, results)`` without ``TooManyRolloutsFailedError.TRAINING_METRICS``.
+    metrics of ``untrained_rollout_metrics(task_names, results)``.
     """
     if max_failed_fraction is None or not results:
         return
@@ -566,12 +566,18 @@ def check_rollout_failure_rate(
     # Each rollout's error stays in its trial: the job's error is the reason of every task of the job.
     raise TooManyRolloutsFailedError(
         f"too many rollouts failed: {failed} of {len(results)} ({fraction:.0%}), over the limit of {max_failed_fraction:.0%}",
-        {
-            key: value
-            for key, value in task_job_metrics(task_names, results).items()
-            if key not in TooManyRolloutsFailedError.TRAINING_METRICS
-        },
+        untrained_rollout_metrics(task_names, results),
     )
+
+
+def untrained_rollout_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
+    """``task_job_metrics`` for a job that stops before its last rollout trains: without the keys that count trained
+    samples and tokens (``TooManyRolloutsFailedError.TRAINING_METRICS``)."""
+    return {
+        key: value
+        for key, value in task_job_metrics(task_names, results).items()
+        if key not in TooManyRolloutsFailedError.TRAINING_METRICS
+    }
 
 
 def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:

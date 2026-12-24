@@ -914,6 +914,9 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
         assert status.state == "failed" and errors[progress] in status.error
         assert status.checkpoints == ()
         assert stack.group.train_calls == []
+        # The workers hold the trained rollout, also when its start record is wrong, unless another job owns it.
+        trained_steps = 0 if progress == "foreign_owner" else 2
+        assert read_json(jobs / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": trained_steps}}
         return
     assert status.state == "finished"
     (checkpoint,) = status.checkpoints

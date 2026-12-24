@@ -27,7 +27,7 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, TOO_MANY_ROLLOUTS_FAILED
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, DRIVER_REFUSAL_FILE, ROLLOUT_FILE, recorded_refusal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
@@ -343,7 +343,14 @@ def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before
     with pytest.raises(JobFailedWithMetricsError, match="no prompt group has 2 samples") as caught:
         stack.component.run(job, directory)
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
-    assert caught.value.metrics == {"trained_steps": 1}
+    assert caught.value.metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0], "task-1": [], "task-2": [], "task-3": []},
+        "removed_rollouts": 2,
+        "failed_rollouts": 2,
+        "failed_by_cause": {"harness_error": 2},
+        "scored_share": 0.5,
+        "trained_steps": 1,
+    }
 
 
 @pytest.mark.unit
@@ -405,9 +412,11 @@ def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_p
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("refused_during", "trained_steps"), [("generate", 0), ("train", 1)])
+@pytest.mark.parametrize(
+    ("refused_during", "trained_steps", "refused_after"), [("generate", 0, 7), ("train", 1, 7), ("train", 1, 0)]
+)
 def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
-    tmp_path, task_stack, monkeypatch, refused_during, trained_steps
+    tmp_path, task_stack, monkeypatch, refused_during, trained_steps, refused_after
 ) -> None:
     """The replacement's own rollouts all have scores, so only the recorded refusal can fail the job."""
     stack, _, group = task_stack
@@ -416,21 +425,20 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
     directory.mkdir(parents=True)
     refusal = {
         "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
-        "error_type": TOO_MANY_ROLLOUTS_FAILED,
-        "metrics": {"failed_rollouts": 3, "trained_steps": 7},
+        "metrics": {"failed_rollouts": 3, "trained_steps": refused_after},
     }
     owner, name = {"generate": (group, "generate"), "train": (stack.group, "async_train")}[refused_during]
     original = getattr(owner, name)
 
     def refuse_meanwhile(*arguments):
-        write_json(directory / DRIVER_ERROR_FILE, refusal)
+        write_json(directory / DRIVER_REFUSAL_FILE, refusal)
         return original(*arguments)
 
     monkeypatch.setattr(owner, name, refuse_meanwhile)
     with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
         stack.component.run(job, directory)
     assert len(stack.group.train_calls) == trained_steps
-    assert caught.value.metrics == {"failed_rollouts": 3, "trained_steps": trained_steps}
+    assert caught.value.metrics == {"failed_rollouts": 3, "trained_steps": max(trained_steps, refused_after)}
 
 
 @pytest.mark.unit
@@ -439,16 +447,18 @@ def test_a_failed_generation_keeps_the_refusal_of_a_surviving_driver(tmp_path, t
     job = task_job(stack, tmp_path, count=2)
     directory = stack.component.job_directory(job.job_id)
     directory.mkdir(parents=True)
-    refusal = {"error": "3 of 4", "error_type": TOO_MANY_ROLLOUTS_FAILED, "metrics": {"failed_rollouts": 3}}
+    refusal = {"error": "3 of 4", "metrics": {"failed_rollouts": 3, "trained_steps": 0}}
 
     def refuse_and_fail(rollout_id: int) -> str:
-        write_json(directory / DRIVER_ERROR_FILE, refusal)
+        write_json(directory / DRIVER_REFUSAL_FILE, refusal)
         raise RuntimeError("the engines died")
 
     monkeypatch.setattr(group, "generate", refuse_and_fail)
     with pytest.raises(RuntimeError, match="the engines died"):
         stack.component.run(job, directory)
-    assert read_json(directory / DRIVER_ERROR_FILE) == refusal
+    recorded = recorded_refusal(directory)
+    assert recorded is not None
+    assert (str(recorded), recorded.metrics) == (refusal["error"], refusal["metrics"])
 
 
 @pytest.mark.unit
@@ -485,6 +495,26 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
         stack.component.run_slime_loop(job, tmp_path, 0, 1, None)
     assert events == ["sync", "release"]
     assert not stack.group.train_calls
+
+
+@pytest.mark.unit
+def test_a_failed_recovery_reports_the_step_that_the_workers_hold(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, _ = task_stack
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    # A restart stopped the job after Megatron saved its first rollout and before the job recorded the checkpoint.
+    write_json(directory / ROLLOUT_FILE, {"rollout_id": 0, "step": 1})
+    stack.component.loaded_rollout_id = 0
+
+    def fail_to_complete(job_id: str, rollout_id: int, *, reward: float | None) -> None:
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(stack.component.storage, "complete", fail_to_complete)
+    with pytest.raises(OSError, match="the disk is full"):
+        stack.component.run(job, directory)
+    assert stack.component.saved(directory) == ()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
 @pytest.mark.unit

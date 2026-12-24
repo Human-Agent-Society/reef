@@ -86,7 +86,6 @@ from reef.train.slime_backend.jobs import (
     DRIVER_RESULT_FILE,
     ROLE_CONFIG_FILE,
     ROLLOUT_FILE,
-    TOO_MANY_ROLLOUTS_FAILED,
     SlimeJobs,
     continued_rollout_id,
     objective_loss_family,
@@ -114,9 +113,6 @@ logger = logging.getLogger(__name__)
 
 #: Seconds a driver has to stop after SIGTERM before it is killed.
 DRIVER_STOP_TIMEOUT_S = 60
-#: The end of the name of a ``DRIVER_ERROR_FILE`` that the component moved aside to check it. It differs from the
-#: ``.tmp`` of ``write_json``, whose file a stopped driver can leave incomplete.
-STAGED_SUFFIX = ".staged"
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
@@ -166,7 +162,8 @@ class SlimeTrainingComponent(SlimeJobs):
     ``run`` writes the settings of the job's save root (``save_root_settings``) to the job's ``driver.json`` and
     starts ``python -m reef.train.slime_backend.driver`` on the job's directory,
     with its output in ``driver.log``; the driver records the job's
-    checkpoints there, its metrics in ``driver-result.json``, and any failure details in ``driver-error.json``. A
+    checkpoints there, its metrics in ``driver-result.json``, any failure details in ``driver-error.json``,
+    and a refusal in ``driver-refusal.json``. A
     cancel or
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
@@ -564,13 +561,6 @@ class SlimeTrainingComponent(SlimeJobs):
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
-        # A component that stopped while it checked a moved error file left the file under its staged name.
-        for staged_path in directory.glob(f".{DRIVER_ERROR_FILE}.*{STAGED_SUFFIX}"):
-            staged = read_json(staged_path)
-            if staged is not None and staged.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
-                os.replace(staged_path, directory / DRIVER_ERROR_FILE)
-            else:
-                staged_path.unlink(missing_ok=True)
         # A refusal is the job's result: a restart before the job recorded it runs the job no more and needs no model.
         refusal = recorded_refusal(directory)
         if refusal is not None:
@@ -594,19 +584,12 @@ class SlimeTrainingComponent(SlimeJobs):
         if self.args.megatron_config_path is not None:
             role_config = Path(self.args.megatron_config_path).read_bytes()
             write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
+        # A driver of an earlier component can still run, and refuse the job during the download.
+        refusal = recorded_refusal(directory)
+        if refusal is not None:
+            raise refusal
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
-        error_path = directory / DRIVER_ERROR_FILE
-        stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}{STAGED_SUFFIX}"
-        try:
-            os.replace(error_path, stale_path)
-        except FileNotFoundError:
-            pass
-        else:
-            stale = read_json(stale_path)
-            if stale is not None and stale.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
-                os.replace(stale_path, error_path)
-                raise TooManyRolloutsFailedError(stale["error"], stale["metrics"])
-            stale_path.unlink(missing_ok=True)
+        (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
@@ -633,18 +616,13 @@ class SlimeTrainingComponent(SlimeJobs):
                     return {}
                 if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
                     raise
-                error_path = directory / DRIVER_ERROR_FILE
-                stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}{STAGED_SUFFIX}"
-                try:
-                    os.replace(error_path, stale_path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    stale = read_json(stale_path)
-                    if stale is not None and (stale.get("error_type") == TOO_MANY_ROLLOUTS_FAILED or "error" in stale):
-                        os.replace(stale_path, error_path)
-                        raise
-                    stale_path.unlink(missing_ok=True)
+                refusal = recorded_refusal(directory)
+                if refusal is not None:
+                    raise refusal from exc
+                failure = read_json(directory / DRIVER_ERROR_FILE)
+                if failure is not None and "error" in failure:
+                    raise
+                (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
                 logger.warning(
                     "the idle Slime driver ended before job %s trained; a new driver trains it",
                     job.job_id,
@@ -670,8 +648,9 @@ class SlimeTrainingComponent(SlimeJobs):
 
         A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint and is still
         ``reusable_job``. The call stops every other driver. The metrics are empty when the job was cancelled or the
-        component closes. ``JobFailedWithMetricsError`` or ``TooManyRolloutsFailedError``: the driver recorded failure
-        metrics in ``DRIVER_ERROR_FILE``, or exited non-zero after writing metrics to ``DRIVER_RESULT_FILE``.
+        component closes. ``TooManyRolloutsFailedError``: the driver failed and ``DRIVER_REFUSAL_FILE`` records a
+        refusal. ``JobFailedWithMetricsError``: the driver recorded failure metrics in ``DRIVER_ERROR_FILE``, or exited
+        non-zero after writing metrics to ``DRIVER_RESULT_FILE``.
         ``RuntimeError``: the driver failed without recorded metrics, or ended without ``DRIVER_RESULT_FILE``.
         """
         is_idle = False
@@ -693,14 +672,15 @@ class SlimeTrainingComponent(SlimeJobs):
             if not is_idle:
                 stop_driver(driver)
         if driver.returncode != 0:
+            refusal = recorded_refusal(directory)
+            if refusal is not None:
+                raise refusal
             error_result = read_json(directory / DRIVER_ERROR_FILE)
             if (
                 error_result is not None
                 and isinstance(error_result.get("error"), str)
                 and isinstance(error_result.get("metrics"), Mapping)
             ):
-                if error_result.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
-                    raise TooManyRolloutsFailedError(error_result["error"], error_result["metrics"])
                 raise JobFailedWithMetricsError(error_result["error"], error_result["metrics"])
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]
             message = f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}"

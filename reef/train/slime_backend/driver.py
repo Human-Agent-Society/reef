@@ -14,7 +14,8 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
-details to ``driver-error.json``, and logs the error.
+details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of its rollouts failed, and logs the
+error.
 
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
@@ -40,8 +41,8 @@ from reef.train.slime_backend.jobs import (
     DRIVER_ERROR_FILE,
     DRIVER_FILE,
     DRIVER_LOG,
+    DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
-    TOO_MANY_ROLLOUTS_FAILED,
     recorded_refusal,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -89,21 +90,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         runner = start_slime_runner(settings, job, directory, serving=serving)
     except Exception as exc:
-        write_json(directory / DRIVER_ERROR_FILE, failure_record(directory, exc))
+        record_failure(directory, exc)
         raise
-    error_payload: dict[str, object] | None = None
+    failed = False
     try:
         while True:
-            error_payload = None
             try:
                 run_metrics = runner.run(job, directory)
             except Exception as exc:
-                failure = failure_record(directory, exc)
-                if "error" in failure:
-                    error_payload = failure
+                failed = True
                 # The error file tells the component why the job failed, so the job's log is complete before it.
                 sys.stdout.flush()
-                write_json(directory / DRIVER_ERROR_FILE, failure)
+                record_failure(directory, exc)
                 raise
             metrics = {**run_metrics, "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
@@ -121,33 +119,41 @@ def main(argv: Sequence[str] | None = None) -> None:
             runner.close()
         except Exception as cleanup:
             # The component reports a recorded error in place of the end of the log, so the error names the failure.
-            if error_payload is not None:
-                error_payload["error"] = f"{error_payload['error']}; then closing the Slime runner failed: {cleanup}"
-                write_json(directory / DRIVER_ERROR_FILE, error_payload)
+            if failed:
+                for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
+                    recorded = read_json(path)
+                    if recorded is not None and "error" in recorded:
+                        error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
+                        write_json(path, {**recorded, "error": error})
             raise
 
 
-def failure_record(directory: Path, failure: Exception) -> dict[str, object]:
-    """The record of ``DRIVER_ERROR_FILE`` for the job in ``directory``, which failed with ``failure``.
+def record_failure(directory: Path, failure: Exception) -> None:
+    """Record that the job in ``directory`` failed with ``failure``.
 
-    The first of these that exists:
+    A ``TooManyRolloutsFailedError`` goes to ``DRIVER_REFUSAL_FILE``. Its ``trained_steps`` is at least that of a refusal
+    that another driver of the job recorded. Every other failure goes to ``DRIVER_ERROR_FILE``:
 
-    - ``error``, ``error_type`` and ``metrics`` of a refusal: ``failure`` itself, or the one that the file records. A
-      refusal that another driver of the job recorded stays the job's result.
     - ``error`` and ``metrics`` of a ``JobFailedWithMetricsError``.
-    - The record in the file: the runner writes the steps of a failed training loop there.
-    - ``metrics`` with the ``trained_steps`` of the job's last saved checkpoint, or 0: the job failed before its loop.
+    - ``metrics`` that the runner wrote there when its training loop failed.
+    - ``metrics`` with ``trained_steps`` alone, for a failure before the loop.
+
+    Each record has ``trained_steps``. When the failure does not give the count, it is the step of the job's last saved
+    checkpoint, or 0.
     """
-    refusal = failure if isinstance(failure, TooManyRolloutsFailedError) else recorded_refusal(directory)
-    if refusal is not None:
-        return {"error": str(refusal), "error_type": TOO_MANY_ROLLOUTS_FAILED, "metrics": dict(refusal.metrics)}
-    if isinstance(failure, JobFailedWithMetricsError):
-        return {"error": str(failure), "metrics": dict(failure.metrics)}
-    recorded = read_json(directory / DRIVER_ERROR_FILE)
-    if recorded is not None:
-        return recorded
     saved = saved_checkpoints(directory)
-    return {"metrics": {"trained_steps": saved[-1].step if saved else 0}}
+    metrics = {"trained_steps": saved[-1].step if saved else 0}
+    if isinstance(failure, JobFailedWithMetricsError):
+        metrics.update(failure.metrics)
+    if isinstance(failure, TooManyRolloutsFailedError):
+        recorded = recorded_refusal(directory)
+        if recorded is not None:
+            metrics["trained_steps"] = max(metrics["trained_steps"], recorded.metrics["trained_steps"])
+        write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
+    elif isinstance(failure, JobFailedWithMetricsError):
+        write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
+    elif not (directory / DRIVER_ERROR_FILE).exists():
+        write_json(directory / DRIVER_ERROR_FILE, {"metrics": metrics})
 
 
 def read_job(directory: Path) -> TrainingJob:
