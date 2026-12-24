@@ -824,6 +824,27 @@ def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path:
     assert E2BExecutor(api_key="k").reap() == 0 and len(queries) == 1
 
 
+@pytest.mark.unit
+def test_a_listing_that_fails_on_a_later_page_still_stops_the_leftovers_it_found(monkeypatch) -> None:
+    e2b = pytest.importorskip("e2b")
+    killed = []
+
+    class Pages:
+        has_next, read = True, 0
+
+        def next_items(self):
+            self.read += 1
+            if self.read == 2:
+                raise OSError("the second page failed")
+            return [SimpleNamespace(sandbox_id="left-1", metadata={"reef": "sandbox", "reef_owner": "team"})]
+
+    monkeypatch.setattr(e2b.Sandbox, "list", staticmethod(lambda query=None, **opts: Pages()))
+    monkeypatch.setattr(e2b.Sandbox, "kill", staticmethod(lambda sandbox_id, **opts: killed.append(sandbox_id)))
+    with pytest.raises(OSError, match="the second page failed"):
+        E2BExecutor(api_key="k", owner="team").reap()
+    assert killed == ["left-1"]
+
+
 def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_alive(monkeypatch) -> None:
     """E2B refuses a sandbox asked to live past its ceiling, so a long agent run opens within it and the session
     extends the deadline while it works, instead of losing the sandbox mid-run."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -100,3 +101,17 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
     stopped = reap_trial_sandboxes("svc-a", client=client)
     assert sorted(client.killed) == ["sbx-1", "sbx-3"]
     assert stopped == 2
+
+
+def test_reap_trial_sandboxes_stops_what_it_found_when_the_listing_fails_later() -> None:
+    trial_meta = {TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE, TRIAL_OWNER_METADATA_KEY: "svc-a"}
+
+    class FailingListing(_FakeSandboxClient):
+        def list_by_owner(self, owner: str) -> Iterator[Any]:
+            yield SimpleNamespace(sandbox_id="sbx-1", metadata=trial_meta)
+            raise RuntimeError("the listing failed")
+
+    client = FailingListing([])
+    with pytest.raises(RuntimeError, match="the listing failed"):
+        reap_trial_sandboxes("svc-a", client=client)
+    assert client.killed == ["sbx-1"]

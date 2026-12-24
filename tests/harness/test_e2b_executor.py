@@ -15,7 +15,7 @@ import pytest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
+from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession, ensure_template
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
@@ -591,6 +591,17 @@ def test_opens_look_for_a_template_once_and_build_it_once(monkeypatch, e2b_sdk):
     replace(executor, api_key="other-key").open().close()
     replace(executor, template="pi-2").open().close()
     assert templates.builds == [("test-key", "pi-1"), ("other-key", "pi-1"), ("test-key", "pi-2")]
+
+
+def test_ensure_template_asks_e2b_also_after_an_open_confirmed_the_template(monkeypatch, e2b_sdk):
+    templates = Templates()
+    monkeypatch.setattr(e2b_sdk.module, "Template", templates)
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake_sandbox_class([Mock()]))
+    E2BExecutor(api_key="test-key", template="pi-1", npm_package="pi@1").open().close()
+    templates.existing.clear()
+    # A caller that prepares the template without an open gets a template that exists when the call returns.
+    ensure_template("pi-1", "pi@1", "test-key")
+    assert templates.looks == [("test-key", "pi-1")] * 2 and templates.builds == [("test-key", "pi-1")] * 2
 
 
 def test_an_open_after_e2b_lost_the_template_builds_it_again(monkeypatch, e2b_sdk):

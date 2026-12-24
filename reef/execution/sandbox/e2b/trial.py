@@ -656,20 +656,22 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
             )
             return False
 
-    sandbox_ids: list[str] = []
-    for sandbox in active_client.list_by_owner(resolved_owner):
-        metadata = getattr(sandbox, "metadata", None)
-        if not isinstance(metadata, dict) or (
-            metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner
-            or metadata.get(TRIAL_ROLE_METADATA_KEY) != TRIAL_ROLE_METADATA_VALUE
-        ):
-            continue
-        sandbox_id = getattr(sandbox, "sandbox_id", None)
-        if not isinstance(sandbox_id, str) or not sandbox_id:
-            continue
-        sandbox_ids.append(sandbox_id)
+    # Each stop starts when the listing gives its sandbox, and the pool waits for the stops also when the listing
+    # fails later.
     with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
-        stopped = sum(pool.map(_kill, sandbox_ids))
+        stops = []
+        for sandbox in active_client.list_by_owner(resolved_owner):
+            metadata = getattr(sandbox, "metadata", None)
+            if not isinstance(metadata, dict) or (
+                metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner
+                or metadata.get(TRIAL_ROLE_METADATA_KEY) != TRIAL_ROLE_METADATA_VALUE
+            ):
+                continue
+            sandbox_id = getattr(sandbox, "sandbox_id", None)
+            if not isinstance(sandbox_id, str) or not sandbox_id:
+                continue
+            stops.append(pool.submit(_kill, sandbox_id))
+        stopped = sum(stop.result() for stop in stops)
     if stopped:
         logger.warning("stopped %d leftover trial sandbox(es) for owner %s", stopped, resolved_owner)
     return stopped

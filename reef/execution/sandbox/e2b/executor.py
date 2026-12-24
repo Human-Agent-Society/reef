@@ -198,27 +198,34 @@ def template_key(alias: str, api_key: str) -> tuple[str, str]:
 
 
 def ensure_template(alias: str, npm_package: str, api_key: str) -> None:
-    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already.
-
-    A template that this process found or built is in :data:`CONFIRMED_TEMPLATES`, and E2B is not asked for it again.
-    """
+    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already. Each call asks
+    E2B, so a return means that the template exists now."""
     from e2b import Template
 
+    if Template.alias_exists(alias, api_key=api_key):
+        return
+    logger.warning(
+        "building the E2B template %s with %s; the first run takes about a minute longer", alias, npm_package
+    )
+    Template.build(
+        Template().from_node_image("22").apt_install("bubblewrap").npm_install(npm_package, g=True),
+        alias=alias,
+        cpu_count=2,
+        memory_mb=2048,
+        api_key=api_key,
+    )
+
+
+def ensure_template_once(alias: str, npm_package: str, api_key: str) -> None:
+    """``ensure_template`` for the opens of ``E2BExecutor``: a template that this process found or built is in
+    :data:`CONFIRMED_TEMPLATES`, and E2B is not asked for it again. Concurrent calls for one template wait for one
+    check, and a failed check or build confirms nothing. ``E2BExecutor.open`` removes the template from the set when
+    E2B answers that it does not exist (HTTP 404)."""
     template = template_key(alias, api_key)
     with TEMPLATE_LOCKS.setdefault(template, threading.Lock()):
         if template in CONFIRMED_TEMPLATES:
             return
-        if not Template.alias_exists(alias, api_key=api_key):
-            logger.warning(
-                "building the E2B template %s with %s; the first run takes about a minute longer", alias, npm_package
-            )
-            Template.build(
-                Template().from_node_image("22").apt_install("bubblewrap").npm_install(npm_package, g=True),
-                alias=alias,
-                cpu_count=2,
-                memory_mb=2048,
-                api_key=api_key,
-            )
+        ensure_template(alias, npm_package, api_key)
         CONFIRMED_TEMPLATES.add(template)
 
 
@@ -278,13 +285,16 @@ class E2BExecutor(RemoteExecutor):
             return Sandbox.kill(sandbox_id, api_key=self.api_key)
 
         pages = Sandbox.list(query=SandboxQuery(metadata=self.labels()), api_key=self.api_key)
-        sandbox_ids: list[str] = []
-        while pages.has_next:
-            sandbox_ids += [
-                info.sandbox_id for info in pages.next_items() if (info.metadata or {}).get("reef_owner") == self.owner
-            ]
+        # Each stop starts when its page is read, and the pool waits for the stops also when a later page fails.
         with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
-            return sum(pool.map(_kill, sandbox_ids))
+            stops = []
+            while pages.has_next:
+                stops += [
+                    pool.submit(_kill, info.sandbox_id)
+                    for info in pages.next_items()
+                    if (info.metadata or {}).get("reef_owner") == self.owner
+                ]
+            return sum(stop.result() for stop in stops)
 
     def preflight(self) -> None:
         if not self.api_key:
@@ -349,7 +359,7 @@ class E2BExecutor(RemoteExecutor):
         self.reap_once()
         if self.npm_package:
             try:
-                ensure_template(self.template, self.npm_package, self.api_key)
+                ensure_template_once(self.template, self.npm_package, self.api_key)
             except Exception as exc:
                 raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         # One key for each open: every call to Sandbox.create sends it, so a retry cannot make a second sandbox.

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +250,21 @@ def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> 
     assert ModalExecutor(owner="team").reap() == 2
     assert mine.terminated and more.terminated and not theirs.terminated
     assert ModalExecutor().reap() == 0
+
+
+@pytest.mark.unit
+def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatch) -> None:
+    left = TaggedSandbox("team", threading.Barrier(1))
+
+    def listing(*, app_id: str, tags: dict[str, str]) -> Iterator[TaggedSandbox]:
+        yield left
+        raise OSError("the listing failed")
+
+    fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
+    with pytest.raises(OSError, match="the listing failed"):
+        ModalExecutor(owner="team").reap()
+    assert left.terminated
 
 
 @pytest.mark.unit

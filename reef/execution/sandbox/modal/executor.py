@@ -144,15 +144,20 @@ class ModalExecutor(RemoteExecutor):
             return 0
         import modal
 
-        def _terminate(sandbox: Any) -> bool:
+        def _terminate(sandbox: modal.Sandbox) -> bool:
             if sandbox.get_tags().get("reef_owner") != self.owner:
                 return False
             sandbox.terminate()
             return True
 
-        sandboxes = list(modal.Sandbox.list(app_id=self.app().app_id, tags=self.labels()))
+        # Each stop starts when the listing gives its sandbox, and the pool waits for the stops also when the listing
+        # fails later.
         with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
-            return sum(pool.map(_terminate, sandboxes))
+            stops = [
+                pool.submit(_terminate, sandbox)
+                for sandbox in modal.Sandbox.list(app_id=self.app().app_id, tags=self.labels())
+            ]
+            return sum(stop.result() for stop in stops)
 
     def preflight(self) -> None:
         try:
