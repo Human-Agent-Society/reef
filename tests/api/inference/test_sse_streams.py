@@ -15,11 +15,10 @@ from reef.inference.api.streaming import (
     SSERelay,
     aggregate_sse_text,
     chat_completion_chunk_identity_from_payload,
-    is_terminal_sse_payload,
-    parse_sse_payload,
     receipt_sse_events,
     stream_record,
 )
+from reef.inference.chat_streaming import is_terminal_sse_payload, parse_sse_payload
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'

@@ -12,13 +12,10 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import is_error_event, payload_failure
+from reef.inference.chat_streaming import is_error_event, is_terminal_sse_payload, parse_sse_payload, payload_failure
 from reef.inference.types import InferenceStream
 
 UNSET_AGGREGATED_TEXT = object()
-
-#: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
-RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
 
 #: The output item type OpenRouter streams for its web search server tool, and the item type Codex reads
 #: for a web search (actions ``search``, ``open_page``, ``find_in_page``).
@@ -35,30 +32,6 @@ CHECKED_FRAME_BYTES = re.compile(
     rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
     rb"|\\u00[2-7]"
 )
-
-
-def parse_sse_payload(data: str) -> dict[str, Any] | None:
-    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, or non-objects."""
-    if not data or data == SSE_DONE:
-        return None
-    try:
-        payload = json.loads(data)
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
-    """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
-    if path == "/v1/chat/completions":
-        return data == SSE_DONE
-    if payload is None:
-        return False
-    if path == "/v1/messages":
-        return payload.get("type") == "message_stop"
-    if path == "/v1/responses":
-        return payload.get("type") in RESPONSES_TERMINAL_EVENTS
-    return False
 
 
 def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -> bytes:
@@ -384,8 +357,6 @@ __all__ = [
     "aggregate_sse_text",
     "chat_completion_chunk_identity_from_payload",
     "frame_for_codex_from_payload",
-    "is_terminal_sse_payload",
-    "parse_sse_payload",
     "receipt_sse_events",
     "stream_record",
 ]

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import http.client
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -17,12 +18,13 @@ from reef.core.serving import ServedArtifact
 from reef.evaluation.service import artifact_endpoint_server
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.evaluation.service.artifact_endpoint_server import OpenedStream
+from reef.harness.capture import CaptureObserver, SharedCaptureProxy
 
 
-def post_json(url: str, payload: dict) -> tuple[int, bytes]:
+def post_json(url: str, payload: dict, route: str = "/v1/chat/completions") -> tuple[int, bytes]:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        f"{url}/v1/chat/completions",
+        f"{url}{route}",
         data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -40,14 +42,16 @@ def open_endpoint(kind: str = "artifact") -> ArtifactEndpoint:
     return ArtifactEndpoint(runtime, None, ServedArtifact("art-1", "http://engine.test", "m"))  # type: ignore[arg-type]
 
 
-def answer_chunks(endpoint: ArtifactEndpoint, chunks: Callable[[], AsyncIterator[bytes]]) -> None:
+def answer_chunks(
+    endpoint: ArtifactEndpoint, chunks: Callable[[], AsyncIterator[bytes]], content_type: str = "text/event-stream"
+) -> None:
     """Answer each call of ``endpoint`` with a stream of ``chunks``."""
 
     async def answer(path: str, payload: dict):
         async def close() -> None:
             return None
 
-        stream = SimpleNamespace(status=200, headers={}, chunks=chunks(), close=close)
+        stream = SimpleNamespace(status=200, headers={"Content-Type": content_type}, chunks=chunks(), close=close)
         return 200, OpenedStream(stream, SimpleNamespace(release=lambda: None))  # type: ignore[arg-type]
 
     endpoint.answer = answer  # type: ignore[method-assign]
@@ -86,7 +90,7 @@ def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
 
         async def chunks():
             yield b"data: one\n\n"
-            yield b"data: two\n\n"
+            yield b"data: [DONE]\n\n"
 
         stream = SimpleNamespace(status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks())
 
@@ -103,7 +107,7 @@ def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
         assert loop is not None
         status, body = post_json(endpoint.url, {"stream": True})
         assert status == 200
-        assert body == b"data: one\n\ndata: two\n\n"
+        assert body == b"data: one\n\ndata: [DONE]\n\n"
         assert events == [("answer", id(loop)), ("close", id(loop)), ("release", 0)]
 
 
@@ -185,7 +189,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length) or b"{}")
             if payload.get("stream"):
-                body = b"data: ok\n\n"
+                body = b"data: [DONE]\n\n"
                 content_type = "text/event-stream"
             else:
                 body = b'{"ok": true}'
@@ -223,7 +227,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
             status1, body1 = post_json(endpoint.url, {"stream": False})
             assert status1 == 200 and json.loads(body1) == {"ok": True}
             status2, body2 = post_json(endpoint.url, {"stream": True})
-            assert status2 == 200 and body2 == b"data: ok\n\n"
+            assert status2 == 200 and body2 == b"data: [DONE]\n\n"
             status3, body3 = post_json(endpoint.url, {"stream": False})
             assert status3 == 200 and json.loads(body3) == {"ok": True}
             assert handler.connections is foreign_pool
@@ -289,6 +293,124 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
                 post_json(endpoint.url, {})
             assert [record.getMessage() for record in caplog.records] == [message]
             monkeypatch.setattr(artifact_endpoint_server, "CALL_TIMEOUT_SECONDS", 1.0)
+
+
+@pytest.mark.parametrize(
+    ("route", "final_chunks"),
+    [
+        pytest.param("/v1/chat/completions", [b"data: [DONE]\n\n"], id="chat"),
+        pytest.param("/v1/chat/completions", [b"data: [DO", b"NE]\n\n"], id="chat-split"),
+        pytest.param("/v1/chat/completions", [b"data: [DONE]"], id="chat-no-empty-line"),
+        pytest.param("/v1/chat/completions", [b'data: {"error": {"message": "overloaded"}}\n\n'], id="chat-error"),
+        pytest.param(
+            "/v1/chat/completions",
+            [b'data: {"choices": []}\ndata: {"error": {"message": "overloaded"}}\n\n'],
+            id="chat-error-in-one-frame",
+        ),
+        pytest.param("/v1/messages", [b'event: message_stop\ndata: {"type": "message_stop"}\n\n'], id="messages"),
+        pytest.param("/v1/responses", [b'data: {"type": "response.completed"}\n\n'], id="responses"),
+        pytest.param("/v1/responses", [b'data: {"type": "response.failed"}\n\n'], id="responses-failed"),
+        pytest.param(
+            "/v1/responses",
+            [b'data: {"type": ["delta"]}\n\n', b'data: {"type": "response.completed"}\n\n'],
+            id="responses-after-a-type-that-is-not-text",
+        ),
+    ],
+)
+def test_an_event_stream_is_complete_only_with_an_event_that_ends_it(route, final_chunks, caplog) -> None:
+    start = b'data: {"type": "delta"}\n\n'
+    sent = [start, *final_chunks]
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in sent:
+            yield chunk
+
+    endpoint = open_endpoint()
+    with endpoint:
+        answer_chunks(endpoint, chunks)
+        assert post_json(endpoint.url, {}, route) == (200, b"".join(sent))
+        assert caplog.records == []
+        sent = [start]
+        with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+            post_json(endpoint.url, {}, route)
+        assert [record.getMessage() for record in caplog.records] == [
+            "a stream of artifact art-1 ended without its final event"
+        ]
+        # Another content type has no event that ends it.
+        answer_chunks(endpoint, chunks, "application/json")
+        assert post_json(endpoint.url, {}, route) == (200, start)
+
+
+def test_a_stream_with_an_event_longer_than_the_limit_ends_as_its_chunks_end(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(artifact_endpoint_server, "MAX_PENDING_FRAME_BYTES", 64)
+    sent = [b'data: {"type": "delta"}\n\n', b'data: {"text": "' + b"x" * 100, b'"}']
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in sent:
+            yield chunk
+
+    endpoint = open_endpoint()
+    with endpoint:
+        answer_chunks(endpoint, chunks)
+        assert post_json(endpoint.url, {}, "/v1/responses") == (200, b"".join(sent))
+    assert [record.getMessage() for record in caplog.records] == [
+        "a stream of artifact art-1 has an event longer than 64 bytes; its end is not checked"
+    ]
+
+
+def test_the_capture_proxy_of_a_trial_keeps_a_cut_stream_as_a_failed_call() -> None:
+    sent = [b'data: {"choices": [{"index": 0, "delta": {"content": "fi"}}]}\n\n']
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in sent:
+            yield chunk
+
+    endpoint = open_endpoint()
+    proxy = SharedCaptureProxy()
+    proxy.start()
+    try:
+        with endpoint:
+            answer_chunks(endpoint, chunks)
+            proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
+            status, body = post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": [], "stream": True})
+            # The failed call is in the store before the agent has its error event, so a call that the agent sends
+            # again comes after it.
+            turns = proxy.unregister_trial("trial-1")
+    finally:
+        proxy.stop()
+    # The agent gets the start of the stream and an error event. The rollout counts the call as a failed call, with
+    # the reason why the stream stopped.
+    assert status == 200 and body.startswith(sent[0]) and b'"error"' in body[len(sent[0]) :]
+    assert [(turn["status"], turn["answered"]) for turn in turns] == [(502, False)]
+    assert "the upstream stopped in its stream" in turns[0]["response"]["error"]["message"]
+
+
+def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer_raises() -> None:
+    class FailingObserver(CaptureObserver):
+        def call_captured(self, turn) -> None:
+            raise RuntimeError("the observer failed")
+
+    # A port that no server listens on: the upstream does not answer.
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    proxy = SharedCaptureProxy()
+    proxy.start()
+    try:
+        proxy.register_trial(
+            "trial-1",
+            upstream=f"http://127.0.0.1:{port}",
+            scenario="s",
+            is_unrecorded=True,
+            observer=FailingObserver(),
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": []})
+        turns = proxy.unregister_trial("trial-1")
+    finally:
+        proxy.stop()
+    assert refused.value.code == 502 and b"reef-client serve" in refused.value.read()
+    assert [turn["status"] for turn in turns] == [502]
 
 
 @pytest.mark.parametrize("kind", ["artifact", "served_model"])
