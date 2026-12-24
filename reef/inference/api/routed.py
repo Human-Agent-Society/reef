@@ -89,8 +89,10 @@ class ReplicaRouter:
 
     async def verified_runtime_hash(self) -> str | None:
         """The hash of the runtime that the router serves, or None when it is not ready or not active."""
-        runtime = await asyncio.to_thread(self.management.runtime_hashes)
-        is_ready = await asyncio.to_thread(self.management.ready)
+        runtime, is_ready = await asyncio.gather(
+            asyncio.to_thread(self.management.runtime_hashes),
+            asyncio.to_thread(self.management.ready),
+        )
         if (
             not is_ready
             or runtime.activation_status != "active"

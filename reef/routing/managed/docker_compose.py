@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +42,114 @@ from reef.routing.managed.containers import (
 )
 from reef.routing.managed.registry import DeploymentOwnership, RoutingOwnershipError
 from reef.storage.durable_files import fsync_dir
+
+
+class DockerUnixHTTPConnection(http.client.HTTPConnection):
+    """One keep-alive HTTP connection to a local Docker daemon Unix socket with deadline timeouts.
+
+    Values: ``socket_path`` is the Unix socket path; ``deadline`` is the finite ``time.monotonic()`` end time
+    updated before each request.
+    Purpose: ``DockerComposeRuntime.inspect`` reads container and network inventory without spawning CLI
+    subprocesses.
+    """
+
+    def __init__(self, socket_path: Path, deadline: float) -> None:
+        super().__init__("docker")
+        self.socket_path = socket_path
+        self.deadline = deadline
+        self.connected_socket: socket.socket | None = None
+
+    def remaining_seconds(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ContainerCommandError("Docker operation exceeded its deadline")
+        return remaining
+
+    def connect(self) -> None:
+        timeout_seconds = self.remaining_seconds()
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(timeout_seconds)
+        try:
+            connection.connect(str(self.socket_path))
+        except OSError as exc:
+            connection.close()
+            raise ContainerCommandError("could not connect to local Docker daemon socket") from exc
+        self.sock = self.connected_socket = connection
+
+    def get_json(self, path: str, *, allow_not_found: bool = False) -> object:
+        if self.connected_socket is not None:
+            self.connected_socket.settimeout(self.remaining_seconds())
+        try:
+            self.request("GET", path, headers={"Host": "docker"})
+            if self.connected_socket is not None:
+                self.connected_socket.settimeout(self.remaining_seconds())
+            response = self.getresponse()
+            body = response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise ContainerCommandError("Docker daemon HTTP request failed") from exc
+        if allow_not_found and response.status == 404:
+            return None
+        if response.status != 200:
+            raise ContainerCommandError(f"Docker HTTP request failed with status {response.status}")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ContainerCommandError("invalid Docker HTTP JSON response") from None
+
+
+def parse_inventory(
+    resources_by_kind: dict[str, list[dict[str, object]]], ownership: DeploymentOwnership
+) -> ContainerInventory:
+    """Validate ownership labels and build a ``ContainerInventory`` from raw Docker inspect objects."""
+    resources: dict[str, list[dict[str, object]]] = {}
+    expected = {**ownership.labels, "com.docker.compose.project": ownership.project_name}
+    for kind in ("container", "network"):
+        inspected: list[dict[str, object]] = []
+        for resource in resources_by_kind[kind]:
+            if kind == "container":
+                config = resource.get("Config")
+                if not isinstance(config, dict):
+                    raise ContainerCommandError("invalid Docker container configuration")
+                labels = config.get("Labels")
+            else:
+                labels = resource.get("Labels")
+            if not isinstance(labels, dict) or any(labels.get(key) != value for key, value in expected.items()):
+                raise RoutingOwnershipError(f"refusing to adopt or change a foreign routing {kind}")
+            inspected.append(resource)
+        resources[kind] = inspected
+    containers: list[ContainerState] = []
+    for resource in resources["container"]:
+        state = resource.get("State")
+        config = resource.get("Config")
+        if not isinstance(state, dict) or not isinstance(config, dict):
+            raise ContainerCommandError("invalid Docker container state")
+        labels = config.get("Labels")
+        if not isinstance(labels, dict):
+            raise ContainerCommandError("invalid Docker container labels")
+        health = state.get("Health", {})
+        if not isinstance(health, dict):
+            raise ContainerCommandError("invalid Docker health state")
+        resource_id = resource.get("Id")
+        service = labels.get("com.docker.compose.service")
+        running = state.get("Running")
+        paused = state.get("Paused", False)
+        health_status = health.get("Status")
+        if (
+            not isinstance(resource_id, str)
+            or service != "semantic-router"
+            or not isinstance(running, bool)
+            or not isinstance(paused, bool)
+            or (health_status is not None and not isinstance(health_status, str))
+        ):
+            raise ContainerCommandError("unexpected managed routing container")
+        containers.append(ContainerState(resource_id, service, running, health_status, paused))
+    networks: list[str] = []
+    for network in resources["network"]:
+        resource_id = network.get("Id")
+        if not isinstance(resource_id, str):
+            raise ContainerCommandError("invalid Docker network identity")
+        networks.append(resource_id)
+    return ContainerInventory(tuple(containers), tuple(networks))
 
 
 class DockerComposeRuntime(ContainerRuntime):
@@ -235,9 +346,65 @@ class DockerComposeRuntime(ContainerRuntime):
             digests.add(value)
         return frozenset(digests)
 
+    def inspect_socket_path(self) -> Path | None:
+        if type(self).run is not DockerComposeRuntime.run or "run" in self.__dict__:
+            return None
+        if os.environ.get("DOCKER_CONTEXT") or self.compose_environment.get("DOCKER_CONTEXT"):
+            return None
+        host = (
+            self.compose_environment.get("DOCKER_HOST")
+            or os.environ.get("DOCKER_HOST")
+            or "unix:///var/run/docker.sock"
+        )
+        if not host.startswith("unix://"):
+            return None
+        socket_path = Path(host.removeprefix("unix://"))
+        if not socket_path.exists():
+            return None
+        return socket_path
+
+    def inspect_via_unix_socket(
+        self, socket_path: Path, ownership: DeploymentOwnership, deadline: float
+    ) -> ContainerInventory:
+        labels = (
+            f"com.docker.compose.project={ownership.project_name}",
+            f"io.reef.routing.deployment={ownership.deployment_id}",
+        )
+        ids_by_kind: dict[str, set[str]] = {"container": set(), "network": set()}
+        connection = DockerUnixHTTPConnection(socket_path, deadline)
+        try:
+            for kind in ("container", "network"):
+                base = "/containers/json?all=1&filters=" if kind == "container" else "/networks?filters="
+                for label in labels:
+                    encoded = urllib.parse.quote(json.dumps({"label": [label]}), safe="")
+                    listed = connection.get_json(f"{base}{encoded}")
+                    if not isinstance(listed, list):
+                        raise ContainerCommandError("invalid Docker list response")
+                    for entry in listed:
+                        if not isinstance(entry, dict) or not isinstance(entry.get("Id"), str):
+                            raise ContainerCommandError("invalid Docker resource identity")
+                        ids_by_kind[kind].add(entry["Id"])
+            resources_by_kind: dict[str, list[dict[str, object]]] = {"container": [], "network": []}
+            for kind in ("container", "network"):
+                prefix = "/containers/" if kind == "container" else "/networks/"
+                suffix = "/json" if kind == "container" else ""
+                for resource_id in sorted(ids_by_kind[kind]):
+                    quoted_id = urllib.parse.quote(resource_id, safe="")
+                    payload = connection.get_json(f"{prefix}{quoted_id}{suffix}", allow_not_found=True)
+                    if payload is None:
+                        continue
+                    if not isinstance(payload, dict):
+                        raise ContainerCommandError("invalid Docker resource response")
+                    resources_by_kind[kind].append(payload)
+        finally:
+            connection.close()
+        return parse_inventory(resources_by_kind, ownership)
+
     def inspect(self, ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
         deadline = time.monotonic() + timeout_seconds
-        resources: dict[str, list[dict[str, object]]] = {}
+        socket_path = self.inspect_socket_path()
+        if socket_path is not None:
+            return self.inspect_via_unix_socket(socket_path, ownership, deadline)
         list_specs: list[tuple[str, list[str]]] = []
         for kind in ("container", "network"):
             for label in (
@@ -269,9 +436,9 @@ class DockerComposeRuntime(ContainerRuntime):
                 ]
                 for kind, future in inspect_futures:
                     raw_by_kind[kind] = future.result()
+        resources_by_kind: dict[str, list[dict[str, object]]] = {"container": [], "network": []}
         for kind in ("container", "network"):
             if kind not in raw_by_kind:
-                resources[kind] = []
                 continue
             try:
                 data = json.loads(raw_by_kind[kind])
@@ -279,55 +446,11 @@ class DockerComposeRuntime(ContainerRuntime):
                 raise ContainerCommandError("invalid Docker inspect JSON") from None
             if not isinstance(data, list):
                 raise ContainerCommandError("invalid Docker inspect response")
-            inspected: list[dict[str, object]] = []
             for resource in data:
                 if not isinstance(resource, dict):
                     raise ContainerCommandError("invalid Docker resource response")
-                if kind == "container":
-                    config = resource.get("Config")
-                    if not isinstance(config, dict):
-                        raise ContainerCommandError("invalid Docker container configuration")
-                    labels = config.get("Labels")
-                else:
-                    labels = resource.get("Labels")
-                expected = {**ownership.labels, "com.docker.compose.project": ownership.project_name}
-                if not isinstance(labels, dict) or any(labels.get(key) != value for key, value in expected.items()):
-                    raise RoutingOwnershipError(f"refusing to adopt or change a foreign routing {kind}")
-                inspected.append(resource)
-            resources[kind] = inspected
-        containers: list[ContainerState] = []
-        for resource in resources["container"]:
-            state = resource.get("State")
-            config = resource.get("Config")
-            if not isinstance(state, dict) or not isinstance(config, dict):
-                raise ContainerCommandError("invalid Docker container state")
-            labels = config.get("Labels")
-            if not isinstance(labels, dict):
-                raise ContainerCommandError("invalid Docker container labels")
-            health = state.get("Health", {})
-            if not isinstance(health, dict):
-                raise ContainerCommandError("invalid Docker health state")
-            resource_id = resource.get("Id")
-            service = labels.get("com.docker.compose.service")
-            running = state.get("Running")
-            paused = state.get("Paused", False)
-            health_status = health.get("Status")
-            if (
-                not isinstance(resource_id, str)
-                or service != "semantic-router"
-                or not isinstance(running, bool)
-                or not isinstance(paused, bool)
-                or (health_status is not None and not isinstance(health_status, str))
-            ):
-                raise ContainerCommandError("unexpected managed routing container")
-            containers.append(ContainerState(resource_id, service, running, health_status, paused))
-        networks: list[str] = []
-        for network in resources["network"]:
-            resource_id = network.get("Id")
-            if not isinstance(resource_id, str):
-                raise ContainerCommandError("invalid Docker network identity")
-            networks.append(resource_id)
-        return ContainerInventory(tuple(containers), tuple(networks))
+                resources_by_kind[kind].append(resource)
+        return parse_inventory(resources_by_kind, ownership)
 
     def pending_operation_id(self, ownership: DeploymentOwnership) -> str | None:
         path = ownership.configuration_directory / "docker-mutation.json"

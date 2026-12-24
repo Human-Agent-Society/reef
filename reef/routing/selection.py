@@ -8,10 +8,11 @@ Semantic Router, is the one implementation.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.routing.adapter import RoutingAdapter, RoutingDecision
+from reef.routing.adapter import RoutingAdapter, RoutingDecision, RoutingRequestError
 from reef.routing.manifest import RoutingScenario
 
 #: The message of a readiness selection. Any selection valid for the Scenario passes, whichever rule it names.
@@ -72,8 +73,21 @@ class TargetSelector(ABC):
             "model": routing.snapshot.automatic_model,
             "messages": [{"role": "user", "content": READINESS_TEXT}],
         }
-        for scenario in routing.snapshot.scenarios.values():
-            await self.select(routing, scenario, payload)
+        semaphore = asyncio.Semaphore(8)
+
+        async def check_one(scenario: RoutingScenario) -> None:
+            async with semaphore:
+                await self.select(routing, scenario, payload)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for scenario in routing.snapshot.scenarios.values():
+                    group.create_task(check_one(scenario))
+        except ExceptionGroup as exc_group:
+            for sub_exc in exc_group.exceptions:
+                if isinstance(sub_exc, RoutingRequestError):
+                    raise sub_exc from None
+            raise exc_group.exceptions[0] from None
 
 
 __all__ = ["READINESS_TEXT", "TargetSelector"]

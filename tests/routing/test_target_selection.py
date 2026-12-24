@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
 from tests.routing.routing_fakes import routing_adapter
 
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
@@ -76,3 +77,39 @@ def test_check_ready_selects_one_fixed_request_for_each_scenario(tmp_path: Path)
     assert selector.requests == [
         ("coding", {"model": "auto", "messages": [{"role": "user", "content": READINESS_TEXT}]})
     ]
+
+
+def test_check_ready_runs_scenarios_concurrently_and_unwraps_errors(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from reef.routing.adapter import RoutingRequestError
+
+    routing = routing_adapter(tmp_path, "http://127.0.0.1:9")
+    base_scenario = routing.snapshot.scenarios["coding"]
+    second = replace(base_scenario, name="math")
+    snapshot = replace(routing.snapshot, scenarios={"coding": base_scenario, "math": second})
+    routing = replace(routing, snapshot=snapshot)
+
+    both_started = asyncio.Event()
+    started: set[str] = set()
+
+    class ConcurrentSelector(DefaultTargetSelector):
+        async def select(self, routing, scenario, payload):
+            started.add(scenario.name)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=2.0)
+            return await super().select(routing, scenario, payload)
+
+    asyncio.run(ConcurrentSelector().check_ready(routing))
+    assert started == {"coding", "math"}
+
+    class FailingSelector(DefaultTargetSelector):
+        async def select(self, routing, scenario, payload):
+            if scenario.name == "math":
+                raise RoutingRequestError("bad math", code="target_unavailable", status=503)
+            await asyncio.sleep(5.0)
+            return await super().select(routing, scenario, payload)
+
+    with pytest.raises(RoutingRequestError, match="bad math"):
+        asyncio.run(FailingSelector().check_ready(routing))
