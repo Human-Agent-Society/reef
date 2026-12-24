@@ -967,6 +967,41 @@ def test_a_mount_requeued_after_the_last_drain_of_another_mount_lands(tmp_path: 
         assert server.artifact_id == "r3"
 
 
+def test_a_mount_queued_while_an_idle_drain_holds_the_turn_lock_lands(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        queued: list[serve._Pending] = []
+        real_lock = server._state_lock
+
+        def queue_from_another_thread() -> None:
+            queued.append(server._enqueue(serve._Pending("r2", "release")))
+            # The turn lock is held, so this drain leaves the request to the drain that holds it.
+            server._drain_if_idle()
+
+        class QueueAfterTheCheck:
+            """The state lock; after the first check of an idle drain, another thread queues a mount."""
+
+            def __enter__(self) -> bool:
+                return real_lock.__enter__()
+
+            def __exit__(self, *exc_info: object) -> None:
+                real_lock.__exit__(None, None, None)
+                if not queued and threading.current_thread() is threading.main_thread():
+                    assert server._turn_lock.locked()
+                    other = threading.Thread(target=queue_from_another_thread)
+                    other.start()
+                    other.join()
+
+        server._state_lock = QueueAfterTheCheck()  # type: ignore[assignment]
+        try:
+            server._drain_if_idle()
+        finally:
+            server._state_lock = real_lock
+        assert queued[0].wait(1.0) == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert server.artifact_id == "r2"
+
+
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})

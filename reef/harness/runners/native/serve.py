@@ -396,12 +396,20 @@ class Server(ServeState, ArtifactUpdateListener):
                 return
             try:
                 with self._state_lock:
-                    if self._stopped.is_set() or self._trial is not None or self._pending is None:
+                    if self._stopped.is_set() or self._trial is not None:
                         return
                     pending, self._pending = self._pending, None
-                    self._preparing_count += 1
+                    if pending is not None:
+                        self._preparing_count += 1
             finally:
                 self._turn_lock.release()
+            if pending is None:
+                # A request queued between the check above and the release found the turn lock held, and its thread
+                # left the drain to this one. Look at the queue again after the release.
+                with self._state_lock:
+                    if self._stopped.is_set() or self._pending is None:
+                        return
+                continue
 
             drain_again = False
             try:

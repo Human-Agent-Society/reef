@@ -47,7 +47,12 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
-from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
+from reef.storage.sql.scenario.schema import (
+    SCENARIO_FIRST_VERSION,
+    SCENARIO_SCHEMA_STEPS,
+    SCENARIO_VERSION_TABLE,
+    create_added_indexes,
+)
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
@@ -117,6 +122,7 @@ class PostgresRecordDatabase:
                     first_table=self._stores.name,
                     first_version=SCENARIO_FIRST_VERSION,
                 )
+                create_added_indexes(connection, metadata)
         except BaseException:
             self._engine.dispose()
             raise
