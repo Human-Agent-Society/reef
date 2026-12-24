@@ -39,8 +39,6 @@ PACKAGING_INPUT = re.compile(
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
-    # A literal path is relative to the working directory, which is the checkout only in the source suite.
-    r"|\b(?:Path|open)\(\s*[rbf]*[\"']"
 )
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
@@ -101,19 +99,40 @@ def top_level_imports(source: str) -> set[str]:
     return names
 
 
+def literal_paths(source: str) -> set[str]:
+    """The text of each string that ``source`` gives to ``open`` or ``Path`` as its first argument or ``file``.
+
+    A relative path starts at the working directory, which is the checkout in the source suite only. Raises
+    ``SyntaxError`` if ``source`` does not parse."""
+    paths = set()
+    for node in ast.walk(ast.parse(source)):
+        # ``path.open("rb")`` is no match: its string is a mode.
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in {"open", "io.open", "Path", "pathlib.Path"}:
+            arguments = node.args[:1] + [keyword.value for keyword in node.keywords if keyword.arg == "file"]
+            paths.update(
+                ast.unparse(argument)
+                for argument in arguments
+                if isinstance(argument, ast.JoinedStr)
+                or (isinstance(argument, ast.Constant) and isinstance(argument.value, str))
+            )
+    return paths
+
+
 def python_change_reasons(
     path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
-    ``first_party``, an added line that names a file location, a package resource or the working directory, or a
-    version that does not parse. ``base_source`` is empty for a module that the change adds."""
+    ``first_party``, a new literal path, an added line that names a file location, a package resource or the working
+    directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds."""
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
+        new_paths = literal_paths(head_source) - literal_paths(base_source)
     except SyntaxError:
         return [f"{path}: a version does not parse"]
     reasons = [
         f"{path}: imports {name}" for name in sorted(new_imports - first_party) if name not in sys.stdlib_module_names
     ]
+    reasons.extend(f"{path}: reads the literal path {literal}" for literal in sorted(new_paths))
     added = [
         line[1:]
         for line in difflib.unified_diff(base_source.splitlines(), head_source.splitlines(), lineterm="", n=0)
