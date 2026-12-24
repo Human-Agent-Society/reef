@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
@@ -92,18 +92,16 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
 
 
 def sse_payloads(frame: bytes) -> list[str]:
-    """The payloads of one SSE ``frame``: ``frame_payloads``, also for data of several lines that json cannot read.
+    """The payloads of one SSE ``frame``, read as ``frame_payloads`` reads them, also for data that json cannot read.
 
-    ``frame_payloads`` reads data of several lines as one JSON value first, and raises when json cannot read it
-    (``JSON_READ_ERRORS``). The data is then read again with each integer kept as text, so that its digits do not
-    count. Data that is one JSON value stays one payload, which parses to None, so a line inside it is never an event
-    of its own. Other data is read line by line, as ``frame_payloads`` reads it. Data nested too deep to read is one
-    payload, because where its values end is not known.
+    Data of one line is one payload. Data of several lines is one payload when it is one JSON value, and each of its
+    lines is a payload otherwise. Each integer is read as text, so that its digits do not count, and data nested too
+    deep to read is one payload, because where its values end is not known. So a line inside one JSON value is never
+    an event of its own. This does not depend on how the installed ``frame_payloads`` treats such data.
     """
-    try:
-        return frame_payloads(frame)
-    except JSON_READ_ERRORS:
-        data = frame_data(frame)
+    data = frame_data(frame)
+    if "\n" not in data:
+        return [data]
     try:
         json.loads(data, parse_int=str)
     except json.JSONDecodeError:
