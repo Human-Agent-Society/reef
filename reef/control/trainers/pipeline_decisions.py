@@ -29,7 +29,6 @@ from reef.control.recipe.interface.decisions import (
 )
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineReads
-from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import Sample
 from reef.samples.context import PipelineContext
@@ -61,7 +60,6 @@ class PipelineDecisionsHost(ABC):
     sample_sets: QueuedSampleSets | None
     refused_jobs: list[str]
     generation_runner: GenerationRunner | None
-    recipe_calls: RecipeCalls | None
     stores: PipelineStores
     received_input: bool
     skipped_record_ids: set[str]
@@ -253,10 +251,9 @@ class PipelineDecisions:
         - ``RequestSamples``: the sets wait for the next ``produce``, which queues them (``use_sample_queue``).
         - ``GenerateTasks``: the job runs (``task_generations``). The results whose save failed are saved again
           first. A job that the generations refuse ends as failed (``refused_jobs``).
-        - ``StartEvaluation``, ``RequestTraining``, ``ProcessTrajectories``: the call waits for the object that makes
-          it (``recipe_calls``).
 
-        Raise ``ValueError`` when no object of this process runs the work.
+        Raise ``ValueError`` for ``StartEvaluation``, ``RequestTraining`` and ``ProcessTrajectories``, which control
+        makes for no trainer, and when no queue takes the sets.
         """
         if isinstance(decision, RequestSamples):
             if self.pipeline.sample_sets is None:
@@ -272,13 +269,9 @@ class PipelineDecisions:
             if not self.pipeline.task_generations().submit(job):
                 self.pipeline.refused_jobs.append(decision.call_id)
         else:
-            if self.pipeline.recipe_calls is None:
-                raise ValueError(
-                    f"scenario {self.pipeline.scenario!r}: the recipe asks control for a call ({decision.kind}), and this "
-                    "process makes none"
-                )
-            self.pipeline.recipe_calls.submit(
-                RecipeCall(self.pipeline.scenario, self.pipeline.store.trainer, decision)
+            raise ValueError(
+                f"scenario {self.pipeline.scenario!r}: the recipe asks control for a call ({decision.kind}), and "
+                "control makes none"
             )
 
     def write_task_store(self, decision: WriteTaskDocuments | SaveTaskResults) -> None:

@@ -346,9 +346,11 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
 
 
 @pytest.mark.unit
-def test_trajectory_checks_existence_without_reading_record_content(item_records, monkeypatch: pytest.MonkeyPatch):
+def test_a_trajectory_follows_the_links_of_a_record_without_reading_record_content(
+    item_records, monkeypatch: pytest.MonkeyPatch
+):
     data = item_records.data
-    item_records.append(conversation("call-1", 1))
+    item_records.append_many([conversation("call-1", 1), conversation("call-2", 2)])
     content_flags: list[bool] = []
     read_many = data.read_many
 
@@ -361,9 +363,10 @@ def test_trajectory_checks_existence_without_reading_record_content(item_records
 
     monkeypatch.setattr(data, "read_many", spy_read_many)
     monkeypatch.setattr(data, "read", fail_read)
+    assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
     assert item_records.trajectory("math", "call-1") == ("call-1",)
     assert item_records.trajectory("math", "missing") == ()
-    assert content_flags == [False, False]
+    assert content_flags == [False, False, False]
 
 
 @pytest.mark.unit

@@ -237,11 +237,7 @@ class TrainingBackendFacts(ABC):
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
     Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
-    and asks the training service for the rest. The inference service reads ``artifact_format``. Control refuses a
-    recipe whose jobs name an algorithm by a name that is not in ``builtin_algorithms`` when it mounts the recipe
-    (``reef.control.scenario.live_objects.check_recipe_objects``); with None it checks no name at mount. Control
-    gives each job of a weight recipe the reference of the recipe's class of the ``algorithm_backend`` key as its
-    ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and refuses a recipe that has no such class. Control
+    and asks the training service for the rest. The inference service reads ``artifact_format``. Control
     makes local only the ``start_files`` of a start before it calls the two checks (``ScenarioRoot.files``,
     ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no weight file.
     """

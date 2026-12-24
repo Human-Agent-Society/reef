@@ -23,7 +23,7 @@ from reef.core.http.wire import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER,
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
-from reef.inference.api.service import KnownScenarios
+from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.connections import REQUEST_SENDS_ONCE
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
@@ -552,12 +552,14 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
     coordination = memory_coordination()
     try:
         from reef.core.http.wire import RequestHeaders
+        from reef.inference.api.row_selection import RowSelection
         from reef.inference.api.served_models import ServedModelsCache
         from reef.inference.api.service import InferenceReplica
+        from reef.inference.api.startup_status import StartupStatus
 
-        replica = InferenceReplica(
-            ServedModelsCache(coordination.served_models), coordination.serving_requests, storage, Engines()
-        )
+        cache, engines = ServedModelsCache(coordination.served_models), Engines()
+        rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+        replica = InferenceReplica(rows, storage, engines)
         receipt = replica.record(
             RequestHeaders(scenario="math", request_type=RequestType.INFERENCE),
             {"model": "reef", "artifact_id": "model-artifact"},
@@ -1313,7 +1315,7 @@ def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_rou
 ) -> None:
     from reef.artifact.artifact import Artifact, ArtifactSourceError
     from reef.artifact.memory import InMemoryRepositoryBackend
-    from reef.inference.api.service import RegisteredScenarios
+    from reef.inference.api.startup_status import RegisteredScenarios
 
     class FlakyScenarios(KnownScenarios):
         def has(self, scenario: str) -> bool:

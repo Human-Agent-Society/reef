@@ -58,7 +58,8 @@ class SQLScenarioDatabase(Closeable):
 
     @staticmethod
     def read_settings_in(connection: Connection, settings: ScopedTable) -> ScenarioSettings:
-        """Read a store's settings from the same snapshot that selected its generation."""
+        """Read a store's settings from the same snapshot that selected its generation. A row of another name, such as
+        one that an earlier Reef stored, is not read, and the next ``write_settings`` removes it."""
         table = settings.table
         rows = connection.execute(select(table.c.name, table.c.value_json).where(settings.condition()))
         values = {name: json.loads(value_json) for name, value_json in rows}
@@ -66,12 +67,9 @@ class SQLScenarioDatabase(Closeable):
             owner_change_step=values.get("owner_change_step"),
             artifact_evaluation=values.get("artifact_evaluation"),
             activation=values.get("activation"),
-            activation_from_recipe=values.get("activation_from_recipe", False),
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
-            samples_config=values.get("samples_config", {}),
-            recipe=values.get("recipe"),
         )
 
     def read_trainer_stores(self) -> TrainerStores | None:
@@ -112,9 +110,8 @@ class SQLScenarioDatabase(Closeable):
         return changed
 
     def write_settings(self, settings: ScenarioSettings) -> None:
-        """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves``, a false
-        ``activation_from_recipe`` and an empty ``samples_config`` are not stored. The scenario's ``TrainerStores``
-        stay."""
+        """Replace the stored settings in one transaction; a ``None`` setting and a true ``serves`` are not stored.
+        The scenario's ``TrainerStores`` stay."""
         table = self._settings.table
         values = {
             "owner_change_step": settings.owner_change_step,
@@ -122,12 +119,9 @@ class SQLScenarioDatabase(Closeable):
                 None if settings.artifact_evaluation is None else dict(settings.artifact_evaluation)
             ),
             "activation": None if settings.activation is None else dict(settings.activation),
-            "activation_from_recipe": settings.activation_from_recipe or None,
             "owner": settings.owner,
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,
-            "samples_config": dict(settings.samples_config) or None,
-            "recipe": None if settings.recipe is None else dict(settings.recipe),
         }
         rows = [
             {**self._settings.scope, "name": name, "value_json": json.dumps(value, ensure_ascii=False)}

@@ -1,10 +1,10 @@
 Services
 ========
 
-A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item to a queue. The other service runs the item and stores a result. Services use SQL directly by default. Split deployments can try the `internal domain APIs <data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.
+A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and ``reef serve --service NAME`` runs one (`Split the services <../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item to a queue. The other service runs the item and stores a result. Services use SQL directly by default. Split deployments can try the `internal domain APIs <data-service-rest/overview.rst#running-the-domain-apis>`__ on the data service.
 
 .. figure:: ../assets/services-light.svg
-   :alt: The seven services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the recipe rounds, commits versions and adds the work of the other services to their queues. Samples, training and evaluation take work from their queues. Data and harness answer their routes and ask control to commit.
+   :alt: The six services around the shared store and the queues between them. Clients call inference, which forwards each call to the engine and appends its record. Control runs the recipe rounds, commits versions and adds the work of the other services to their queues. Training and evaluation take work from their queues. Data and harness answer their routes and ask control to commit.
 
 ``reef serve`` also starts processes that are not services: a local inference engine and the processes of a training backend. They have no contract here.
 
@@ -26,10 +26,6 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
      - `serving`_, `inference-owner`_
-   * - `samples`_
-     - Makes training samples from sets of records and generates tasks, as the items of its queue ask. It keeps nothing between items.
-     - `samples`_
-     - `samples`_
    * - `training`_
      - Runs training jobs and the checks before them on the training backend, and saves checkpoints.
      - `jobs`_, `training_checks`_
@@ -86,24 +82,6 @@ Starts the engines for the versions that each scenario serves, answers model req
 - **What a recipe adds:** Nothing. The script ``src`` of a round can call the served model and the models of ``inference.models``.
 - **Control lease:** No control lease. One replica holds the ``inference-owner`` item and starts the engines.
 - **Scaling:** Any number of replicas answer requests. One of them owns the engines; when it stops, another replica takes the ``inference-owner`` item and starts the engines of each scenario again.
-
-samples
-~~~~~~~
-
-Makes training samples from sets of records and generates tasks, as the items of its queue ask. It keeps nothing between items.
-
-- **HTTP:** None besides ``GET /healthz``.
-- **Takes work from:** `samples`_
-- **Adds work to:** `samples`_
-- **Stores:**
-
-  - scenario storage: reads the records and the task stores of each item's scenario
-  - task store: a round writes the candidates and publishes the tasks that it generated
-  - data store: reads the records that a scenario uses from other scenarios
-
-- **What a recipe adds:** Nothing. The scripts of a round make their training data through control's round routes.
-- **Control lease:** No control lease.
-- **Scaling:** Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the ``generate_tasks`` items of one trainer run one at a time.
 
 training
 ~~~~~~~~
@@ -296,8 +274,8 @@ Hold the inference runtime: only the inference worker that holds this item start
 
 The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, one at a time per trainer.
 
-- **Added by:** `control`_, `samples`_
-- **Run by:** `control`_, `samples`_
+- **Added by:** `control`_
+- **Run by:** `control`_
 
 ``record_selection`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -906,7 +884,7 @@ The cleanups of deleted scenarios, one queued item for each scenario; every serv
 ``scenario_delete`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples services to remove what they keep.
+Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training services to remove what they keep.
 
 **Payload**: an empty object, ``{}``.
 

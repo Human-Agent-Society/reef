@@ -4,6 +4,7 @@ Services share a SQL store. The service clients and REST protocol live in ``reef
 
 - ``store`` holds the coordination store as one process opens it (``Coordination``).
 - ``work_queue`` holds the work queues that the services share.
+- ``work_leases`` extends the lease of an item that a worker holds, while the worker works.
 - ``served_models`` holds the route, serving-request and stop store interfaces.
 - ``control_lease`` holds the control lease: which control instance is active.
 

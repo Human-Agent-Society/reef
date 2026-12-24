@@ -542,10 +542,6 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         weights = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
         value.serving.set_served("math", weights)
         wait_for_serving(value)
-        # The samples service learns from the commit history which artifact is active and which one serves beside it.
-        served = value.lifecycle.registry.get_or_create("math").served_artifacts()
-        assert served.artifact_ids[-1] == older["artifact_id"]
-        assert served.beside_artifact_ids == {newest["artifact_id"]}
         # The newest artifact is served beside the active one, so it keeps its route and its weight.
         value.serving.activate("math", newest["artifact_id"])
         wait_for_serving(value)

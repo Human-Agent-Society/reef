@@ -1,9 +1,8 @@
-"""The configuration of harness evolution: the deployment's ``harness`` section, and what a recipe gives each job.
+"""The configuration of harness evolution: the deployment's ``harness`` section, and the settings of a job.
 
 ``HarnessDeploymentSettings`` is the deployment's ``harness`` section: the adapter, the models, the sandbox and the
-agent that every harness job of the process runs with. ``EvolutionSettings`` is a harness recipe's ``evolution``
-section without its ``evaluation`` section (``reef.evaluation.harness.settings.EvaluationSettings``). ``HarnessJobSettings``
-is what the recipe gives each job: the method, the evaluation and the limits.
+agent that every harness job of the process runs with. ``HarnessJobSettings`` are the
+settings of one job: the method, the evaluation and the limits.
 """
 
 from __future__ import annotations
@@ -25,10 +24,6 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 TRAINING_DIR = ".training"
 
 
-#: The keys of the deployment's ``harness`` section, which the recipe's ``evolution`` section refuses.
-DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent", "multimodal"})
-
-
 @dataclass(frozen=True)
 class HarnessDeploymentSettings(Settings):
     """The parsed ``harness`` section of a deployment: what every harness job of the process runs with.
@@ -47,7 +42,7 @@ class HarnessDeploymentSettings(Settings):
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
     Purpose: the server parses it from the deployment (``reef.deploy.server.startup``); the harness training
-    component builds itself from it, and a harness recipe checks its seed tree against ``adapter``.
+    component builds itself from it, and it checks a start tree against ``adapter``.
     """
 
     adapter: str = config_option(
@@ -121,83 +116,8 @@ class HarnessDeploymentSettings(Settings):
 
 
 @dataclass(frozen=True)
-class EvolutionSettings(Settings):
-    """The parsed ``evolution`` section of a harness recipe, without its ``evaluation`` section.
-
-    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm`` by its built-in name or its reference
-    (``reef.train.harness_backend.methods.method_reference``), ``None`` when the recipe class names none and the
-    section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
-    count is ≥ 0, where 0 turns its limit off (``JobLimits``). The section refuses the keys of the deployment's
-    ``harness`` section (``DEPLOYMENT_KEYS``). The top-level ``activation`` section decides whether a kept tree serves.
-    Purpose: ``HarnessEvolutionRecipe`` parses it from the recipe's config, and puts the method and the limits in
-    each job's parameters (``HarnessJobSettings``).
-    """
-
-    method: str | Mapping[str, Any] | None = config_option(
-        None,
-        help=(
-            "The HarnessAlgorithm that evolves the tree, with its config: the name of a built-in method "
-            "(reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load."
-        ),
-    )
-    seed: str | None = config_option(
-        None,
-        help=(
-            "The directory of the first tree, relative to Reef's working directory; none starts empty. "
-            "Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that"
-            " is not UTF-8 text."
-        ),
-    )
-    max_steps: int = config_option(
-        0,
-        help=(
-            "The most jobs before Reef skips automatic jobs; request, skipped and failed jobs count, and "
-            "a training request still runs. 0 sets no limit."
-        ),
-    )
-    max_failure_streak: int = config_option(
-        0, help="Skip automatic jobs after this many rejections in a row. 0 sets no limit."
-    )
-    max_model_calls_per_step: int = config_option(0, help="The most model calls of one job. 0 sets no limit.")
-    max_runs_per_step: int = config_option(
-        0,
-        help=(
-            "The most runs a method's services.evaluate starts in one job; reused runs and the job's own "
-            "evaluation do not count. 0 sets no limit."
-        ),
-    )
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, setting: str) -> EvolutionSettings:
-        if isinstance(config, Mapping):
-            moved = sorted(
-                str(key).replace("_", "-") for key in config if str(key).replace("-", "_") in DEPLOYMENT_KEYS
-            )
-            if moved:
-                raise ValueError(
-                    f"{setting}.{moved[0]} is a setting of the deployment, not of the recipe: set harness.{moved[0]} "
-                    "in the deployment file"
-                )
-        return super().from_config(config, setting=setting)
-
-    def __post_init__(self) -> None:
-        if self.seed is not None and not self.seed.strip():
-            raise ValueError("evolution.seed must be the path of a tree directory when it is set")
-        self.limits()
-
-    def limits(self) -> JobLimits:
-        """The section's four counts as ``JobLimits``; ``ValueError`` for a negative count."""
-        return JobLimits(
-            max_steps=self.max_steps,
-            max_failure_streak=self.max_failure_streak,
-            max_model_calls_per_step=self.max_model_calls_per_step,
-            max_runs_per_step=self.max_runs_per_step,
-        )
-
-
-@dataclass(frozen=True)
 class JobLimits:
-    """The budgets of a harness recipe's jobs.
+    """The budgets of harness jobs.
 
     Values: every count is an integer ≥ 0, where 0 turns its limit off.
     ``max_steps`` caps automatic jobs; ``max_failure_streak`` skips
@@ -205,7 +125,7 @@ class JobLimits:
     ``max_model_calls_per_step`` caps one job's model calls;
     ``max_runs_per_step`` caps the runs the method's
     ``services.evaluate`` runs in one job.
-    Purpose: a harness recipe gives it to each job (``HarnessJobSettings``); the backend reads it in the job.
+    Purpose: ``HarnessJobSettings`` holds it; the backend reads it in the job.
     """
 
     max_steps: int = 0
@@ -249,18 +169,15 @@ def configured_tasks(evaluation: EvaluationSettings) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class HarnessJobSettings:
-    """What a harness recipe gives each of its jobs: the method, the evaluation and the limits.
+    """The settings of a harness job: the method, the evaluation and the limits.
 
-    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm``. ``evaluation`` is the recipe's
-    ``evolution.evaluation`` section, and ``limits`` its ``evolution`` counts. ``evaluation_class`` is the
-    ``package.module:ClassName`` of the ``Evaluation`` class that the recipe names
-    (``HarnessEvolutionRecipe.evaluation``) when ``evaluation.policy`` is that class's policy name; ``None`` is the
-    built-in class of ``evaluation.policy``. ``offline`` is True when the jobs roll out the imported train tasks.
-    Each field is a value of the recipe's configuration; the settings hold no object that runs, and
-    ``to_json`` and ``from_json`` are inverse on them.
-    Purpose: ``HarnessEvolutionRecipe.job_settings`` makes one; control puts ``to_json`` in each job's parameters
-    under ``harness``, and the harness training component builds the job's method, scorer and evaluation from
-    ``from_json``.
+    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm``. ``evaluation`` is how the job evaluates
+    its candidate, and ``limits`` its budgets. ``evaluation_class`` is the ``package.module:ClassName`` of an
+    ``Evaluation`` class whose policy name is ``evaluation.policy``; ``None`` is the built-in class of
+    ``evaluation.policy``. ``offline`` is True when the jobs roll out the imported train tasks.
+    The settings hold no object that runs, and ``to_json`` and ``from_json`` are inverse on them.
+    Purpose: the harness training component reads them from a job's parameters (``of_parameters``) and builds the
+    job's method, scorer and evaluation from them.
     """
 
     method: str | Mapping[str, Any]
@@ -347,18 +264,12 @@ class HarnessJobSettings:
         objective = parameters.get("objective")
         options = parameters.get("algorithm_options")
         if "evaluation" in parameters:
-            raise ValueError(
-                "a harness job's parameters choose its method, not its evaluation: the evaluation and its tasks come "
-                "from a harness recipe"
-            )
+            raise ValueError("a harness job's parameters choose its method, not its evaluation")
         if objective is None:
             if options is not None:
                 raise ValueError("parameters.algorithm_options of a harness job is the config of its objective")
             if recipe is None:
-                raise ValueError(
-                    "a harness job names its method: parameters.objective, such as reefine, or a harness recipe's "
-                    "parameters.harness"
-                )
+                raise ValueError("a harness job names its method: parameters.objective, such as reefine")
             return recipe
         if not isinstance(objective, str) or not objective:
             raise ValueError("parameters.objective of a harness job must name its method")
@@ -384,9 +295,7 @@ class HarnessJobSettings:
 
 
 __all__ = [
-    "DEPLOYMENT_KEYS",
     "TRAINING_DIR",
-    "EvolutionSettings",
     "HarnessDeploymentSettings",
     "HarnessJobSettings",
     "JobLimits",

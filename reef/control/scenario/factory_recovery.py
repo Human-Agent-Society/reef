@@ -153,7 +153,7 @@ def check_registered_components(
     """
     if components.single:
         if registered_components is not None and not registered_components.single:
-            # A flat recipe would serve the composed root as its one tree, and its next step would publish a head
+            # A flat deployment would serve the composed root as its one tree, and its next step would publish a head
             # without the other components.
             raise ReefError(
                 f"scenario {name!r} was registered with components {list(registered_components.names)}; "
@@ -172,15 +172,15 @@ def check_registered_components(
     if missing:
         raise ReefError(
             f"scenario {name!r} was registered with components {list(registered_components.names)}; "
-            f"the recipe also serves {missing}"
+            f"the deployment also serves {missing}"
         )
     unserved = [component for component in registered_components.names if component not in components.names]
     if unserved:
-        # A step carries forward the components that the recipe serves. A component that it does not serve would
-        # be missing from every later snapshot, and the head would then refuse the recipe that registered it.
+        # A step carries forward the components that the deployment serves. A component that it does not serve
+        # would be missing from every later snapshot, and the head would then refuse the deployment that registered it.
         raise ReefError(
             f"scenario {name!r} was registered with components {list(registered_components.names)}; "
-            f"the recipe does not serve {unserved}"
+            f"the deployment does not serve {unserved}"
         )
 
 
@@ -198,21 +198,20 @@ class RecoveredTrainerState:
 
 
 def decided_trainer_stores(
-    records: Sequence[CommitRecord], trained: tuple[str, ...], *, named: bool, unnamed_data: bool
+    records: Sequence[CommitRecord], trained: tuple[str, ...], *, unnamed_data: bool
 ) -> tuple[TrainerStores, bool]:
     """The ``TrainerStores`` of a scenario of several components that stored none, and whether they are certain.
 
-    ``records`` is its commit history, ``trained`` the components that its trainers train now, and ``named`` whether
-    a composite recipe gives each trainer its name. ``unnamed_data`` is whether a trainer with the key ``""`` left
-    samples or consumed records (``SampleStore.holds_unnamed``). It counts only without a history that tells the owner
-    (``told_owner``).
+    ``records`` is its commit history, and ``trained`` the components that its trainers train now. ``unnamed_data`` is
+    whether a trainer with the key ``""`` left samples or consumed records (``SampleStore.holds_unnamed``). It counts
+    only without a history that tells the owner (``told_owner``).
 
     - When the history tells the owner, it is that one. It keeps the key that its newest training commit used, or
       ``""`` without such a commit.
     - Otherwise, when a commit or ``unnamed_data`` has no component, the owner is unknown: the trainers of now do not
-      tell which trainer of an earlier recipe left it. The value is not certain, so control does not store it.
+      tell which earlier trainer left it. The value is not certain, so control does not store it.
     - Otherwise nothing is unnamed, so no trainer can get the data of another one: the owner is the one component that
-      the scenario trains, or ``weights``. Its key is ``""``, or the name with ``named`` or when its commits name it.
+      the scenario trains, or ``weights``. Its key is ``""``, or the name when its commits name it.
       The value is certain when a trainer trains: a process without the training backends stores nothing.
     """
     owner = told_owner(records)
@@ -228,7 +227,7 @@ def decided_trainer_stores(
     for record in reversed(records):
         if record.operation == "training" and record_component(record, stores) == owner:
             return TrainerStores(owner, record.component or ""), certain
-    return TrainerStores(owner, owner if named else ""), certain
+    return TrainerStores(owner), certain
 
 
 def told_owner(records: Sequence[CommitRecord]) -> str | None:
@@ -267,7 +266,7 @@ def recovered_trainer_states(
 
     In a scenario of one component, where ``stores`` is None, the only trainer owns every training commit. In a
     scenario of several, a trainer continues the state of its own component's commits alone, also after another
-    recipe trained the scenario (``record_component``). A trainer of no served component (``RECORDS_COMPONENT``)
+    trainer trained the scenario (``record_component``). A trainer of no served component (``RECORDS_COMPONENT``)
     only reads the records, and takes the newest state.
     Activations and new training starts carry no trainer state, so no
     trainer recovers from them. The records that a trainer's stored samples

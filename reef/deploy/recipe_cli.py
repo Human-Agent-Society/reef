@@ -83,31 +83,22 @@ def read_recipe_directory_manifest(directory: Path) -> None:
 
 
 def no_recipe_directory(path: Path) -> str:
-    """Why ``path``, which holds no ``recipe.yml``, is no recipe directory, with the command that takes it."""
+    """Why ``path``, which holds no ``recipe.yml``, is no recipe directory."""
     if not path.exists():
         return f"{path} does not exist: give the recipe directory, which holds recipe.yml"
     if path.is_file():
-        if path.suffix not in (".yml", ".yaml"):
-            return f"{path} is a file: give the recipe directory, which holds recipe.yml"
-        if is_recipe_manifest(path):
+        if path.suffix in (".yml", ".yaml") and is_recipe_manifest(path):
             return f"{path} is the manifest of a recipe directory: give the directory, {path.parent}"
-        return f"{path} is a file, and a recipe directory is needed. {mount_hint(path)}"
+        return f"{path} is a file: give the recipe directory, which holds recipe.yml"
     other = path / "recipe.yaml"
-    if not other.is_file():
-        return f"{path} holds no recipe.yml: it is no recipe directory"
-    if is_recipe_manifest(other):
+    if other.is_file() and is_recipe_manifest(other):
         return f"{path} holds no recipe.yml: rename {other} to recipe.yml"
-    return f"{path} holds no recipe.yml: it is no recipe directory. {mount_hint(other)}"
-
-
-def mount_hint(path: Path) -> str:
-    """The command that takes the recipe file ``path``."""
-    return f"To mount a recipe file, run: reef scenario mount SCENARIO {path}"
+    return f"{path} holds no recipe.yml: it is no recipe directory"
 
 
 def is_recipe_manifest(path: Path) -> bool:
-    """Whether the YAML file ``path`` has the key ``schema``, as the manifest of a recipe directory has and a recipe
-    file has not. ``DeployConfigError`` for a file that is no YAML object."""
+    """Whether the YAML file ``path`` has the key ``schema``, as the manifest of a recipe directory has.
+    ``DeployConfigError`` for a file that is no YAML object."""
     return "schema" in load_config(path, interpolate_env=False)
 
 
@@ -116,7 +107,7 @@ class ReefServer:
 
     Values: ``url`` is the server's base URL, which starts with ``http://`` or ``https://``; ``token`` the service
     token, or None for a server without one; ``timeout_s`` the seconds of one request. ``DeployConfigError`` for
-    another ``url``, and for a ``token`` that no HTTP header can hold. Purpose: the ``reef recipe`` and ``reef scenario``
+    another ``url``, and for a ``token`` that no HTTP header can hold. Purpose: the ``reef recipe``
     commands call it.
     """
 

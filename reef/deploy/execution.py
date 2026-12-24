@@ -44,18 +44,16 @@ def process_resources(settings: ExecutorSettings, process: Mapping[str, Any]) ->
 
 
 def process_executor_selection(config: Mapping[str, Any], process: Mapping[str, Any]) -> ExecutorSelection:
-    # A process's role names the execution.<role> selector it defaults to; only the generator has its own.
-    role = process.get("role", "services")
     settings = (
         executor_settings(config, process["executor"])
         if "executor" in process
-        else role_executor_settings(config, role)
+        else role_executor_settings(config, "services")
     )
     resources = process_resources(settings, process)
     local_cuda = process.get("cuda") is not None or "CUDA_VISIBLE_DEVICES" in (process.get("env") or {})
     return select_executor(
         settings,
-        role=role,
+        role="services",
         requires_resources=bool(resources),
         local_cuda=local_cuda,
         in_ray_placement_group=settings.backend == "auto" and not local_cuda and in_ray_placement_group(),
@@ -169,8 +167,6 @@ def validate_processes(config: Mapping[str, Any], config_path: str | Path) -> li
         for field in ("cwd", "endpoint", "advertise_host"):
             if field in process and not isinstance(process[field], str):
                 raise DeployConfigError(f"process {process['name']!r}: {field} must be a string")
-        if process.get("role", "services") not in ("services", "generator"):
-            raise DeployConfigError(f"process {process['name']!r}: role must be services or generator")
         if not isinstance(process.get("env", {}), Mapping):
             raise DeployConfigError(f"process {process['name']!r}: env must be an object")
         try:

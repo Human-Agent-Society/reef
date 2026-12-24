@@ -1,10 +1,6 @@
-# The recipe of weights.yaml beside this file, with an activation rule class of its own. The class is a test double
-# of this repository. The guide "Production interfaces" shows lines of this file, and
-# tests/contributing/test_guide_code_blocks.py builds the rule of its activation section.
-recipe:
-  implementation: reef.plugins.samples:WeightTrainingRecipe
-  jobs:
-    job-samples: 4
+# The activation setting of a scenario on weights.yaml beside this file, with a rule class of its own. The class is a
+# test double of this repository. The guide "Production interfaces" shows lines of this file, and
+# tests/contributing/test_guide_code_blocks.py builds the rule.
 activation:
   # The activation rule: an ActivationRule class. Its from_config gets config.
   module: tests.support.activation_rule_plugin:ComponentRule

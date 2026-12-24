@@ -18,7 +18,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.core.http.records import normalize_request_payload
-from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
@@ -186,24 +185,6 @@ def test_json_schema_score_is_optional_with_a_default_and_null_means_the_default
     assert "description" not in unscored and "required" not in unscored
 
 
-def test_json_schema_of_any_component_report_is_any_of_the_component_schemas() -> None:
-    report_type = any_component_report((ScoredRolloutReport, TeacherContextReport))
-    members = []
-    for member in (ScoredRolloutReport, TeacherContextReport):
-        member_schema = member.json_schema()
-        member_schema.pop("$schema")
-        members.append(member_schema)
-    assert report_type.json_schema() == {
-        "$schema": JSON_SCHEMA_DIALECT,
-        "title": "AnyOfScoredRolloutReportTeacherContextReport",
-        "anyOf": members,
-    }
-    validator = jsonschema.Draft202012Validator(report_type.json_schema())
-    assert validator.is_valid({"score": 1.0}) and validator.is_valid({"metadata": {"teacher_context": "demo"}})
-    assert not validator.is_valid({"metadata": {"teacher_context": 3}})
-    assert not jsonschema.Draft202012Validator(AnyComponentReport.json_schema()).is_valid({"score": 1.0})
-
-
 #: A body that control takes for each concrete report type that Reef and the recipes ship.
 SHIPPED_REPORT_BODIES: dict[str, dict[str, Any]] = {
     "ScoredRolloutReport": {"score": 0.5},
@@ -223,9 +204,7 @@ def shipped_report_types() -> list[type[Report]]:
     while pending:
         report_type = pending.pop()
         pending.extend(report_type.__subclasses__())
-        if report_type.__module__.startswith(("reef.", "recipes.")) and not issubclass(
-            report_type, AnyComponentReport
-        ):
+        if report_type.__module__.startswith(("reef.", "recipes.")):
             found.append(report_type)
     return sorted(set(found), key=lambda report_type: report_type.__name__)
 

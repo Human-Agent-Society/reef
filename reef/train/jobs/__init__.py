@@ -22,12 +22,9 @@ and names the class in its attribute ``jobs``; every other recipe keeps the defa
 * ``DistillJobData`` (``distill.py``): samples as they come; the distillation
   samples classes use it.
 * ``TraceJobData`` (``traces.py``): harness evolution's trace samples as they
-  come, in every training mode, and ``TrainTaskJobData``: offline harness
-  evolution, which also trains the scenario's imported train tasks.
+  come, in every training mode.
 * ``SFTJobData`` (``sft.py``): the SFT recipe's samples as they come, with uploaded ATIF trajectories and
   imported train tasks.
-* ``GeneratedTaskJobData`` (``generated_tasks.py``): the generated tasks of the next job as one task job.
-* ``DatasetJobData`` (``dataset.py``): one job with no samples for each training request of the dataset recipe.
 
 Everything numeric about a method, such as advantages and the loss family,
 lives in its backend training objective, not here. The package depends only

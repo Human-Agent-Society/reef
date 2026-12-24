@@ -6,7 +6,6 @@ PYD002|reef/inference/types.py|InferenceStream.__init__|close
 PYD002|reef/train/slime_backend/reef_adapters/training_job/storage.py|CheckpointStorage.__init__|measure,disk_usage
 # Existing first-party attribute probing outside third-party boundary adapters.
 PYD007|reef/control/recipe/interface/algorithm.py|RecipeFacts.__post_init__|getattr
-PYD007|reef/control/recipe/registry.py|recipe_class_for|getattr
 PYD007|reef/core/config.py|ConfiguredFactory.named|getattr
 PYD007|reef/core/messages.py|DeclarativeMessage.__post_init__|getattr
 PYD007|reef/core/messages.py|DeclarativeMessage.to_json|getattr

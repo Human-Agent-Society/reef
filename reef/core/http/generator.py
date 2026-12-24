@@ -6,23 +6,14 @@ A task has the form of ``reef.core.tasks.document``, so a client needs no Harbor
 from __future__ import annotations
 
 import base64
-import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypedDict
 
 from reef.core.http.routes import Route, check_routes
-from reef.core.records_types import stored_record_artifact_id
 from reef.core.tasks.document import BINARY_FILE_KEY
 from reef.protocol.base import ReefError
-from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.samples.generator import (
-    DesignerRequest,
-    OracleResult,
-    RolloutTurn,
-    TaskGenerationRequest,
-    TaskRollout,
-)
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, RolloutTurn, TaskRollout
 
 HEALTH = Route("GET", "/healthz")
 PROPOSE = Route("POST", "/proposals")
@@ -58,15 +49,6 @@ def checked_string_list(document: Mapping[str, object], key: str, *, label: str)
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise WireError(f"{label}: {key!r} must be a list of strings")
     return [str(item) for item in value]
-
-
-def checked_text_files(document: Mapping[str, object], key: str, *, label: str) -> dict[str, str]:
-    value = document.get(key, {})
-    if not isinstance(value, Mapping) or any(
-        not isinstance(name, str) or not isinstance(text, str) for name, text in value.items()
-    ):
-        raise WireError(f"{label}: {key!r} must map file names to text")
-    return {str(name): text for name, text in value.items()}
 
 
 def checked_task_files(document: Mapping[str, object], key: str, *, label: str) -> dict[str, str | bytes]:
@@ -105,34 +87,6 @@ def designer_request_document(request: DesignerRequest) -> dict[str, object]:
     }
 
 
-def source_records_from_document(fields: Mapping[str, object], *, scenario: str) -> tuple[AgentRecord, ...]:
-    """Read complete source records and reject sources from another scenario."""
-    sources = fields.get("source_records", [])
-    if not isinstance(sources, list):
-        raise WireError("source_records must be a list of record objects")
-    records: list[AgentRecord] = []
-    for source in sources:
-        record = checked_object(source, "a source record")
-        if checked_string(record, "scenario", label="a source record") != scenario:
-            raise WireError("source records must belong to the proposal's scenario")
-        created_at = record.get("created_at")
-        if isinstance(created_at, bool) or not isinstance(created_at, (int, float)) or not math.isfinite(created_at):
-            raise WireError("a source record's created_at must be a finite number")
-        payload = checked_object(record.get("payload"), "a source record's payload")
-        records.append(
-            AgentRecord(
-                agent_record_id=checked_string(record, "agent_record_id", label="a source record"),
-                scenario=scenario,
-                request_type=RequestType(checked_string(record, "request_type", label="a source record")),
-                payload=payload,
-                created_at=float(created_at),
-                references=tuple(checked_string_list(record, "references", label="a source record")),
-                artifact_id=stored_record_artifact_id(record, payload),
-            )
-        )
-    return tuple(records)
-
-
 class TaskFields(TypedDict):
     """Decoded task constructor arguments. Harbor checks their contents before accepting a task."""
 
@@ -159,15 +113,6 @@ def task_fields(document: object) -> TaskFields:
         metadata={str(key): value for key, value in metadata.items()},
         source_agent_record_ids=tuple(sources),
     )
-
-
-def oracle_document(result: OracleResult) -> dict[str, object]:
-    return {
-        "is_solvable": result.is_solvable,
-        "reason": result.reason,
-        "oracle_reward": result.oracle_reward,
-        "nop_reward": result.nop_reward,
-    }
 
 
 def oracle_from_document(document: object) -> OracleResult:
@@ -199,28 +144,6 @@ def checked_reward_map(value: Mapping[object, object], label: str) -> dict[str, 
             raise WireError(f"{label} must map names to numbers")
         result[str(name)] = float(reward)
     return result
-
-
-def rollout_document(rollout: TaskRollout) -> dict[str, object]:
-    """One rollout as JSON: what the verifier said and what reached Reef. It has ``extra_instructions`` only when
-    the rollout added text after the task's instruction."""
-    document: dict[str, object] = {
-        "task_path": str(rollout.task_path),
-        "name": rollout.name,
-        "rollout_id": rollout.rollout_id,
-        "reward": rollout.reward,
-        "rewards": dict(rollout.rewards),
-        "error": rollout.error,
-        "receipts": list(rollout.receipts),
-        "failed_calls": rollout.failed_calls,
-        "aborted_calls": rollout.aborted_calls,
-        "report_agent_record_ids": list(rollout.report_agent_record_ids),
-        "trial_uri": rollout.trial_uri,
-        "turns": [{"request": dict(turn.request), "response": dict(turn.response)} for turn in rollout.turns],
-    }
-    if rollout.extra_instructions:
-        document["extra_instructions"] = list(rollout.extra_instructions)
-    return document
 
 
 def rollout_from_document(document: object) -> TaskRollout:
@@ -266,59 +189,6 @@ def rollout_from_document(document: object) -> TaskRollout:
         aborted_calls=aborted_calls,
         extra_instructions=tuple(extra_instructions),
     )
-
-
-def checked_tags(value: object) -> dict[str, str]:
-    if value is None:
-        return {}
-    tags = checked_object(value, "tags")
-    if any(not isinstance(item, str) for item in tags.values()):
-        raise WireError("tags must map names to strings")
-    return {name: str(item) for name, item in tags.items()}
-
-
-def checked_count(value: object, label: str, *, minimum: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise WireError(f"{label} must be an integer of at least {minimum}")
-    return value
-
-
-def designer_request(body: Mapping[str, object]) -> tuple[str, DesignerRequest]:
-    """Decode one proposal and reject records outside its scenario."""
-    fields = checked_object(body.get("request"), "request")
-    scenario = checked_string(body, "scenario", label="a proposal")
-    skill = fields.get("skill")
-    grounding = fields.get("grounding")
-    request = DesignerRequest(
-        inputs=TaskGenerationRequest(
-            source_records=source_records_from_document(fields, scenario=scenario),
-            description=checked_string(fields, "target", label="request"),
-            asset_files=checked_text_files(fields, "asset_files", label="request"),
-        ),
-        skill=skill if isinstance(skill, str) else None,
-        difficulty=str(fields.get("difficulty", "medium")),
-        turn_limit=checked_count(fields.get("turn_limit", DesignerRequest.turn_limit), "turn_limit", minimum=2),
-        grounding=grounding if isinstance(grounding, str) else None,
-        experience_text=str(fields.get("experience_text", "")),
-    )
-    return scenario, request
-
-
-def report_fields(body: Mapping[str, object]) -> tuple[str, float, dict[str, object]]:
-    """Read the score and metadata for one proposal receipt."""
-    scenario = checked_string(body, "scenario", label="a report")
-    score = body.get("score")
-    if isinstance(score, bool) or not isinstance(score, (int, float)):
-        raise WireError("score must be a number")
-    metadata = checked_object(body.get("metadata", {}), "metadata")
-    return scenario, score, metadata
-
-
-def job_document(
-    job_id: str, kind: str, state: str, result: dict[str, object] | None, error: str
-) -> dict[str, object]:
-    """Return the poll response while a job runs and after completion."""
-    return {"id": job_id, "kind": kind, "state": state, "result": result, "error": error}
 
 
 def propose_body(

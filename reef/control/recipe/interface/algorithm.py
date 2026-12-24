@@ -85,8 +85,7 @@ class RecipeFacts:
     ``generation`` is the settings of the recipe's generation runner (``GenerationSettings``), or None for a recipe
     that generates no tasks (``GenerateTasks``). ``task_jobs_only`` says whether every job of the recipe is a task job
     (``Jobs.task_jobs_only``); control reads it of a jobs class that it does not import, one of a recipe source.
-    ``commands`` is the set of the non-empty names of the commands that a client can give the recipe
-    (``CommandGiven``); control refuses every other command.
+    ``commands`` is the set of the non-empty names of the commands that a client can give the recipe.
     Purpose: ``RecipeAlgorithm.facts`` holds it, so that control reads no object of the recipe (RFC #1861
     step 2).
     """

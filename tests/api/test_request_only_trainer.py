@@ -59,7 +59,7 @@ def test_a_scenario_without_a_recipe_trains_the_samples_that_a_request_names(dis
                     await asyncio.sleep(0.02)
             assert sorted(sample.trajectory["session_id"] for sample in batches[0].samples) == ["t1", "t2"]
             settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()
-            assert settings["training_mode"] == "manual" and settings["recipe"] is None
+            assert "training_mode" not in settings and "recipe" not in settings
 
     asyncio.run(run())
 

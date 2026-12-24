@@ -135,9 +135,7 @@ class AutomaticEvaluations:
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
         registry = self.access.registry
-        # Under the lock: a change of the recipe stores its settings first, and puts the old ones back when it fails.
-        with registry.lock_for(new.scenario):
-            stored = registry.storage.read_settings(new.scenario).artifact_evaluation
+        stored = registry.storage.read_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
         with self.access.locked(new.scenario) as current:

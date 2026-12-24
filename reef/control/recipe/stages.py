@@ -1,13 +1,8 @@
-"""The stage classes of a weight-training recipe: its samples class and its jobs class, with their configs.
+"""The stage classes of a trainer's pipeline: its samples class and its jobs class, with their configs.
 
-``PipelineSpec`` names a recipe's default classes, and ``PipelineSettings`` the classes and configs that a scenario
-builds, after the deployment's ``pipeline`` section (``pipeline_section``) and a scenario's ``samples_config``. Control
-builds a trainer's pipeline from them (``reef.control.trainers.pipeline.TrainingPipeline.of``).
-
-A section with ``source`` (``{"sha256": digest}``) names a recipe source, a package that a workspace uploaded
-(``reef.control.recipe.sources``). Its stages that name a ``module`` come from that package: control keeps them as
-names (``NamedStage``) and never imports them, and the recipe process imports them from the source (gap 7 of RFC
-#1861).
+Control builds a trainer's pipeline from ``PipelineSettings``
+(``reef.control.trainers.pipeline.TrainingPipeline.of``). The scenario factory names the classes of a request trainer
+(``reef.control.scenario.factory.request_trainer_spec``).
 """
 
 from __future__ import annotations
@@ -15,205 +10,44 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from typing import Any
+from dataclasses import dataclass, field
 
-from reef.control.recipe.sources import RecipeSourceError, check_source_digest
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference, class_reference
-from reef.samples.base import NoSamples, Samples
-from reef.train.jobs.base import Jobs, NoJobData
-
-
-#: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
-#: class.
-PIPELINE_STAGES = ("samples", "jobs")
-#: The key of the ``pipeline`` section that names the recipe source of its stages.
-SOURCE_KEY = "source"
-
-
-def check_max_artifact_lag(value: object, setting: str) -> int:
-    """``value`` as a staleness bound: a non-negative int, or a string of digits as a recipe file can give it.
-    ``PluginConfigError`` names ``setting`` for any other value."""
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise PluginConfigError(f"{setting} must be a non-negative int, got {value!r}")
-    return value
-
-
-@dataclass(frozen=True)
-class NamedStage:
-    """A stage class of a recipe source, by name: control does not import it.
-
-    Values: ``module`` is the class's ``package.module:ClassName``, and ``config`` the config that the class parses.
-    Purpose: the stages of a recipe with a source hold one for each stage that names a module; the recipe process
-    imports the class from the source (``reef.control.recipe.host``).
-    """
-
-    module: str
-    config: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        name, separator, attribute = self.module.partition(":") if isinstance(self.module, str) else ("", "", "")
-        if not separator or not name or not attribute:
-            raise PluginConfigError(f"{self.module!r} must be 'package.module:ClassName'")
-
-
-#: A stage of a pipeline: a class that control imported, or a class of a recipe source by name.
-StageReference = PluginReference | NamedStage
-
-
-def stage_class_name(stage: StageReference) -> str:
-    """The ``package.module:ClassName`` of the class of ``stage``."""
-    if isinstance(stage, NamedStage):
-        return stage.module
-    return class_reference(stage.plugin_class)
-
-
-@dataclass(frozen=True)
-class PipelineSpec:
-    """A recipe's default stage classes. A deployment's ``pipeline`` section can name others."""
-
-    samples: type[Samples] = NoSamples
-    jobs: type[Jobs] = NoJobData
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
+from reef.samples.base import Samples
+from reef.train.jobs.base import Jobs
 
 
 @dataclass(frozen=True)
 class PipelineSettings:
-    """The two stages of a recipe's pipeline: each stage's class and its config.
+    """The two stages of a trainer's pipeline: each stage's class and its config.
 
-    Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each
-    with the config that the class parses. ``environ`` is the environment that the stages read.
-    ``max_artifact_lag`` is a non-negative int or None (``WeightAlgorithm.max_artifact_lag``). ``source`` is the
-    digest of the recipe source of the stages that are ``NamedStage``, or None when every stage is a class that
-    control imported. The constructor refuses a reference to another class, a named stage without a source, a
-    source that no stage uses, and a samples config that sets the removed ``max_staleness``, with
-    ``PluginConfigError``.
+    Values: ``samples`` names a ``Samples`` class and ``jobs`` a ``Jobs`` class, each with the config that the class
+    parses. ``environ`` is the environment that the stages read. ``max_artifact_lag`` is a non-negative int: how many
+    artifacts a sample may lag behind the served one before it is stale; None judges no sample stale. The constructor
+    raises ``PluginConfigError`` for a reference to another class or another bound.
 
-    It comes from the deployment's ``pipeline`` section over the recipe's
-    ``PipelineSpec``. Each key of the section is ``{module, config}``; a key
-    without ``module`` configures the recipe's own class, and a missing key
-    builds it with no config. Reading the section imports and checks each
-    class; a stage parses its config when a scenario builds it, in pipeline
-    order.
+    Purpose: a stage parses its config when a scenario builds its trainer, the samples class first.
     """
 
-    samples: StageReference
-    jobs: StageReference
+    samples: PluginReference
+    jobs: PluginReference
     environ: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
-    #: How many artifacts a sample may lag behind the served one before it is stale; None judges no sample stale. The
-    #: recipe gives it from its algorithm (``Recipe.stages``).
     max_artifact_lag: int | None = 0
-    #: The digest of the recipe source whose classes the named stages are; None for a pipeline of installed classes.
-    source: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.samples, NamedStage):
-            Samples.referenced_class(self.samples)
-        if not isinstance(self.jobs, NamedStage):
-            Jobs.referenced_class(self.jobs)
-        named = isinstance(self.samples, NamedStage) or isinstance(self.jobs, NamedStage)
-        if self.source is None and named:
-            raise PluginConfigError("a stage named by its module alone needs pipeline.source")
-        if self.source is not None:
-            try:
-                check_source_digest(self.source)
-            except RecipeSourceError as exc:
-                raise PluginConfigError(f"pipeline.source.sha256: {exc}") from exc
-            if not named:
-                raise PluginConfigError("pipeline.source names a recipe source, and no stage names a module of it")
+        Samples.referenced_class(self.samples)
+        Jobs.referenced_class(self.jobs)
         lag = self.max_artifact_lag
         if lag is not None and (isinstance(lag, bool) or not isinstance(lag, int) or lag < 0):
             raise PluginConfigError(f"max_artifact_lag must be a non-negative int or None, got {lag!r}")
-        if {"max_staleness", "max-staleness"} & set(self.samples.config):
-            raise PluginConfigError(
-                "recipe.samples.max_staleness was removed: the recipe's algorithm says how old a sample may be. "
-                "Remove the key from the recipe file, or from a scenario's samples_config with "
-                "POST /reef/scenarios/{scenario}/update, and set recipe.algorithm.max-artifact-lag."
-            )
-
-    @classmethod
-    def from_setting(cls, value: object, *, spec: PipelineSpec, environ: Mapping[str, str]) -> PipelineSettings:
-        """Read the ``pipeline`` section over ``spec``; ``None`` is the recipe's stages with no config. With a
-        ``source``, each stage that names a module is a ``NamedStage``, which imports nothing."""
-        section = pipeline_section(value)
-        samples, jobs = section.get("samples"), section.get("jobs")
-        source = pipeline_source(section.get(SOURCE_KEY))
-        if source is not None:
-            return cls(
-                samples=stage_reference(spec.samples, samples, "samples") or named_stage(samples, "samples"),
-                jobs=stage_reference(spec.jobs, jobs, "jobs") or named_stage(jobs, "jobs"),
-                environ=dict(environ),
-                source=source,
-            )
-        return cls(
-            samples=stage_reference(spec.samples, samples, "samples")
-            or Samples.reference(samples, setting="pipeline.samples"),
-            jobs=stage_reference(spec.jobs, jobs, "jobs") or Jobs.reference(jobs, setting="pipeline.jobs"),
-            environ=dict(environ),
-        )
-
-    def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
-        """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
-        return replace(self, samples=replace(self.samples, config={**self.samples.config, **config}))
-
-
-def pipeline_section(value: object) -> dict[str, Any]:
-    """A copy of the ``pipeline`` section ``value``. ``None`` is an empty section.
-
-    ``PluginConfigError``: the section is not a mapping, or it has a key that names no stage and is not ``source``.
-    """
-    if value is None:
-        return {}
-    keys = (*PIPELINE_STAGES, SOURCE_KEY)
-    if not isinstance(value, Mapping):
-        raise PluginConfigError(f"pipeline must be a mapping with {', '.join(keys)}")
-    unknown = sorted(str(key) for key in value if key not in keys)
-    if unknown:
-        raise PluginConfigError(f"pipeline has unknown key(s) {', '.join(unknown)}; expected {', '.join(keys)}")
-    return dict(value)
-
-
-def pipeline_source(value: object) -> str | None:
-    """The digest that the ``source`` of a ``pipeline`` section names, ``{"sha256": digest}``; None for no source.
-    ``PluginConfigError`` for another value."""
-    if value is None:
-        return None
-    if not isinstance(value, Mapping) or set(value) != {"sha256"}:
-        raise PluginConfigError('pipeline.source must be {"sha256": digest}, the recipe source of the stages')
-    try:
-        return check_source_digest(value["sha256"])
-    except RecipeSourceError as exc:
-        raise PluginConfigError(f"pipeline.source.sha256: {exc}") from exc
-
-
-def named_stage(value: object, stage: str) -> NamedStage:
-    """The stage ``{module, config}`` of a section with a source, by name."""
-    if not isinstance(value, Mapping):
-        raise PluginConfigError(f"pipeline.{stage} must be a mapping with module and config")
-    unknown = sorted(str(key) for key in value if key not in ("module", "config"))
-    if unknown:
-        raise PluginConfigError(
-            f"pipeline.{stage} has unknown key(s) {', '.join(unknown)}; expected module and config"
-        )
-    config = value.get("config", {})
-    if not isinstance(config, Mapping):
-        raise PluginConfigError(f"pipeline.{stage}.config must be a mapping")
-    try:
-        return NamedStage(value["module"], dict(config))
-    except PluginConfigError as exc:
-        raise PluginConfigError(f"pipeline.{stage}.module {exc}") from exc
 
 
 def staleness_rule(stages: PipelineSettings) -> str:
     """The name of the staleness rule of a pipeline: a digest of its samples class, the class's config and the
-    staleness bound, as canonical JSON, and the recipe source when the pipeline has one. Two pipelines with one name
-    judge the same samples alike."""
-    rule: dict[str, Any] = {} if stages.source is None else {"source": stages.source}
+    staleness bound, as canonical JSON. Two pipelines with one name judge the same samples alike."""
     text = json.dumps(
         {
-            **rule,
-            "class": stage_class_name(stages.samples),
+            "class": class_reference(stages.samples.plugin_class),
             "config": stages.samples.config,
             "max_artifact_lag": stages.max_artifact_lag,
         },
@@ -221,20 +55,3 @@ def staleness_rule(stages: PipelineSettings) -> str:
         default=str,
     )
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-def stage_reference(default: type[Plugin], value: object, stage: str) -> PluginReference | None:
-    """The recipe's class for one stage of the ``pipeline`` section, absent or ``{config}``; None when it names a module."""
-    if value is None:
-        return PluginReference(default, {})
-    if not isinstance(value, Mapping) or "module" in value:
-        return None
-    unknown = sorted(str(key) for key in value if key != "config")
-    if unknown:
-        raise PluginConfigError(
-            f"pipeline.{stage} has unknown key(s) {', '.join(unknown)}; expected module and config"
-        )
-    config = value.get("config", {})
-    if not isinstance(config, Mapping):
-        raise PluginConfigError(f"pipeline.{stage}.config must be a mapping")
-    return PluginReference(default, dict(config))

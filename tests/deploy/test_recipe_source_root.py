@@ -1,7 +1,6 @@
 """``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook class such as ``recipes.beta.spade:SpadeTaskGenerator``, which a mounted recipe
-file names, is not pip-installed; the ``recipes`` package lives above the
+A cookbook class that a deployment file names is not pip-installed; the ``recipes`` package lives above the
 ``serve.yaml`` of the deployment. The orchestrator resolves that directory
 from the config file and exports it, so example launchers no longer hand-roll
 ``PYTHONPATH``.
@@ -111,7 +110,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     """End to end: a service started from an example directory imports the
     cookbook package without the launcher exporting ``PYTHONPATH``."""
     root, config_path = _checkout(tmp_path)
-    (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe.base import Recipe\n")
+    (root / "recipes" / "probe_method.py").write_text("from reef.core.plugins import Plugin\n")
     marker = tmp_path / "imported_from.txt"
     probe = (
         "import recipes.probe_method as m, pathlib, sys, time; "
