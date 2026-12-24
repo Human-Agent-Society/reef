@@ -797,13 +797,14 @@ def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("confirmed", [True, False], ids=["sandboxes-gone", "worker-stops-first"])
+@pytest.mark.parametrize("close_error", [RuntimeError("the cleanup failed"), asyncio.CancelledError()])
 def test_an_error_of_a_closing_preparation_keeps_the_hand_back_of_a_moved_attempt(
-    quick_handoffs: None, tmp_path: Path, confirmed: bool
+    quick_handoffs: None, tmp_path: Path, confirmed: bool, close_error: BaseException
 ) -> None:
     case = HandoffCase(tmp_path)
     if not confirmed:
         case.service.stop_answers = [False]
-    worker = case.worker(rollout_preparer=RecordingPreparer(close_error=RuntimeError("the cleanup failed")))
+    worker = case.worker(rollout_preparer=RecordingPreparer(close_error=close_error))
 
     def request_move() -> None:
         case.wait_for_sandboxes(1)

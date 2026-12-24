@@ -75,7 +75,7 @@ class RolloutPreparer(ABC):
         or another error that ends an attempt without a count. After any other end, the attempt keeps that end, and
         the worker logs the error of the close: a failure keeps its cause, and when the worker stops, hands the rollout
         back after a move of its sandboxes, or lost its lease, the rollout goes back to the queue, and the attempt does
-        not count."""
+        not count. An ``asyncio.CancelledError`` of the block counts as an error of the block."""
 
 
 __all__ = ["PreparedRollout", "RolloutPreparer"]

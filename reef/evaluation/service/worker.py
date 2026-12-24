@@ -48,7 +48,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Iterator, Mapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
@@ -254,42 +253,50 @@ UNCOUNTED_ENDS = (WorkerStoppedError, ItemHandedBackError, WorkLeaseLostError, I
 
 
 @contextlib.contextmanager
-def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iterator[PreparedRollout]:
-    """Open ``preparation`` and give its ``PreparedRollout``; close it with the end of the attempt.
+def preparation_of(preparer: RolloutPreparer, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+    """Open ``preparer.prepare(rollout, attempt)`` and give its ``PreparedRollout``; close it with the end of the
+    attempt.
 
-    An ``Exception`` of the close does one of two things, by the end of the attempt:
+    ``QueueWorker`` catches no ``BaseException`` that is no ``Exception``, so an ``asyncio.CancelledError`` of the
+    preparer counts as an error of the preparer here: one of the opening block fails the attempt as a ``ReefError``,
+    and one of the close is an error of the close. An error of the close does one of two things, by the end of the
+    attempt:
 
     - After a score or a wait for capacity (``ItemDeferredError``), it replaces that end, and the attempt fails. A
-      close error that would not fail the attempt (``UNCOUNTED_ENDS``) fails it as a ``ReefError``: a close never makes
-      an attempt wait or go back without a count.
-    - After any other end, the attempt keeps it, and the worker logs the close error. A failure keeps its cause, such
-      as a provider that refused the calls. A stop, a hand-back or a lost lease does not become a counted failure,
-      which could end the rollout for good while a record of sandboxes to stop stays in it.
+      close error that would not fail the attempt (``UNCOUNTED_ENDS``, or a cancellation) fails it as a
+      ``ReefError``: a close never makes an attempt wait or go back without a count.
+    - After any other end, the attempt keeps it, with its cause, and the worker logs the close error. A failure keeps
+      its cause, such as a provider that refused the calls. A stop, a hand-back or a lost lease does not become a
+      counted failure, which could end the rollout for good while a record of sandboxes to stop stays in it.
 
-    A ``BaseException`` of the close that is no ``Exception``, such as ``KeyboardInterrupt``, replaces each end, as it
-    does at every other step of the attempt."""
+    Any other ``BaseException`` of the preparer, such as ``KeyboardInterrupt``, replaces each end, as it does at every
+    other step of the attempt."""
     with contextlib.ExitStack() as opened:
-        prepared = opened.enter_context(preparation)
+        try:
+            prepared = opened.enter_context(preparer.prepare(rollout, attempt))
+        except asyncio.CancelledError as exc:
+            raise ReefError("the rollout preparer was cancelled while it opened") from exc
         replaced: BaseException | None = None
         try:
             yield prepared
         except ItemDeferredError as end:
             replaced = end
         except Exception as end:
+            cause = end.__cause__
             try:
                 opened.__exit__(type(end), end, end.__traceback__)
-            except Exception as close_error:
+            except (Exception, asyncio.CancelledError) as close_error:
                 if close_error is end:
                     raise
                 logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
-                raise end from close_error
+                raise end from cause
             raise
         try:
             if replaced is None:
                 opened.close()
             else:
                 opened.__exit__(type(replaced), replaced, replaced.__traceback__)
-        except UNCOUNTED_ENDS as close_error:
+        except (*UNCOUNTED_ENDS, asyncio.CancelledError) as close_error:
             if close_error is replaced:
                 raise
             raise ReefError(
@@ -609,7 +616,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 no_harness = {"agent": None, "tree": None}
                 # A JSON text: the preparer can change the rollout's mappings in place, and 1 == True in Python.
                 queued_fields = json.dumps({**rollout.to_json(), **no_harness}, sort_keys=True)
-                prepared = resources.enter_context(preparation_of(self.rollout_preparer.prepare(rollout, attempt)))
+                prepared = resources.enter_context(preparation_of(self.rollout_preparer, rollout, attempt))
                 if json.dumps({**prepared.rollout.to_json(), **no_harness}, sort_keys=True) != queued_fields:
                     raise ItemFailedError("the rollout preparer changed more than the harness of the rollout")
             rollout = prepared.rollout

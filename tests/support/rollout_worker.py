@@ -210,7 +210,7 @@ class RecordingPreparer(RolloutPreparer):
     (``RecordedLab``) and ``"close"``. ``close_error`` is raised as the block closes, when it is not None.
     """
 
-    def __init__(self, changes: Mapping[str, object] | None = None, close_error: Exception | None = None) -> None:
+    def __init__(self, changes: Mapping[str, object] | None = None, close_error: BaseException | None = None) -> None:
         self.changes = dict(changes or {})
         self.close_error = close_error
         self.events: list[object] = []
