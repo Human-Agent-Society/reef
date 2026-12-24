@@ -366,8 +366,11 @@ Sampling and chat
 - ``rollout-max-context-len`` and ``sglang-context-length`` limit the prompt and reply together. If both are set,
   the smaller limit applies. When the prompt fills the window, the default agent stops and the verifier scores
   its work so far.
-- A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches the
-  tokens that train.
+- A reply that ends at a ``rollout-stop`` string that is not a special token keeps that string, unlike an OpenAI
+  reply. The text then matches the tokens that train.
+- The text of a reply has no special tokens, also with ``rollout-skip-special-tokens: false``. The chat template puts
+  the end-of-turn token back in the next prompt, so that token still trains. An earlier reply with another special
+  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt. That reply does not train.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
 
 Scores and excluded rollouts

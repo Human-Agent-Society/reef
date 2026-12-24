@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -310,7 +311,25 @@ class TinkerSDKClient(TinkerClient):
         self._check_info(info, start.state_path)
         return service.create_training_client_from_state_with_optimizer(start.state_path)
 
-    def _run_steps(
+    def datum(self, row: TokenRow, inputs: Mapping[str, list[Any] | MatrixInput]) -> object:
+        """The SDK ``Datum`` of ``row``: the model reads its tokens but the last, and the loss reads ``inputs``."""
+        return self._sdk.Datum(
+            model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
+            loss_fn_inputs={
+                key: (
+                    self._sdk.TensorData(
+                        data=[number for row_values in item.rows for number in row_values],
+                        dtype=item.dtype,
+                        shape=[len(item.rows), len(item.rows[0])],
+                    )
+                    if isinstance(item, MatrixInput)
+                    else item
+                )
+                for key, item in inputs.items()
+            },
+        )
+
+    def run_steps(
         self,
         trainer: Any,
         steps: Sequence[Sequence[TokenRow]],
@@ -319,31 +338,27 @@ class TinkerSDKClient(TinkerClient):
         *,
         kl_coef: float,
     ) -> list[Mapping[str, float]]:
+        """Train one optimizer step per entry of ``steps``, in order, and return each step's metrics in that order.
+
+        A rollout log probability that ``loss`` reads and a row lacks comes from the weights before the first step.
+        The next step is built and submitted while a step runs, so that the service does not wait for Reef between
+        two steps. Tinker and Spindle run the requests of one trainer in the order of their submission, so each step
+        trains the weights of the step before it. A step of a ``TinkerCustomLoss`` ends before the next one starts.
+        No request is in flight at the return. The error of a failed step is raised after at most one later step is
+        submitted.
+        """
+        if loss.uses_rollout_log_probs:
+            steps = self.with_start_logprobs(trainer, steps)
         step_metrics: list[Mapping[str, float]] = []
+        # The forward_backward and optim_step futures of each step whose results are not read yet, oldest first.
+        in_flight: deque[tuple[Any, Any]] = deque()
         timeout = self._config.train_timeout_s
-        for rows, learning_rate in zip(steps, learning_rates, strict=True):
+        for step, (rows, learning_rate) in enumerate(zip(steps, learning_rates, strict=True), start=1):
             base = self._base_logprobs(rows) if loss.needs_base_logprobs and kl_coef else []
             inputs = loss.inputs(rows, base, kl_coef=kl_coef)
             if len(inputs) != len(rows):
                 raise ValueError("Tinker loss adapter must return one input per training row")
-            data = [
-                self._sdk.Datum(
-                    model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
-                    loss_fn_inputs={
-                        key: (
-                            self._sdk.TensorData(
-                                data=[number for row_values in item.rows for number in row_values],
-                                dtype=item.dtype,
-                                shape=[len(item.rows), len(item.rows[0])],
-                            )
-                            if isinstance(item, MatrixInput)
-                            else item
-                        )
-                        for key, item in value.items()
-                    },
-                )
-                for row, value in zip(rows, inputs, strict=True)
-            ]
+            data = [self.datum(row, value) for row, value in zip(rows, inputs, strict=True)]
             adam_params = self._sdk.AdamParams(learning_rate=learning_rate)
             if isinstance(loss, TinkerCustomLoss):
                 # Tinker returns logprobs; the family computes the loss here and Tinker runs backward.
@@ -355,10 +370,13 @@ class TinkerSDKClient(TinkerClient):
                 fb_future = trainer.forward_backward(
                     data, loss_fn=loss.loss_fn, loss_fn_config=dict(loss.loss_fn_config) or None
                 )
-                opt_future = trainer.optim_step(adam_params)
-                result = fb_future.result(timeout=timeout)
-                opt_future.result(timeout=timeout)
-                step_metrics.append(result.metrics)
+                in_flight.append((fb_future, trainer.optim_step(adam_params)))
+                # One step stays in flight while the next one is built. The last step leaves none.
+                while len(in_flight) > (1 if step < len(steps) else 0):
+                    fb_future, opt_future = in_flight.popleft()
+                    result = fb_future.result(timeout=timeout)
+                    opt_future.result(timeout=timeout)
+                    step_metrics.append(result.metrics)
         return step_metrics
 
     def _release_trainer(self, service: Any, trainer: Any | None, status: str) -> None:
@@ -386,9 +404,7 @@ class TinkerSDKClient(TinkerClient):
         trainer = None
         try:
             trainer = self._open_trainer(service, start)
-            if loss.uses_rollout_log_probs and any(not row.logprobs for rows in steps for row in rows):
-                steps = self._with_start_logprobs(trainer, steps)
-            step_metrics = self._run_steps(trainer, steps, loss, learning_rates, kl_coef=kl_coef)
+            step_metrics = self.run_steps(trainer, steps, loss, learning_rates, kl_coef=kl_coef)
             result_checkpoint = self._save(trainer)
             status = "success"
             return result_checkpoint, combined_step_metrics(step_metrics)
@@ -423,16 +439,14 @@ class TinkerSDKClient(TinkerClient):
                 # A slice's missing log probabilities come from the weights at the slice's start, as a separate
                 # ``train`` of the slice reads them, and as a recovery that resumes at that slice reads them. Scoring
                 # every slice at the job's start would give a slice other inputs after a restart.
-                if loss.uses_rollout_log_probs and any(not row.logprobs for rows in slice_steps for row in rows):
-                    slice_steps = self._with_start_logprobs(trainer, slice_steps)
-                step_metrics = self._run_steps(trainer, slice_steps, loss, slice_rates, kl_coef=kl_coef)
+                step_metrics = self.run_steps(trainer, slice_steps, loss, slice_rates, kl_coef=kl_coef)
                 checkpoint = self._save(trainer)
                 yield checkpoint, combined_step_metrics(step_metrics)
             status = "success"
         finally:
             self._release_trainer(service, trainer, status)
 
-    def _with_start_logprobs(self, trainer: Any, steps: Sequence[Sequence[TokenRow]]) -> list[tuple[TokenRow, ...]]:
+    def with_start_logprobs(self, trainer: Any, steps: Sequence[Sequence[TokenRow]]) -> list[tuple[TokenRow, ...]]:
         """``steps`` with the log probabilities of each row that has none, from ``trainer``'s weights before the first
         step: the old-policy log probabilities of the job's start, as serving returns none."""
         pending: list[tuple[list[TokenRow], Any]] = []
@@ -440,17 +454,7 @@ class TinkerSDKClient(TinkerClient):
             missing = [row for row in rows if not row.logprobs]
             if missing:
                 data = [
-                    self._sdk.Datum(
-                        model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
-                        loss_fn_inputs={
-                            "target_tokens": self._sdk.TensorData(
-                                data=list(row.tokens[1:]), dtype="int64", shape=[len(row.tokens) - 1]
-                            ),
-                            "weights": self._sdk.TensorData(
-                                data=[1.0] * (len(row.tokens) - 1), dtype="float32", shape=[len(row.tokens) - 1]
-                            ),
-                        },
-                    )
+                    self.datum(row, {"target_tokens": list(row.tokens[1:]), "weights": [1.0] * (len(row.tokens) - 1)})
                     for row in missing
                 ]
                 pending.append((missing, trainer.forward(data, loss_fn="cross_entropy")))

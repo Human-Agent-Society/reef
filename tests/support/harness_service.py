@@ -104,7 +104,7 @@ def create_harness_scenario(
         start = ItemStart(ItemIdentity("seed"), "file:///seed", source) if seed.files else None
         scenario, created = dispatcher.lifecycle.create_scenario(name, start)
     if created and activation is not None:
-        dispatcher.settings.set_evaluation_and_activation(name, artifact_evaluation=None, activation=activation)
+        dispatcher.settings.set_evaluation_and_activation(name, {"activation": activation})
     return scenario
 
 

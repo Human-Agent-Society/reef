@@ -38,11 +38,6 @@ def test_the_built_in_rules_activate_always_never_or_after_an_evaluation_that_pa
     weights = MadeArtifact("weights")
     assert build_activation_rule(None).activates(weights), "always is the default"
     assert AlwaysActivate().activates(weights) and not NeverActivate().activates(weights)
-    reviewed = AlwaysActivate(frozenset({"skill"}))
-    assert not reviewed.activates(MadeArtifact("harness", frozenset({"skill", "prompt"})))
-    assert reviewed.activates(MadeArtifact("harness", frozenset({"prompt"})))
-    # The core rule names no part; a harness recipe adds the parts its adapter always reviews (test_native_loop).
-    assert AlwaysActivate().activates(MadeArtifact("harness", frozenset({"native_loop"})))
     gated = EvaluatedActivation(0.5)
     assert not gated.activates(weights)
     assert gated.activates_evaluated("a1", evaluation(1.0, 0.0)) and not gated.activates_evaluated(
@@ -76,8 +71,7 @@ def test_the_evaluated_activation_needs_its_share_of_scored_rollouts() -> None:
 @pytest.mark.unit
 def test_an_activation_section_names_a_built_in_rule_or_a_plugin_class() -> None:
     assert isinstance(build_activation_rule(activation_reference("never")), NeverActivate)
-    rule = build_activation_rule(activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}}))
-    assert isinstance(rule, AlwaysActivate) and rule.review_kinds == frozenset({"skill"})
+    assert isinstance(build_activation_rule(activation_reference("always")), AlwaysActivate)
     gated = build_activation_rule(activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.8}}))
     assert isinstance(gated, EvaluatedActivation) and (gated.min_mean_score, gated.min_scored_share) == (0.8, 0.0)
     config = {"min_mean_score": 0.8, "min_scored_share": 0.9}
@@ -136,7 +130,7 @@ def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
         ({"module": f"{PLUGIN}:DuckPlugin"}, r"must name a class that inherits ActivationRule"),
         ({"module": f"{PLUGIN}:IncompleteRule"}, r"names an abstract class"),
         ({"module": "always", "extra": True}, r"unknown key.*extra"),
-        ({"module": "always", "config": {"review_kinds": "skill"}}, r"review_kinds must be a list"),
+        ({"module": "always", "config": {"review_kinds": ["skill"]}}, r"takes no config, got review_kinds"),
         ({"module": "never", "config": {"x": 1}}, r"takes no config"),
         ({"module": "evaluated", "config": {}}, r"takes min_mean_score, and optionally min_scored_share"),
         ({"module": "evaluated", "config": {"min_mean_score": 0.8, "share": 1}}, r"optionally min_scored_share"),

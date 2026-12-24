@@ -552,11 +552,12 @@ class InferenceReplica:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
             raise
+        # A timeout of the connection is both a TimeoutError and a ClientError.
         # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
-        except (aiohttp.ClientError, TypeError, json.JSONDecodeError) as exc:
-            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=f"the engine at {served.url} did not answer in time") from exc
+        except (aiohttp.ClientError, TypeError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
 
     def bound_target(self, scenario: str, name: str) -> tuple[ServedArtifact, Mapping[str, JsonValue], str]:
         """Read one exact serving row and its settings without the stale-read fallback.
@@ -749,11 +750,12 @@ class InferenceReplica:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
             raise
+        # A timeout of the connection is both a TimeoutError and a ClientError.
         # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
-        except aiohttp.ClientError as exc:
-            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=f"the engine at {served.url} did not answer in time") from exc
+        except aiohttp.ClientError as exc:
+            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
         body = bytearray()
         complete = False
         error: str | None = None

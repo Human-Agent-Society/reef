@@ -8,6 +8,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -828,6 +829,15 @@ def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_w
     ]
     assert observed.turns == [answered, refused, cut]
     assert all(turn["request"] is None for turn in store.snapshot())
+
+
+def test_a_drained_capture_holds_the_bodies_of_its_call_and_no_copy_of_them() -> None:
+    store = TaggedStore({"task": "t1"})
+    call = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, "r", False, 1.0)
+    store.add(call)
+    [drained] = store.drain()
+    assert drained == {**asdict(call), "tags": {"task": "t1"}, "answered": False}
+    assert drained["request"] is call.request and drained["response"] is call.response
 
 
 def test_an_agent_inside_the_container_gets_a_reachable_proxy_address(reef: StandInReef, tmp_path: Path) -> None:

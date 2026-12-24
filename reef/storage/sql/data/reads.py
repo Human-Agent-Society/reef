@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from sqlalchemy import Column, FromClause, Table, and_, exists, func, select
+from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.storage.data.items import ItemGroup, StoredItem
 from reef.storage.data.queries import ItemFilter, check_groups, check_page
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.tables import batches
 
 
@@ -62,11 +63,13 @@ class ItemReads:
         unique_ids = list(dict.fromkeys(item_ids))
         if not unique_ids:
             return ()
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
+
+        def requested_rows(connection: Connection) -> list[RowMapping]:
             # One query for the rows, and one segment read for the content of all of them.
             rows = self.database.rows(connection, owner, unique_ids, content=content)
-            found = [rows[item_id] for item_id in unique_ids if item_id in rows]
-            return self.database.stored_items(connection, owner, found, content=content)
+            return [rows[item_id] for item_id in unique_ids if item_id in rows]
+
+        return stored_items(*self.database.read_rows(owner, requested_rows, content=content))
 
     def query(
         self,
@@ -98,9 +101,12 @@ class ItemReads:
         order = ordered if before is None else ordered.desc()
         if before is not None:
             statement = statement.where(sequence < before)
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
-            found = connection.execute(statement.order_by(order).limit(limit)).mappings().all()
-            return self.database.stored_items(connection, owner, found, content=content)
+        page = statement.order_by(order).limit(limit)
+        return stored_items(
+            *self.database.read_rows(
+                owner, lambda connection: connection.execute(page).mappings().all(), content=content
+            )
+        )
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         check_page(owner, after, MAX_QUERY_LIMIT)

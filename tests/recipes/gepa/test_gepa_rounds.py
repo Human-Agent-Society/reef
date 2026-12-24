@@ -263,7 +263,6 @@ class GepaRounds:
         train: int = 5,
         validation: int = 4,
         held_out: tuple[str, ...] = (),
-        review: bool = False,
         slots: int = 4,
         feedback: str | None = None,
         **config: Any,
@@ -290,9 +289,6 @@ class GepaRounds:
         evaluations = assemble_evaluations(self.dispatcher)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         self.request("POST", "/reef/scenarios", {"name": "s"})
-        if review:
-            rule = {"module": "always", "config": {"review_kinds": ["rules"]}}
-            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         self.write_tasks({"train": TRAIN[:train], "validation": VAL[:validation]}, held_out)
@@ -1065,31 +1061,6 @@ def test_a_child_that_reef_refuses_and_a_reply_without_a_text_end_the_iteration(
     _, served = run.current.resolve_artifact(run.serving(), "harness")
     files = component_files(run.current.components, served, "harness")
     assert files["skills/solve/SKILL.md"] == skill and "config/primary.json" in files
-
-
-@pytest.mark.integration
-def test_a_version_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds) -> None:
-    run = rounds(review=True)
-    # Reef refuses the base rules too: nothing is left to search.
-    assert "holds no file" in run.finished()
-    assert "does not serve" in run.output.stdout
-
-    run = rounds(review=True, base_rules="")
-    seed = run.activate({"rules.md": SEED_TEXT})
-    run.script((0.25, 0.25), better=(0.5, 0.5), special=(0.75, 0.75))
-    for _ in range(3):
-        run.passed()
-    record = run.passed()
-    assert record.candidates == () and "does not serve" in run.output.stdout
-    assert run.serving() == seed and run.state()["archive"]["served"] == 0
-    # The candidate stays in the archive, and the next child is compared with the harness that serves.
-    assert run.state()["step"]["iteration"] == 1
-    held = run.state("candidate-1")["artifact"]
-    # A person serves it: the search goes on from the candidate, without a new seed.
-    run.dispatcher.serving.activate("s", held, "harness")
-    while run.state()["step"]["iteration"] == 1:
-        run.passed()
-    assert run.state()["archive"]["served"] == 1 and len(run.candidates()) == 3
 
 
 @pytest.mark.integration
