@@ -434,12 +434,16 @@ class RolloutCalls(CaptureObserver):
             try:
                 self.writer.submit(self.keep, call, claim)
             except RuntimeError:
-                # The executor queued the call and could not start its thread. Keep the call here: a thread that
-                # runs the queued call later finds it claimed.
-                logger.warning(
-                    "the writer thread of rollout %s did not start; call %d is kept now", self.rollout.item_id(), index
-                )
-                self.keep(call, claim)
+                is_queued_without_thread = True
+            else:
+                is_queued_without_thread = False
+        if is_queued_without_thread:
+            # The executor queued the call and could not start its thread. Keep the call here, outside the lock, as
+            # the writer thread would: a thread that runs the queued call later finds it claimed.
+            logger.warning(
+                "the writer thread of rollout %s did not start; call %d is kept now", self.rollout.item_id(), index
+            )
+            self.keep(call, claim)
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.

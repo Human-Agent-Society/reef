@@ -327,8 +327,16 @@ def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypat
     capturing.start()
     assert in_submit.wait(5)
     submitted_at_close: list[int] = []
-    closing = threading.Thread(target=lambda: (calls.close(), submitted_at_close.append(calls.submitted)))
+    close_called = threading.Event()
+
+    def close() -> None:
+        close_called.set()
+        calls.close()
+        submitted_at_close.append(calls.submitted)
+
+    closing = threading.Thread(target=close)
     closing.start()
+    assert close_called.wait(5)
     closing.join(0.2)
     close_waited = closing.is_alive()
     release.set()
