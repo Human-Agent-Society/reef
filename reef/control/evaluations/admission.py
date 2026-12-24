@@ -616,7 +616,13 @@ class EvaluationAdmission:
                 for index, name in enumerate(names)
                 for repeat in range(request.rollouts_per_task)
             )
-            initial_rollouts = list(itertools.islice(planned_rollouts, request.max_concurrent_rollouts))
+            total_rollouts = len(names) * request.rollouts_per_task
+            initial_count = (
+                total_rollouts
+                if request.max_concurrent_rollouts is None
+                else min(request.max_concurrent_rollouts, total_rollouts)
+            )
+            initial_rollouts = list(itertools.islice(planned_rollouts, initial_count))
         return self.store_after_initial_work(
             scenario,
             evaluation_id,

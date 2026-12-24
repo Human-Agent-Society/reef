@@ -10,6 +10,7 @@ import threading
 from collections import OrderedDict, deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from itertools import pairwise
 from typing import ClassVar, Literal
 from urllib.parse import quote
@@ -256,7 +257,10 @@ class RemoteWorkQueue(WorkQueue):
                 if "payload" not in str(exc):
                     raise
                 self.changes_supports_payload = False
-        return self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+        if not payload:
+            return tuple(replace(item, payload={}) for item in items)
+        return items
 
     def items(
         self,

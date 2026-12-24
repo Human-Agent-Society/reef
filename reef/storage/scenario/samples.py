@@ -312,15 +312,15 @@ class SampleStore(SampleListing):
                         for batch in batched(dict.fromkeys(trajectory_ids), MAX_QUERY_LIMIT):
                             for item in self.data.read_many(self.owner, list(batch), content=True):
                                 hydrated_by_id[item.item_id] = item
-                        matched = [
-                            (
-                                ItemUse(use.sequence, hydrated_by_id[use.item.item_id], use.split, use.held_set)
-                                if use.item.kind == "trajectory"
-                                else use
-                            )
-                            for use in matched
-                            if use.item.kind != "trajectory" or use.item.item_id in hydrated_by_id
-                        ]
+                        hydrated_matched: list[ItemUse] = []
+                        for use in matched:
+                            if use.item.kind != "trajectory":
+                                hydrated_matched.append(use)
+                            else:
+                                hydrated = hydrated_by_id.get(use.item.item_id)
+                                if hydrated is not None and hydrated.sequence == use.item.sequence:
+                                    hydrated_matched.append(ItemUse(use.sequence, hydrated, use.split, use.held_set))
+                        matched = hydrated_matched
                 if matched:
                     return self.stored(matched)
             after_sequence = uses[-1].sequence

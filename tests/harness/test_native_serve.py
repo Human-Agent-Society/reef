@@ -895,3 +895,16 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         assert not stopper.is_alive()
         assert pending_stop.wait(5.0)["mounted"] is False
         assert server.artifact_id == "r2"
+
+
+def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    server = Server(pulled_tree(tmp_path, reef, "r1"), scenario=SCENARIO, follow="pinned")
+    queued = server._enqueue(serve._Pending("r2", "release"))
+    server.stop()
+    assert queued.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "server stopped"}
+
+    after_stop = server._enqueue(serve._Pending("r2", "release"))
+    assert after_stop.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "server stopped"}
+    assert server._pending is None

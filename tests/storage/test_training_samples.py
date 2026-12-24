@@ -445,3 +445,26 @@ def test_train_counts_rejects_non_string_consumed_ids_entry(tmp_path: Path) -> N
             )
         with pytest.raises(CommitHistoryError):
             state.train_counts(["a"])
+
+
+def test_page_skips_trajectory_replaced_with_same_id_during_hydration(scenario, monkeypatch):
+    samples = scenario.samples
+    samples.for_trainer("a").write_record_samples(None, (), (("a:r1:0", trajectory("from-a")),))
+    replaced_id = stage_item_id("math", "a:r1:0")
+    real_read_many = scenario.data.read_many
+    swapped = False
+
+    def swap_during_hydrate(owner, item_ids, *, content=True):
+        nonlocal swapped
+        if content and not swapped and replaced_id in item_ids:
+            swapped = True
+            scenario.data.delete_many(owner, [replaced_id])
+            samples.for_trainer("b").write_record_samples(None, (), (("a:r1:0", trajectory("from-b")),))
+        return real_read_many(owner, item_ids, content=content)
+
+    monkeypatch.setattr(scenario.data, "read_many", swap_during_hydrate)
+    assert samples.for_trainer("a").page() == ()
+    assert swapped is True
+    (stored_b,) = samples.for_trainer("b").page()
+    assert stored_b.sample_id == replaced_id
+    assert stored_b.sample == trajectory("from-b")

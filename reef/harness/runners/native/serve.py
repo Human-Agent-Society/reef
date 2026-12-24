@@ -296,6 +296,9 @@ class Server(ServeState, ArtifactUpdateListener):
         """Take the process down: the socket, the watch, every module's inverse, the proxy, the log."""
         with self._state_lock:
             self._stopped.set()
+            queued, self._pending = self._pending, None
+        if queued is not None:
+            queued.settle({"mounted": False, **queued.identity, "error": "server stopped"})
         if self._socket_server is not None:
             self._socket_server.shutdown()
             self._socket_server.server_close()
@@ -366,9 +369,17 @@ class Server(ServeState, ArtifactUpdateListener):
 
     def _enqueue(self, pending: _Pending) -> _Pending:
         with self._state_lock:
-            self._next_generation += 1
-            pending.generation = self._next_generation
-            previous, self._pending = self._pending, pending
+            if self._stopped.is_set():
+                stopped = True
+                previous: _Pending | None = None
+            else:
+                stopped = False
+                self._next_generation += 1
+                pending.generation = self._next_generation
+                previous, self._pending = self._pending, pending
+        if stopped:
+            pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+            return pending
         if previous is not None:
             previous.settle(
                 {
@@ -434,7 +445,9 @@ class Server(ServeState, ArtifactUpdateListener):
                                 shutil.rmtree(prepared[2], ignore_errors=True)
                             settle_error = None
                             with self._state_lock:
-                                if self._pending is not None:
+                                if self._stopped.is_set():
+                                    settle_error = "server stopped"
+                                elif self._pending is not None:
                                     settle_error = f"superseded by {next(iter(self._pending.identity.values()))}"
                                 elif (
                                     pending.generation < self._next_generation

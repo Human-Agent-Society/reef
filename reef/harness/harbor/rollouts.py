@@ -298,7 +298,7 @@ def rewards_of(rollouts: tuple[TaskRollout, ...]) -> tuple[float, ...]:
 
 
 def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | None:
-    """Sorted ``(relative_path, mtime_ns, size)`` entries for all files in ``task_path``, or ``None`` if unreadable."""
+    """Sorted ``(relative_path, mtime_ns, size)`` entries for all files and directories in ``task_path``, or ``None`` if unreadable."""
     if not (task_path / "task.toml").is_file():
         return None
     entries: list[tuple[str, int, int]] = []
@@ -310,6 +310,7 @@ def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | 
                 for child in children:
                     child_path = Path(child.path)
                     if child.is_dir(follow_symlinks=False):
+                        entries.append((f"{child_path.relative_to(task_path).as_posix()}/", -1, 0))
                         pending.append(child_path)
                     else:
                         info = child.stat(follow_symlinks=False)

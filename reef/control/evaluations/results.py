@@ -16,6 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import replace
 
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
@@ -229,7 +230,7 @@ class EvaluationResults:
             else:
                 changed = self.reads.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
             if changed is not None:
-                updated.append(changed)
+                updated.append(replace(changed, payload={}))
         return tuple(updated)
 
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:

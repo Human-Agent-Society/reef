@@ -1058,6 +1058,15 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     runner.cached_task_identity(task_dir)
     assert calls == 3
 
+    # Adding and removing an empty subdirectory each invalidate the cached identity.
+    empty_dir = task_dir / "empty"
+    empty_dir.mkdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 4
+    empty_dir.rmdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 5
+
 
 def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(
     reef: StandInReef, tmp_path: Path
