@@ -103,7 +103,7 @@ async def install_deps(environment: BaseEnvironment, deps: Sequence[str], privat
 
     ``deps`` go on the agent's PATH. A runtime goes there only when the sandbox has none that serves. ``private``
     names runtimes: each gets a launcher in ``PRIVATE_DEP_DIR`` that runs the sandbox's own build, or else the
-    uploaded one. The processes that the uploaded one starts find the launcher at the end of their PATH.
+    uploaded one. The processes that the uploaded one starts find the launcher first on their PATH.
     """
     if not deps and not private:
         return
@@ -135,7 +135,7 @@ async def install_deps(environment: BaseEnvironment, deps: Sequence[str], privat
         if name in private:
             start = f'exec {name} "$@"'
             if not own:
-                start = f'PATH="$PATH:{PRIVATE_DEP_DIR}" exec {runtime_command(name)} "$@"'
+                start = f'PATH="{PRIVATE_DEP_DIR}:$PATH" exec {runtime_command(name)} "$@"'
             launcher = f"{PRIVATE_DEP_DIR}/{name}"
             await run_as_root(
                 environment,

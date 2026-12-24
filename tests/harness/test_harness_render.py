@@ -379,7 +379,12 @@ def test_dsh_lists_a_skill_whose_name_it_would_refuse_under_a_name_of_reefs() ->
     # Two names that differ only in what dsh refuses stay two skills, with or without a header of their own.
     own, body = names("My_Skill", "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n")
     assert re.fullmatch(r"my-skill-[0-9a-f]{8}", own) and body == "Body\n"
+    rewritten = render({"skills/My_Skill/SKILL.md": "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n"}, DSH)
+    header = rewritten["dsh/skills/My_Skill/SKILL.md"].split("---\n", 2)[1]
+    assert yaml.safe_load(header) == {"name": own, "description": "Mine", "x": 1}
     assert names("My-Skill", "Body\n")[0] not in (own, "my-skill")
+    escaped, _ = names("odd", '---\nname: "\\uD800"\ndescription: Odd\n---\nBody\n')
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", escaped)
     # A header that dsh reads, or that Reef cannot, stays as the author wrote it.
     for text in ("---\nname: notes\ndescription: 1:30\n---\nBody\n", "---\nname: [notes\n---\nBody\n"):
         assert render({"skills/notes/SKILL.md": text}, DSH)["dsh/skills/notes/SKILL.md"] == text
