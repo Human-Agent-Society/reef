@@ -120,7 +120,9 @@ class S3PrefixFiles(SourceFiles):
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
     ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. A download that fails stops those that did not start, and
-    ``copy_into`` raises ``ArtifactSourceError`` with its key. No thread writes after ``copy_into`` returns or raises.
+    ``copy_into`` raises ``ArtifactSourceError`` with its key. No thread writes after ``copy_into`` returns or raises,
+    except when a ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the
+    main thread, and a Reef service imports on other threads.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -540,7 +542,9 @@ class S3Reader(ArtifactSourceReader):
             from botocore.exceptions import BotoCoreError, ClientError
             from s3transfer.exceptions import S3DownloadFailedError, S3ValidationError
         except ImportError as exc:
-            error = ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'")
+            error = ArtifactSourceError(
+                "reading s3:// sources needs boto3 1.40.27 or newer: uv pip install 'reef-infra[s3]'"
+            )
             error.retryable = False
             raise error from exc
         # Each download thread keeps its connection. By default the client keeps 10 and closes others after use.

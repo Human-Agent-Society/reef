@@ -53,7 +53,8 @@ tinker = [
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
 # Reads s3:// sources of an artifact import (storage.artifact_sources).
-s3 = ["boto3"]
+# boto3 1.40.27 is the first that requires s3transfer 0.14, which has the errors that a failed download raises.
+s3 = ["boto3>=1.40.27"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
 # environment adds what its sandbox needs to build a task's image (dockerfile-parse).
 # e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
