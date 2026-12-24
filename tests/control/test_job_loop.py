@@ -7,17 +7,17 @@ import math
 import tracemalloc
 from contextlib import closing
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.records import memory_records
+from tests.support.request_training import queue_trainer_request, request_trainer
 from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
-from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
@@ -43,6 +43,7 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
 from reef.train.jobs.base import Jobs
+from reef.train.jobs.sft import SFTJobData
 
 
 class FakeFacts(LocalFacts):
@@ -450,37 +451,11 @@ def test_a_checkpoint_publication_refuses_a_training_metric_that_it_would_overwr
         loop.publish(state, state.jobs[0], reserved)
 
 
-def scored_records() -> ItemRecordStore:
-    """A record store with one inference and its report: one ready batch for the threshold pipeline."""
-    records = memory_records("math")
-    records.append(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.INFERENCE,
-            payload={"tokens": [1, 2], "loss_mask": [0, 1], "rollout_log_probs": [-0.2]},
-            agent_record_id="i1",
-        )
-    )
-    records.append(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.REPORT,
-            payload={"score": 1.0, "references": ["i1"]},
-            agent_record_id="r1",
-            references=("i1",),
-        )
-    )
-    return records
-
-
 def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
-    return Trainer.build(
-        "math",
-        scored_records(),
-        pipeline_factory=partial(threshold_pipeline, job_samples=1),
-        job_loop=loop_with(component),
-        algorithm_state=state.to_dict(),
-    )
+    """A trainer in the committed ``state``, whose queued request names one trajectory."""
+    trainer = request_trainer("math", component, open_sample_store(None, "math")[1], state=state.to_dict())
+    queue_trainer_request(trainer, "t1")
+    return trainer
 
 
 @pytest.mark.unit
@@ -511,7 +486,11 @@ def test_an_import_is_refused_without_a_change_when_the_trainer_cannot_start(com
     assert component.cancelled == []
     assert JobLoopState.from_dict(trainer.state) == running
     # A trainer that trains nothing has no start to set.
-    observer = Trainer.build("math", memory_records("math"), pipeline_factory=threshold_pipeline)
+    observer = Trainer.build(
+        "math",
+        memory_records("math"),
+        pipeline_factory=lambda context, stores: TrainingPipeline(context, stores=stores),
+    )
     with pytest.raises(TrainingStartRefusedError, match="trains nothing"):
         observer.data.import_start(Artifact.local(Path("/snapshots/old")))
 
@@ -575,11 +554,109 @@ def test_a_running_job_the_component_does_not_know_ends_failed_and_keeps_the_sta
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
     state = JobLoopState.from_dict(trainer.state)
     assert (state.jobs, state.start, state.finished_jobs) == ((), "/start", 1)
-    # With the job ended, the ready batch becomes the next job, from the kept start.
-    make_samples(trainer)
+    # With the job ended, the queued request becomes the next job, from the kept start.
     assert advance_job(trainer.jobs) is not None
     [job] = component.jobs
     assert job.start == "/start"
+
+
+def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRequest:
+    payload = {
+        "text": "train",
+        "session": "s-1",
+        "artifact_id": "r-1",
+        "parameters": parameters,
+        "samples": [sample_id],
+    }
+    return TrainingRequest.from_json(payload, request_id=record_id)
+
+
+@pytest.mark.unit
+def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request(component, tmp_path):
+    session, samples = open_sample_store(tmp_path / "records", "math")
+    trajectory = policy_trajectory("t1", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
+    task = write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path)
+    samples.data.create(
+        samples.owner,
+        [
+            NewItem("t1", trajectory.trajectory, {"kind": "trajectory", "scenarios": {"math": "train"}}),
+            NewItem("task-a", task, {"kind": "task", "scenarios": {"math": "train"}}),
+        ],
+    )
+    trainer = Trainer.build(
+        "math",
+        session.records,
+        pipeline_factory=lambda context, stores: TrainingPipeline(
+            context, stores=stores, jobs=SFTJobData(context, None, None)
+        ),
+        # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
+        job_loop=JobLoop(component, scenario="math", data_store=samples.data),
+        training_mode="manual",
+        samples=samples.for_trainer(""),
+        # The recipe gives trajectory jobs SFT; task jobs take their parameters from their training request.
+        job_parameters={"trajectory": {"objective": "sft", "learning_rate": 1e-5}},
+        root=STUB_ROOT,
+    )
+    pipeline = trainer.pipeline
+
+    def train(record: TrainingRequest) -> dict:
+        pipeline.queue_requests([record])
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
+        job = component.jobs[-1]
+        component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
+        return dict(job.parameters)
+
+    assert train(train_record("sft", {"learning_rate": 2e-5}, "t1")) == {"objective": "sft", "learning_rate": 2e-5}
+    rl = {"objective": "provided:Objective", "rollout": {"rollouts_per_task": 4}}
+    assert train(train_record("rl", rl, "task-a")) == rl
+    assert [type(sample).__name__ for job in component.jobs for sample in job.data.read().samples] == [
+        "TrajectorySample",
+        "TaskSample",
+    ]
+
+
+@pytest.mark.unit
+def test_the_job_loop_refuses_a_value_that_is_no_training_component() -> None:
+    with pytest.raises(TypeError, match="component must be a TrainingComponent"):
+        JobLoop("sft", scenario="s")  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
+    made = loop_with(component)
+    made.close()
+    with pytest.raises(ReefError, match="closed"):
+        made.data_store.read("acme", "item")
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as given:
+        JobLoop(component, scenario="math", data_store=given).close()
+        assert given.read("acme", "item") is None
+
+
+# Automatic training: these tests end with the ``auto`` training mode.
+
+
+def scored_records() -> ItemRecordStore:
+    """A record store with one inference and its report: one ready batch for the threshold pipeline."""
+    records = memory_records("math")
+    records.append(
+        AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.INFERENCE,
+            payload={"tokens": [1, 2], "loss_mask": [0, 1], "rollout_log_probs": [-0.2]},
+            agent_record_id="i1",
+        )
+    )
+    records.append(
+        AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.REPORT,
+            payload={"score": 1.0, "references": ["i1"]},
+            agent_record_id="r1",
+            references=("i1",),
+        )
+    )
+    return records
 
 
 class EndedJobs(ThresholdSamples):
@@ -663,62 +740,6 @@ class TrajectoryAndTaskJobData(Jobs):
         return JobData(data_id, samples)
 
 
-def train_record(record_id: str, parameters: dict, sample_id: str) -> TrainingRequest:
-    payload = {
-        "text": "train",
-        "session": "s-1",
-        "artifact_id": "r-1",
-        "parameters": parameters,
-        "samples": [sample_id],
-    }
-    return TrainingRequest.from_json(payload, request_id=record_id)
-
-
-@pytest.mark.unit
-def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request(component, tmp_path):
-    session, samples = open_sample_store(tmp_path / "records", "math")
-    trajectory = policy_trajectory("t1", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1")
-    task = write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path)
-    samples.data.create(
-        samples.owner,
-        [
-            NewItem("t1", trajectory.trajectory, {"kind": "trajectory", "scenarios": {"math": "train"}}),
-            NewItem("task-a", task, {"kind": "task", "scenarios": {"math": "train"}}),
-        ],
-    )
-    trainer = Trainer.build(
-        "math",
-        session.records,
-        pipeline_factory=lambda context, stores: TrainingPipeline(
-            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
-        ),
-        # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
-        job_loop=JobLoop(component, scenario="math", data_store=samples.data),
-        training_mode="manual",
-        samples=samples.for_trainer(""),
-        # The recipe gives trajectory jobs SFT; task jobs take their parameters from their training request.
-        job_parameters={"trajectory": {"objective": "sft", "learning_rate": 1e-5}},
-        root=STUB_ROOT,
-    )
-    pipeline = trainer.pipeline
-
-    def train(record: TrainingRequest) -> dict:
-        pipeline.queue_requests([record])
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
-        job = component.jobs[-1]
-        component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
-        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
-        return dict(job.parameters)
-
-    assert train(train_record("sft", {"learning_rate": 2e-5}, "t1")) == {"objective": "sft", "learning_rate": 2e-5}
-    rl = {"objective": "provided:Objective", "rollout": {"rollouts_per_task": 4}}
-    assert train(train_record("rl", rl, "task-a")) == rl
-    assert [type(sample).__name__ for job in component.jobs for sample in job.data.read().samples] == [
-        "TrajectorySample",
-        "TaskSample",
-    ]
-
-
 def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component, tmp_path):
     session, samples = open_sample_store(tmp_path / "records", "math")
     task = write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path)
@@ -749,14 +770,3 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     data.holds.hold(owner, "math", "benchmark", "again", "train")
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
     assert len(component.jobs) == 1
-
-
-@pytest.mark.unit
-def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
-    made = loop_with(component)
-    made.close()
-    with pytest.raises(ReefError, match="closed"):
-        made.data_store.read("acme", "item")
-    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as given:
-        JobLoop(component, scenario="math", data_store=given).close()
-        assert given.read("acme", "item") is None

@@ -15,8 +15,6 @@ SCENARIO = "demo"
 client = ReefClient("http://127.0.0.1:8900", token=os.environ["REEF_TOKEN"], timeout_s=600)
 
 client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
-while client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["state"] != "ready":
-    time.sleep(5)
 
 
 def call(messages: list[dict[str, str]]) -> tuple[str, str]:
@@ -38,12 +36,18 @@ def run(question: str) -> tuple[str, str]:
     return call(messages)
 
 
-def serving_artifact() -> str:
-    """The artifact that the scenario serves now."""
-    return client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["artifact_id"]
+def wait_for_version(previous: str | None = None) -> str:
+    """Wait until the model serves an artifact other than ``previous``, and return that artifact."""
+    while True:
+        status = client.get(f"/reef/scenarios/{SCENARIO}/inference/status")
+        if status["state"] == "failed":
+            raise SystemExit(f"the model did not start: {status['error']}")
+        if status["state"] == "ready" and status["artifact_id"] != previous:
+            return status["artifact_id"]
+        time.sleep(5)
 
 
-first = serving_artifact()
+first = wait_for_version()
 passed, left = 0, 0
 while passed < 4:
     answer, receipt = run(f"What is {left} + 2?")
@@ -54,6 +58,4 @@ while passed < 4:
     passed, left = passed + int(score), left + 1
 
 # A round of the recipe trains the four runs, and the next round serves the new version.
-while serving_artifact() == first:
-    time.sleep(10)
-print("a new version serves")
+print(f"a new version serves: {wait_for_version(previous=first)}")

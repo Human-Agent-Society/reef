@@ -19,6 +19,7 @@ from tests.support.coordination import memory_coordination
 from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
+from reef.core.http.errors import translate_errors
 from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
@@ -92,7 +93,7 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         storage,
         FixedEngineClients(handler),
     )
-    app = web.Application()
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
 
@@ -259,7 +260,7 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
     replica = InferenceReplica(
         ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
     )
-    app = web.Application()
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app))
 

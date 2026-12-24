@@ -14,17 +14,9 @@ from threading import Event
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import serving_dispatcher
-from tests.support.artifact_versions import (
-    ImportingComponent,
-    RecordingExperimentTracker,
-    dispatcher,
-    inference,
-    report,
-    train,
-)
+from tests.support.artifact_versions import ImportingComponent, RecordingExperimentTracker, dispatcher, train
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.request_training import file_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
@@ -71,30 +63,27 @@ def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingCompo
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     return value, component
 
 
 @pytest.mark.unit
-def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
+def test_the_settings_report_the_components_defaults_as_job_parameters(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
     with value:
         value.lifecycle.registry.get_or_create("math")
-        # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+        # What a job of each kind trains with, before the parameters of its request.
         assert value.settings.scenario_settings("math")["job_parameters"] == {
-            kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+            kind: {"batch_size": 4} for kind in ("trajectory", "task")
         }
 
 
 @pytest.mark.unit
-def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
+def test_the_settings_report_empty_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     with value:
         value.lifecycle.registry.get_or_create("math")
-        assert value.settings.scenario_settings("math")["job_parameters"] == {
-            kind: {"objective": "sft"} for kind in ("trajectory", "task")
-        }
+        assert value.settings.scenario_settings("math")["job_parameters"] == {"trajectory": {}, "task": {}}
 
 
 @pytest.mark.unit
@@ -188,6 +177,7 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         scenario = value.lifecycle.registry.get_or_create("math")
         served = scenario.repository.require_current_artifact()
         target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
         runtime.restore_order.clear()
         served_before = len(runtime.activated)
 
@@ -556,9 +546,7 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
         ]
         for event in tracker.events:
             assert event.context.backend == "stub"
-            assert event.context.backend_config == {
-                "job_parameters": {kind: {"objective": "sft"} for kind in ("trajectory", "task")},
-            }
+            assert event.context.backend_config == {"job_parameters": {"trajectory": {}, "task": {}}}
         for commit in commits:
             if tracker_fails:
                 assert "experiment/run_id" not in commit.metrics
@@ -673,8 +661,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
     monkeypatch.setattr(tracker, "correlation_metrics", correlation)
     monkeypatch.setattr(tracker, "record", record)
     try:
-        value.records.accept_record(inference(1, scenario.serving_artifact_id()))
-        value.records.accept_record(report(1))
+        file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 assert entered.wait(5), "correlation tracker was not called"
@@ -716,8 +703,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
 
     monkeypatch.setattr(tracker, "record", record)
     try:
-        value.records.accept_record(inference(1, scenario.serving_artifact_id()))
-        value.records.accept_record(report(1))
+        file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 assert entered.wait(5), "training tracker was not called"

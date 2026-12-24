@@ -144,7 +144,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.record_retention: RecordRetention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
         self.task_collections = SQLTaskCollections(self, self.holds)
-        self.stored_sets: SQLStoredSets = SQLStoredSets(self)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(self, self.holds)
 
     def groups(
         self,

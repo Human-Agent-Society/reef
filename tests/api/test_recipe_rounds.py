@@ -11,7 +11,6 @@ from tests.support.round_scripts import TOKEN, bearer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.models import RoundStoreError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 
@@ -21,7 +20,7 @@ ROUND = "/reef/scenarios/s/rounds/v1"
 
 @pytest.mark.integration
 def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -101,7 +100,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
 
 @pytest.mark.integration
 def test_rounds_open_in_order(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

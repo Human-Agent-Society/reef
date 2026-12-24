@@ -62,6 +62,7 @@ HTTP_STATUS_CODES: Mapping[int, str] = {
     409: "conflict",
     410: "gone",
     411: "length_required",
+    412: "precondition_failed",
     413: "limit_exceeded",
     415: "unsupported_media_type",
     416: "range_not_satisfiable",
@@ -260,6 +261,9 @@ async def translate_errors(request: web.Request, handler):
     A mapped domain error (``ERROR_STATUS_TABLE``) answers ``translate_error``, or ``translate_model_error`` on a
     ``MODEL_ROUTES`` route. An HTTP error that a route raised with a text body answers ``translate_http_error``,
     except on a model route. An ``InternalError`` and any other exception pass, so the route answers 500.
+
+    The log of a mapped error holds its text. On a model route, a 4xx that Reef itself refused logs only the type
+    and the status, because its text can repeat the client's request.
     """
     try:
         return await handler(request)
@@ -274,15 +278,21 @@ async def translate_errors(request: web.Request, handler):
         translated = translate_model_error(exc) if model_route(request) else translate_error(exc)
         if translated is None:
             raise RuntimeError("mapped service error did not translate") from exc
-        logger.warning(
-            "%s %r failed with %s: %s (HTTP %d, request %s)",
-            request.method,
-            request.path,
-            type(exc).__name__,
-            exc,
-            translated.status,
-            translated.headers.get("X-Request-ID", "-"),
-        )
+        if model_route(request) and translated.status < 500 and not isinstance(exc, UpstreamStatusError):
+            # The text of these refusals can repeat the client's request, at any length.
+            logger.warning(
+                "%s %r failed with %s (HTTP %d)", request.method, request.path, type(exc).__name__, translated.status
+            )
+        else:
+            logger.warning(
+                "%s %r failed with %s: %s (HTTP %d, request %s)",
+                request.method,
+                request.path,
+                type(exc).__name__,
+                exc,
+                translated.status,
+                translated.headers.get("X-Request-ID", "-"),
+            )
         raise raised_answer(translated) from exc
 
 

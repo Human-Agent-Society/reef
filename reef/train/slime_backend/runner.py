@@ -16,6 +16,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
+from reef.core.closing import CloseErrors
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, render_job_data
 from reef.execution.executor.base import resolve
@@ -67,6 +68,7 @@ from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     check_rollout_can_train,
     read_task_rollout_results,
+    read_task_rollout_results_since,
     task_job_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
@@ -75,7 +77,7 @@ from reef.train.task_rollouts import HarborSettings, task_name
 
 logger = logging.getLogger(__name__)
 
-#: How long the disposal of another scenario's serving session may take, in seconds.
+#: How long each actor of a serving session may take to stop before a new session replaces it, in seconds.
 SERVING_DISPOSE_TIMEOUT_S = 120.0
 
 
@@ -275,27 +277,17 @@ class SlimeJobRunner(SlimeJobs):
 
     def release_workers(self) -> None:
         """Release the critic, the actor, the engines and the driver's Ray resources. A failed release does not prevent
-        the next ones, and the first error is raised after them."""
-        errors = []
+        the next ones, and the first error is raised after them (``CloseErrors``)."""
+        errors = CloseErrors()
         for group in (self.critic_group, self.group):
             if group is not None:
-                try:
-                    group.release()
-                except Exception as exc:
-                    errors.append(exc)
+                errors.attempt(group.release)
         # After the workers: the serving session releases whatever trainers are still attached to it.
         if self.rollout_group is not None:
-            try:
-                self.rollout_group.close()
-            except Exception as exc:
-                errors.append(exc)
+            errors.attempt(self.rollout_group.close)
         if self.resources is not None:
-            try:
-                self.resources.close()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+            errors.attempt(self.resources.close)
+        errors.raise_first()
 
     # -- One job
 
@@ -623,7 +615,7 @@ class SlimeJobRunner(SlimeJobs):
             previous_metrics = self.saved(directory)[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
-        results_read = 0
+        results_offset = 0
         for index in range(done, total):
             if self.stopping(directory):
                 break
@@ -643,10 +635,9 @@ class SlimeJobRunner(SlimeJobs):
                 raise
             self.rollout_group.release()
             if tasks is not None:
-                results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
-                new_results = results[results_read:]
+                appended, results_offset = read_task_rollout_results_since(directory, results_offset)
+                new_results = [result for result in appended if result.token == tasks.token]
                 check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
-                results_read = len(results)
                 task_reward = fmean(result.reward for result in new_results if result.reward is not None)
             else:
                 task_reward = None
@@ -799,12 +790,12 @@ class SlimeWorkers:
         if self.runner is not None:
             self.runner.close()
         else:
-            try:
-                if self.rollout_group is not None:
-                    self.rollout_group.close()
-            finally:
-                if self.resources is not None:
-                    self.resources.close()
+            errors = CloseErrors()
+            if self.rollout_group is not None:
+                errors.attempt(self.rollout_group.close)
+            if self.resources is not None:
+                errors.attempt(self.resources.close)
+            errors.raise_first()
         self.is_released = True
 
 
@@ -827,10 +818,12 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     """The process lease of the serving session of ``args``: the recorded one while the session runs, else a new one.
 
     ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
-    has a session of its own, which holds the rollout engines' GPUs, so the session of another scenario that still
-    runs is disposed first. A new lease is recorded before the session starts, so the component disposes a session
-    whose driver failed while starting it. A save root serves one deployment: a second one would attach to the running
-    session under the same lease.
+    has a session of its own, which holds the rollout engines' GPUs. So the recorded session is disposed and its
+    processes are retired before a new lease replaces its record, also when its owner already ended: a disposal that
+    did not end can have left processes. If this fails, the call raises, and the record stays for the next one.
+    A new lease is recorded before the session starts, so the component disposes a session whose driver failed while
+    starting it. A save root serves one deployment: a second one would attach to the running session under the same
+    lease.
 
     A component's driver holds the lock of the drivers (``DRIVER_LOCK_FILE``) until it ends, so no driver and no
     disposal of another component changes the record or the session meanwhile. A process without a component
@@ -838,9 +831,9 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     """
     session = serving_session(args)
     record = read_json(root / SERVING_FILE)
-    if record is not None and record["session"] == session and serving_exists(session):
-        return record["lease"]
-    if record is not None and record["session"] != session and serving_exists(record["session"]):
+    if record is not None:
+        if record["session"] == session and serving_exists(session):
+            return record["lease"]
         dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
         retire_lease(record["lease"], [])
     lease = uuid.uuid4().hex
@@ -856,7 +849,8 @@ def dispose_component_serving(
     A record with another lease is a later session, which can have the same name, and stays. The process holds the
     lock of the drivers until it ends (``SlimeTrainingComponent.dispose_session``), so no other component's driver
     starts or reuses a session before the record is gone. The component's own driver shares the lock. While that one
-    still runs, the caller sets ``keeps_record``, and the call leaves the file as it is.
+    still runs, the caller sets ``keeps_record``, and the call leaves the file as it is. The record goes last, so it
+    also stays when a step fails or the process ends before.
     """
     import ray
 

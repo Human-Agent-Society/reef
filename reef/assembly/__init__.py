@@ -18,8 +18,14 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``service_application`` is an application with Reef's middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
   that failed.
+- Request authorization: ``RequestAuthorizer`` authorizes incoming HTTP requests and returns a ``Caller``;
+  ``BearerTokenAuthorizer`` is the default token-based authorizer. An authorizer raises ``RequestStatusError`` to
+  refuse a request. Handlers read the authorized caller with
+  ``authorized_caller``. ``PublicRoute``, ``Route``, and ``RouteTarget`` describe the route and target passed to
+  ``RequestAuthorizer.authorize``.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
-  process runs and hold their background workers. ``DataExport`` is the export of the data queue, whose worker is
+  process runs and hold their background workers. ``ServiceWorkers.drain`` lets the workers begin to stop
+  and waits a limited time for their running work, before ``stop``. ``DataExport`` is the export of the data queue, whose worker is
   ``DataWorker`` in ``reef.plugins.work_queue``.
 - The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
   ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and
@@ -34,7 +40,16 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
 from reef.core.config import config_metadata, config_option
-from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES
+from reef.core.errors import RequestStatusError
+from reef.core.http.auth import (
+    EVALUATION_ROUTES,
+    PAGE_ROUTES,
+    BearerTokenAuthorizer,
+    Caller,
+    RequestAuthorizer,
+    authorized_caller,
+)
+from reef.core.http.routes import PublicRoute, Route, RouteTarget
 from reef.core.http.web import service_application
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
@@ -55,8 +70,15 @@ __all__ = [
     "PAGE_ROUTES",
     "RESERVED_CONFIG_KEYS",
     "SERVICE_NAMES",
+    "BearerTokenAuthorizer",
+    "Caller",
     "DataExport",
     "PluginSettings",
+    "PublicRoute",
+    "RequestAuthorizer",
+    "RequestStatusError",
+    "Route",
+    "RouteTarget",
     "RuntimeRegistry",
     "ScenarioReads",
     "ServiceSet",
@@ -64,6 +86,7 @@ __all__ = [
     "ServiceWorkers",
     "StoredEvaluation",
     "assemble_dispatcher",
+    "authorized_caller",
     "build_app",
     "build_artifact_backend",
     "build_data_store",

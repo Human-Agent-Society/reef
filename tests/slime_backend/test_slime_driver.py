@@ -30,6 +30,7 @@ from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.polling import wait_until
 from tests.support.slime_component import finished, install_slime_parser_stubs
 from tests.support.slime_driver import (
+    HELD_RAY,
     REUSABLE_DRIVER,
     SETTINGS,
     ScriptedComponent,
@@ -55,11 +56,12 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train import local_jobs
+from reef.train.component import ScenarioBusyError
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
 from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend import driver
+from reef.train.slime_backend import disposal, driver
 from reef.train.slime_backend import runner as slime_runner
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
@@ -824,7 +826,7 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
             job_id = "job-0"
         component.start_jobs()
         wait_until(lambda: f"job {job_id} waits" in caplog.text)
-        with pytest.raises(RuntimeError, match="another training service still runs"):
+        with pytest.raises(ScenarioBusyError, match="another training service still runs"):
             component.archive_scenario("s")
 
         if moment != "the driver is idle":
@@ -834,7 +836,7 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
             os.kill(int(driver_events(component)[0][0]), signal.SIGTERM)
         # The end of its input stops an idle driver. The release began, and the driver still has the workers.
         wait_until(lambda: driver_events(component)[-1][1] == "closing")
-        with pytest.raises(RuntimeError, match="another training service still runs"):
+        with pytest.raises(ScenarioBusyError, match="another training service still runs"):
             component.archive_scenario("s")
         assert save_root.is_dir()
         assert [event for _, event in driver_events(component)] == ["start", "train job-0", "closing"]
@@ -885,8 +887,10 @@ def test_a_waiting_service_trains_nothing_after_a_driver_that_did_not_release_it
         wait_until(lambda: waiting.status("job-1").state != "running")
         refused = waiting.status("job-1")
         assert refused.state == "failed" and failure in refused.error
-        with pytest.raises(RuntimeError, match=failure):
+        with pytest.raises(RuntimeError, match=failure) as raised:
             waiting.archive_scenario("s")
+        # No wait ends this failure, so the archive must not wait in the queue.
+        assert not isinstance(raised.value, ScenarioBusyError)
         with pytest.raises(RuntimeError, match=failure):
             waiting.close()
     finally:
@@ -1064,8 +1068,8 @@ def test_a_service_archives_a_scenario_after_another_one_gave_up_its_idle_driver
     archiving = new_service()
 
     def is_archived() -> bool:
-        # The queue gives a failed archive to a service again, here always to the one without the driver.
-        with suppress(RuntimeError):
+        # The queue gives a deferred archive to a service again, here always to the one without the driver.
+        with suppress(ScenarioBusyError):
             archiving.archive_scenario("other")
         return not save_root.exists()
 
@@ -1074,7 +1078,7 @@ def test_a_service_archives_a_scenario_after_another_one_gave_up_its_idle_driver
         wait_until(lambda: driver_events(reusing)[-1][1] == "train job-1")
         with monkeypatch.context() as patch:
             patch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
-            with pytest.raises(RuntimeError, match="another training service still runs"):
+            with pytest.raises(ScenarioBusyError, match="another training service still runs"):
                 archiving.archive_scenario("other")
         # The archive interrupts no job, and its request ends with the call.
         assert save_root.is_dir() and archiving.driver_request is None
@@ -1266,7 +1270,6 @@ class SlimeWorkers:
 
 runner = types.ModuleType("reef.train.slime_backend.runner")
 runner.SlimeWorkers = SlimeWorkers
-runner.dispose_component_serving = None
 sys.modules[runner.__name__] = runner
 from reef.train.slime_backend import driver
 sys.settrace(interrupt_next_line)
@@ -2191,9 +2194,11 @@ def test_the_disposal_leaves_a_session_that_started_after_the_components_check(
         # The component read the record, and the disposal process did not yet.
         if is_replaced:
             write_json(session, newer)
-        driver.main(command[3:])
+        disposal.main(command[3:])
 
     monkeypatch.setattr(subprocess, "run", run_disposal)
+    # The alarm would stay, and end the process of the tests later.
+    monkeypatch.setattr(disposal, "set_disposal_deadline", lambda: None)
     monkeypatch.setattr("ray.init", lambda **options: None)
     monkeypatch.setattr("ray.shutdown", lambda: None)
     monkeypatch.setattr(slime_runner, "dispose_serving", lambda name, timeout_s: disposed.append(name))
@@ -2228,42 +2233,64 @@ def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(ste
     assert earlier_locks() == created
 
 
-#: The process of a training service that closes on the save root of its argument, and so disposes the serving session.
+#: The process of a training service that closes on the save root of its first argument, and so disposes the serving
+#: session. With a second argument ``real``, the real command does that. The service ignores and blocks SIGALRM, which
+#: the disposal's process inherits.
 CLOSING_SERVICE = """
-import sys
+import signal, sys
 from pathlib import Path
 import pytest
 from tests.support import slime_driver
+signal.signal(signal.SIGALRM, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
 slime_driver.stub_slime_parser(Path(sys.argv[1]), pytest.MonkeyPatch())
-slime_driver.new_service().close()
+service = slime_driver.new_service()
+if sys.argv[2:] == ["real"]:
+    service.disposal = None
+service.close()
 """
+
+
+def kill_service_at_its_disposal(root: Path, *arguments: str) -> None:
+    """Run ``CLOSING_SERVICE`` on ``root`` with ``arguments``, and kill it when its disposal wrote ``disposing``.
+
+    The disposal goes on without its service while ``held-disposal`` exists in ``root``. The caller makes that file
+    before, and removes it. ``root`` also gets the temporary files that the killed service leaves.
+    """
+    service = subprocess.Popen(
+        [sys.executable, "-c", CLOSING_SERVICE, str(root), *arguments],
+        cwd=Path(__file__).parents[2],
+        env={**os.environ, "TMPDIR": str(root)},
+    )
+
+    def is_disposing() -> bool:
+        assert service.poll() is None, "the service ended before its disposal began"
+        return (root / "disposing").exists()
+
+    try:
+        # Both new processes import the training stack first.
+        wait_until(is_disposing, timeout_seconds=120)
+    finally:
+        service.kill()
+        service.wait()
+
+
+def is_driver_lock_taken(root: Path) -> bool:
+    """Whether a component, a driver or a disposal of the save root ``root`` holds the lock of the drivers."""
+    lock = slime_component.locked_file(root / DRIVER_LOCK_FILE)
+    if lock is not None:
+        os.close(lock)
+    return lock is None
 
 
 @pytest.mark.unit
 def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path, parsed, caplog):
-    session, held, disposing = (tmp_path / name for name in (SERVING_FILE, "held-disposal", "disposing"))
+    session, held = tmp_path / SERVING_FILE, tmp_path / "held-disposal"
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
     held.touch()
-
-    def is_disposing() -> bool:
-        assert service.poll() is None, "the service ended before its disposal began"
-        return disposing.exists()
-
-    service = subprocess.Popen(
-        [sys.executable, "-c", CLOSING_SERVICE, str(tmp_path)],
-        cwd=Path(__file__).parents[2],
-        # The killed service cannot delete its temporary files.
-        env={**os.environ, "TMPDIR": str(tmp_path)},
-    )
     component = None
     try:
-        try:
-            # Both new processes import the training stack first.
-            wait_until(is_disposing, timeout_seconds=120)
-        finally:
-            service.kill()
-            service.wait()
-
+        kill_service_at_its_disposal(tmp_path)
         component = new_service()
         component.start_jobs()
         component.submit(sft_job(component))
@@ -2279,6 +2306,71 @@ def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path,
         held.unlink(missing_ok=True)
         if component is not None:
             component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("keeps_record", [False, True])
+def test_a_disposal_that_hangs_ends_and_the_next_close_disposes_the_session(stepped, monkeypatch, keeps_record):
+    session, record = stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
+    write_json(session, record)
+    markers = [stepped.root / name for name in ("held-disposal", "short-deadline")]
+    for marker in markers:
+        marker.touch()
+    # The kernel ends the disposal long before. Without its deadline, this limit fails the test.
+    monkeypatch.setattr(slime_component, "DISPOSAL_TIMEOUT_S", 120)
+    # While a driver of the component still runs, the disposal keeps the record.
+    stepped.has_unstopped_driver = keeps_record
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        stepped.close()
+    assert raised.value.returncode == -signal.SIGALRM
+    assert ("--dispose-and-keep-record" in raised.value.cmd) is keeps_record
+
+    stepped.has_unstopped_driver = False
+    stepped.drop_driver_lock()
+    assert read_json(session) == record and not is_driver_lock_taken(stepped.root)
+    for marker in markers:
+        marker.unlink()
+    stepped.close()
+    assert not session.exists() and [event for _, event in driver_events(stepped)] == ["disposed"]
+
+
+@pytest.mark.unit
+def test_a_disposal_whose_import_of_ray_hangs_ends_after_its_service_was_killed(tmp_path, parsed):
+    session, record = tmp_path / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
+    write_json(session, record)
+    held, held_ray = tmp_path / "held-disposal", tmp_path / "ray.py"
+    held.touch()
+    # The real command runs in the save root, so it imports this file as Ray.
+    held_ray.write_text(HELD_RAY)
+    try:
+        kill_service_at_its_disposal(tmp_path, "real")
+        assert is_driver_lock_taken(tmp_path), "the disposal ended with its service"
+        (tmp_path / "short-deadline").touch()
+        wait_until(lambda: not is_driver_lock_taken(tmp_path))
+        assert read_json(session) == record
+    finally:
+        # A disposal without a deadline ends now too.
+        held.unlink()
+    held_ray.unlink()
+    component = new_service()
+    component.close()
+    assert not session.exists() and [event for _, event in driver_events(component)] == ["disposed"]
+
+
+@pytest.mark.unit
+def test_a_disposal_that_hangs_before_its_own_deadline_begins_ends_with_the_close(stepped, monkeypatch):
+    session, record = stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
+    write_json(session, record)
+    # As an interpreter that hangs at its start.
+    stepped.disposal = "import time; time.sleep(600)"
+    with monkeypatch.context() as patch:
+        patch.setattr(slime_component, "DISPOSAL_TIMEOUT_S", 0.1)
+        with pytest.raises(subprocess.TimeoutExpired):
+            stepped.close()
+    assert read_json(session) == record and not is_driver_lock_taken(stepped.root)
+    stepped.disposal = DISPOSAL
+    stepped.close()
+    assert not session.exists()
 
 
 #: A disposal of the serving session, which runs in the save root. It adds a line to ``disposals``, and it fails while
@@ -2304,9 +2396,7 @@ def test_a_process_that_a_disposal_left_does_not_keep_the_lock_of_the_drivers(st
     child = int(started.removeprefix("child "))
     try:
         os.kill(child, 0)
-        lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
-        assert lock is not None, "the child still has the lock"
-        os.close(lock)
+        assert not is_driver_lock_taken(stepped.root), "the child still has the lock"
     finally:
         os.kill(child, signal.SIGKILL)
     assert ended_last == "disposed" and not (stepped.root / SERVING_FILE).exists()
@@ -2487,18 +2577,12 @@ def test_the_record_of_a_disposed_session_stays_until_the_idle_driver_ended(
     record = {"session": "rollout:abc", "lease": "0" * 32}
     write_json(session, record)
 
-    def is_locked() -> bool:
-        lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
-        if lock is not None:
-            os.close(lock)
-        return lock is None
-
     try:
         with monkeypatch.context() as patch:
             refuse_signals(patch)
             with pytest.raises(PermissionError, match="the driver takes no signal"):
                 stepped.close()
-        assert process.poll() is None and read_json(session) == record and is_locked()
+        assert process.poll() is None and read_json(session) == record and is_driver_lock_taken(stepped.root)
     finally:
         held_close.unlink()
         process.wait()
@@ -2516,7 +2600,7 @@ def test_the_record_of_a_disposed_session_stays_until_the_idle_driver_ended(
             patch.setattr(Path, "unlink", _refuse)
             with pytest.raises(PermissionError, match="cannot remove"):
                 stepped.close()
-        assert read_json(session) == record and is_locked()
+        assert read_json(session) == record and is_driver_lock_taken(stepped.root)
 
     if stopped_by == "close":
         stepped.close()
@@ -2526,7 +2610,7 @@ def test_the_record_of_a_disposed_session_stays_until_the_idle_driver_ended(
             stepped.hand_over_idle_driver()
         finally:
             os.close(request)
-    assert stepped.idle_driver is None and not is_locked()
+    assert stepped.idle_driver is None and not is_driver_lock_taken(stepped.root)
     # Only the record of the disposed session is gone, and no call disposed a session again.
     assert read_json(session) == (record if is_replaced else None)
     stepped.close()

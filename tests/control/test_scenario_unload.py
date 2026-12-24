@@ -29,6 +29,7 @@ from reef.control.scenario.admission import LoadAdmission, LoadedScenario, Scena
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
+from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.training_job import TrainingJob
@@ -38,7 +39,7 @@ from reef.train.harness_backend.settings import EvolutionSettings
 
 
 class StepJobs(StubTrainingComponent):
-    """A training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
+    """A harness training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
     ``block``, a job waits in ``submit``, on the thread of the training worker, so the job keeps running."""
 
     def __init__(self, artifact_dir: Path) -> None:
@@ -59,8 +60,7 @@ class StepJobs(StubTrainingComponent):
 
 
 def step_recipe() -> HarnessEvolutionRecipe:
-    """A harness recipe whose trainer makes one job of each scored report. A scenario of it can be idle; a scenario
-    that trains weights never is."""
+    """A harness recipe whose trainer makes one job of each scored report."""
     return HarnessEvolutionRecipe(
         evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
@@ -75,6 +75,7 @@ def make_dispatcher(
     admission: ScenarioAdmission | None = None,
     idle_unload_seconds: float | None = None,
     storage: SQLiteScenarioStorage | None = None,
+    recipe: Recipe | None = None,
 ) -> Dispatcher:
     initial = tmp_path / "initial"
     initial.mkdir(exist_ok=True)
@@ -87,7 +88,7 @@ def make_dispatcher(
         scenario_idle_unload_seconds=idle_unload_seconds,
         coordination=memory_coordination(),
         live=None if backend is None else harness_live_objects(backend),
-        recipes=FixedRecipe(Recipe() if backend is None else step_recipe()),
+        recipes=FixedRecipe(Recipe() if recipe is None else recipe),
     ).start()
 
 
@@ -108,16 +109,22 @@ def scored_pair(scenario: str, index: int) -> tuple[AgentRecord, AgentRecord]:
     return inference, report
 
 
+def train_body() -> dict[str, object]:
+    """A training request, which the harness trainer of a scenario without a recipe answers with one job."""
+    return {"text": "train", "session": "", "artifact_id": "", "parameters": {"objective": TEST_METHOD}}
+
+
 def loaded_names(dispatcher: Dispatcher) -> list[str]:
     return [row["scenario"] for row in dispatcher.scenarios.list() if row["loaded"]]
 
 
 def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
-    """Accept one scored pair, and wait until the local worker commits the job of ``step``: its submission, its
+    """Accept one call with its report and one training request, and wait until the local worker commits the job of ``step``: its submission, its
     checkpoint and its end, commit number ``3 * step``."""
     current = dispatcher.lifecycle.registry.get_or_create(name)
     assert current is not None
     dispatcher.records.accept_records(scored_pair(name, step))
+    dispatcher.records.accept_request(name, train_body(), request_id=f"request-{step}")
     wait_until(lambda: current.commit_number == 3 * step and not current.trainer.holds_untrained_records())
     return current
 
@@ -172,8 +179,29 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
 
 
 @pytest.mark.unit
-def test_scenario_with_untrained_records_stays_loaded(tmp_path) -> None:
+def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
+    try:
+        # The load wakes a worker. None of its cycles trains, so the request stays queued.
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
+        current = dispatcher.lifecycle.registry.get_or_create("math")
+        assert current is not None and current.training_requests is not None
+        assert not current.trainer.holds_untrained_records()
+        current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
+        current.refresh_requests()
+
+        # The trainer holds the request, so the refusal does not come from a lock that a cycle holds.
+        assert current.trainer.holds_untrained_records()
+        assert not dispatcher.lifecycle.scenario_is_idle(current)
+        assert not dispatcher.lifecycle.unload_if_idle("math")
+        assert loaded_names(dispatcher) == ["math"]
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_scenario_with_untrained_records_stays_loaded(tmp_path) -> None:
+    dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"), recipe=step_recipe())
     try:
         current = dispatcher.lifecycle.registry.get_or_create("math")
         assert current is not None
@@ -193,7 +221,8 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=backend)
     try:
         backend.block = True
-        dispatcher.records.accept_records(scored_pair("math", 1))
+        dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.records.accept_request("math", train_body())
         assert backend.started.wait(10)
 
         assert not dispatcher.lifecycle.unload_if_idle("math")
@@ -360,5 +389,99 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
                 assert loaded_names(dispatcher) == ["math"]
             assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is True
         assert loaded_names(dispatcher) == []
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_registry_skips_list_registrations_when_admission_ignores_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=None))
+    try:
+        registry = dispatcher.lifecycle.registry
+        list_calls = 0
+        original_list = registry.factory.backend_factory.list_registrations
+
+        def counting_list():
+            nonlocal list_calls
+            list_calls += 1
+            return original_list()
+
+        monkeypatch.setattr(registry.factory.backend_factory, "list_registrations", counting_list)
+        registry.get_or_create("alpha")
+        assert list_calls == 0
+
+        # With max_scenarios configured, check_creation lists registrations and enforces the limit.
+        registry.admission = ScenarioLimits(max_scenarios=1)
+        with pytest.raises(ScenarioLimitReachedError):
+            registry.get_or_create("beta")
+        assert list_calls == 1
+
+        # Custom ScenarioAdmission keeps default needs_registered_count() -> True.
+        seen_counts: list[int] = []
+
+        class CountingAdmission(ScenarioAdmission):
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                seen_counts.append(registered_count)
+
+            def admit_load(self, scenario: str, *, loaded: tuple[LoadedScenario, ...]) -> LoadAdmission:
+                return LoadAdmission()
+
+        registry.admission = CountingAdmission()
+        registry.get_or_create("gamma")
+        assert seen_counts == [1]
+        assert list_calls == 2
+
+        # A ScenarioLimits subclass overriding check_creation inherits count listing unless it opts out.
+        subclass_counts: list[int] = []
+
+        class CustomLimits(ScenarioLimits):
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = CustomLimits(max_scenarios=None)
+        registry.get_or_create("delta")
+        assert subclass_counts == [2]
+        assert list_calls == 3
+
+        class OptOutLimits(ScenarioLimits):
+            def needs_registered_count(self) -> bool:
+                return False
+
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = OptOutLimits(max_scenarios=None)
+        registry.get_or_create("epsilon")
+        assert subclass_counts == [2, 0]
+        assert list_calls == 3
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    try:
+        registry = dispatcher.lifecycle.registry
+        registry.get_or_create("math")
+        assert dispatcher.lifecycle.unload_if_idle("math") is True
+
+        has_calls = 0
+        original_has = registry.factory.backend_factory.has_registration
+
+        def counting_has(scenario: str, **kwargs):
+            nonlocal has_calls
+            has_calls += 1
+            return original_has(scenario, **kwargs)
+
+        monkeypatch.setattr(registry.factory.backend_factory, "has_registration", counting_has)
+        loaded = registry.get_or_create("math", allow_implicit_creation=False)
+        assert loaded is not None
+        # Only directory.has() checks registration; _resolve() skips the duplicate call.
+        assert has_calls == 1
     finally:
         dispatcher.close()

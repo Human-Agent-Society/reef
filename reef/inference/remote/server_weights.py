@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import queue
 import shutil
 import tarfile
+import threading
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -18,13 +21,107 @@ from reef.inference.remote.engine_group import LoadedAdapter
 from reef.inference.remote.server_control import EngineControl, control_call
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_QUEUE_CHUNKS = 8
 
 
-def unpack_archive(archive: Path, directory: Path) -> None:
-    """Unpack an uploaded tar; the ``data`` filter refuses absolute paths and links that leave ``directory``."""
+class StreamQueueReader(io.RawIOBase):
+    """Readable stream backed by a bounded queue fed from an async HTTP upload.
+
+    Values: ``chunks`` holds up to ``UPLOAD_QUEUE_CHUNKS`` non-empty ``bytes`` chunks or ``None`` for EOF.
+    ``loop`` and ``space_event`` signal the async producer when the reader frees queue capacity or exits.
+    ``closed_event`` unblocks ``read()`` on abort or cancellation. ``stream_error`` stores an upload failure
+    reported by the producer under ``lock``. ``remainder`` holds unread bytes from the last popped chunk.
+    ``ended`` becomes True when ``read()`` takes the EOF marker; each later read then returns ``b""`` at once.
+    Purpose: ``RemoteInferenceWeights.load_weights`` passes incoming bytes straight to
+    ``tarfile.open(..., mode="r|*")`` without writing a temporary ``.tar`` file on disk.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, space_event: asyncio.Event) -> None:
+        self.chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=UPLOAD_QUEUE_CHUNKS)
+        self.loop = loop
+        self.space_event = space_event
+        self.closed_event = threading.Event()
+        self.lock = threading.Lock()
+        self.stream_error: BaseException | None = None
+        self.remainder = b""
+        self.ended = False
+
+    def readable(self) -> bool:
+        return True
+
+    def notify_space(self) -> None:
+        with suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.space_event.set)
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size == 0:
+            return b""
+        if self.remainder:
+            if size is None or size < 0 or len(self.remainder) <= size:
+                data = self.remainder
+                self.remainder = b""
+                return data
+            data = self.remainder[:size]
+            self.remainder = self.remainder[size:]
+            return data
+        while True:
+            with self.lock:
+                error = self.stream_error
+            if error is not None:
+                raise error
+            if self.ended:
+                return b""
+            try:
+                item = self.chunks.get(timeout=0.05)
+            except queue.Empty:
+                with self.lock:
+                    error = self.stream_error
+                if error is not None:
+                    raise error from None
+                if self.closed_event.is_set():
+                    return b""
+                continue
+            self.notify_space()
+            if item is None:
+                self.ended = True
+                return b""
+            if size is None or size < 0 or len(item) <= size:
+                return item
+            self.remainder = item[size:]
+            return item[:size]
+
+    def abort(self, error: BaseException | None = None) -> None:
+        if error is not None:
+            with self.lock:
+                if self.stream_error is None:
+                    self.stream_error = error
+        self.closed_event.set()
+        while True:
+            try:
+                self.chunks.get_nowait()
+            except queue.Empty:
+                break
+        self.notify_space()
+
+
+def unpack_archive(archive: Path | StreamQueueReader, directory: Path) -> None:
+    """Unpack an uploaded tar, plain or compressed; the ``data`` filter refuses absolute paths and links that leave
+    ``directory``."""
     directory.mkdir(parents=True)
-    with tarfile.open(archive) as tar:
-        tar.extractall(directory, filter="data")
+    if isinstance(archive, (str, Path)):
+        with tarfile.open(archive) as tar:
+            tar.extractall(directory, filter="data")
+    else:
+        # ``tarfile`` detects compression from its first read alone: give it a whole block, not a short first chunk.
+        head = b""
+        while len(head) < tarfile.BLOCKSIZE:
+            data = archive.read(tarfile.BLOCKSIZE - len(head))
+            if not data:
+                break
+            head += data
+        archive.remainder = head + archive.remainder
+        with tarfile.open(fileobj=archive, mode="r|*") as tar:
+            tar.extractall(directory, filter="data")
 
 
 class RemoteInferenceWeights:
@@ -146,44 +243,66 @@ class RemoteInferenceWeights:
                 raise web.HTTPBadRequest(text="a path names an absolute weight directory on this host")
         else:
             directory = self.work_dir / uuid4().hex
-            archive = directory.with_suffix(".tar")
-            try:
-                with archive.open("wb") as stream:
-                    # Write in a thread: a multi-gigabyte upload must not stall the requests this component forwards.
-                    async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
-                        write_task = asyncio.create_task(asyncio.to_thread(stream.write, chunk))
-                        write_cancelled = False
-                        while not write_task.done():
-                            try:
-                                await asyncio.shield(write_task)
-                            except asyncio.CancelledError:
-                                write_cancelled = True
-                            except Exception:
-                                break
-                        if write_cancelled:
-                            with suppress(Exception):
-                                write_task.result()
-                            raise asyncio.CancelledError
-                        write_task.result()
-                extract_task = asyncio.create_task(asyncio.to_thread(unpack_archive, archive, directory))
-                extract_cancelled = False
-                while not extract_task.done():
-                    try:
-                        await asyncio.shield(extract_task)
-                    except asyncio.CancelledError:
-                        extract_cancelled = True
-                    except Exception:
-                        break
-                if extract_cancelled:
-                    with suppress(Exception):
+            loop = asyncio.get_running_loop()
+            space_event = asyncio.Event()
+            reader = StreamQueueReader(loop, space_event)
+
+            def run_unpack() -> None:
+                try:
+                    unpack_archive(reader, directory)
+                finally:
+                    reader.notify_space()
+
+            async def enqueue(item: bytes | None) -> None:
+                while True:
+                    if extract_task.done():
                         extract_task.result()
-                    raise asyncio.CancelledError
+                        return
+                    space_event.clear()
+                    try:
+                        reader.chunks.put_nowait(item)
+                        return
+                    except queue.Full:
+                        if extract_task.done():
+                            extract_task.result()
+                            return
+                        await space_event.wait()
+
+            # Unpack straight from the incoming stream so multi-gigabyte uploads never stage a .tar file on disk.
+            extract_task = asyncio.create_task(asyncio.to_thread(run_unpack))
+            # Wake any producer waiting on a full queue after extract_task.done() becomes True.
+            extract_task.add_done_callback(lambda _task: space_event.set())
+            failed = False
+            try:
+                try:
+                    async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
+                        if chunk:
+                            await enqueue(chunk)
+                    await enqueue(None)
+                except BaseException as exc:
+                    reader.abort(exc)
+                    raise
+                finally:
+                    wait_cancelled = False
+                    while not extract_task.done():
+                        try:
+                            await asyncio.shield(extract_task)
+                        except asyncio.CancelledError:
+                            wait_cancelled = True
+                            reader.abort()
+                        except Exception:
+                            break
+                    if wait_cancelled:
+                        with suppress(Exception):
+                            extract_task.result()
+                        raise asyncio.CancelledError
                 extract_task.result()
             except BaseException:
-                shutil.rmtree(directory, ignore_errors=True)
+                failed = True
                 raise
             finally:
-                archive.unlink(missing_ok=True)
+                if failed:
+                    shutil.rmtree(directory, ignore_errors=True)
         files = WeightFiles(directory, "full" if layout == "full" else "adapter")
         loaded = False
         backend_loaded = False

@@ -121,7 +121,6 @@ class SlimeWorkers:
 
 runner = types.ModuleType("reef.train.slime_backend.runner")
 runner.SlimeWorkers = SlimeWorkers
-runner.dispose_component_serving = None
 sys.modules[runner.__name__] = runner
 from reef.train.slime_backend import driver
 while Path("held-start").exists():
@@ -131,20 +130,35 @@ driver.main()
 """
 
 
-#: ``driver.main`` for the disposal of a serving session, without a Ray cluster. It adds the event ``disposed`` to
-#: ``driver-events`` in the save root, its working directory. While ``held-disposal`` exists there, the disposal writes
-#: the file ``disposing`` and does not go on. With ``leaving-child`` it starts a process that outlives it, and adds the
-#: event ``child <process ID>`` first.
-SERVING_DISPOSAL = """
-import os, subprocess, time
+#: ``hold`` for the process of a disposal, whose working directory is the save root. While ``held-disposal`` exists
+#: there, the call writes the file ``disposing`` and does not return. With ``short-deadline`` it leaves 1 second of the
+#: deadline that the disposal set. It sets none itself.
+HOLD = """
+import signal, time
 from pathlib import Path
-import ray
-from reef.train.slime_backend import driver, runner
 
-def dispose_serving(session, timeout_s):
+def hold():
     while Path("held-disposal").exists():
         Path("disposing").touch()
+        if Path("short-deadline").exists() and signal.getitimer(signal.ITIMER_REAL)[0] > 2:
+            signal.alarm(1)
         time.sleep(0.01)
+"""
+#: A module in place of Ray, as ``ray.py`` in the save root, for the real command of a disposal. Its import calls
+#: ``hold``. It has no ``init``, so a disposal that goes on after that call fails and never reaches a Ray cluster.
+HELD_RAY = HOLD + "hold()\n"
+#: ``disposal.main`` without a Ray cluster. The disposal of the session calls ``hold``, and then adds the event
+#: ``disposed`` to ``driver-events`` in the save root. With ``leaving-child`` it starts a process that outlives it, and
+#: adds the event ``child <process ID>`` first.
+SERVING_DISPOSAL = (
+    HOLD
+    + """
+import os, subprocess
+import ray
+from reef.train.slime_backend import disposal, runner
+
+def dispose_serving(session, timeout_s):
+    hold()
     with open("driver-events", "a") as events:
         if Path("leaving-child").exists():
             # The child inherits each descriptor that the disposal does not keep for itself.
@@ -156,23 +170,27 @@ ray.init = lambda **options: None
 ray.shutdown = lambda: None
 runner.dispose_serving = dispose_serving
 runner.retire_lease = lambda lease, nodes: None
-driver.main()
+disposal.main()
 """
+)
 
 
 class ScriptedComponent(SlimeTrainingComponent):
     """The component with a driver that runs ``script`` on the job's directory. The script ``disposal`` disposes the
-    serving session, with the arguments of the real command."""
+    serving session, with the arguments of the real command. With None, the real command runs."""
 
     script = REUSABLE_DRIVER
-    disposal = SERVING_DISPOSAL
+    disposal: str | None = SERVING_DISPOSAL
 
     def driver_command(self, directory: Path) -> list[str]:
         return [sys.executable, "-c", self.script, str(directory)]
 
     def dispose_command(self, lease: str) -> list[str]:
+        command = super().dispose_command(lease)
+        if self.disposal is None:
+            return command
         # The arguments of the real command, after its ``-m`` and the module.
-        return [sys.executable, "-c", self.disposal, *super().dispose_command(lease)[3:]]
+        return [sys.executable, "-c", self.disposal, *command[3:]]
 
 
 def stub_slime_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:

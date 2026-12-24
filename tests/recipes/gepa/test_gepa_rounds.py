@@ -31,7 +31,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
@@ -44,7 +44,6 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -57,7 +56,6 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -274,14 +272,9 @@ class GepaRounds:
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab()
-        reference = {"module": "always", "config": {"review_kinds": ["rules"]}}
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{endpoint.server_port}")
-        self.dispatcher = harness_dispatcher(
-            tmp_path,
-            Recipe(activation=activation_reference(reference) if review else None),
-            replace(live, runtime=runtime),
-        )
+        self.dispatcher = harness_dispatcher(tmp_path, replace(live, runtime=runtime))
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.lifecycle.round_loop.stop()
         self.registry = self.dispatcher.lifecycle.registry
@@ -299,6 +292,9 @@ class GepaRounds:
         evaluations = assemble_evaluations(self.dispatcher)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         self.request("POST", "/reef/scenarios", {"name": "s"})
+        if review:
+            rule = {"module": "always", "config": {"review_kinds": ["rules"]}}
+            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         self.write_tasks({"train": TRAIN[:train], "validation": VAL[:validation]}, held_out)

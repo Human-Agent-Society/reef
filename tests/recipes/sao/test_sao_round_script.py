@@ -31,10 +31,10 @@ def rollouts(samples) -> list[tuple[str, float]]:
     return sorted((sample.trajectory["steps"][-1]["message"], trajectory_reward(sample)) for sample in samples)
 
 
-def accept_rollout(reef: ServedReef, name: str, score: object, version: str) -> None:
-    """One rollout ``name`` that ``version`` served, reported with ``score``."""
+def accept_rollout(reef: ServedReef, name: str, score: object, version: str, response: dict = REPLY) -> None:
+    """One rollout ``name`` that ``version`` served with ``response``, reported with ``score``."""
     messages = [{"role": "user", "content": f"Problem {name}?"}]
-    called = inference(f"i-{name}", scenario="s", messages=messages, response=REPLY)
+    called = inference(f"i-{name}", scenario="s", messages=messages, response=response)
     reef.dispatcher.records.accept_record(replace(called, artifact_id=version))
     reef.dispatcher.records.accept_record(report(f"r-{name}", f"i-{name}", scenario="s", score=score))
 
@@ -80,6 +80,17 @@ def test_a_stale_rollout_or_one_without_a_score_does_not_train(reef: ServedReef,
     # v0 is not among the versions that served: its rollout is stale.
     job = reef.wait_for_job()
     assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.0, 1.0]
+
+
+@pytest.mark.integration
+def test_a_rollout_at_its_token_limit_takes_no_place_in_a_job(reef: ServedReef, tmp_path: Path) -> None:
+    truncated = {"choices": [{**REPLY["choices"][0], "finish_reason": "length"}]}
+    accept_rollout(reef, "cut", 0.0, "v1", truncated)
+    accept_rollout(reef, "whole", 1.0, "v1")
+    # A job of the truncated rollout alone has nothing to train, and fails.
+    run_round(tmp_path, reef, "sao", {"job_samples": 1}, serving_artifact="v1")
+
+    assert [trajectory_reward(sample) for sample in reef.wait_for_job().samples] == [1.0]
 
 
 @pytest.mark.integration

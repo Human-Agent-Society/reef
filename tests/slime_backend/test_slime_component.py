@@ -1726,6 +1726,34 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("recorded", ["rollout:own", "rollout:other"])
+def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_ended(
+    tmp_path, monkeypatch, recorded
+) -> None:
+    record = {"session": recorded, "lease": "0" * 32}
+    write_json(tmp_path / SERVING_FILE, record)
+    retired: list[str] = []
+
+    def retire(lease, nodes):
+        # No new lease hides the old one before its processes ended.
+        assert read_json(tmp_path / SERVING_FILE) == record
+        retired.append(lease)
+        if len(retired) == 1:
+            raise TimeoutError("a process did not end")
+
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:own")
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: False)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: None)
+    monkeypatch.setattr(slime_runner, "retire_lease", retire)
+    with pytest.raises(TimeoutError):
+        slime_runner.serving_record(SimpleNamespace(), tmp_path)
+    assert read_json(tmp_path / SERVING_FILE) == record
+    lease = slime_runner.serving_record(SimpleNamespace(), tmp_path)
+    assert lease != record["lease"] and retired == [record["lease"]] * 2
+    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:own", "lease": lease}
+
+
+@pytest.mark.unit
 def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
     tmp_path, build_calls, monkeypatch
 ) -> None:

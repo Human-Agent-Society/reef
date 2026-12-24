@@ -458,3 +458,70 @@ def test_a_deadline_that_already_passed_is_a_timeout_not_an_invalid_connection(t
     connection = UnixHTTPConnection(tmp_path / "control.sock", time.monotonic() - 1)
     with pytest.raises(TimeoutError):
         connection.connect()
+
+
+def test_lifecycle_client_reuses_keep_alive_reconnects_once_on_stale_get_and_closes() -> None:
+    connections_opened = 0
+    requests_served = 0
+    lock = threading.Lock()
+    drop_after_request: set[int] = {2}
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            nonlocal requests_served
+            with lock:
+                requests_served += 1
+                number = requests_served
+            if number == 3:
+                # Simulate the server closing an idle pooled socket before answering the next GET.
+                self.close_connection = True
+                return
+            reply = json.dumps(status_json(number)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            if number in drop_after_request:
+                self.wfile.flush()
+
+        def address_string(self) -> str:
+            return "control-socket"
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class CountingUnixServer(ThreadingUnixStreamServer):
+        daemon_threads = True
+
+        def process_request(self, request: object, client_address: object) -> None:
+            nonlocal connections_opened
+            with lock:
+                connections_opened += 1
+            super().process_request(request, client_address)
+
+    with tempfile.TemporaryDirectory(prefix="reef-ctl-") as directory:
+        path = Path(directory) / "control.sock"
+        server = CountingUnixServer(str(path), KeepAliveHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        client = client_for(path, timeout_seconds=5.0)
+        try:
+            first = client.request()
+            second = client.request()
+            assert first.control_revision == 1 and second.control_revision == 2
+            assert connections_opened == 1
+            # Third GET hits the server closing the idle socket; client reconnects once and succeeds.
+            third = client.request()
+            assert third.control_revision == 4
+            assert connections_opened == 2
+            assert client.pooled_connection is not None
+            client.close()
+            assert client.pooled_connection is None
+            client.close()
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()

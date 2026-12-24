@@ -101,12 +101,12 @@ from reef.core.work.training import (
     check_kind,
     job_kind,
 )
-from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
+from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
-from reef.train.component import TrainingComponent
+from reef.train.component import ScenarioBusyError, TrainingComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
     UNASKED_CHECK_ERROR,
@@ -484,7 +484,9 @@ class TrainingCheckWorker(QueueWorker):
     raised ``ValueError(message)``: ``check_job`` of the job with its own start (``resolved_job``) for a ``job``
     check, ``check_remote_artifact`` for an ``artifact`` check. An ``archive`` runs ``archive_scenario`` of the
     item's scenario, drops this service's backend of the scenario (``ArtifactBackend.forget_scenario``), and
-    answers ``{"refusal": None}``, however old it is. A payload that is no ``CheckPayload`` fails the item. So does a
+    answers ``{"refusal": None}``, however old it is. While another training service still uses the scenario's files
+    (``ScenarioBusyError``), the archive waits in the queue and uses no attempt (``ItemDeferredError``); any other
+    error fails the attempt. A payload that is no ``CheckPayload`` fails the item. So does a
     job or artifact check that control last asked for more than ``UNASKED_CHECK_SECONDS`` ago
     (``CheckMetadata.asked_at``, else the item's ``created_at``), with ``UNASKED_CHECK_ERROR``: nobody waits for it,
     so it imports no start.
@@ -518,7 +520,10 @@ class TrainingCheckWorker(QueueWorker):
         check = CHECK_KIND_CONTRACT.payload_of(item).check
         if isinstance(check, ArchiveCheckPayload):
             # Nobody waits for this answer, and the request stays valid however long the service was down.
-            self.component.archive_scenario(item.scenario)
+            try:
+                self.component.archive_scenario(item.scenario)
+            except ScenarioBusyError as exc:
+                raise ItemDeferredError(str(exc)) from exc
             if self.backends is not None:
                 self.backends.forget_scenario(item.scenario)
             return CheckResult(None).to_json()

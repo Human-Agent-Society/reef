@@ -216,8 +216,9 @@ is a reference; the rules here take precedence where it differs.
   values). Define each operation on the type by the relation between its
   inputs and outputs. The definition must be complete, so that no value
   reaches an undefined state, and consistent, so that a subclass only adds
-  conditions to its base class. Check the invariants at construction. Give each
-  type one role, and split a type that has two. See
+  conditions to its base class. Check the invariants at construction. Check
+  the plain type of a field only where a value enters Reef without a static
+  check. Give each type one role, and split a type that has two. See
   [Define every type with mathematical rigor](CONTRIBUTING.md#define-every-type-with-mathematical-rigor).
 - **Name the actual quantity or concept.** Variable and function names must
   express their domain, scientific, or physical meaning. Include units or

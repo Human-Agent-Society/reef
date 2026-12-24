@@ -40,7 +40,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations import artifact_evaluations
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations import recipe_evaluations
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import NEVER, RoundResume
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
@@ -146,7 +145,7 @@ def with_round(
     runtime: ArtifactRuntime | None = None,
     live: LiveObjects | None = None,
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live or served_weights_live(runtime or ArtifactRuntime()))
+    dispatcher = dispatcher_for(tmp_path, live=live or served_weights_live(runtime or ArtifactRuntime()))
     dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:

@@ -12,7 +12,6 @@ from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.recipe.rounds.models import RoundResume
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -64,7 +63,7 @@ def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, st
 
 def open_loop(tmp_path: Path, manifest: bytes):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
     dispatcher.lifecycle.round_loop.stop()
     dispatcher.lifecycle.registry.get_or_create("s")

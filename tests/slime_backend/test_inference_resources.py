@@ -240,6 +240,24 @@ def test_a_failed_reservation_or_release_still_disconnects_the_owned_session(ray
     assert ray_session.events.count("disconnect") == 1
 
 
+def test_each_cleanup_runs_after_an_interrupted_one_and_no_error_is_lost(ray_session, monkeypatch, caplog):
+    def fail(name, error):
+        ray_session.event(name)
+        raise error
+
+    owned = component_resources()
+    owned.start()
+    owned._nodes = ["node"]
+    # Ray's handler of SIGTERM raises SystemExit.
+    monkeypatch.setattr(resources.ray.util, "remove_placement_group", lambda group: fail("release", SystemExit(15)))
+    monkeypatch.setattr(owned, "_retire_processes", lambda: fail("retire-processes", RuntimeError("a node is lost")))
+    monkeypatch.setattr(resources.ray, "shutdown", lambda: fail("disconnect", RuntimeError("the client is lost")))
+    with pytest.raises(SystemExit):
+        owned.close()
+    assert ray_session.events == ["connect", "reserve", "release", "retire-processes", "disconnect"]
+    assert "a node is lost" in caplog.text and "the client is lost" in caplog.text
+
+
 def test_an_existing_client_session_is_not_disconnected(ray_session):
     ray_session.initialized = True
     owned = component_resources()

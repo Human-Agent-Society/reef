@@ -54,7 +54,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
-from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
+from reef.train.component import JobCheckPendingError, ScenarioBusyError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
@@ -62,6 +62,7 @@ from reef.train.service.job_queue import (
     UNASKED_CHECK_SECONDS,
     JobExperimentRecorder,
     JobQueueComponent,
+    archive_item_id,
     cancel_request_jobs,
     checkpoint_content,
     job_json,
@@ -1268,6 +1269,49 @@ def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_a
     assert checks.run_once()
     assert component.archived == ["s"] and queue.read(CHECKS_QUEUE, asked.id).state == "finished"
     worker.stop()
+
+
+@pytest.mark.unit
+def test_an_archive_waits_while_the_scenario_is_busy_and_fails_after_another_error(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    component = StepComponent(tmp_path / "jobs")
+    view = JobQueueComponent(StepFacts(), queue)
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    checks = TrainingCheckWorker(component, queue, data_store, None, worker_id="checks-1")
+    archive = component.archive_scenario
+    errors = {"busy": ScenarioBusyError("another service trains"), "broken": RuntimeError("the disk is full")}
+
+    def archive_or_raise(scenario: str) -> None:
+        if scenario in errors:
+            raise errors[scenario]
+        archive(scenario)
+
+    component.archive_scenario = archive_or_raise
+    clock = {"wall": time.time()}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    attempts = queue.attempts_allowed(CHECKS_QUEUE)
+    view.archive_scenario("busy")
+    for count in range(1, attempts + 2):
+        clock["wall"] += checks.max_deferral_seconds
+        assert checks.run_once()
+        waiting = queue.read(CHECKS_QUEUE, archive_item_id("busy", "steps"))
+        assert (waiting.state, waiting.error) == ("queued", "another service trains")
+        assert waiting.deferred_attempt_count == count and queue.has_attempts_left(waiting)
+        assert waiting.available_at == clock["wall"] + checks.first_deferral_seconds * 2 ** (count - 1)
+
+    # The archive of another scenario runs meanwhile, and an error that is no wait uses its attempts.
+    view.archive_scenario("broken")
+    for _ in range(attempts):
+        assert checks.run_once()
+    failed = queue.read(CHECKS_QUEUE, archive_item_id("broken", "steps"))
+    assert (failed.state, failed.error) == ("failed", "RuntimeError: the disk is full")
+    assert not checks.run_once() and component.archived == []
+
+    errors.clear()
+    clock["wall"] = waiting.available_at
+    assert checks.run_once()
+    assert component.archived == ["busy"] and queue.read(CHECKS_QUEUE, waiting.id).state == "finished"
+    component.close()
 
 
 @pytest.mark.unit

@@ -1299,7 +1299,8 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
    ``sets`` : list
        The data, as in ``POST /reef/train`` (`Training <http-api-training.rst#post-reef-train>`__): ``[{"name":
        "<set>"}]`` for trajectory sets, or ``[{"benchmark": "<name>"}]`` for the scenario's train tasks of a benchmark.
-       Weight training requires it.
+       Weight training requires it. Leave the key out when the text is the job's input, as for the harness method
+       ``reefine``; an empty list is refused.
 
    ``objective`` : string : the recipe's
        A built-in objective of the training backend, such as ``sft``. It must be in ``permissions.objectives``. Reef
@@ -1312,7 +1313,8 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
        The artifact that the job starts from.
 
    ``text`` : string : the run and the key
-       What the training is for.
+       What the training is for. For the harness method ``reefine``, it is the request that the job answers, at most
+       4000 characters.
 
 **Response:** 200 with ``{"request_id": string}``, the ID of the training request. `Read a training`_ takes the key.
 

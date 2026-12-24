@@ -21,10 +21,10 @@ from uuid import uuid4
 
 import ray
 
+from reef.core.closing import CloseErrors
 from reef.execution.executor.placement import DeploymentResources, GpuBundles
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV, retire
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-
 
 logger = logging.getLogger(__name__)
 
@@ -100,43 +100,37 @@ class SlimeDeploymentResources(DeploymentResources):
     def close(self) -> None:
         """Remove this object's placement group, retire the job's processes and disconnect.
 
-        Each step runs even if an earlier one failed. The first error is then raised, also when Ray does not confirm
-        the removal (``wait_until_removed``), or cannot because Slime returned no placement group: the next driver
-        could otherwise start while the GPUs are still reserved.
+        Each step runs even if an earlier one failed. The first error is then raised (``CloseErrors``), also when the
+        removal is not confirmed (``remove_group``): the next driver could otherwise start while the GPUs are still
+        reserved.
         """
         if self._closed:
             return
         self._closed = True
-        errors = []
-        try:
-            if self._group is not None:
-                try:
-                    ray.util.remove_placement_group(self._group)
-                    wait_until_removed(self._group)
-                except Exception as exc:
-                    errors.append(exc)
-            elif self._has_requested_group:
-                errors.append(
-                    RuntimeError(
-                        "Slime returned no placement group for the driver's GPUs, so Ray cannot confirm the removal "
-                        "of a reservation that Slime may have made"
-                    )
-                )
-        finally:
-            self.placement_groups = {}
-            if self._owns_session:
-                # Disconnect this job; never stop an externally owned cluster.
-                # Job-scoped reservations also expire if a launch helper failed, or a
-                # signal interrupted it, before returning its placement handles.
-                try:
-                    if self._nodes:
-                        self._retire_processes()
-                except Exception as exc:
-                    errors.append(exc)
-                finally:
-                    ray.shutdown()
-        if errors:
-            raise errors[0]
+        errors = CloseErrors()
+        errors.attempt(self.remove_group)
+        self.placement_groups = {}
+        if self._owns_session:
+            # Disconnect this job; never stop an externally owned cluster.
+            # Job-scoped reservations also expire if a launch helper failed, or a
+            # signal interrupted it, before returning its placement handles.
+            if self._nodes:
+                errors.attempt(self._retire_processes)
+            errors.attempt(ray.shutdown)
+        errors.raise_first()
+
+    def remove_group(self) -> None:
+        """Remove the placement group that Slime made for this object, if ``start`` asked for one, and wait until Ray
+        confirms it. ``RuntimeError``: Ray does not (``wait_until_removed``), or cannot because Slime returned no
+        placement group."""
+        if self._group is not None:
+            ray.util.remove_placement_group(self._group)
+            wait_until_removed(self._group)
+        elif self._has_requested_group:
+            raise RuntimeError(
+                "Slime returned no placement group for the driver's GPUs, so Ray cannot confirm the removal of a "
+                "reservation that Slime may have made"
+            )
 
     def _retire_processes(self) -> None:
         retire_lease(self._process_lease, self._nodes)

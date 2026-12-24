@@ -65,7 +65,7 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
     || { echo "run.sh: $MODEL_DIR/Qwen3.6-27B not found (hf download Qwen/Qwen3.6-27B)" >&2; exit 1; }
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(cd "$RUN_DIR" && pwd)"  # the stack mounts it at this same path
-[ -f "$RUN_DIR/token" ] || openssl rand -hex 16 > "$RUN_DIR/token"
+[ -f "$RUN_DIR/token" ] || (umask 077 && openssl rand -hex 16 > "$RUN_DIR/token")
 export REEF_TOKEN="$(cat "$RUN_DIR/token")"
 
 # 1. Compose owns the stack's startup and readiness.

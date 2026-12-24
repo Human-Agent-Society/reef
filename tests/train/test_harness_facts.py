@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 from tests.support.harness_jobs import PI_SEED
-
 from tests.support.scenario_roots import refusal
+
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ConfigError
 from reef.core.snapshot import RootSource
@@ -44,7 +44,7 @@ def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(
     settings = settings_of(tmp_path, adapter)
     facts = HarnessFacts.from_settings(settings)
     assert (facts.name, facts.artifact_format, facts.descriptor.name) == ("harness", None, adapter)
-    # The seed tree is the recipe's: the backend alone starts from the empty tree.
+    # The seed tree is the scenario's: the backend alone starts from the empty tree.
     assert facts.default_start_inputs == {"seed": HarnessTree({}).checksum()}
     component = HarnessTrainingComponent(settings, HarnessModels(None, adapter), executor=build_executor(None))
     try:

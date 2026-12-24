@@ -71,7 +71,7 @@ from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json, write_text
-from reef.train.component import ScenarioRoot
+from reef.train.component import ScenarioBusyError, ScenarioRoot
 from reef.train.slime_backend.arguments import (
     NO_ROLLOUT_ENGINES,
     STARTUP_JOB_ARGUMENTS,
@@ -80,6 +80,7 @@ from reef.train.slime_backend.arguments import (
     written_flags,
 )
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart
+from reef.train.slime_backend.disposal import DISPOSAL_DEADLINE_S
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.jobs import (
     DRIVER_FILE,
@@ -132,6 +133,9 @@ DRIVER_REQUEST_FILE = "reef-driver-request.lock"
 #: Seconds that ``archive_scenario`` waits for the lock of the drivers. A component with an idle driver looks for a
 #: request each second.
 ARCHIVE_WAIT_S = 5
+#: Seconds after which ``close`` kills the disposal's process. ``DISPOSAL_DEADLINE_S`` begins once the interpreter
+#: started, and usually ends the process before.
+DISPOSAL_TIMEOUT_S = DISPOSAL_DEADLINE_S + 60
 #: The output of the disposal of the component's Slime serving session, in the save root (``open_serving_log``).
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
@@ -411,7 +415,7 @@ class SlimeTrainingComponent(SlimeJobs):
         name trains from the startup weights again. The component's own ``root`` stays where it is. An idle driver
         that trained ``scenario`` stops first. If that fails, nothing moves and the caller can retry. After a
         ``release_failure``, nothing moves until the operator's check, as the workers can still run and write there.
-        ``RuntimeError`` too when a driver of another component still runs after ``ARCHIVE_WAIT_S``. The wait asks that
+        ``ScenarioBusyError``: a driver of another component still runs after ``ARCHIVE_WAIT_S``. The wait asks that
         component to stop an idle driver, whatever scenario it trained, so a later call can move the save root.
         A running job can finish, then its driver stops."""
         root = scenario_save_root(self.root, scenario)
@@ -434,7 +438,7 @@ class SlimeTrainingComponent(SlimeJobs):
                             root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
                         return
                 if time.monotonic() >= deadline:
-                    raise RuntimeError(
+                    raise ScenarioBusyError(
                         f"a Slime driver of another training service still runs in {self.root}; the scenario can be "
                         "archived after the driver ended"
                     )
@@ -499,7 +503,7 @@ class SlimeTrainingComponent(SlimeJobs):
         return [
             python,
             "-m",
-            "reef.train.slime_backend.driver",
+            "reef.train.slime_backend.disposal",
             "--dispose-and-keep-record" if has_driver else "--dispose",
             str(self.root),
             lease,
@@ -861,7 +865,8 @@ class SlimeTrainingComponent(SlimeJobs):
         The call holds ``driver_lock`` from the read of the record to the end of the disposal, so no other component
         starts a driver on the session meanwhile. The disposal's process inherits the lock and keeps it until it ends,
         also when this process ends first. It gets the descriptor's number as its last argument, as a driver does, so
-        that the processes it starts do not keep the lock.
+        that the processes it starts do not keep the lock. ``subprocess.SubprocessError``: the disposal failed or did
+        not end in time. Its process ended, and the record stays for the next call.
         """
         with self.idle_driver_lock:
             if self.driver_lock is None:
@@ -883,6 +888,7 @@ class SlimeTrainingComponent(SlimeJobs):
                             stdout=log,
                             stderr=subprocess.STDOUT,
                             check=True,
+                            timeout=DISPOSAL_TIMEOUT_S,
                         )
             finally:
                 self.drop_driver_lock()

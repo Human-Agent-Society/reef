@@ -25,14 +25,15 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 
 FairGroup = Literal["scenario", "id_prefix"]
 
-from reef.core.work.queue import WORK_STATES, NewWork, WorkItem, WorkLogLine
-from reef.protocol.base import JsonValue, ReefError, require_text
+from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine
+from reef.protocol.base import JsonValue, ReefError, require_integer, require_text
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,44 @@ class WorkMaintenance(ABC):
         so a deleted item is one that no reader needs.
         Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
         """
+
+
+@dataclass(frozen=True)
+class WorkBacklog:
+    """The open items of one queue at one moment, by whether a worker can take them.
+
+    Values: ``ready``, ``waiting`` and ``held`` are ints from 0. Each item that is not final is in exactly one of them.
+
+    - ``ready`` items are those that ``WorkQueue.take`` can assign at that moment. No two of them have the same
+      ``serial_key``, so workers with enough free slots can hold all of them at once.
+    - ``waiting`` items are the other queued items: their ``available_at`` is later, or an earlier item with their
+      ``serial_key`` is not final.
+    - ``held`` items are ``assigned`` or ``running``. An item whose lease expired is held until a worker returns it
+      (``WorkMaintenance.requeue_expired``).
+
+    ``oldest_ready_age_seconds`` is the longest time that a ready item has been available, a finite number from 0. It
+    is None exactly when ``ready`` is 0.
+
+    Work that its producer holds back is not open and not counted, such as an evaluation rollout that waits for sandbox
+    capacity.
+
+    Purpose: ``WorkQueue.backlog`` makes it. A deployment reads it to choose its number of workers: ``ready + held`` is
+    the number of slots that have work now.
+    """
+
+    ready: int
+    waiting: int
+    held: int
+    oldest_ready_age_seconds: float | None
+
+    def __post_init__(self) -> None:
+        for count, name in ((self.ready, "ready"), (self.waiting, "waiting"), (self.held, "held")):
+            require_integer(count, name, minimum=0)
+        age = self.oldest_ready_age_seconds
+        if (age is None) != (self.ready == 0):
+            raise ValueError("oldest_ready_age_seconds is None exactly when ready is 0")
+        if age is not None and (not math.isfinite(age) or age < 0):
+            raise ValueError("oldest_ready_age_seconds is a finite number from 0")
 
 
 class WorkQueue(ABC):
@@ -480,6 +519,44 @@ class WorkQueue(ABC):
             counts[item.state] += 1
         return counts
 
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        """Count the open items of ``queue`` in every scenario, and of ``kinds`` only when given, at ``now``.
+
+        An item is ready exactly when ``take`` with its kind can assign it at ``now``, so the clock and the serial
+        order are those of ``take``. An earlier item of another kind also blocks its serial key. Without ``kinds``,
+        count every kind; an empty ``kinds`` counts nothing, as ``take`` takes nothing. Raise ``ValueError`` for a
+        string in place of a sequence. This default reads each open item without its payload; a store overrides it
+        with one query.
+        """
+        check_kinds(kinds)
+        moment = clock(now)
+        ready = waiting = held = 0
+        ages: list[float] = []
+        open_serial_keys: set[str] = set()
+        # In creation order, so an earlier open item of the same serial key comes first.
+        for item in self.items(queue, states=OPEN_STATES, payload=False):
+            blocked = item.serial_key in open_serial_keys
+            if item.serial_key is not None:
+                open_serial_keys.add(item.serial_key)
+            if kinds is not None and item.kind not in kinds:
+                continue
+            if item.state in HELD_STATES:
+                held += 1
+            elif blocked or item.available_at > moment:
+                waiting += 1
+            else:
+                ready += 1
+                ages.append(moment - item.available_at)
+        return WorkBacklog(
+            ready=ready, waiting=waiting, held=held, oldest_ready_age_seconds=max(ages) if ages else None
+        )
+
+
+def check_kinds(kinds: object) -> None:
+    """Raise ValueError for a string in place of a sequence of kinds (``WorkQueue.backlog``)."""
+    if isinstance(kinds, str):
+        raise ValueError("kinds is a sequence of kinds, not a string")
+
 
 def check_id_prefix(id_prefix: object) -> None:
     """Raise ValueError unless ``id_prefix`` is a non-empty string."""
@@ -582,16 +659,291 @@ class LeaseExtender:
                 wait_seconds = normal_wait_seconds
 
 
+@dataclass
+class LeaseEntry:
+    """One active work item managed by ``LeasePool``.
+
+    Values: ``token`` is a unique monotonically assigned integer key inside its ``LeasePool``; ``item`` is the
+    claimed ``WorkItem``; ``lease_lost`` is set when ``extend_lease`` raises ``WorkLeaseLostError``; ``next_due``
+    is the monotonic timestamp (seconds) for the next extension attempt; ``in_flight`` is True while a renewal
+    call for this entry is executing.
+    Purpose: ``LeasePool`` stores one entry per active item while ``extend()`` is open.
+    """
+
+    token: int
+    item: WorkItem
+    lease_lost: threading.Event
+    next_due: float
+    in_flight: bool = False
+
+
+@dataclass
+class RenewalDispatch:
+    """One scheduled lease renewal handed to ``ThreadPoolExecutor.submit``.
+
+    Values: ``entry`` is the ``LeaseEntry`` marked in flight. ``claimed`` becomes True once ``run_dispatch`` starts
+    executing. ``aborted`` becomes True if ``submit()`` raises before ``run_dispatch`` claims execution.
+    Purpose: ``LeasePool`` coordinates failure rollback so a raised ``submit()`` that still queued the callable
+    in CPython never double-decrements ``in_flight_count``.
+    """
+
+    entry: LeaseEntry
+    claimed: bool = False
+    aborted: bool = False
+
+
+class LeasePool:
+    """Extends the leases of all active items for one worker with bounded concurrent renewal I/O.
+
+    Values: ``queue`` holds the items; ``worker_id`` owns the leases; ``max_concurrency`` is a positive integer
+    capping simultaneous ``extend_lease`` calls (1 runs inline on the scheduler thread; > 1 dispatches to a
+    lazily created ``ThreadPoolExecutor`` of that size). ``lock`` and ``wakeup`` coordinate ``entries``,
+    ``in_flight_count``, ``thread``, and ``executor``. On transient errors other than ``WorkLeaseLostError``, an
+    entry retries after ``min(LEASE_RETRY_MAX_SECONDS, queue.lease_seconds / 10)`` seconds. On
+    ``WorkLeaseLostError``, ``entry.lease_lost`` is set and the entry leaves ``entries``. The scheduler thread
+    exits automatically whenever no entries are registered and no renewal is in flight, and restarts lazily on
+    later reuse.
+    Purpose: ``QueueWorker`` opens ``with self.lease_pool.extend(item) as lease_lost:`` for every claimed item
+    and calls ``close()`` during drain/stop.
+    """
+
+    def __init__(self, queue: WorkQueue, worker_id: str, *, max_concurrency: int = 1) -> None:
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be a positive integer, got {max_concurrency!r}")
+        self.queue = queue
+        self.worker_id = worker_id
+        self.max_concurrency = max_concurrency
+        self.lock = threading.Lock()
+        self.wakeup = threading.Condition(self.lock)
+        self.thread: threading.Thread | None = None
+        self.executor: ThreadPoolExecutor | None = None
+        self.entries: dict[int, LeaseEntry] = {}
+        self.in_flight_count = 0
+        self.next_token = 0
+
+    @contextmanager
+    def extend(self, item: WorkItem, *, wait_on_exit: bool = False) -> Iterator[threading.Event]:
+        """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost.
+
+        When ``wait_on_exit`` is True, exiting waits until any in-flight renewal call for ``item`` finishes so
+        a caller cannot release its worker slot while that item's renewal still occupies pool capacity.
+        """
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        with self.wakeup:
+            token = self.next_token
+            self.next_token += 1
+            entry = LeaseEntry(
+                token=token,
+                item=item,
+                lease_lost=threading.Event(),
+                next_due=time.monotonic() + normal_wait_seconds,
+            )
+            self.entries[token] = entry
+            if self.thread is None:
+                thread = threading.Thread(target=self.run, name=f"reef-leases-{self.worker_id}", daemon=True)
+                self.thread = thread
+                try:
+                    thread.start()
+                except BaseException:
+                    self.entries.pop(token, None)
+                    self.thread = None
+                    raise
+            self.wakeup.notify_all()
+        try:
+            yield entry.lease_lost
+        finally:
+            with self.wakeup:
+                self.entries.pop(token, None)
+                self.wakeup.notify_all()
+                if wait_on_exit:
+                    while entry.in_flight:
+                        self.wakeup.wait()
+
+    def close(self, *, timeout: float | None = None) -> bool:
+        """Wait for the scheduler thread and any in-flight renewals up to ``timeout`` seconds.
+
+        Returns True when no scheduler thread or renewal call remains active; returns False when the deadline
+        expires first while keeping state intact for a later cleanup call.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self.wakeup:
+            thread = self.thread
+            self.wakeup.notify_all()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            if deadline is None:
+                thread.join()
+            else:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        with self.wakeup:
+            if self.thread is thread:
+                self.thread = None
+            elif self.thread is not None and self.thread is not threading.current_thread():
+                # A concurrent ``extend()`` started a new scheduler: it owns the executor, so leave both.
+                return False
+            while self.in_flight_count > 0:
+                if deadline is None:
+                    self.wakeup.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return False
+                    self.wakeup.wait(timeout=remaining)
+            executor = self.executor
+            self.executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        return True
+
+    def renew(self, entry: LeaseEntry) -> None:
+        """Execute one renewal call for ``entry`` and update its schedule or loss flag."""
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        try:
+            with self.wakeup:
+                if entry.token not in self.entries:
+                    return
+            try:
+                self.queue.extend_lease(entry.item.queue, entry.item.id, self.worker_id, claim=entry.item)
+            except WorkLeaseLostError:
+                entry.lease_lost.set()
+                with self.wakeup:
+                    self.entries.pop(entry.token, None)
+            except Exception:
+                logger.exception("could not extend the lease of %s", entry.item.id)
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + retry_wait_seconds
+            else:
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + normal_wait_seconds
+        finally:
+            with self.wakeup:
+                entry.in_flight = False
+                self.in_flight_count -= 1
+                self.wakeup.notify_all()
+
+    def run_dispatch(self, dispatch: RenewalDispatch) -> None:
+        """Run one submitted renewal unless failure rollback already aborted it before start."""
+        with self.wakeup:
+            if dispatch.aborted:
+                return
+            dispatch.claimed = True
+        self.renew(dispatch.entry)
+
+    def run(self) -> None:
+        current = threading.current_thread()
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        detached: ThreadPoolExecutor | None = None
+        own_executor: ThreadPoolExecutor | None = None
+        try:
+            while True:
+                due: list[LeaseEntry] = []
+                executor: ThreadPoolExecutor | None = None
+                need_executor = False
+                with self.wakeup:
+                    if not self.entries and self.in_flight_count == 0:
+                        if self.thread is current:
+                            self.thread = None
+                        detached = self.executor
+                        self.executor = None
+                        break
+                    if not self.entries:
+                        self.wakeup.wait()
+                        continue
+                    now = time.monotonic()
+                    waiting_entries = [entry for entry in self.entries.values() if not entry.in_flight]
+                    if not waiting_entries:
+                        self.wakeup.wait()
+                        continue
+                    earliest = min(entry.next_due for entry in waiting_entries)
+                    if earliest > now:
+                        self.wakeup.wait(timeout=earliest - now)
+                        continue
+                    for entry in waiting_entries:
+                        if entry.next_due <= now:
+                            entry.in_flight = True
+                            self.in_flight_count += 1
+                            due.append(entry)
+                    if self.max_concurrency > 1 and due:
+                        if self.executor is None:
+                            need_executor = True
+                        else:
+                            executor = self.executor
+                if need_executor:
+                    try:
+                        created = ThreadPoolExecutor(
+                            max_workers=self.max_concurrency,
+                            thread_name_prefix=f"reef-lease-io-{self.worker_id}",
+                        )
+                    except Exception:
+                        logger.exception("could not create lease renewal executor for %s", self.worker_id)
+                        retry_due = time.monotonic() + retry_wait_seconds
+                        with self.wakeup:
+                            for entry in due:
+                                entry.in_flight = False
+                                self.in_flight_count -= 1
+                                if entry.token in self.entries:
+                                    entry.next_due = retry_due
+                            self.wakeup.notify_all()
+                        continue
+                    extra: ThreadPoolExecutor | None = None
+                    with self.wakeup:
+                        if self.executor is None:
+                            self.executor = created
+                            own_executor = created
+                            executor = created
+                        else:
+                            executor = self.executor
+                            extra = created
+                    if extra is not None:
+                        extra.shutdown(wait=False)
+                if executor is None:
+                    for entry in due:
+                        self.renew(entry)
+                else:
+                    for entry in due:
+                        dispatch = RenewalDispatch(entry=entry)
+                        try:
+                            executor.submit(self.run_dispatch, dispatch)
+                        except Exception:
+                            logger.exception("could not schedule lease renewal for %s", entry.item.id)
+                            with self.wakeup:
+                                if not dispatch.claimed:
+                                    dispatch.aborted = True
+                                    entry.in_flight = False
+                                    self.in_flight_count -= 1
+                                    if entry.token in self.entries:
+                                        entry.next_due = time.monotonic() + retry_wait_seconds
+                                    self.wakeup.notify_all()
+        finally:
+            with self.wakeup:
+                if self.thread is current:
+                    self.thread = None
+                if detached is None and own_executor is not None and self.executor is own_executor:
+                    detached = self.executor
+                    self.executor = None
+                self.wakeup.notify_all()
+            if detached is not None:
+                detached.shutdown(wait=False)
+
+
 __all__ = [
     "LEASE_EXPIRED_ERROR",
     "LEASE_RETRY_MAX_SECONDS",
     "FairGroup",
+    "LeaseEntry",
     "LeaseExtender",
+    "LeasePool",
+    "WorkBacklog",
     "WorkConflictError",
     "WorkLeaseLostError",
     "WorkLogs",
     "WorkMaintenance",
     "WorkQueue",
+    "check_kinds",
     "check_log_page",
     "check_page",
     "check_states",

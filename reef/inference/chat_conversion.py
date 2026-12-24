@@ -19,7 +19,7 @@ import httpx
 
 from reef.core.errors import UpstreamStatusError
 from reef.inference.contracts import InferenceHandler
-from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, ModelCall, load_litellm
+from reef.inference.dialects import LOADED_LITELLM, MESSAGES_PATH, RESPONSES_PATH, ModelCall, load_litellm
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
@@ -134,7 +134,7 @@ class ChatConversionCall(ModelCall):
         """The provider's answer as a chat completion."""
 
     async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
-        litellm, is_internal_call = await asyncio.to_thread(load_litellm)
+        litellm, is_internal_call = LOADED_LITELLM[0] if LOADED_LITELLM else await asyncio.to_thread(load_litellm)
         # LiteLLM does not log a call that it takes for one of its own (``ConvertedCall.exchanged``).
         token = is_internal_call.set(True)
         try:
@@ -225,18 +225,19 @@ class MessagesProviderCall(ChatConversionCall):
         exchange = MessagesExchange(self, artifact)
         limit = self.max_tokens()
         try:
-            completion = await litellm.acompletion(
-                **self.fields(),
-                max_tokens=DEFAULT_MAX_TOKENS if limit is None else limit,
-                # A name that LiteLLM does not know: it has rules of its own for the names of models.
-                model="anthropic/named",
-                client=AsyncHTTPHandler(transport=exchange),
-                # The transport reads neither value. LiteLLM looks in the environment for a missing one.
-                api_base="http://reef.invalid",
-                api_key="unused",
-                num_retries=0,
-                max_retries=0,
-            )
+            async with httpx.AsyncClient(transport=exchange) as http_client:
+                completion = await litellm.acompletion(
+                    **self.fields(),
+                    max_tokens=DEFAULT_MAX_TOKENS if limit is None else limit,
+                    # A name that LiteLLM does not know: it has rules of its own for the names of models.
+                    model="anthropic/named",
+                    client=AsyncHTTPHandler(client=http_client),
+                    # The transport reads neither value. LiteLLM looks in the environment for a missing one.
+                    api_base="http://reef.invalid",
+                    api_key="unused",
+                    num_retries=0,
+                    max_retries=0,
+                )
             return chat_reply(completion.model_dump(mode="json"))
         except Exception as exc:
             if exchange.failure is not None:
