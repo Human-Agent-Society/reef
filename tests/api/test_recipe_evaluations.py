@@ -168,7 +168,7 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
 
 @pytest.mark.integration
 def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_set(
-    dispatcher_stack, tmp_path: Path
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
@@ -216,13 +216,11 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                 create_calls += 1
                 return original_create(owner, items)
 
-            store.create = counting_create  # type: ignore[method-assign]
-            try:
-                await asyncio.to_thread(
-                    processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
-                )
-            finally:
-                store.create = original_create  # type: ignore[method-assign]
+            monkeypatch.setattr(store, "create", counting_create)
+            await asyncio.to_thread(
+                processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
+            )
+            monkeypatch.undo()
             assert create_calls == 1
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
