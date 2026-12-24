@@ -25,8 +25,9 @@ reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-api-key dummy
 ```
 
-This uses a local Ollama endpoint; change the endpoint and key for your provider. The recipe file names the model,
-`gemma4:26b` (its `model` key); change it there. Leave the service running throughout the example.
+This uses a local Ollama endpoint; change the endpoint and key for your provider.
+[configs/recipe.yaml](configs/recipe.yaml) names the model, `gemma4:26b` (its `model` key); change it there. Leave the
+service running throughout the example.
 
 - It listens on `127.0.0.1:8901` and stores state under `~/.reef/reefine/`, outside the checkout.
 - At the first request it installs the pinned pi under `~/.local/share/reef-harness/pi`.
@@ -35,8 +36,9 @@ This uses a local Ollama endpoint; change the endpoint and key for your provider
 
 ## 2. Create a scenario
 
-Open another terminal at the repository root. Mount the Reefine recipe of [configs/recipe.yaml](configs/recipe.yaml)
-on a new scenario, which keeps this harness's snapshots and requests together. Then read its first snapshot:
+Open another terminal at the repository root. Create a scenario with the recipe's settings,
+[configs/recipe.yaml](configs/recipe.yaml). It keeps this harness's snapshots and requests together. Then read its first
+snapshot:
 
 ```bash
 reef scenario mount reefine-example recipes/beta/reefine/examples/configs/recipe.yaml \
@@ -158,11 +160,11 @@ the behavior is incomplete, submit a more specific request.
 ### Demo files and output
 
 - [configs/serve-demo.yaml](configs/serve-demo.yaml), the demo's deployment file, answers requests in text, with no
-  agent, and stores state under `work/`. `run.sh` mounts its recipe file,
-  [configs/recipe-demo.yaml](configs/recipe-demo.yaml), on the demo's scenario.
+  agent, and stores state under `work/`. `run.sh` creates the demo's scenario with
+  [configs/recipe-demo.yaml](configs/recipe-demo.yaml).
 - [configs/serve.yaml](configs/serve.yaml), the deployment file of steps 1-5, runs the agent where the host can
   isolate it.
-- Both recipe files use manual training and a health evaluation. The script sets model call limits of 900 seconds and
+- Both scenarios use manual training and a health evaluation. The script sets model call limits of 900 seconds and
   16,384 tokens by default.
 - Each run saves `work/<mode>-<timestamp>.json`. A demo's session and saved step pages are under
   `work/<mode>-<timestamp>/`; service logs are in `work/reef.log`.

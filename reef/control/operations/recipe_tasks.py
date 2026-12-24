@@ -38,7 +38,7 @@ from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.sets import SetNotFoundError, StoredSet, check_set_attributes
+from reef.storage.data.sets import RECIPE_ROUND_SOURCE_KEY_PREFIX, SetNotFoundError, StoredSet, check_set_attributes
 from reef.storage.data.tasks import SPLIT_NAMES
 
 #: The most bytes of the tar.gz of one ``register_tasks`` request, before its base64: the request body is in memory.
@@ -219,7 +219,7 @@ def write_task_set(
     store = data.require_store()
     fingerprint = request.fingerprint(identities)
     conflict = f"the run used the key {key!r} for another register_tasks request"
-    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
+    source_key = f"{RECIPE_ROUND_SOURCE_KEY_PREFIX}{scenario}:{run_id}:{key}"
     with dispatcher.lifecycle.access.locked(scenario) as current:
         plan = scenario_recipe_rounds(current, run_id).task_set_plan(key)
     if plan is not None and plan.request != fingerprint:

@@ -41,8 +41,8 @@ Query parameter:
 .. container:: config
 
    ``metadata`` : JSON object : {}
-       The metadata of every item. Its ``kind`` is ``trajectory``. A scenario in ``scenarios`` must have this owner and
-       a recipe that trains on uploaded trajectories.
+       The metadata of every item. Its ``kind`` is ``trajectory``. A scenario in ``scenarios`` must have this owner, and
+       the deployment must train weights.
 
 **Response:** 201:
 
@@ -91,8 +91,8 @@ Query parameter:
 deployment takes a JPEG, PNG, GIF or WebP image as a base64 ``data:`` URI in ``source.path``. It refuses an address or a
 file path.
 
-A recipe skips a trajectory that it cannot train on, with a warning
-(`SFT <../user-guide/recipes/sft.rst#configuration>`__).
+A job skips a trajectory that it cannot train on, with a warning (`What a job of trajectories trains
+<configuration-training.rst#what-a-job-of-trajectories-trains>`__).
 
 Upload tasks
 ------------
@@ -196,8 +196,7 @@ limits:
                   "digest": "9c1f0a7b6e5d4c3b2a190f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a",
                   "metadata": {"kind": "task", "owner": "my-agent"}}]}
 
-A ``train`` assignment to a scenario that mounts a recipe file needs a recipe that trains on imported tasks. ``eval``,
-and a scenario that mounts none, take any task.
+A scenario takes any task, in ``train`` or in ``eval``.
 
 Replace a task's files
 ----------------------

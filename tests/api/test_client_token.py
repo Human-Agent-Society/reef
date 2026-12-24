@@ -36,6 +36,7 @@ CLIENT_OPERATIONS = frozenset(
         "records.post_report",
         "scenarios.get_artifacts",
         "scenarios.get_commit_list",
+        "scenarios.get_operation_list",
         "scenarios.get_record_detail",
         "scenarios.get_record_list",
         "scenarios.get_scenario_contract",

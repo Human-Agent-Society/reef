@@ -14,11 +14,11 @@ How the loop runs
 -----------------
 
 .. figure:: ../assets/reef-loop-light.svg
-   :alt: One model call and its report through Reef. The harness calls the model, and inference answers, stores the call and returns its receipt. The harness reports on the run. Control checks the report and queues the work, samples makes samples, control makes a job, training trains it, and control commits the new version. With the activation rule evaluated, evaluation scores the version on tasks. Control activates the version by the activation rule, and inference serves it.
+   :alt: One model call and its report through Reef. The agent calls the model, and inference answers, stores the call and returns its receipt. The agent reports the run, and control stores the report. When enough reports wait, control opens a round, and the evaluation service runs the recipe's script. The script picks the runs and starts a job. Training trains it, and control commits the new version. The script proposes the version, control activates it, and inference serves it on the same endpoint.
 
 Reef runs as a few services, each with one kind of work (`Services <../reference/services.rst>`__). This page names
-four: **inference** answers model calls, **control** checks reports and decides the next work, **samples** makes
-training data, and **training** trains.
+four: **inference** answers model calls, **control** checks reports and decides the next work, **evaluation** runs
+the recipe's scripts, and **training** trains.
 
 Your harness calls the model through Reef's inference service, which answers and stores the call. When a run ends,
 your harness sends a report: how good the run was. The scenario's recipe decides what the reports become: which runs
@@ -132,8 +132,8 @@ it adds Slime's training hyperparameters of each job to ``job_parameters``
 checks the manifest before the run starts, and refuses a recipe that fails a check. A scenario without a recipe keeps
 its records and trains nothing.
 
-`The deployment file <../reference/configuration.rst>`__ lists every key of ``serve.yaml``, and `The recipe directory
-<recipes/recipe-directory.rst#recipe-yml>`__ every key of ``recipe.yml``.
+`The deployment file <../reference/configuration.rst>`__ lists every key of ``serve.yaml``, and `recipe.yml
+<recipes/recipe-manifest.rst>`__ every key of ``recipe.yml``.
 
 On Tinker
 ~~~~~~~~~
@@ -215,13 +215,12 @@ four have passed, and then waits until the new version serves:
        passed, left = passed + int(score), left + 1
 
 ``ask`` is the call of step 2, and ``report`` is the report of step 3. Then a round of the recipe trains one job on
-the four runs, and the next round serves the new version. The client waits for that version: ``serving_artifact``
-reads the artifact that the scenario serves, and the client waits until it is not the first one.
+the four runs, and the next round serves the new version. The client waits for that version: ``wait_for_version``
+returns when the model serves an artifact that is not the first one, and stops the client when the model did not start.
 
 .. code:: python
 
-   while (served := serving_artifact()) == first:
-       time.sleep(10)
+   print(f"a new version serves: {wait_for_version(previous=first)}")
 
 Run the client in the second terminal (on Tinker, with the environment active):
 
@@ -307,10 +306,10 @@ These are the main fields of an artifact (`all fields <../reference/http-api-art
 
 ``served`` maps artifact IDs to their share of the traffic, in percent.
 
-To hold new versions back instead of serving each one at once, give the recipe directory tests: a script that runs
-after each round's ``src`` and decides which candidate serves, or none (`The recipe directory
-<recipes/recipe-directory.rst#tests>`__). A recipe class decides with its activation rule instead
-(`Operate a deployment <operate.rst#hold-new-versions-back>`__).
+To hold new versions back instead of serving each one at once, give the recipe directory tests: a script that runs after
+each round's ``src`` and decides which candidate serves, or none (`The tests script
+<recipes/recipe-scripts.rst#the-tests-script>`__). `Hold new versions back
+<operate.rst#hold-new-versions-back>`__ gives the other ways.
 
 Use it for your own workload
 ----------------------------
@@ -352,21 +351,18 @@ Then check the deployment file. This prints each setting with its source, and st
 
    reef serve -c recipes/minimal/examples/slime/serve.yaml --print-config
 
-``Qwen3-4B`` in `OpenClaw-RL's example <../../recipes/openclawrl/examples/openclawrl/README.md>`__ and
-``Qwen3-30B`` in `SAO's <../../recipes/sao/examples/imo_answerbench/recipe-30b.yaml>`__ are larger examples. The
-deployment file beside each one sets its GPUs. The `settings reference <../reference/configuration-settings.rst>`__
-lists every key.
+``Qwen3-4B`` in `OpenClaw-RL's example <../../recipes/openclawrl/examples/openclawrl/README.md>`__ and ``Qwen3-30B`` in
+`SAO's <../../recipes/sao/examples/imo_answerbench/README.md#run-at-paper-scale>`__ are larger examples. The deployment
+file beside each one sets its GPUs. The `settings reference <../reference/configuration-settings.rst>`__ lists every
+key.
 
 Your recipe
 ~~~~~~~~~~~
 
 Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. First stop the
 run of step 1 with ``reef recipe stop demo RUN_ID``; ``reef recipe status demo`` lists the run IDs. A scenario runs one
-recipe directory at a time, and a run goes on when you mount a recipe file. A training job that already started finishes.
-
-Most recipes are recipe directories: run them with ``reef recipe run``, as in step 1. When the example has a
-``recipe.yaml`` instead, mount it with ``reef scenario mount demo recipe.yaml`` (`The recipe file
-<recipes/recipe-file.rst>`__).
+recipe at a time. A training job that already started finishes. Then start the new recipe with ``reef recipe run``, as
+in step 1.
 
 .. list-table::
    :header-rows: 1
@@ -421,8 +417,8 @@ Common tasks
    * - Task
      - How
    * - See why nothing trains
-     - ``reef recipe status demo``: a run that ended gives its ``reason``. With a recipe class, ``GET /reef/status``:
-       the scenario's ``pipeline`` gives ``ready_samples`` and ``job_samples``
+     - ``reef recipe status demo``: a run that ended gives its ``reason``. ``reef recipe status demo RUN_ID`` gives
+       the decision of each round
    * - Change the size of a job
      - Stop the run with ``reef recipe stop demo RUN_ID``, and run the recipe again with another ``job_samples`` in
        ``--config``. On Slime, match ``global-batch-size`` in the same ``--config``
@@ -430,8 +426,8 @@ Common tasks
      - Stop the recipe run, then send
        `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__ with the data in ``sets``
    * - Hold new versions back, or serve only evaluated ones
-     - A recipe directory: its tests. A recipe class: the `activation rule <operate.rst#hold-new-versions-back>`__
-       ``never`` or ``evaluated``
+     - Give the recipe tests, or set the activation rule for training requests
+       (`Hold new versions back <operate.rst#hold-new-versions-back>`__)
    * - Go back to an earlier version
      - `Set what the scenario serves <operate.rst#set-what-a-scenario-serves>`__, as in step 5
    * - Run a second workload

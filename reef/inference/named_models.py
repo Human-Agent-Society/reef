@@ -170,6 +170,10 @@ class NamedModelHandler(HttpInferenceHandler):
 
     async def visible_events(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
         """The events of ``chunks``, a stream for the client, each as ``KeyRedaction.event`` gives it."""
+        if self.redaction.api_key is None:
+            async for chunk in chunks:
+                yield chunk
+            return
         decoder = SSEFrameDecoder()
         async for chunk in chunks:
             for frame in decoder.feed(chunk):

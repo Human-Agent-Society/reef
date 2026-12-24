@@ -219,8 +219,8 @@ class ModelBinding:
         name = model or runtime.model_path
         if not name:
             raise ValueError(
-                "model binding requires a model name: name the scenario's model in its recipe file, or create the "
-                "scenario with one"
+                "model binding requires a model name: create the scenario with a model (reef recipe run --model, or the "
+                "model of POST /reef/scenarios)"
             )
         apis = runtime.client_apis if through_reef else runtime.apis
         if api is not None:

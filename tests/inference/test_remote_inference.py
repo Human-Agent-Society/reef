@@ -2203,6 +2203,31 @@ def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(compo
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("tar_mode", ["w", "w:gz"])
+def test_streaming_unpack_archive_accepts_plain_and_gzip_tar(tmp_path: Path, tar_mode: str) -> None:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    payload = b"weights-data"
+    with tarfile.open(fileobj=buffer, mode=tar_mode) as tar:
+        info = tarfile.TarInfo("model.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+
+    async def run() -> None:
+        reader = server_weights.StreamQueueReader(asyncio.get_running_loop(), asyncio.Event())
+        data = buffer.getvalue()
+        reader.chunks.put(data[: len(data) // 2])
+        reader.chunks.put(data[len(data) // 2 :])
+        reader.chunks.put(None)
+        target = tmp_path / f"unpacked-{tar_mode.replace(':', '-')}"
+        await asyncio.to_thread(server_weights.unpack_archive, reader, target)
+        assert (target / "model.bin").read_bytes() == payload
+
+    asyncio.run(run())
+
+
 def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     created_dirs: list[Path] = []
@@ -2608,3 +2633,134 @@ def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
     control.close()
     # The process can turn over many temporary controls: a closed one leaves nothing behind until the exit.
     assert registered == unregistered == [pool.close]
+
+
+def test_check_health_calls_health_once_when_request_pinning_enabled(monkeypatch):
+    from reef.core.http import remote
+    from reef.inference.remote import service as service_module
+
+    service = service_module.RemoteInferenceService(
+        remote_settings("http://127.0.0.1:9"),
+        engine="vllm",
+        engine_config={},
+        num_gpus=1,
+        control_token=CONTROL_TOKEN,
+        request_pinning=True,
+    )
+    service.started = True
+    service.instance = "inst-1"
+    calls: list[tuple[str, str]] = []
+
+    def fake_call(method, route, **kwargs):
+        calls.append((method, route))
+        return {
+            "instance": "inst-1",
+            "engines": True,
+            "request_pinning": True,
+            "binding_uncertain": False,
+        }
+
+    monkeypatch.setattr(service.control, "call", fake_call)
+    service.check_health()
+    assert calls == [remote.HEALTH]
+
+
+def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path, monkeypatch):
+    from reef.inference.remote.service import TarUploadStream
+
+    url, events, work_dir, _ = component
+    service = started_service(url)
+    backend = service.backend(InferenceConnection(None))
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    (weights / "config.json").write_text('{"ok": true}')
+    (weights / "model.bin").write_bytes(b"weights" * 3 * 1024 * 1024)
+    unpacked_from: list[object] = []
+    unpack = server_weights.unpack_archive
+
+    def recording_unpack(archive, directory):
+        unpacked_from.append(archive)
+        unpack(archive, directory)
+
+    monkeypatch.setattr(server_weights, "unpack_archive", recording_unpack)
+
+    backend.load_weight_files(WeightFiles(weights, "full"), adapter_name=None, runtime_load_id=None)
+    # The component unpacks the incoming stream itself, not a staged file.
+    assert [type(archive) for archive in unpacked_from] == [server_weights.StreamQueueReader]
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1
+
+    # The archive (about 21 MiB) outgrows the bounded queue, so the producer is still writing when it is closed.
+    stream = TarUploadStream(weights)
+    chunks = stream.iter_chunks()
+    assert next(chunks)
+    producer = stream.producer
+    assert producer is not None and producer.is_alive()
+    stream.close()
+    assert not producer.is_alive()
+    assert stream.producer is None
+
+
+def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        info = tarfile.TarInfo("config.json")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"{}"))
+    body = archive.getvalue()
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        for chunk in (body[:1], body[1:2], body[2:], None):
+            reader.chunks.put_nowait(chunk)
+        unpack_archive(reader, tmp_path / "out")
+    finally:
+        loop.close()
+    assert (tmp_path / "out" / "config.json").read_bytes() == b"{}"
+
+
+def test_an_empty_weight_stream_is_refused_without_waiting(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        reader.chunks.put_nowait(None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unpacking = pool.submit(unpack_archive, reader, tmp_path / "out")
+            try:
+                with pytest.raises(tarfile.ReadError):
+                    unpacking.result(timeout=10)
+            finally:
+                reader.abort()
+    finally:
+        loop.close()
+
+
+def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):
+    url, events, work_dir, _ = component
+    started_service(url)
+    archive = io.BytesIO()
+    payload = b"p" * 9216
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        info = tarfile.TarInfo("weights.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    raw = archive.getvalue()
+    # Add extra trailing zero blocks so extraction finishes before the final HTTP chunks arrive.
+    padded = raw + (b"\x00" * 10240)
+
+    def chunked_body():
+        for offset in range(0, len(padded), 2048):
+            yield padded[offset : offset + 2048]
+
+    answer = RemoteControl(group_url(url), CONTROL_TOKEN).call(
+        "PUT", "weights", upload_stream=chunked_body(), query={"layout": "full"}
+    )
+    assert answer == {"ok": True}
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1

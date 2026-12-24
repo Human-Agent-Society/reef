@@ -403,6 +403,22 @@ def test_src_imports_a_change_of_a_reviewed_part_and_cannot_propose_it(tmp_path:
 
 
 @pytest.mark.integration
+def test_a_recipe_without_a_target_proposes_no_artifact(tmp_path: Path) -> None:
+    dispatcher = pi_dispatcher(tmp_path)
+
+    async def run_src() -> None:
+        async with served(dispatcher) as client:
+            run = open_run(dispatcher, target="none", actions=())
+            status, text = await propose(client, run, rows(dispatcher)[0]["artifact_id"])
+            assert status == 400 and "the recipe has target none" in text, text
+
+    try:
+        asyncio.run(run_src())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_a_round_cannot_propose_a_trained_artifact_that_waits_for_a_review(tmp_path: Path) -> None:
     rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
     trained = TreePatch({"rules.md": "marker rules\n", **SKILL})

@@ -819,6 +819,46 @@
       "source": "/docs/reference/data-service-rest/resources/",
       "destination": "/docs/reference/data-service-rest/overview/",
       "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-file",
+      "destination": "/docs/user-guide/recipes/recipe-directory",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-file/",
+      "destination": "/docs/user-guide/recipes/recipe-directory/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-classes",
+      "destination": "/docs/user-guide/recipes/recipe-directory",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-classes/",
+      "destination": "/docs/user-guide/recipes/recipe-directory/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/sft",
+      "destination": "/docs/user-guide/recipes/minimal",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/sft/",
+      "destination": "/docs/user-guide/recipes/minimal/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/generated-tasks",
+      "destination": "/docs/user-guide/recipes",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/generated-tasks/",
+      "destination": "/docs/user-guide/recipes/",
+      "permanent": true
     }
   ]
 }

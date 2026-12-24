@@ -95,8 +95,8 @@ A client token names one scenario and the time at which it expires. It opens the
    * - Report
      - ``POST /reef/report``
    * - Read the scenario
-     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/commits``,
-       ``/contract`` and ``/inference/status``
+     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/operations``,
+       ``/commits``, ``/contract`` and ``/inference/status``
 
 - **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
   repeated or other scenario returns 403.
@@ -216,7 +216,7 @@ These statuses mean the same on every route. The code is the one of the table wh
      - When
      - What to do
    * - 400 ``invalid_request``
-     - An invalid body, query or header, or a value that the recipe or store refuses.
+     - An invalid body, query or header, or a value that Reef or its store refuses.
      - Correct the request.
    * - 401 ``unauthenticated``
      - A missing or wrong credential, or one that does not open the route.
@@ -271,8 +271,8 @@ Browser consoles
 ----------------
 
 ``reef.console-origins`` lists the exact origins that may call Reef from a browser, with ``GET``, ``POST`` and
-``DELETE`` and the headers ``Authorization``, ``Content-Type`` and ``x-reef-scenario``. They can read
-``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
+``DELETE`` and the headers ``Authorization``, ``Content-Type``, ``If-Match`` and ``x-reef-scenario``. They can read
+``ETag``, ``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
 get 403.
 
 Routes

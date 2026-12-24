@@ -28,7 +28,7 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, report_score
 from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.sets import StoredSet, check_set_attributes
+from reef.storage.data.sets import RECIPE_ROUND_SOURCE_KEY_PREFIX, StoredSet, check_set_attributes
 from reef.storage.data.store import DataStore
 
 #: The most records that one ``register_set`` names.
@@ -103,7 +103,7 @@ def register_set(
     owner = dispatcher.settings.scenario_owner(scenario)
     if data is None or owner is None:
         raise ValueError("this deployment has no data store to write a trajectory set to")
-    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
+    source_key = f"{RECIPE_ROUND_SOURCE_KEY_PREFIX}{scenario}:{run_id}:{key}"
 
     def request_of(stored: StoredSet) -> Mapping[str, Any]:
         """The ``source`` of ``stored``, which another request's key may not use."""
@@ -180,7 +180,7 @@ def publish_set(data: DataStore, owner: str, plan: SetPlan, scenario: str, run_i
         owner,
         TRAJECTORY_SET,
         name=plan.set_name,
-        source_key=f"recipe-round:{scenario}:{run_id}:{key}",
+        source_key=f"{RECIPE_ROUND_SOURCE_KEY_PREFIX}{scenario}:{run_id}:{key}",
         attributes={"title": plan.title or key, "source": set_source(plan, scenario, run_id, key)},
     )
     return made

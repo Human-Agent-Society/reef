@@ -23,24 +23,32 @@ hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruc
 
 `run.py` solves three IMOAnswerBench problems in order, with six scored rollouts each. With a batch of one, each
 rollout makes one job and one snapshot. The first ten steps train only the critic. After each problem, `run.py`
-prints its reward and `trained: N/M rollouts committed`. The service log is `work/reef.log`.
+prints its reward and `trained: N/M steps served`. The service log is `work/reef.log`.
 
 - [SAO on IMOAnswerBench](examples/imo_answerbench/README.md) also has the paper-scale configurations.
 - [SAO on CEO-Bench](examples/ceobench/README.md) trains on long conversations.
 
-## Run the recipe directory
+### Run it on your own deployment
 
-The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories
-(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md)). Write the changes to the
-recipe's `config` to `sao-config.json`, with Slime's options of each job. These are the options of the example's
-`recipe.yaml`:
+The deployment needs Docker on the host of Reef for the rounds, and the keys `tokens`, `recipe-sources` and
+`recipe-api-url` of the `reef` section to run recipes. The example's
+[`serve.yaml`](examples/imo_answerbench/serve.yaml) shows them, for two GPUs. Start a copy of it with a random token and
+the address at which a container reaches this host, `172.17.0.1` by default on Linux:
+
+```bash
+export REEF_TOKEN="$(openssl rand -hex 32)" SAO_RECIPE_API_URL=http://172.17.0.1:8900
+reef serve -c serve.yaml
+```
+
+Write the keys of the recipe's `config` to change to a JSON file, with Slime's options of each job. The example's
+[`config.json`](examples/imo_answerbench/config.json) has one rollout for each job:
 
 ```json
 {
   "job_samples": 1,
   "max_artifact_lag": 18,
   "job_parameters": {
-    "algorithm_options": {"lambda-alpha": "1.5"},
+    "algorithm_options": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"},
     "options": {
       "num-rollout": "100000000", "rollout-batch-size": "1", "global-batch-size": "1", "n-samples-per-prompt": "1",
       "rollout-max-response-len": "2048",
@@ -53,20 +61,20 @@ recipe's `config` to `sao-config.json`, with Slime's options of each job. These 
 }
 ```
 
-The objects merge key by key, so `length-adaptive-lambda` of the recipe stays on. Start the recipe on a scenario:
+The objects merge key by key into those of the recipe. In another terminal with the same `REEF_TOKEN`, start the recipe
+directory on a scenario, from the checkout root:
 
 ```bash
-reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct --config @sao-config.json
+reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
+  --config @recipes/sao/examples/imo_answerbench/config.json
 ```
 
-Each round reads the reports after the last job, takes the next `job_samples` scored rollouts that are not stale,
-registers them (each rollout one sample: the reply of its last call, with its score as the reward) and trains `sao` on
-them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
-rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
-served; it does not train. Without enough rollouts, a round waits for the missing ones.
+Read the runs of the scenario, and stop one:
 
-The examples still mount their recipe files with `reef scenario mount`; their move to `reef recipe run` needs a GPU
-run.
+```bash
+reef recipe status sao-imo
+reef recipe stop sao-imo RUN_ID
+```
 
 ## What it trains
 
@@ -89,12 +97,22 @@ The served model's weights, from one report for each rollout.
 
 ### The algorithm
 
-The recipe file names Reef's generic weight recipe and Slime's built-in `sao` algorithm; SAO has no recipe class of
-its own. Each scored rollout becomes one sample (`ScoredRolloutSamples`), and one job holds `job-samples` rollouts from
-as many prompts, as they come.
+Slime's built-in `sao` algorithm trains a critic beside the policy. It calibrates the policy gradient with the DIS ratio
+against the old-policy log-probabilities. The actor computes these with the weights at the start of the job.
 
-The `sao` algorithm trains a critic beside the policy. It calibrates the policy gradient with the DIS ratio against
-the old-policy log-probabilities. The actor computes these with the weights at the start of the job.
+### How a round goes
+
+Each round of `recipe/src/run.py` does two things:
+
+1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe has
+   no `tests/`, so the last candidate of a round serves.
+2. It takes the next `job_samples` scored rollouts since the last job, as they come, without the stale ones. It
+   registers each rollout as one sample: the reply of its last call, with its score as the reward. Then it trains `sao`
+   on them, and the next round opens when the job ends.
+
+A rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
+served. Without enough rollouts, the round starts no job, and the next round opens when as many new reports came as are
+missing.
 
 ## When to use it
 
@@ -108,30 +126,19 @@ Use another algorithm or recipe for other feedback:
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
+The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `job_samples` | integer | 8 | The rollouts of one job, 1 to 1000, equal to Slime's `global-batch-size` |
 | `max_artifact_lag` | integer | 64 | How many versions older than the serving one a rollout may be |
-| `job_parameters` | object | `{"algorithm_options": {"length-adaptive-lambda": true}}` | The parameters of each job: `algorithm_options` and, on Slime, `options` |
+| `job_parameters.algorithm_options` | object | `{"length-adaptive-lambda": true}` | The options of [`SaoSettings`](../../reef/train/slime_backend/objectives/sao/algorithm.py), such as `lambda-alpha`. Each is the Slime flag `sao-<name>` |
+| `job_parameters.options` | object | none | Slime's training hyperparameters of each job |
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
-
-- `recipe.implementation`: `reef.plugins.samples:WeightTrainingRecipe`, with `recipe.report`
-  `reef.plugins.samples:ScoredRolloutReport` and `pipeline.samples` `reef.plugins.samples:ScoredRolloutSamples`.
-- `recipe.config.job-parameters.objective`: `sao`, the built-in algorithm of Slime.
-- `recipe.config.job-parameters.algorithm_options`: the options of
-  [`SaoSettings`](../../reef/train/slime_backend/objectives/sao/algorithm.py), such as `length-adaptive-lambda` and
-  `lambda-alpha`. Each is the Slime flag `sao-<name>`.
-- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
-  rollouts of one optimizer step. The objective's flags are `eps-clip` and `eps-clip-high` (the DIS mask),
-  `critic-lr`, `critic-steps-per-actor` and `num-critic-only-steps`.
-- `recipe.jobs.job-samples`: the rollouts of one job. Set it to Slime's `global-batch-size`
-  (the paper uses 128, the smoke example 1).
-- `recipe.algorithm.max-artifact-lag`: how many artifacts a rollout can lag behind the served one and still train
-  (0 by default; 18 in the example). Control reads it; the jobs do not carry it. Reef also reads the older key
-  `recipe.samples.max-artifact-lag`.
+In `job_parameters.options`, `global-batch-size` is the rollouts of one optimizer step: the paper uses 128, the example
+1. `eps-clip` and `eps-clip-high` are the bounds of the DIS mask. `critic-lr`, `critic-steps-per-actor` and
+`num-critic-only-steps` set the critic's training.
 
 Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -164,14 +171,10 @@ sao/
     ceobench/            CEO-Bench through Reef, trained in the rollout
 ```
 
-Each example's `recipe*.yaml` is its recipe file. The algorithm is in
+The algorithm is in
 [`reef/train/slime_backend/objectives/sao/`](../../reef/train/slime_backend/objectives/sao/): `algorithm.py` (the
 critic beside the actor, the schedule and the `--sao-*` flags), `rows.py` (the row that a sample becomes) and
-`worker.py` (the advantages from the critic's values, and the policy loss). The samples class is
-[`reef/samples/scored_rollout.py`](../../reef/samples/scored_rollout.py).
+`worker.py` (the advantages from the critic's values, and the policy loss).
 
-The tests of the algorithm are the `test_sao_*` modules of [`tests/slime_backend/`](../../tests/slime_backend/), and
-the samples class is tested in
-[`tests/samples/test_scored_rollout_samples.py`](../../tests/samples/test_scored_rollout_samples.py). The tests of
-the recipe directory, the examples and their recipe files are in [`tests/recipes/sao/`](../../tests/recipes/sao/).
-They check that a round trains the samples that the example's recipe file trains.
+The tests of the algorithm are the `test_sao_*` modules of [`tests/slime_backend/`](../../tests/slime_backend/).
+The tests of the recipe directory and the examples are in [`tests/recipes/sao/`](../../tests/recipes/sao/).

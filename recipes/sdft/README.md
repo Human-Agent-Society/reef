@@ -116,7 +116,8 @@ its reports do not train again: the next round reads the reports after them.
 
 Use another algorithm for other feedback:
 
-- To train directly on the demonstration tokens: [SFT](../../docs/user-guide/recipes/sft.rst).
+- To train directly on the demonstration tokens: the built-in `sft` algorithm, with the
+  [minimal](../minimal/README.md#when-to-use-it) recipe.
 - To learn from scored attempts without demonstrations: [SDPO](../sdpo/README.md).
 
 ## Configuration
@@ -151,11 +152,15 @@ The keys of `algorithm_options` that a reader changes. Each is the Slime flag `s
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `divergence` | string | `forward` | The loss at each token. `forward` is SDFT's own: `KL(teacher \|\| student)`. |
-| `teacher` | string | `self` | Who scores the student's response. `self` is SDFT's method: a copy of the weights that a job starts with. |
-| `teacher-update-rate` | number, 0 to 1 | `0.01` | How far the self-teacher moves toward the student after each step of one job. `0` freezes it. |
+| `teacher` | string | `self` | Who scores the student's response. `self` is SDFT's method: a copy of the weights that the training workers start with. |
+| `teacher-update-rate` | number, 0 to 1 | `0.01` | How far the self-teacher moves toward the student before it scores the samples of a job. `0` freezes it. |
 | `top-k` | integer | `0` | The token IDs of each position that the loss compares. `0` is SDFT's method: the whole vocabulary. |
 | `importance-sampling-cap` | number | `2.0` | The largest importance weight; `0` turns the weights off. The weight compares the trainer with the sampler when every sample records the sampler's log-probabilities, and with the job's start weights otherwise. |
 | `skip-response-tokens` | integer | `0` | The first response tokens that the loss leaves out. With a value above 0, training refuses `calculate-per-token-loss`. |
+
+The self-teacher lives in the training workers. A job that continues the one before with the same parameters trains on
+the same workers, and the teacher goes on from there. New workers, such as after a restart of Reef, copy the weights
+that their first job starts from.
 
 With `teacher: separate` or a `top-k` above 0, the workers run the general functions of the distillation base.
 
@@ -182,8 +187,8 @@ The [settings reference](../../docs/reference/configuration-settings.rst) lists 
 Q&A, and scores both skills every ten steps. Its recorded run is compared with an SFT control. It needs eight GPUs, four
 to train and four to serve, and `uv` on the host.
 
-It does not use the recipe directory yet. Its `run.py` mounts a recipe file of the same built-in classes, its own
-`recipe.yaml`, on the scenario of each stage, as `reef scenario mount` does.
+Its `run.py` starts a Reef stack for each stage, and runs the same recipe directory on it with the settings of the
+experiment, in its `config.json`.
 
 ```bash
 hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
@@ -193,10 +198,10 @@ cd recipes/sdft/examples/skill_stream
 
 ## Results
 
-- [Skill stream](examples/skill_stream/README.md#results): one run each on Qwen2.5-7B-Instruct, with the recipe file
+- [Skill stream](examples/skill_stream/README.md#results): one run each on Qwen2.5-7B-Instruct, with the settings
   of the example. After both stages, Tool Use falls from 67% to 61% with SDFT and from 70% to 56% with an SFT control
   on the same demonstrations. The skill stream sets `teacher-update-rate` to 0: its runs with a moving teacher
-  collapsed.
+  collapsed. The recipe directory did not make these runs.
 
 ## Files
 
@@ -213,7 +218,7 @@ sdft/
       serve.yaml         a deployment on two GPUs
       config.json        the Slime job parameters, for --config of reef recipe run
       client.py          calls the model, reports each answer with a demonstration, waits for the new version
-    skill_stream/        Tool Use, then Science Q&A, with a recipe file
+    skill_stream/        Tool Use, then Science Q&A
 ```
 
 The algorithm ships with Reef, one file for each service that runs a part:
@@ -226,4 +231,4 @@ The algorithm ships with Reef, one file for each service that runs a part:
 The tests are in [`tests/slime_backend/test_sdft_pipeline.py`](../../tests/slime_backend/test_sdft_pipeline.py),
 [`tests/slime_backend/test_sdft_worker.py`](../../tests/slime_backend/test_sdft_worker.py) and
 [`tests/recipes/sdft/`](../../tests/recipes/sdft/). `test_sdft_quickstart.py` checks the recipe directory and the
-quickstart, and that a round makes the same samples and job as a recipe file of the same built-in classes.
+quickstart, and `test_sdft_round_script.py` what each round trains.

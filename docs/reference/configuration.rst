@@ -43,35 +43,17 @@ Two other ways to start:
 What the file does not hold
 ---------------------------
 
-**No recipe.** A scenario gets its recipe while Reef runs, in one of two forms:
+**No recipe.** ``reef recipe run`` starts a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ on a
+scenario while Reef runs. For it, the deployment file must set three keys:
 
-- A recipe directory, which ``reef recipe run`` starts (`The recipe directory
-  <../user-guide/recipes/recipe-directory.rst>`__). The deployment file must set ``reef.tokens``,
-  ``reef.recipe-api-url`` and ``reef.recipe-sources``. Without the last, Reef uses
-  ``reef.recipe-host.config.sources``, if it is set.
-- A recipe file, which ``reef scenario mount`` mounts (`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
+- ``reef.tokens``: the command needs a service token.
+- ``reef.recipe-sources``: where Reef keeps the uploaded recipe directories.
+- ``reef.recipe-api-url``: the address at which the scripts of a recipe reach control.
 
-Reef refuses a deployment file with a ``recipe``, ``pipeline`` or ``activation`` section. Move these sections to a
-recipe file.
-
-**No model.** Each scenario names its model (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__): with
-``--model`` of ``reef recipe run`` or ``reef scenario mount``, with ``model`` in its recipe file, or with ``model`` of
-``POST /reef/scenarios``. Reef refuses a scenario that names none. A Spindle deployment is the one exception: it trains
-the repository of its ``training.options.base``, which is the model of a scenario that names none.
-
-**No removed keys.** A file or a flag that sets one of these keys is refused, with a message that says what
-to write instead:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 50 50
-
-   * - Removed key
-     - Write instead
-   * - ``reef.token``
-     - ``reef.tokens``, a list. If you had both, put the single token first in the list.
-   * - ``inference.model-path``, ``inference.upstream-model``, ``inference.remote.model-path``
-     - The model of each scenario.
+**No model.** Each scenario names its model when it is created: with ``--model`` of ``reef recipe run``, or with
+``model`` of ``POST /reef/scenarios`` (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
+A deployment in front of a provider refuses a scenario that names none. A Spindle deployment trains the repository of
+its ``training.options.base``, so a scenario there needs no model.
 
 The sections
 ------------
@@ -100,22 +82,20 @@ A deployment file can have these sections:
      - The evaluation service.
    * - ``task-import``
      - The Harbor tasks that Reef imports.
-   * - ``generator``
-     - The generator process, which writes, checks and runs Harbor tasks (`The generator section`_).
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
    * - ``sandbox``
-     - Where tasks and agents run: the Harbor tasks of evaluations and the generator, the runs of a harness recipe,
-       and a harness method's coding agent.
+     - Where tasks and agents run (`The sandboxes`_).
    * - ``observability``
      - Experiment tracking and record tracing (`Observability settings <configuration-observability.rst>`__).
    * - ``harness``
-     - The harness that recipes evolve (`The harness section <configuration-harness.rst>`__).
+     - The harness that recipes change (`The harness section <configuration-harness.rst>`__).
 
 What the deployment declares
 ----------------------------
 
-The sections decide which components a recipe can train, and how the deployment serves:
+The sections decide which components a recipe can train (``target`` of its ``recipe.yml``), and how the deployment
+serves:
 
 - The deployment trains weights only when it sets ``training.backend``. There is no default backend.
 - The deployment has a harness component only when it has a ``harness`` section.
@@ -127,18 +107,14 @@ The sections decide which components a recipe can train, and how the deployment 
 
 - A deployment with ``training.backend`` selects its serving with ``inference.serving``.
 
-A scenario without a recipe keeps its records, and Reef starts no training for it on its own, whatever the deployment
-declares.
+Reef starts no training on its own. A job runs for a training of a `recipe run <http-api-recipe-runs.rst>`__, or for a
+`training request <http-api-training.rst#post-reef-train>`__ that a person sends.
 
-The ``generator`` section
--------------------------
+The sandboxes
+-------------
 
-The ``generator`` section configures the generator process of `generated tasks
-<../user-guide/recipes/generated-tasks.rst>`__. Reef starts the generator before the HTTP server. Select its executor
-with ``execution.generator``.
-
-``sandbox.tasks.provider`` selects where the generator runs its tasks. The generator host needs that provider. With
-Tinker, the training host needs it too.
+``sandbox.tasks.provider`` selects where Harbor tasks run: the tasks of an evaluation, and the rounds of a recipe run.
+The host of the evaluation service needs the provider:
 
 .. list-table::
    :header-rows: 1
@@ -152,7 +128,10 @@ Tinker, the training host needs it too.
    * - ``modal``
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
-The `settings reference <configuration-settings.rst#generator>`__ lists the keys of the section.
+- The rollouts of a task job run where the job says: ``harbor.sandbox`` on Slime (`Task jobs on Slime
+  <configuration-training.rst#task-jobs-on-slime>`__), ``rollout.sandbox`` on Tinker.
+- ``sandbox.harness-agent`` selects where a harness method's coding agent runs (`The sandbox of the agent
+  <configuration-harness.rst#the-sandbox-of-the-agent>`__).
 
 How Reef reads values
 ---------------------
@@ -210,7 +189,7 @@ Value syntax
    * - ``${dotted.path}`` in the file
      - The value that the file or a flag sets for that key. A reference to a default stays as you wrote it.
    * - ``--<section>.<key> VALUE``
-     - One deployment key, such as ``--inference.backend``. Recipe keys go in the recipe.
+     - One deployment key, such as ``--inference.backend``.
    * - ``--<section>.<key> '["a", "b"]'``
      - A list or an object, as quoted JSON or YAML.
    * - ``--no-<section>.<key>``

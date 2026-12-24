@@ -43,6 +43,8 @@ RECIPE_ACTIONS = frozenset(
     )
 )
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}(/[a-z0-9][a-z0-9._-]{0,99})?$")
+#: The ``target`` of a recipe that changes no component: its scripts only read, and end the run with what they found.
+NO_TARGET = "none"
 TARGET_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 SECRET_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 RESERVED_VARIABLE_PREFIX = "REEF_"
@@ -181,7 +183,8 @@ class RecipeManifest:
     """One ``recipe.yml`` in the format ``reef.recipe/1``, checked against the directory that holds it.
 
     Values: ``name`` matches ``NAME_PATTERN`` (``name`` or ``owner/name``), and ``version`` is a non-empty string.
-    ``target`` matches ``TARGET_PATTERN``: ``weights``, ``harness`` or another component of the deployment.
+    ``target`` matches ``TARGET_PATTERN``: ``weights``, ``harness`` or another component of the deployment, or
+    is ``NO_TARGET`` for a recipe that only reads, whose ``permissions`` name no action and no objective.
     ``src`` is below ``src/``; ``tests`` is below ``tests/``, or None for a recipe whose candidates serve without
     a check. ``carry`` holds distinct absolute container paths other than ``/``, with no ``..`` part. ``config`` is
     a JSON object that both scripts read. ``report_schema`` is the relative path of a JSON Schema file of client
@@ -208,6 +211,8 @@ class RecipeManifest:
             raise RecipeManifestError("version is a non-empty string")
         if not TARGET_PATTERN.fullmatch(self.target):
             raise RecipeManifestError("target is a lower case component name, such as weights or harness")
+        if self.target == NO_TARGET and (self.permissions.actions or self.permissions.objectives):
+            raise RecipeManifestError("a recipe with target none only reads: permissions names no action or objective")
         check_entry(self.src.entry, "src")
         if self.tests is not None:
             check_entry(self.tests.entry, "tests")

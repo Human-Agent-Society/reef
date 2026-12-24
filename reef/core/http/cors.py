@@ -8,8 +8,8 @@ from reef.core.http.errors import error_response, model_route, raised_answer
 from reef.core.http.origins import console_origins
 
 METHODS = frozenset({"GET", "POST", "DELETE"})
-HEADERS = frozenset({"authorization", "content-type", "x-reef-scenario"})
-EXPOSE_HEADERS = "x-reef-agent-record-id, x-reef-artifact-id"
+HEADERS = frozenset({"authorization", "content-type", "if-match", "x-reef-scenario"})
+EXPOSE_HEADERS = "etag, x-reef-agent-record-id, x-reef-artifact-id"
 
 
 def configure_browser_access(app: web.Application, origins: Iterable[str]) -> None:

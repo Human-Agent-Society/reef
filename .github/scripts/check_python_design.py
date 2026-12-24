@@ -62,9 +62,9 @@ PROTOCOL_EXCLUDED_FILES = (
 
 
 def _is_example(path: Path) -> bool:
-    """The runnable examples (``recipes/<method>/examples/``, ``recipes/basic``) are checked for mandatory syntax rules only."""
+    """The runnable examples (``recipes/<method>/examples/``) are checked for mandatory syntax rules only."""
     parts = path.relative_to(ROOT).parts
-    return parts[0] == "recipes" and (parts[1] == "basic" or parts[2:3] == ("examples",))
+    return parts[0] == "recipes" and parts[2:3] == ("examples",)
 
 
 @dataclass(frozen=True, order=True)

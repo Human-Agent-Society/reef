@@ -23,7 +23,8 @@ Reef reads these keys. Other keys are the caller's.
        ``trajectory``, ``task``, ``record`` or ``artifact``, and the owner. Neither can change.
 
    ``scenarios`` : object
-       Scenario name to ``train`` or ``eval``. An assignment must fit the recipe of the scenario. Trajectories and
+       Scenario name to ``train`` or ``eval``. A scenario takes trajectories only when the
+       deployment trains weights. Trajectories and
        records take only ``train``. An artifact takes none.
 
    ``benchmarks`` : list
@@ -351,7 +352,7 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
 
    400
        A change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the origin
-       scenario, or an assignment that the recipe refuses.
+       scenario, or an assignment that the scenario cannot train on.
    404
        An unknown ID.
 
@@ -467,7 +468,8 @@ Delete an item
 
 Deletes an item. It leaves queries, sets and scenarios. `Restore deleted items`_ brings it back for 30 days.
 
-**Request:** no body.
+**Request:** no body. An ID that starts with ``sets/<x>`` reaches `Delete a stored set`_. Delete such an item with
+`Delete several items`_.
 
 **Response:** 200 with ``{"owner": string, "id": string, "deleted": true, "synced": boolean}``.
 
@@ -684,7 +686,7 @@ code point. A set has:
    ``metadata`` : object or null
        The metadata of its first item; null for a stored set without an item.
 
-   ``source_key``, ``attributes``, ``created_at`` : string, object, number or null
+   ``source_key``, ``attributes``, ``created_at``, ``revision`` : string, object, number, integer or null
        Those of its `stored set <#create-a-stored-set>`__; null for a set that only the metadata of its items names.
 
 **Errors:**
@@ -709,7 +711,8 @@ code point. A set has:
       {"owner": "my-agent",
        "sets": [{"kind": "benchmark", "name": "math-hard", "item_count": 1, "first_sequence": 1, "last_sequence": 1,
                  "metadata": {"kind": "task", "owner": "my-agent", "benchmarks": ["math-hard"]},
-                 "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}],
+                 "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0,
+                 "revision": 1}],
        "next_name": null}
 
 Create a stored set
@@ -741,7 +744,8 @@ set.
        come from: an object with a non-empty string ``kind``. Reef reads no other key.
 
 **Response:** 201 with the stored set. 200 when the owner already has a set of the kind with this ``name`` or
-``source_key``: Reef then writes nothing and gives that set.
+``source_key``: Reef then writes nothing and gives that set. The response sets ``ETag`` to an opaque incarnation-bound
+strong validator (``"<instance_id>:<revision>"``).
 
 .. container:: config
 
@@ -756,6 +760,9 @@ set.
 
    ``created_at`` : number
        When it was made, in Unix seconds.
+
+   ``revision`` : integer
+       Starts at 1 and increases by 1 on each accepted update.
 
 **Errors:**
 
@@ -777,7 +784,7 @@ set.
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
 
 Read a stored set
 ~~~~~~~~~~~~~~~~~
@@ -792,7 +799,8 @@ Reads one stored set.
 
 **Request:** no body. ``name`` can hold ``/``.
 
-**Response:** 200 with the fields of `Create a stored set`_.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to an opaque
+incarnation-bound strong validator (``"<instance_id>:<revision>"``).
 
 **Errors:**
 
@@ -813,7 +821,7 @@ Reads one stored set.
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
 
 Update a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -824,25 +832,31 @@ Update a stored set
 
    **Served by:** `data <services.rst#data>`__
 
-Replaces the attributes of a stored set. Its name and its source key stay.
+Replaces the attributes of a stored set and increments ``revision`` by 1. Its name and its source key stay.
 
-**Request:** JSON body:
+**Request:** optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
+(``"<instance_id>:<revision>"``). JSON body:
 
 .. container:: config
 
    ``attributes`` : object : required
        All attributes of the set, as in `Create a stored set`_.
 
-**Response:** 200 with the fields of `Create a stored set`_.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to the updated opaque
+incarnation-bound strong validator (``"<instance_id>:<revision>"``).
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Invalid attributes.
+       Invalid attributes, or a malformed or duplicate ``If-Match`` header (weak tags, unquoted values, revision-only
+       tags, zero, negative numbers, leading zeros, wildcards, or multiple values).
    404
-       An unknown stored set.
+       Unconditional ``PUT`` (no ``If-Match`` header) for an unknown stored set (``set_not_found``).
+   412
+       ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
+       recreate (``precondition_failed``). Read the set again before sending another update.
 
 **Example:**
 
@@ -852,12 +866,71 @@ Replaces the attributes of a stored set. Its name and its source key stay.
 
       curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -d '{"attributes": {"title": "Hard math"}}'
+        -H 'If-Match: "3f2a9c1b4d5e6f70:1"' -d '{"attributes": {"title": "Hard math"}}'
 
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2}
+
+Delete a stored set
+~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``DELETE /reef/namespaces/{owner}/data/sets/{kind}/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Deletes a stored set when it has no items, no restorable deleted items, no scenario holds (direct or through a
+collection), no collection names it (for ``benchmark``), and it is not managed by a Reef workflow (``source_key``
+starting with ``recipe-round:``, ``recipe-run:``, or ``samples:``). This operation does not remove items, deleted
+items, holds, or collection entries.
+
+**Request:** no body. Optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
+(``"<instance_id>:<revision>"``). Because this route matches ``sets/``, delete an item whose ID starts with ``sets/``
+with `Delete several items`_ (``POST /reef/namespaces/{owner}/data/delete``).
+
+**Response:** 200 with ``{"owner": string, "kind": string, "name": string, "deleted": true}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Invalid ``kind`` or ``name``, or a malformed or duplicate ``If-Match`` header.
+   404
+       Unconditional ``DELETE`` (no ``If-Match`` header) when no stored set, item, restorable deleted item, hold, or
+       collection reference exists for this name.
+   409
+       Items remain in the set, restorable deleted items still name the set, a scenario holds it directly or through a
+       collection, a collection names it, or its ``source_key`` starts with ``recipe-round:``, ``recipe-run:``, or
+       ``samples:`` (``set_in_use``). Remove items, purge restorable deleted items with
+       `Remove a deleted item for good`_ (``DELETE /reef/namespaces/{owner}/deleted-items/{item_id}``), and remove
+       holds and collection references first. Reef-managed workflow sets cannot be deleted.
+   412
+       ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
+       recreate (``precondition_failed``). Read the set again before sending another delete.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X DELETE http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'If-Match: "3f2a9c1b4d5e6f70:2"'
+
+   .. code:: json
+
+      {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "deleted": true}
+
+Schema v12 requires a coordinated upgrade. Stop older writers that share the database before upgrading, and route
+conditional ``If-Match`` requests (``PUT`` and ``DELETE``) only to upgraded services. The startup version check refuses
+new opens by older binaries, but it does not fence processes that are already open. The v12 upgrade is forward-only.
+After it commits, a v11 ``DataStore`` rejects the database. Recover forward, or restore a verified v11 backup taken
+before the upgrade. Writes made after that backup are lost. Custom ``StoredSets`` subclasses must implement
+``delete(...)`` and accept ``expected_revision`` and ``expected_instance_id`` on ``update(...)``.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -868,7 +941,7 @@ List a scenario's tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists the task items that a scenario uses, in the order of use. Generated tasks are not in it.
+Lists the task items that a scenario uses, in the order of use.
 
 **Request:** no body.
 
@@ -964,8 +1037,8 @@ Read a scenario's task store
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads one task store of a scenario: the generations and the published tasks that a generated-task trainer saved. The
-route does not load the scenario.
+Reads one task store of a scenario: the groups of tasks that a trainer saved, each a **generation**, and the tasks that
+it published from them. The route does not load the scenario.
 
 **Request:** no body. Query parameter:
 
@@ -1068,7 +1141,7 @@ Read a task store's state documents
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads the documents of a task store that can change, such as the state of the task generator.
+Reads the documents of a task store that can change.
 
 **Request:** no body; the query parameters of `Read a task store's documents`_.
 
@@ -1482,7 +1555,7 @@ changes what the scenario uses.
 An item that is held and assigned directly counts once. A task in both splits is in both. A benchmark that the
 scenario holds directly and through a collection is held once; when one hold ends, the other hold stays.
 
-Each of these routes returns 400 for a scenario of another owner, and for a hold that the recipe cannot train on.
+Each of these routes returns 400 for a scenario of another owner, and for a hold that the scenario cannot train on.
 
 List held benchmarks
 ~~~~~~~~~~~~~~~~~~~~
@@ -1571,8 +1644,8 @@ Makes a scenario use the tasks of a benchmark in one split.
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
        "item_count": 1, "via": null, "synced": true}
 
-When the scenario mounts a recipe file, a ``train`` hold needs a recipe that trains on imported tasks. A scenario that
-mounts none can hold any benchmark in ``train``, for the ``src`` script of a `recipe run <http-api-recipe-runs.rst>`__.
+A scenario can hold any benchmark in ``train`` or ``eval``. The ``src`` script of a `recipe run
+<http-api-recipe-runs.rst>`__ trains on the ``train`` tasks.
 
 End a benchmark hold
 ~~~~~~~~~~~~~~~~~~~~
@@ -1666,7 +1739,7 @@ Hold a trajectory set
 
    **Served by:** `data <services.rst#data>`__
 
-Makes a scenario train on the trajectories of a set. It needs a recipe that trains on uploaded trajectories.
+Makes a scenario train on the trajectories of a set. The deployment must train weights.
 
 **Request:** JSON body, ``{}`` or:
 
@@ -1806,8 +1879,7 @@ Hold a collection
    **Served by:** `data <services.rst#data>`__
 
 Holds a collection in one split. The scenario then holds each benchmark of the collection, also after a later change
-to the collection or to a collection that it contains. A ``train`` hold needs a recipe that trains on imported tasks,
-as for a benchmark.
+to the collection or to a collection that it contains.
 
 **Request:** JSON body:
 

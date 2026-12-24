@@ -8,7 +8,8 @@ teacher that read a correct attempt at the same question.
   five steps.
 - **You need:** eight GPUs with the
   [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+  started with the
+  [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
   Docker for the task container and for the rounds of the recipe, and `uv`.
 
 The data, the prompts, the scoring rule and the training settings come from the reference implementation
@@ -39,6 +40,10 @@ cd recipes/sdpo/examples/sciknoweval
 3. It runs the rollout. When the rollout ends, `run.py` prints `rollout ...:` and its rewards.
 
 The state of the run goes to `work/`.
+
+The service token stays on the host. The task container gets a
+[client token](../../../../docs/user-guide/production.rst#give-a-client-a-token), which opens only the calls, reports
+and reads of the run's scenario.
 
 Each round of the recipe runs in a Docker container on the host, and reaches Reef at `SDPO_RECIPE_API_URL`
 (`http://host.docker.internal:28902` by default). On Linux, Docker does not give the host this name in a round's
@@ -99,8 +104,8 @@ took 100 steps.
 
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
-One run of 100 steps with seed 42. This run used an earlier form of the recipe, a recipe file, with the same
-settings. The recipe directory did not run this example yet. The actor and the serving engines ran on
+One recorded run of 100 steps with seed 42. The recipe directory has the same settings, but did not make this run. The
+actor and the serving engines ran on
 separate GPUs.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
@@ -117,6 +122,7 @@ test split, and the model answers A less often than the split does.
 run.sh                          starts the Reef stack and runs the rollout
 run.py                          runs the Harbor task under the harness through reef-eval
 harness/agent.py                runs the stage in the task container
+harness/recipe_run.py           ends the trial when the recipe stops or its training fails
 harbor/chemistry/
   instruction.md                what the task trains
   task.toml                     timeouts and resource limits

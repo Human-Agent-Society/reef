@@ -372,7 +372,10 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         archive.write_text(f"the {label} python build")
         return archive
 
-    def fake_git_bundle(repository: str, ref: str, binary: str, pip_platform: str, cache: Path) -> Path:
+    def fake_git_bundle(
+        repository: str, ref: str, binary: str, pip_platform: str, cache: Path, *, extras: tuple[str, ...]
+    ) -> Path:
+        assert extras == ("mcp",)
         git_bundles.append((repository, ref, binary, pip_platform))
         archive = tmp_path / f"git-{pip_platform}.tar.gz"
         archive.write_text(f"the {pip_platform} git bundle")
@@ -574,11 +577,29 @@ def python_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple
     return builds
 
 
-def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(python_builds: list[tuple[str, bool]]) -> None:
+def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(
+    tmp_path: Path, python_builds: list[tuple[str, bool]]
+) -> None:
     own = RecordingEnvironment()
     asyncio.run(install_deps(own, ["python3"], ["python3"]))
     assert not python_builds and not own.uploads and not any("ln -sf" in command for command in own.commands)
     assert 'exec python3 "$@"' in own.commands[-1] and f">{PRIVATE_DEP_DIR}/python3" in own.commands[-1]
+    # The launcher finds the image's build also when an agent puts the launcher's directory first on the PATH.
+    launchers, image = tmp_path / "private", tmp_path / "image"
+    launchers.mkdir()
+    image.mkdir()
+    (image / "python3").write_text("#!/bin/sh\necho image build\n")
+    (image / "python3").chmod(0o755)
+    subprocess.run(["sh", "-c", own.commands[-1].replace(PRIVATE_DEP_DIR, str(launchers))], check=True)
+    started = subprocess.run(
+        [str(launchers / "python3")],
+        env={"PATH": f"{launchers}:{image}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert started.stdout == "image build\n"
 
     # One upload serves the agent's PATH and Reef's own launcher.
     bare = RecordingEnvironment(missing=("python3",), musl=True, platform="aarch64")
@@ -586,7 +607,7 @@ def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(python_b
     python = "/opt/reef/deps/python3/python/bin/python3"
     assert python_builds == [("aarch64", True)] and list(bare.uploads.values()) == ["standalone Python"]
     assert f"ln -sf {python} {DEP_DIR}/python3" in bare.commands
-    assert f'PATH="$PATH:{PRIVATE_DEP_DIR}" exec {python} "$@"' in bare.commands[-1]
+    assert f'PATH="{PRIVATE_DEP_DIR}:$PATH" exec {python} "$@"' in bare.commands[-1]
 
     # The runtime of Reef's own configuration stays off the agent's PATH.
     private = RecordingEnvironment(missing=("python3",))
@@ -772,7 +793,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         if "broken-uv" in command:
             raise subprocess.CalledProcessError(1, command, stderr="error: no wheel found")
         prefix = Path(command[command.index("--prefix") + 1])
-        editable_source = Path(command[command.index("--editable") + 1])
+        editable_source = Path(command[command.index("--editable") + 1].removesuffix("[mcp]"))
         site_packages = prefix / "lib" / "python3.12" / "site-packages"
         dist_info = site_packages / "hermes_agent-0.21.0.dist-info"
         dist_info.mkdir(parents=True)
@@ -849,6 +870,11 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     assert len(runs) == 2
     musl = git_agent_bundle(repo, "v2026.8.31", "hermes", "aarch64-unknown-linux-musl", tmp_path / "cache")
     assert musl != bundle and len(runs) == 4
+    # An archive without the extras must not answer a request for them.
+    extra = git_agent_bundle(
+        repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache", extras=("mcp",)
+    )
+    assert extra != bundle and runs[-1][-1].endswith("/git/src[mcp]")
 
     with pytest.raises(AgentBundleError, match="git cannot clone broken-repo@v1: fatal: repository not found"):
         git_agent_bundle("broken-repo", "v1", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
@@ -856,7 +882,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         git_agent_bundle(repo, "v2", "hermes", "broken-uv", tmp_path / "cache")
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
-    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name, extra.name])
 
 
 @pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
@@ -1592,13 +1618,16 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
         "search": {"url": "http://search:8000/mcp"},
         "files": {"command": "files-server", "args": ["--root", "/app"]},
     }
-    assert overlay("codex") == ("primary", {"mcp_servers": expected})
+    # A run has no person to approve a call, and Codex refuses a call that it would ask about.
+    approved = {name: {**entry, "default_tools_approval_mode": "approve"} for name, entry in expected.items()}
+    assert overlay("codex") == ("primary", {"mcp_servers": approved})
     target, data = overlay("dsh")
     assert target == "primary" and {name: row["transport"] for name, row in data["task-mcp-servers"].items()} == {
         "search": "streamable-http",
         "files": "stdio",
     }
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
+    assert get_adapter("hermes").install.extras == ("mcp",)
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()
     assert overlay("pi") == overlay("claude")
@@ -1702,6 +1731,7 @@ def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
         ref=agent.ref,
         packages=agent.packages,
         commands=agent.commands,
+        extras=agent.extras,
     )
 
     class PrebakedEnvironment(RecordingEnvironment):

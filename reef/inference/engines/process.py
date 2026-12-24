@@ -129,14 +129,15 @@ def local_gpu_id(physical_gpu: int) -> int:
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
     """Poll ``url + path`` until it answers 200, the process dies, or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
-    while process.is_alive() and time.monotonic() < deadline:
-        try:
-            response = requests.get(url + path, timeout=5)
-            if response.status_code == 200:
-                return
-        except requests.RequestException:
-            pass
-        time.sleep(1)
+    with requests.Session() as session:
+        while process.is_alive() and time.monotonic() < deadline:
+            try:
+                response = session.get(url + path, timeout=5)
+                if response.status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(1)
     raise RuntimeError(f"inference process did not become ready at {url}")
 
 

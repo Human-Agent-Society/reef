@@ -13,8 +13,8 @@ import urllib.error
 
 import pytest
 
-from recipes.beta.coral.journal import CallJournal, CallRecord, commit_matches
-from recipes.beta.coral.watcher import AttemptWatcher, read_finalized_attempts
+from recipes.beta.coral.examples.adapter.journal import CallJournal, CallRecord, commit_matches
+from recipes.beta.coral.examples.adapter.watcher import AttemptWatcher, read_finalized_attempts
 
 PARENT_A = "a" * 40
 PARENT_B = "b" * 40
@@ -89,7 +89,7 @@ class FakeReef:
 @pytest.fixture()
 def fake_reef(monkeypatch):
     fake = FakeReef()
-    monkeypatch.setattr("recipes.beta.coral.watcher.report_attempt", fake)
+    monkeypatch.setattr("recipes.beta.coral.examples.adapter.watcher.report_attempt", fake)
     return fake
 
 
@@ -137,6 +137,7 @@ def test_reports_each_finalized_attempt_once_with_its_references(tmp_path, fake_
         tmp_path,
         ("agent-1", PARENT_A[:12], "rec-1"),
         ("agent-1", PARENT_A[:12], "rec-2"),
+        ("agent-1", PARENT_A[:12], "rec-2"),  # a retry with the same receipt
         ("agent-2", PARENT_A[:12], "rec-other-agent"),
     )
     _write_attempt(tmp_path / ".coral", COMMIT_1, agent="agent-1", parent=PARENT_A)

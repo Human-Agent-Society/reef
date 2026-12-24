@@ -147,6 +147,13 @@
     "credentials": []
   },
   {
+    "operation": "data.delete_stored_set",
+    "method": "DELETE",
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}",
+    "access": "manage",
+    "credentials": []
+  },
+  {
     "operation": "data.get_archive",
     "method": "GET",
     "path": "/reef/namespaces/{owner}/data/{item_id}/archive",
@@ -774,7 +781,9 @@
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/operations",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_record_detail",

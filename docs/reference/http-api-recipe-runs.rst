@@ -57,8 +57,8 @@ starts from the active artifact:
 - The choice waits for a person's review (`Propose a candidate`_).
 
 **How a trained or imported artifact serves.** An artifact that a round trained (`Train`_) or imported (`Import an
-artifact`_) serves only when a round is decided for it, or when a person activates it. The scenario's activation rule
-does not apply to it.
+artifact`_) serves only when a round is decided for it, or when a person activates it. The scenario's `activation
+rule <http-api-scenarios.rst#activation-rules>`__ does not apply to it.
 
 **When a round fails.** ``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact. The round then runs again as its next attempt, up to three attempts. After the third, the run fails.
@@ -127,7 +127,7 @@ directory on disk (`CLI <cli.rst>`__):
 
    ``report_schema`` : object or null
        The JSON Schema that Reef checks client reports against while the run runs (`report of recipe.yml
-       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
+       <../user-guide/recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
        every report.
 
 **Errors:**
@@ -136,7 +136,8 @@ directory on disk (`CLI <cli.rst>`__):
 
    400
        An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
-       ``recipe.yml``. The deployment does not have the recipe's ``target`` component.
+       ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
+       ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
        ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
        deployment, then start again.
@@ -147,8 +148,8 @@ directory on disk (`CLI <cli.rst>`__):
    409
        ``run_conflict``: the scenario runs a recipe. Stop that run first.
    501
-       The deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
-       ``reef.recipe-host.config.sources``. The message names the setting to add.
+       The deployment sets no ``reef.recipe-api-url`` or no ``reef.recipe-sources``. The message names the setting to
+       add.
 
 **Example:**
 
@@ -776,7 +777,8 @@ proposes. A repeated proposal changes nothing. Python: `propose <recipe-script-a
 that adds, changes or removes a file of these parts, and the message names them:
 
 - a part with ``review: true`` (`Read the files of an artifact`_);
-- a part that ``review_kinds`` of the scenario's ``always`` activation rule names.
+- a part that ``review_kinds`` of the scenario's ``always`` `activation rule
+  <http-api-scenarios.rst#activation-rules>`__ names.
 
 Reef compares the artifact with the active harness artifact, or with an empty harness when none is active. How the
 artifact was made, by an import or by a training, does not matter. Reef compares again when it decides the round, since
@@ -1147,7 +1149,6 @@ is ``register_tasks``. Python: `register_tasks <recipe-script-api.rst#register-t
    400
        An unknown key or value, both or none of ``archive`` and ``tasks``, a task that Harbor cannot load, or an archive
        with a link or a path outside a task directory. A task that the scenario already uses in the other split.
-       A ``train`` split when the scenario mounts a recipe file that trains on no imported tasks.
    404
        A task in ``tasks`` that ``src`` does not reach.
    409

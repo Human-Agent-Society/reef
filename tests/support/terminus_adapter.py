@@ -1,6 +1,6 @@
 """The terminus adapter of the cookbook, seen by the tests as installed.
 
-Installing ``recipes/meta_harness/terminus`` registers its adapter on the ``reef.harness_adapters`` entry point group.
+Installing ``recipes/meta_harness/examples/terminus`` registers its adapter on the ``reef.harness_adapters`` entry point group.
 ``register_terminus`` puts the package ``reef_terminus`` on the import path, with a distribution record that declares that
 entry point, so ``get_adapter("terminus")`` resolves as it does after an install. The cookbook's tests and the Reefine
 method's tests call it from their ``conftest.py``.
@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path(__file__).resolve().parents[2] / "recipes" / "meta_harness" / "terminus"
+PACKAGE = Path(__file__).resolve().parents[2] / "recipes" / "meta_harness" / "examples" / "terminus"
 
 
 @functools.cache

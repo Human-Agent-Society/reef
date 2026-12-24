@@ -1,5 +1,5 @@
 """The admission of a variant: the document that the agent left becomes the files of a Harbor task, or is refused with
-the reason. The rules are those of Reef's task generator, which a script cannot import.
+the reason.
 
 The reading of the Dockerfile, ``dockerfile_lines`` to ``missing_copy_sources``, is also in the ``designer.py`` of
 SPADE's recipe: a recipe directory holds all of its code. A test compares the two, so change both.

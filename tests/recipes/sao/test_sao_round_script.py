@@ -1,7 +1,8 @@
 """The round script of the SAO recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
-The script takes the next scored rollouts that are not stale and registers the last call of each. The first test checks that its job holds the samples of the job that the recipe file of the
-IMO-AnswerBench example makes (``recipes/sao/examples/imo_answerbench/recipe.yaml``) on the same records.
+The script takes the next scored rollouts that are not stale and registers the last call of each. The first test
+checks that its job holds the samples of the job that Reef's built-in SAO classes make
+(``tests/control/recipe/data/sao.recipe.yaml``) on the same records.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SAO = REPO_ROOT / "recipes" / "sao"
 RECIPE = SAO / "recipe"
 EXAMPLE = SAO / "examples" / "imo_answerbench"
+BUILT_IN = REPO_ROOT / "tests" / "control" / "recipe" / "data" / "sao.recipe.yaml"
 
 
 def rollouts(samples) -> list[tuple[str, float]]:
@@ -38,10 +40,12 @@ def accept_rollout(reef: ServedReef, name: str, score: object, version: str) -> 
 
 
 @pytest.mark.integration
-def test_a_round_trains_the_samples_that_the_recipe_file_of_the_example_trains(
-    reef: ServedReef, tmp_path: Path
+def test_a_round_trains_the_samples_that_the_built_in_classes_train(
+    reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recipe = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())
+    monkeypatch.setenv("REEF_TOKEN", "token")
+    monkeypatch.setenv("SAO_RECIPE_API_URL", "http://172.17.0.1:8900")
+    recipe = yaml.safe_load(BUILT_IN.read_text())
     recipe["recipe"]["jobs"]["job-samples"] = 3
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(recipe))
@@ -118,7 +122,7 @@ def test_a_round_without_enough_rollouts_waits_for_the_missing_ones(reef: Served
 
 
 @pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_its_settings_are_the_examples() -> None:
+def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
     manifest = read_recipe_manifest(RECIPE)
     assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
         "sao",
@@ -127,11 +131,8 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_settings_are_the_ex
         None,
     )
     assert manifest.permissions.objectives == ("sao",)
-    ceobench = yaml.safe_load((SAO / "examples" / "ceobench" / "recipe.yaml").read_text())["recipe"]
-    assert manifest.config["job_samples"] == ceobench["jobs"]["job-samples"]
-    assert manifest.config["max_artifact_lag"] == ceobench["algorithm"]["max-artifact-lag"]
-    options = ceobench["config"]["job-parameters"]["algorithm_options"]
-    assert (
-        manifest.config["job_parameters"]["algorithm_options"]["length-adaptive-lambda"]
-        is options["length-adaptive-lambda"]
-    )
+    assert manifest.config == {
+        "job_samples": 8,
+        "max_artifact_lag": 64,
+        "job_parameters": {"algorithm_options": {"length-adaptive-lambda": True}},
+    }
