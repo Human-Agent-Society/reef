@@ -454,7 +454,6 @@ def test_a_commit_whose_read_failed_is_read_again(monkeypatch: pytest.MonkeyPatc
     assert trainer.committed_record_ids == {"record-1", "record-2", "record-3"}
 
 
-
 @pytest.mark.unit
 def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
     from reef.samples.service.worker import Selection
