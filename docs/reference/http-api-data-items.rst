@@ -852,10 +852,10 @@ incarnation-bound strong validator (``"<instance_id>:<revision>"``).
        Invalid attributes, or a malformed or duplicate ``If-Match`` header (weak tags, unquoted values, revision-only
        tags, zero, negative numbers, leading zeros, wildcards, or multiple values).
    404
-       An unknown stored set.
+       Unconditional ``PUT`` (no ``If-Match`` header) for an unknown stored set (``set_not_found``).
    412
-       The stored set's validator does not match ``If-Match``, including after delete and recreate
-       (``precondition_failed``). Read the set again before sending another update.
+       ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
+       recreate (``precondition_failed``). Read the set again before sending another update.
 
 **Example:**
 
@@ -928,7 +928,8 @@ Schema v12 requires a coordinated upgrade. Stop older writers that share the dat
 conditional ``If-Match`` requests (``PUT`` and ``DELETE``) only to upgraded services. The startup version check refuses
 new opens by older binaries, but it does not fence processes that are already open. The v12 upgrade is forward-only.
 After it commits, a v11 ``DataStore`` rejects the database. Recover forward, or restore a verified v11 backup taken
-before the upgrade. Writes made after that backup are lost.
+before the upgrade. Writes made after that backup are lost. Custom ``StoredSets`` subclasses must implement
+``delete(...)`` and accept ``expected_revision`` and ``expected_instance_id`` on ``update(...)``.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~

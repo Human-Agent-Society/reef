@@ -158,19 +158,22 @@ class SQLStoredSets(StoredSets):
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
             found = self.rows(connection, owner, kind, names=[name], source_key=None)
-            if not found:
-                return None
-            current = found[0]
+            current = found[0] if found else None
             if expected_revision is not None and (
-                current.revision != expected_revision
+                current is None
+                or current.revision != expected_revision
                 or (expected_instance_id is not None and current.instance_id != expected_instance_id)
             ):
                 if expected_instance_id is not None:
+                    actual = "absent" if current is None else current.etag
                     expected = f'"{expected_instance_id}:{expected_revision}"'
-                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {current.etag}, not {expected}")
+                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
+                actual = "absent" if current is None else str(current.revision)
                 raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
+                    f"{kind} {name!r} of {owner!r} is at revision {actual}, not {expected_revision}"
                 )
+            if current is None:
+                return None
             next_revision = current.revision + 1
             connection.execute(
                 update(table)

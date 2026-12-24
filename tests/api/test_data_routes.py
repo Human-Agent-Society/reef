@@ -1098,7 +1098,14 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert (await client.delete(f"{sets}/day/1", headers=dup_headers)).status == 400
         assert (await client.put(f"{sets}/day/1", headers=dup_headers, json={"attributes": {}})).status == 400
 
-        assert (await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})).status == 404
+        absent_put = await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})
+        assert absent_put.status == 404 and (await absent_put.json())["error"]["code"] == "set_not_found"
+        absent_put_conditional = await client.put(
+            f"{sets}/unknown", headers={**AUTH, "If-Match": '"abc:1"'}, json={"attributes": {}}
+        )
+        assert absent_put_conditional.status == 412
+        absent_put_error = (await absent_put_conditional.json())["error"]
+        assert absent_put_error["code"] == "precondition_failed" and absent_put_error["retryable"] is False
         assert (await client.put(f"{sets}/day/1", headers=AUTH, json={"title": "x"})).status == 400
         assert (await client.post(sets, headers=AUTH, json={"title": "x"})).status == 400
         assert (await client.post(sets, headers=AUTH, json={"attributes": {"title": ""}})).status == 400

@@ -446,11 +446,12 @@ class StoredSets(ABC):
     ) -> StoredSet | None:
         """Replace the attributes of the stored set, increment its ``revision`` by 1, and return it.
 
-        Return None when the owner has no such stored set. Every accepted update increments ``revision`` by 1 and
-        keeps ``instance_id`` unchanged, including when ``attributes`` equal the current attributes. Validate
-        ``expected_revision`` and ``expected_instance_id`` with ``check_expected_version``. Raise
-        ``SetRevisionConflictError`` when the stored set exists and its ``revision`` differs from
-        ``expected_revision``, or when ``expected_instance_id`` is given and differs from ``instance_id``."""
+        Return None on an unconditional update when the owner has no such stored set. Every accepted update increments
+        ``revision`` by 1 and keeps ``instance_id`` unchanged, including when ``attributes`` equal the current
+        attributes. Validate ``expected_revision`` and ``expected_instance_id`` with ``check_expected_version``. Check
+        that precondition first: raise ``SetRevisionConflictError`` when ``expected_revision`` is given and the
+        stored set is absent, its ``revision`` differs from ``expected_revision``, or ``expected_instance_id`` is
+        given and differs from ``instance_id``."""
 
     @abstractmethod
     def delete(

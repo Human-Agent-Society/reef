@@ -90,8 +90,8 @@ def update_stored_set(
 ) -> tuple[dict[str, Any], str]:
     """Replace the attributes of the stored set ``name`` of ``kind`` of ``owner`` with ``attributes`` of the body
     ``{attributes}`` (``StoredSets.update``), and return the set and its ``StoredSet.etag`` (``create_stored_set``).
-    ``SetNotFoundError`` for an unknown set, ``SetRevisionConflictError`` when the supplied validator does not match
-    the current stored set, and ``ValueError`` for another body or an invalid precondition."""
+    ``SetNotFoundError`` on an unconditional update for an unknown set, ``SetRevisionConflictError`` when the supplied
+    validator does not match or the set is absent, and ``ValueError`` for another body or an invalid precondition."""
     if set(body) != {"attributes"}:
         raise ValueError("an update of a set is {attributes}")
     stored = data.require_store().stored_sets.update(
