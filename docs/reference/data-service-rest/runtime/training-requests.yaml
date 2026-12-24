@@ -452,6 +452,7 @@ components:
         sources: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/sources}
         extra_positions: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/extra_positions}
         train_from: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/train_from}
+        component: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/component}
         isolated: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/isolated}
         scenario: {$ref: common.yaml#/components/schemas/Identifier}
         request_id: {$ref: common.yaml#/components/schemas/Identifier}
@@ -600,11 +601,15 @@ components:
           items: {$ref: common.yaml#/components/schemas/Identifier}
           minItems: 1
           uniqueItems: true
+        request_ids:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+          uniqueItems: true
       required: [worker_id, scenarios]
       additionalProperties: false
       description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
         operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
-        policy.
+        policy. With request_ids, a claim takes only these requests.
       examples:
       - worker_id: control-1
         scenarios: [demo]

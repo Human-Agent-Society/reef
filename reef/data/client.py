@@ -433,6 +433,7 @@ class RemoteWorkQueue(WorkQueue):
         now: float | None = None,
         run_scope: str | None = None,
         fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
         resource = self.resource(queue)
         body: dict[str, object] = {
@@ -445,6 +446,8 @@ class RemoteWorkQueue(WorkQueue):
         }
         if fair_group is not None:
             body["fair_group"] = fair_group
+        if item_ids is not None:
+            body[resource.ids_field] = sorted(item_ids)
         asked = time.monotonic()
         value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
         server_time = None if value is None else optional_time(value.get("server_time"), "server_time")

@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import IO, Any
 
 from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, RecipeFacts, RecipeProgress
-from reef.control.recipe.interface.decisions import RecipeDecision, decision_from_json
-from reef.control.recipe.interface.events import RecipeEvent, RecordArrived
+from reef.control.recipe.interface.decisions import RecipeAnswer, decision_from_json
+from reef.control.recipe.interface.events import RecordArrived, ScenarioEvent
 from reef.control.recipe.sources import unpack_source
 from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError
@@ -414,7 +414,7 @@ class RecipeChannel(RecipeAlgorithm):
         """End the recipe's side at once, without a ``close`` request (``RecipeConnection.close``)."""
         self.connection.close()
 
-    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+    def handle(self, event: ScenarioEvent, control: ControlQueries) -> tuple[RecipeAnswer, ...]:
         request: dict[str, Any] = {"request": "handle", "event": event.to_json()}
         if isinstance(event, RecordArrived) and self.records is not None and self.records.gives(event.record):
             # The trainer gives the record from its stores (``Trainer``, ``RecordReader.giving``), so a stage of the
