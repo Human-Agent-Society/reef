@@ -1,6 +1,7 @@
 """Each commit that publishes a checkpoint reports its new artifacts, which control evaluates automatically."""
 
 import contextlib
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -226,6 +227,30 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(eval
     evaluations.automatic.evaluate_new(NewArtifact("s", "artifact:carried", None, "storage:2"))
     evaluations.automatic.evaluate_new(NewArtifact("s", "artifact:new", None, "storage:2"))
     assert accepted == ["artifact:new"]
+
+
+def test_a_new_artifact_waits_for_a_change_of_the_settings_that_can_be_refused(
+    evaluation_scenario, idle_dispatcher, monkeypatch
+) -> None:
+    kept = automatic_settings(False)
+    evaluations, settings = evaluation_scenario(LockedScenario(artifact_rows=(NEW_ARTIFACT_ROW,)), kept)
+    accepted: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        evaluations.admission,
+        "accept",
+        lambda scenario, artifact_id, settings, state: accepted.append(settings.to_json()),
+    )
+    new = NewArtifact("s", "art:new", "model", "storage:2")
+    worker = threading.Thread(target=evaluations.automatic.evaluate_new, args=(new,))
+    with idle_dispatcher.lifecycle.registry.lock_for("s"):
+        # A recipe removal stored its settings, and its load is refused: it puts the old ones back.
+        settings.artifact_evaluation = None
+        worker.start()
+        worker.join(0.2)
+        assert worker.is_alive()
+        settings.artifact_evaluation = kept
+    worker.join(10)
+    assert not worker.is_alive() and accepted == [kept]
 
 
 def test_supersede_older_settings_round_trip_and_validation() -> None:
