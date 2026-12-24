@@ -17,6 +17,8 @@ exchange, and returns the answer with the record's ID. This ID is the **receipt*
      - ``/reef/scenarios/{scenario}/v1/{route}``
    * - Call the model in an evaluation, without a record
      - ``/reef/scenarios/{scenario}/evaluation/v1/{route}``
+   * - Call a model outside Reef that ``inference.models`` names
+     - ``/reef/scenarios/{scenario}/models/{model}/v1/{route}``
    * - Call one artifact
      - ``/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``
    * - Call exactly the artifact and settings that you read before
@@ -481,6 +483,130 @@ Calls the scenario's model without a record. Evaluation rollouts use it, and the
        ``"stream": true``.
    403
        ``round_closed``: a round token whose round no longer runs ``src``.
+
+Call a named model
+------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/models/{model}/v1/{route}``
+
+   **Served by:** `inference <services.rst#inference>`__
+
+Calls a model outside Reef that `inference.models <configuration-inference.rst#name-models-outside-reef>`__ names. Reef
+puts the provider's model ID in the body, adds the provider's key and sends the call. It makes no record and starts
+no engine.
+
+**Request:** the round token of ``src`` opens this route for its own scenario while its round runs, and so does a
+service token (`authentication <http-api.rst#authentication>`__).
+
+.. container:: config
+
+   ``scenario`` : path : required
+       The scenario of the round token. With a service token, Reef does not check that it exists.
+
+   ``model`` : path : required
+       A name of ``inference.models``.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``. Reef replaces its ``model``. ``"stream": true`` streams.
+
+Reef converts a call to the API of the entry, and the answer back:
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``route``
+     - ``api: openai``
+     - ``api: anthropic``
+     - ``api: responses``
+   * - ``chat/completions``
+     - Unchanged
+     - Converted, without streams
+     - Converted, without streams
+   * - ``messages``
+     - Converted
+     - Unchanged
+     - 400
+   * - ``responses``
+     - Converted
+     - 400
+     - Unchanged
+   * - ``messages/count_tokens``
+     - 400
+     - Unchanged
+     - 400
+
+So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``:
+
+- ``"stream": true`` returns 400.
+- The Messages API needs a limit for the answer. Without ``max_tokens`` or ``max_completion_tokens``, Reef sends 32000.
+  A model that allows fewer tokens refuses that, so name a limit for it.
+- Messages have text and images. An image has a ``data:`` or an ``https:`` URL. Tools are functions.
+- The conversation is in ``messages``. The fields that Reef makes from it return 400: ``input`` and ``instructions`` for
+  ``responses``, and ``system`` for ``anthropic``.
+- ``store`` goes to a Responses provider. The Messages API has no such field, so Reef leaves it out there.
+- Reef also leaves out ``metadata``, ``prompt_cache_key``, ``safety_identifier``, ``service_tier`` and ``user``.
+- Another field that the API does not have, such as ``logprobs``, goes to the provider, which can refuse it.
+
+A call cannot use what a Responses provider stored, because every scenario calls it with the same key. These return 400:
+
+- a value of ``previous_response_id``, ``conversation`` or ``prompt``, and ``"background": true``
+- an item of ``input`` that names a stored item: an ``item_reference``, or a ``reasoning`` item without its
+  ``encrypted_content``
+
+Send the whole conversation: in ``messages`` for ``chat/completions``, and in ``input`` for ``responses``. To send
+reasoning back in ``input``, ask for it with ``"include": ["reasoning.encrypted_content"]``.
+
+**Response:** 200 with an answer in the format of ``route``, whatever ``api`` the entry has. ``chat/completions``
+always returns a chat completion. Where the table says *Unchanged*, this is the provider's own body. The provider's
+other headers do not reach the caller.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/hello-reef/models/judge/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-5",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A body that is no JSON object, a call that Reef cannot convert to the API of the entry, or one that uses what a
+       Responses provider stored. The provider's own 400 starts with ``model '<name>' returned 400``.
+   401
+       A missing or wrong token, the round token of the tests or of another scenario, or an evaluation token.
+   403
+       ``round_closed``: a round token whose round no longer runs ``src``.
+   404
+       A name that ``inference.models`` does not have; the message lists the names. Or another ``route``.
+       Each name, in a deployment with ``reef.routing-manifest``.
+   502
+       The provider answers 5xx, a redirect or no JSON object, or Reef cannot reach it.
+   504
+       The provider does not answer within ``timeout-s`` of the entry.
+
+The provider's 401, 402, 403, 404, 408, 409, 422, 425 and 429 keep their status, and another 4xx becomes 400. The answer
+has the first 400 characters of the provider's message. The entry's key shows as ``***``. Reef leaves out a message
+that is not JSON or that has the key in an escaped form. The log of the service has the name of the model and the
+status, not the message.
+
+A stream that fails after its first event ends with a closed connection. The client reads a transport error.
 
 Make a component's evaluation call
 ----------------------------------

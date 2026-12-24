@@ -33,7 +33,7 @@ from typing import Any
 
 from algorithm import ReplyError, consolidate, extract, label, screen
 from bank import OUTCOMES, MemoryItem, items_of_skills, slug_of, with_skills
-from models import ModelUnavailableError, NoReplyError, model_of
+from models import Model, ModelUnavailableError, NoReplyError
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
 from runs import read_run
@@ -87,12 +87,11 @@ number = reef.round.round
 serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add skills to")
-judge = model_of(reef, str(config.get("judge_model", "active")), config)
-extractor = model_of(reef, str(config.get("extract_model", "active")), config)
-if judge.timeout_s + extractor.timeout_s > RUN_SECONDS:
-    raise SystemExit(
-        f"timeout_s of the judge and of the extractor are at most {RUN_SECONDS} together: a run calls both in one round"
-    )
+model_timeout_s = float(config.get("model_timeout_s", 600))
+judge = Model(reef, str(config.get("judge_model") or "active"), model_timeout_s)
+extractor = Model(reef, str(config.get("extract_model") or "active"), model_timeout_s)
+if 2 * model_timeout_s > RUN_SECONDS:
+    raise SystemExit(f"model_timeout_s is at most {RUN_SECONDS // 2}: a run calls both models in one round")
 
 
 def bank_key(artifact_id: str) -> str:

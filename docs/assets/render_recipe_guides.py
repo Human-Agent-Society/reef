@@ -139,8 +139,10 @@ def opening(
         for family, weight, data in fonts
     )
     return [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{label}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'role="img" aria-label="{label}">'
+        ),
         f"<style>\n{faces}</style>",
         write(24, 38, title, 22, palette["ink"], 600),
         write(24, 62, subtitle, 14.5, palette["muted"]),

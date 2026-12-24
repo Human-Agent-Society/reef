@@ -16,7 +16,8 @@ from threading import RLock
 from typing import Any, Literal
 
 from reef.core.weight_layout import WeightFiles
-from reef.inference.contracts import AdapterEngine, InferenceOwnerLostError
+from reef.inference.engine_contracts import AdapterEngine
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)

@@ -13,8 +13,8 @@ from tests.support.coordination import memory_coordination
 from tests.support.recipe_sources import tar_gz
 from tests.support.serving import serve_payload
 
-from reef.control.recipe import round_worker
-from reef.control.recipe.round_worker import RoundTrialWorker, pack_carry, unpack_carry
+from reef.control.recipe.rounds import worker as round_worker
+from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
@@ -158,6 +158,10 @@ def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
     assert result.error is None
     assert seen["solution"]["env"].get("REEF_MODEL_GATEWAY_URL") == expected
     assert "REEF_MODEL_GATEWAY_URL" not in seen["verifier"]["env"]
+    # The models of the deployment need no model of the scenario.
+    base = "https://reef.test" if served_url is None else "https://models.test"
+    assert seen["solution"]["env"]["REEF_MODELS_URL"] == f"{base}/reef/scenarios/s/models"
+    assert "REEF_MODELS_URL" not in seen["verifier"]["env"]
 
 
 @pytest.mark.unit

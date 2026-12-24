@@ -72,9 +72,10 @@ class ScenarioCandidates(CandidateArtifacts):
             runtime = current.runtime
             if runtime is None:
                 raise ReefError(f"scenario {scenario!r} has no runtime")
-            # The candidate's own component is made local; the snapshot's other components stay in the store.
+            # The candidate's own component is made local outside the scenario lock.
             selected, snapshot = current.resolve_artifact(artifact_id, component)
-            return runtime, current.components.component_artifact(snapshot, selected.component).materialize()
+            components = current.components
+        return runtime, components.component_artifact(snapshot, selected.component).materialize()
 
     def hold_task(self, task_directory: Path) -> AbstractContextManager[None]:
         """Keep a task directory of the deployment's task file store on disk until the block ends

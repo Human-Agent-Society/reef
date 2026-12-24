@@ -31,7 +31,13 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingArtifactLayout
 from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
-from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
+from reef.train.spindle_backend.export import (
+    BASE_CACHE_DIR,
+    BASE_CACHE_READY,
+    ModalCheckpointExporter,
+    checkpoint_directory,
+    checkpoint_upload,
+)
 from reef.train.spindle_backend.launch import SpindleFullDeployment
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend import client as client_module
@@ -149,13 +155,17 @@ def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_f
 def test_a_new_base_commit_replaces_the_base_reference_in_the_state_dir(tmp_path, client, exporter):
     # The deployment restarts with a later commit of the same repo in its config.
     first = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, exporter)
-    assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
-    first.close_resources()
+    try:
+        assert read_reference(Path(first.base_start)) == HuggingFaceRevision(MODEL, COMMIT)
+    finally:
+        first.close()
     later = "f" * 40
     component = SpindleFullTrainingComponent(MODEL, settings(tmp_path, base=f"hf://{MODEL}@{later}"), client, exporter)
-    component.start_jobs()
-    assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
-    assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)
+    try:
+        assert read_reference(Path(component.base_start)) == HuggingFaceRevision(MODEL, later)
+        assert component.start_at(Path(component.base_start)) == FreshStart(MODEL)
+    finally:
+        component.close()
 
 
 @pytest.mark.unit
@@ -385,3 +395,165 @@ def test_a_tinker_deployment_names_no_model(tmp_path, monkeypatch) -> None:
     raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert not config["reef"].get("model_path")
+
+
+@pytest.mark.unit
+def test_checkpoint_upload_caches_base_files_on_volume_and_cleans_staging(tmp_path, monkeypatch) -> None:
+    volume = tmp_path / "volume"
+    checkpoint = volume / "step-2" / "model-7"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "model.safetensors").write_bytes(b"trained")
+    (checkpoint / "config.json").write_bytes(b"{}")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "tokenizer.json").write_text("{}")
+    (base / "generation_config.json").write_text("{}")
+    downloads: list[tuple[str, str]] = []
+    uploaded_files: list[list[str]] = []
+
+    def snapshot_download(repo, revision, allow_patterns):
+        downloads.append((repo, revision))
+        return str(base)
+
+    class Hub:
+        def create_repo(self, repo, *, private, exist_ok):
+            assert private and exist_ok
+
+        def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
+            uploaded_files.append(sorted(path.name for path in Path(folder_path).iterdir()))
+            return SimpleNamespace(oid="a" * 40)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", Hub)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    upload = checkpoint_upload()
+    upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-2")
+    upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-2")
+
+    assert downloads == [(MODEL, COMMIT)]
+    assert uploaded_files == [
+        ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json"],
+        ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json"],
+    ]
+    assert BASE_CACHE_READY not in uploaded_files[0]
+    assert any((volume / BASE_CACHE_DIR).rglob(BASE_CACHE_READY))
+
+
+@pytest.mark.unit
+def test_checkpoint_upload_reloads_its_volume_before_it_reads_a_checkpoint(tmp_path, monkeypatch) -> None:
+    import sys
+
+    volume = tmp_path / "volume"
+    reloads: list[tuple[str, str | None]] = []
+
+    class Volume:
+        def __init__(self, name: str, environment: str | None) -> None:
+            self.name, self.environment = name, environment
+
+        def reload(self) -> None:
+            # A checkpoint that another container committed appears at the reload.
+            reloads.append((self.name, self.environment))
+            checkpoint = volume / "step-2" / "model-7"
+            checkpoint.mkdir(parents=True)
+            (checkpoint / "model.safetensors").write_bytes(b"trained")
+
+    fake_modal = SimpleNamespace(
+        Volume=SimpleNamespace(from_name=lambda name, *, environment_name: Volume(name, environment_name))
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    base = tmp_path / "base"
+    base.mkdir()
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo, revision, allow_patterns: str(base))
+
+    class Hub:
+        def create_repo(self, repo, *, private, exist_ok):
+            pass
+
+        def upload_folder(self, *, repo_id, folder_path, commit_message, delete_patterns):
+            return SimpleNamespace(oid="b" * 40)
+
+    monkeypatch.setattr("huggingface_hub.HfApi", Hub)
+    upload = checkpoint_upload("checkpoints", "research")
+    assert upload(str(volume), "step-2/model-7", RELEASES, MODEL, COMMIT, "tinker://m/weights/step-2") == "b" * 40
+    assert reloads == [("checkpoints", "research")]
+
+
+@pytest.mark.unit
+def test_modal_exporter_reuses_session_and_resets_on_modal_error(tmp_path, monkeypatch) -> None:
+    import sys
+
+    class FakeModalError(Exception):
+        pass
+
+    state = {"runs": 0, "exits": 0, "calls": 0, "fail": None}
+
+    class FakeRemote:
+        def remote(self, *args):
+            state["calls"] += 1
+            if state["fail"] is not None:
+                exc = state["fail"]
+                state["fail"] = None
+                raise exc
+            return f"{state['calls']:040x}"
+
+    class FakeRun:
+        def __enter__(self):
+            state["runs"] += 1
+            return self
+
+        def __exit__(self, *_exc):
+            state["exits"] += 1
+            return False
+
+    class FakeApp:
+        def __init__(self, _name):
+            pass
+
+        def function(self, **_kwargs):
+            return lambda _fn: FakeRemote()
+
+        def run(self, *, environment_name):
+            return FakeRun()
+
+    fake_modal = SimpleNamespace(
+        App=FakeApp,
+        Image=SimpleNamespace(debian_slim=lambda **_kwargs: SimpleNamespace(pip_install=lambda *_a: object())),
+        Volume=SimpleNamespace(from_name=lambda *_a, **_kw: object()),
+        Secret=SimpleNamespace(from_name=lambda *_a, **_kw: object()),
+        exception=SimpleNamespace(Error=FakeModalError),
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    exporter = ModalCheckpointExporter(settings(tmp_path))
+    base = HuggingFaceRevision(MODEL, COMMIT)
+
+    first = exporter.export("tinker://m/weights/s1", base)
+    second = exporter.export("tinker://m/weights/s2", base)
+    assert (first.commit, second.commit) == (f"{1:040x}", f"{2:040x}")
+    assert (state["runs"], state["exits"]) == (1, 0)
+
+    state["fail"] = FileNotFoundError("no weights")
+    with pytest.raises(ValueError, match="no weights"):
+        exporter.export("tinker://m/weights/s3", base)
+    assert (state["runs"], state["exits"]) == (1, 0)
+
+    state["fail"] = FakeModalError("rpc dropped")
+    with pytest.raises(RuntimeError, match="rpc dropped"):
+        exporter.export("tinker://m/weights/s4", base)
+    assert (state["runs"], state["exits"]) == (1, 1)
+
+    exporter.export("tinker://m/weights/s5", base)
+    assert (state["runs"], state["exits"]) == (2, 1)
+    exporter.close()
+    assert (state["runs"], state["exits"]) == (2, 2)
+
+
+@pytest.mark.unit
+def test_spindle_component_close_resources_closes_exporter(tmp_path, client) -> None:
+    closed = []
+
+    class ClosingExporter(Exporter):
+        def close(self) -> None:
+            closed.append(True)
+
+    component = SpindleFullTrainingComponent(MODEL, settings(tmp_path), client, ClosingExporter())
+    component.close_resources()
+    assert closed == [True]

@@ -77,11 +77,15 @@ TASK_CONFIG: dict[str, dict[str, object]] = {
 #: The agent's container and the verifier have no network, so the image carries what each one runs.
 TOOL_STEPS = (
     "# Reef: the solver's agent needs tmux, and the verifier needs pytest; neither has network.",
-    "RUN command -v tmux >/dev/null 2>&1"
-    " || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y tmux)",
-    "RUN python3 -m pytest --version >/dev/null 2>&1 || python3 -m pip install -q pytest"
-    " || python3 -m pip install -q --break-system-packages pytest"
-    " || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pytest)",
+    (
+        "RUN command -v tmux >/dev/null 2>&1"
+        " || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y tmux)"
+    ),
+    (
+        "RUN python3 -m pytest --version >/dev/null 2>&1 || python3 -m pip install -q pytest"
+        " || python3 -m pip install -q --break-system-packages pytest"
+        " || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pytest)"
+    ),
 )
 #: A v1.1 task has network, but its image may still lack tmux, which the solver's agent needs, or pytest.
 HARBOR_TOOL_STEPS = ("# Reef: the solver's agent needs tmux, and the verifier needs pytest.", *TOOL_STEPS[1:])

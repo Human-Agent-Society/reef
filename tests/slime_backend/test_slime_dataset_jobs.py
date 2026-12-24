@@ -20,6 +20,7 @@ from tests.support.slime_stack import Stack, batch_for
 
 from reef.core.training_request import TrainingRequest
 from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
@@ -179,26 +180,15 @@ def test_native_job_options_reject_rollouts_that_the_steps_do_not_divide(global_
 
 
 @pytest.mark.unit
-def test_a_checkpoint_of_a_rollout_that_reported_no_reward_has_no_reward_for_retention(tmp_path, dataset_args) -> None:
-    stack, _, _ = dataset_stack(tmp_path)
-    stack.group.rank_metrics = [{"train/pg_loss": -0.1}]
-    try:
-        stack.component.submit(dataset_job(stack, "job-0"))
-        assert finished(stack.component, "job-0").state == "finished"
-        # A reward of 0 would rank the checkpoint among the scored ones under the best_reward policy.
-        assert read_json(stack.storage._record_path(1))["reward"] is None
-    finally:
-        stack.component.close()
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("rank_metrics", "expected_reward"),
     [
         ({"rollout/rewards": 0.3}, 0.3),
         ({"rollout/raw_reward": None, "rollout/rewards": 0.3}, 0.3),
+        # A reported 0 is a reward. A missing reward is none: 0 would rank the checkpoint among the scored ones.
         ({"rollout/raw_reward": 0.0}, 0.0),
         ({"rollout/rewards": 0.0}, 0.0),
+        ({"train/pg_loss": -0.1}, None),
     ],
 )
 def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(
@@ -209,7 +199,6 @@ def test_a_checkpoint_keeps_the_reward_that_its_rollout_reported(
     try:
         stack.component.submit(dataset_job(stack, "job-0"))
         assert finished(stack.component, "job-0").state == "finished"
-        # A reported reward, 0 included, is the checkpoint's reward; only a missing one gives none.
         assert read_json(stack.storage._record_path(1))["reward"] == expected_reward
     finally:
         stack.component.close()
@@ -361,21 +350,14 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
 def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
     from reef.train.jobs.dataset import DatasetJobData
 
-    stage = DatasetJobData.__new__(DatasetJobData)
-    stage.context = SimpleNamespace(job_parameters={"trajectory": {"objective": OBJECTIVE, "save_interval": 4}})
+    recipe = {"objective": OBJECTIVE, "save_interval": 4}
+    stage = DatasetJobData(PipelineContext("s", job_parameters={"trajectory": recipe}))
+    # The stage sets its own job size, so its config needs none.
+    assert stage.job_samples == 1
     request = TrainingRequest("train", "s", "r", id="r1", parameters={"dataset": {"path": "/d"}})
     data = JobData("scenario:request:r1", (), request=request)
     assert stage.make_job_data((), "scenario:request:r1").samples == ()
     assert stage.job_parameters(data, ()) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
-
-
-@pytest.mark.unit
-def test_the_dataset_stage_has_the_job_size_a_weight_trainer_requires() -> None:
-    from reef.train.jobs.dataset import DatasetJobData
-
-    # The stage sets its own job size, so its config needs none.
-    stage = DatasetJobData(SimpleNamespace(scenario="s"))
-    assert stage.job_samples == 1
 
 
 @pytest.mark.unit

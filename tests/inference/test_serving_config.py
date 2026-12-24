@@ -20,7 +20,9 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.workers.serving import ServingWorker
 from reef.core.work.inference import SERVE_KIND_CONTRACT, ServeArtifactRequest
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact
 from reef.protocol.base import JsonValue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

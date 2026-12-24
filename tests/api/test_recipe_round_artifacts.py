@@ -28,12 +28,13 @@ from reef.artifact.sources import DirectorySource
 from reef.control import serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations import recipe_artifacts
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_access import RoundClosedError
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.access import RoundClosedError
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import RecipeRun
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel

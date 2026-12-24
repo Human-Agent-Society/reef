@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
@@ -36,16 +37,19 @@ from reef.harness.harbor.agent import (
     CONTAINER_ROOT,
     MUSL_CHECK,
     NPM_AGENT_PATH,
+    PREBAKED_MANIFEST_FILE,
     RELAY_PYTHON_CHECK,
     AdapterAgent,
     TreeAgent,
     can_run_in_task_container,
+    prebaked_manifest,
     task_mcp_overlays,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
+    NODE_VERSION,
     PLATFORM_COMMAND,
     NodeBuild,
     NodeRuntimeError,
@@ -784,6 +788,20 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
     assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
+def test_the_smoke_test_of_an_npm_agent_installs_it_on_the_node_of_the_containers(adapter: str) -> None:
+    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github" / "workflows" / "harness-smoke.yml").read_text())
+    steps = workflow["jobs"][f"real-{adapter}"]["steps"]
+
+    (node,) = [
+        step["with"]["node-version"] for step in steps if step.get("uses", "").startswith("actions/setup-node@")
+    ]
+    assert node == NODE_VERSION.removeprefix("v")
+    install = get_adapter(adapter).install
+    (command,) = [step["run"] for step in steps if f"{install.package}@{install.version}" in step.get("run", "")]
+    assert "npm install --engine-strict " in command
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
@@ -1598,3 +1616,49 @@ def test_merge_mcp_servers_keeps_task_order_and_refuses_shadowing() -> None:
     ):
         with pytest.raises(ValueError):
             merge_mcp_servers(task, bundles)
+
+
+@pytest.mark.parametrize("adapter_name", ["pi", "hermes", "python"])
+def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter_name: str
+) -> None:
+    descriptor = get_adapter(adapter_name)
+    agent = AdapterAgent(tmp_path, **adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0))
+    manifest = prebaked_manifest(
+        agent.install_kind,
+        package=agent.package,
+        version=str(agent._version),
+        binary=agent.binary,
+        repository=agent.repository,
+        ref=agent.ref,
+        packages=agent.packages,
+        commands=agent.commands,
+    )
+
+    class PrebakedEnvironment(RecordingEnvironment):
+        def __init__(self, marker_json: str) -> None:
+            super().__init__()
+            self.marker_json = marker_json
+
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            if f"cat {PREBAKED_MANIFEST_FILE}" in command:
+                self.commands.append(command)
+                return SimpleNamespace(return_code=0, stdout=self.marker_json, stderr="")
+            return await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
+
+    matched = PrebakedEnvironment(json.dumps(manifest))
+    asyncio.run(agent.install(matched))
+    assert matched.uploads == {}
+    assert len(matched.commands) == 1
+
+    # Mismatched manifest falls back to normal host bundle upload and unpack.
+    monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.agent_bundle", lambda *a, **kw: tmp_path / "agent.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", lambda *a, **kw: tmp_path / "py.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.git_agent_bundle", lambda *a, **kw: tmp_path / "git.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.uv_archive", lambda *a, **kw: tmp_path / "uv.tar.gz")
+    for name in ("node.tar.gz", "agent.tar.gz", "py.tar.gz", "git.tar.gz", "uv.tar.gz"):
+        (tmp_path / name).write_text("archive")
+    mismatched = PrebakedEnvironment(json.dumps({**manifest, "version": "outdated"}))
+    asyncio.run(agent.install(mismatched))
+    assert mismatched.uploads != {}

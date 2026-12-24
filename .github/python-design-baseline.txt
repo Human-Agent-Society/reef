@@ -2,5 +2,26 @@
 # exact AST fingerprint, so new locations or additional parameters fail the
 # design check. Delete an entry when its implementation moves to an ABC or
 # cohesive object interface.
-PYD002|reef/inference/contracts.py|InferenceStream.__init__|close
+PYD002|reef/inference/types.py|InferenceStream.__init__|close
 PYD002|reef/train/slime_backend/reef_adapters/training_job/storage.py|CheckpointStorage.__init__|measure,disk_usage
+# Existing first-party attribute probing outside third-party boundary adapters.
+PYD007|reef/control/recipe/interface/algorithm.py|RecipeFacts.__post_init__|getattr
+PYD007|reef/control/recipe/registry.py|recipe_class_for|getattr
+PYD007|reef/core/config.py|ConfiguredFactory.named|getattr
+PYD007|reef/core/messages.py|DeclarativeMessage.__post_init__|getattr
+PYD007|reef/core/messages.py|DeclarativeMessage.to_json|getattr
+PYD007|reef/core/plugins.py|import_plugin_class|getattr
+PYD007|reef/deploy/process.py|ProcessWorker.request_stop|getattr:SIGKILL
+PYD007|reef/deploy/process.py|ProcessWorker.shutdown|getattr:SIGKILL
+PYD007|reef/execution/executor/config.py|in_ray_placement_group|getattr:is_initialized
+PYD007|reef/execution/executor/multiproc.py|_serve|getattr
+PYD007|reef/execution/executor/ray.py|RayExecutor._submit_all|getattr
+PYD007|reef/execution/executor/ray.py|RayExecutor._submit|getattr
+PYD007|reef/execution/executor/uniproc.py|UniProcExecutor._call|getattr
+PYD007|reef/execution/executor/uniproc.py|shutdown_worker|getattr:shutdown
+PYD007|reef/inference/chat.py|TokenNativeChatHandler._render_prompt|hasattr:tolist
+PYD007|reef/protocol/reports.py|Report.report_payload|getattr
+PYD007|reef/storage/data/items.py|ItemGroup.__post_init__|getattr
+PYD007|reef/storage/data/training_job.py|TrainingJob.__post_init__|getattr
+PYD007|reef/storage/sql/data/call_totals.py|CallTotals.add_call_totals|getattr
+PYD007|reef/storage/sql/data/call_totals.py|CallTotals.write|getattr

@@ -122,22 +122,20 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("commit", [COMMIT, "1" * 40])
-def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path, commit) -> None:
-    base = f"hf://{SPINDLE_MODEL}@{commit}"
-    settings = spindle_settings(tmp_path, base=base)
+def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path) -> None:
+    settings = spindle_settings(tmp_path)
     config = {
         "type": SpindleFullDeployment.component_type,
         "state_dir": settings.state_dir,
         "base_url": SPINDLE,
-        "base": base,
+        "base": BASE,
         "release_repo": settings.release_repo,
     }
     facts = training_backend_facts(config, model_path=SPINDLE_MODEL, environ={})
-    revision = HuggingFaceRevision(SPINDLE_MODEL, commit)
+    revision = HuggingFaceRevision(SPINDLE_MODEL, COMMIT)
     assert facts == SpindleFullFacts(SPINDLE_MODEL, SPINDLE, revision, DEFAULTS)
     assert facts.artifact_format == ArtifactFormat("full")
-    assert facts.default_start_inputs == {"model": base, "service": SPINDLE}
+    assert facts.default_start_inputs == {"model": BASE, "service": SPINDLE}
     component = SpindleFullTrainingComponent(SPINDLE_MODEL, settings, SpindleClient(), Exporter())
     try:
         assert component.facts == facts

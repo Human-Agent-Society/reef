@@ -102,10 +102,9 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 | `runs` | string | `finished` | `finished`: each recorded call that ends a run, without a score. `reported`: each run that a client [reported](#the-report) with a score |
 | `job_samples` | integer | 1 | The runs of one round, 1 to 1000 |
 | `max_traces_per_step` | integer | 0 | The most runs that one round learns from; 0 sets no limit |
-| `judge_model` | string | `active` | The model that labels a run without a score: `active`, the model that the scenario serves, or a name of `models` |
-| `extract_model` | string | `active` | The model that writes the memory items: `active`, or a name of `models` |
-| `served_api` | string | `openai` | The API of the served model: `openai`, `responses` or `anthropic` |
-| `models` | object | `{}` | Models outside Reef, by name |
+| `judge_model` | string | `active` | The model that labels a run without a score: `active`, the model that the scenario serves, or a [name of `inference.models`](#a-model-outside-reef) |
+| `extract_model` | string | `active` | The model that writes the memory items: `active`, or a name of `inference.models` |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
 | `success_score` | number | 1.0 | A run with at least this score is a success, and one with a lower score a failure |
 | `max_items_per_trace` | integer | 3 | The most items that one run adds, at least 1 |
 | `max_items` | integer | 50 | The most items that the bank keeps; the oldest leave first. 0 sets no limit |
@@ -116,25 +115,36 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - **The size of the bank.** The bank also holds at most 500 KB of items as JSON: the oldest items past that leave, and the
   notes name them.
 
-Each entry of `models` names one model outside Reef:
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `url` | string | required | The address without `/v1`. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you trust |
-| `model` | string | required | The name of the model |
-| `api_key_env` | string | no key | The variable of the key. It cannot start with `REEF_` |
-| `api` | string | `openai` | `openai`, `responses` or `anthropic` |
-| `timeout_s` | number | 600 | The seconds of one call, at most 1500 for the judge and the extractor together, so that both calls of a run end before Reef stops the round |
-
-To use one, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the key's name to
-`secrets`. Set the variable in the environment of `reef serve`. For example, with `--config`:
-
-```json
-{"extract_model": "strong", "models": {"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}}
-```
-
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 `harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.
+`inference.models` names models outside Reef.
+
+### A model outside Reef
+
+To use a model outside Reef, give it a name under `inference.models` in the
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
+
+```yaml
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
+```
+
+Set the key's variable in the environment of `reef serve`. Reef adds the address and the key to each call, so the recipe
+directory needs no change. The rounds of every scenario of the deployment can call the model. An `http://` address sends
+the key and the prompts unencrypted: use one only in a network that you trust. Then name the model, for
+example with `--config`:
+
+```json
+{"extract_model": "strong"}
+```
 
 ## Results
 
@@ -162,8 +172,9 @@ No measured results.
   not learn from. After 12 rounds in a row without an answer, the job goes on without the run, and the round's notes say
   so.
 - A run is left out at once when a model refuses it, or when a reply is empty or not the asked JSON.
-- Each round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A job that takes longer than half an
-  hour goes on in the next round.
+- A model that Reef does not know by its name, or a key that is refused, fails the round, with the reason.
+- Each round takes as long as its calls, up to `model_timeout_s` (600 seconds) for each. A job that takes longer than
+  half an hour goes on in the next round.
 - When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since a
   round cannot ask for a review.
 
@@ -191,7 +202,7 @@ method that waited for the upgrade, fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.success_score`, `max_items_per_trace`, `max_items`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.judge_model`, `extract_model`, and their `harness.models` entries | `judge_model`, `extract_model` and entries of `models` |
+   | `evolution.method.config.judge_model`, `extract_model`, and their `harness.models` entries | `judge_model`, `extract_model`, the same entries under `inference.models` of the deployment file, with names that are valid there, and `model_timeout_s` |
    | `recipe.jobs.job-samples` | `job_samples` |
    | `pipeline.samples.module: reef.plugins.samples:FinishedRunSamples` | `runs: finished`, the default |
    | the default samples class, `ReportSamples` | `runs: reported` |
@@ -213,7 +224,7 @@ reasoning_bank/
   recipe/src/runs.py     which records are runs, and what the models read of one
   recipe/src/algorithm.py  label, extract, screen and consolidate
   recipe/src/bank.py     the memory item and its skill
-  recipe/src/models.py   the served model, or one outside Reef
+  recipe/src/models.py   the calls to the models
   recipe/src/prompts/    the judge's and the extractor's prompts
   examples/serve.yaml    an online deployment on pi, without ground truth
 ```

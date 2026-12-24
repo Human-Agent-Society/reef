@@ -14,6 +14,7 @@ from aiohttp import web
 
 from reef.core.http import remote
 from reef.core.weight_layout import WeightFiles
+from reef.inference.remote.engine_group import LoadedAdapter
 from reef.inference.remote.server_control import EngineControl, control_call
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -33,8 +34,8 @@ class RemoteInferenceWeights:
     groups, locks and owner sequence throughout the server's lifetime. ``work_dir`` is a writable
     local path for uploaded files. Full weights stay until the load finishes, and adapter files
     stay until removal or replacement. The boolean ``shared_filesystem`` is true when control and
-    this server see the same paths. Only then may control supply a full-weight directory directly.
-    Control owns those directories and the server leaves them in place.
+    this server see the same paths. Only then may control supply a weight directory directly (full weights or
+    adapters). Control owns those directories and the server leaves them in place.
     """
 
     def __init__(self, control: EngineControl, work_dir: Path, shared_filesystem: bool) -> None:
@@ -141,8 +142,8 @@ class RemoteInferenceWeights:
             if not self.shared_filesystem:
                 raise web.HTTPBadRequest(text="this component reads no paths: start it with --shared-filesystem")
             directory = Path(path)
-            if layout != "full" or not directory.is_absolute() or not directory.is_dir():
-                raise web.HTTPBadRequest(text="a path names the absolute directory of full weights on this host")
+            if not directory.is_absolute() or not await asyncio.to_thread(directory.is_dir):
+                raise web.HTTPBadRequest(text="a path names an absolute weight directory on this host")
         else:
             directory = self.work_dir / uuid4().hex
             archive = directory.with_suffix(".tar")
@@ -193,10 +194,10 @@ class RemoteInferenceWeights:
             if adapter_name is None or adapter_recorded:
                 return
             previous = group.adapters.get(adapter_name)
-            group.adapters[adapter_name] = directory
+            group.adapters[adapter_name] = LoadedAdapter(directory, uploaded=uploaded)
             adapter_recorded = True
-            if previous is not None and previous != directory:
-                shutil.rmtree(previous, ignore_errors=True)
+            if previous is not None and previous.uploaded and previous.path != directory:
+                shutil.rmtree(previous.path, ignore_errors=True)
 
         try:
             async with self.control.lock(request, group):
@@ -288,9 +289,9 @@ class RemoteInferenceWeights:
                 raise
             finally:
                 if backend_unloaded:
-                    directory = group.adapters.pop(name, None)
-                    if directory is not None:
-                        shutil.rmtree(directory, ignore_errors=True)
+                    adapter = group.adapters.pop(name, None)
+                    if adapter is not None and adapter.uploaded:
+                        shutil.rmtree(adapter.path, ignore_errors=True)
         return web.json_response({"ok": True})
 
 

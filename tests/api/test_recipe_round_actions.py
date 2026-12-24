@@ -19,8 +19,9 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, se
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import fingerprint_of, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import round_request_id
+from reef.control.recipe.rounds.models import fingerprint_of
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportContext

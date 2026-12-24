@@ -27,8 +27,8 @@ from reef.core.snapshot import SnapshotRef
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.inference.api import app as app_module
-from reef.inference.contracts import FixedEngineClients
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])

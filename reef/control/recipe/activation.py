@@ -6,7 +6,7 @@ artifact ends. ``ScenarioActivation`` answers each with ``Activate`` or ``KeepIn
 process answers the same events.
 
 The rule has no say in an artifact that a recipe round trained or imported. Such an artifact serves only when the round
-is decided for it (``reef.control.recipe.round_loop``), or when a person activates it (RFC #2370).
+is decided for it (``reef.control.recipe.rounds.loop``), or when a person activates it (RFC #2370).
 """
 
 from __future__ import annotations

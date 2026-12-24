@@ -37,8 +37,8 @@ from reef.inference.chat_streaming import (
     sse_json_events,
     stream_error_frame,
 )
-from reef.inference.contracts import EngineAnswerError, InferenceArtifact, InferenceStream
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
 

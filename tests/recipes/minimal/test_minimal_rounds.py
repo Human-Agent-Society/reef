@@ -27,9 +27,9 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT

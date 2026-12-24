@@ -8,7 +8,8 @@ from reef.core.http.web import service_application
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica, KnownScenarios
-from reef.inference.contracts import EngineClients
+from reef.inference.engine_contracts import EngineClients
+from reef.inference.named_models import NamedModels
 from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage
 
@@ -24,9 +25,11 @@ def build_inference_app(
     timeout_seconds: float = 300.0,
     for_codex: bool = False,
     scenarios: KnownScenarios | None = None,
+    named_models: NamedModels | None = None,
 ) -> web.Application:
     """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens.
-    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``)."""
+    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``).
+    ``named_models`` are the models of ``inference.models``."""
     replica = InferenceReplica(
         ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds),
         coordination.serving_requests,
@@ -35,6 +38,7 @@ def build_inference_app(
         timeout_seconds,
         for_codex,
         scenarios=scenarios,
+        named_models=NamedModels({}) if named_models is None else named_models,
     )
     app = service_application(tokens, evaluation_tokens=evaluation_tokens)
     add_inference_routes(app, replica)

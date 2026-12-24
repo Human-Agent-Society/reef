@@ -176,7 +176,7 @@ class ModalExecutor(RemoteExecutor):
                     session.close()
                 except ProgramLaunchError as exc:
                     raise SandboxUnavailableError("Modal startup probe could not be cleaned up") from exc
-        object.__setattr__(self, "validated", True)
+        self.mark_validated()
 
     def open(self) -> ModalSession:
         lifetime = math.ceil(self.timeout_s + SANDBOX_MARGIN_S)

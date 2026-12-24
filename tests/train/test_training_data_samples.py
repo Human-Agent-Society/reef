@@ -21,7 +21,7 @@ from reef.core.trajectory.atif import (
 )
 from reef.core.trajectory.rendering import trained_turns
 from reef.inference.api.streaming import stream_record
-from reef.inference.contracts import InferenceStream
+from reef.inference.types import InferenceStream
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories, trajectory_groups

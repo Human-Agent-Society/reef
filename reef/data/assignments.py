@@ -55,7 +55,7 @@ from reef.core.work.training import (
 from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
@@ -100,7 +100,7 @@ def checked_metadata(
     return updates
 
 
-def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
+def append_worker_logs(queue: SQLWorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
     """Append signed attempt diagnostics, including an equal replay or a final flush after lease expiry."""
     closed_fields(body, {"claim", "lines"}, {"created_sequence"})
     attempt = verify_log_claim(item, body.get("claim"), secret)[1]
@@ -134,7 +134,11 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
             raise WorkConflictError("log number already has different content")
         if stored is None:
             added.append(line)
-    queue.logs.append(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
+    # A concurrent request with other content for a number of this batch can win between the read and the append;
+    # the append then raises WorkConflictError and keeps none of the batch.
+    queue.logs.append(
+        item.queue, item.id, attempt, added, created_sequence=item.created_sequence, refuse_conflicts=True
+    )
     return {"next_number": lines[-1].number, "truncated": lines[-1].number >= MAX_LOG_LINES}
 
 
@@ -245,18 +249,13 @@ def worker_operation(
     return task_response(updated, max_attempts=queue.attempts_allowed(name))
 
 
-def claim_work(
-    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
-) -> dict[str, Any]:
-    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
-
-    The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
-    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
-    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
-    other than the queue's lease."""
+def parse_claim_request(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any]
+) -> tuple[str, list[str], int, str | None, FairGroup | None]:
+    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group)``."""
     name = contract.name
     resource = RESOURCES[name]
+    body = object_value(body, "request")
     closed_fields(
         body,
         {"worker_id", resource.filter_field},
@@ -279,7 +278,21 @@ def claim_work(
     fair_group_text = read_optional_text(body, "fair_group")
     if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
         raise ValueError(f"unknown fair_group {fair_group_text!r}")
-    fair_group = cast(FairGroup | None, fair_group_text)
+    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text)
+
+
+def claim_work(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
+) -> dict[str, Any]:
+    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
+
+    The tasks are of the distinct supported operations that the body's filter field names, and none of
+    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
+    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
+    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
+    other than the queue's lease."""
+    name = contract.name
+    worker, kinds, limit, run_scope, fair_group = parse_claim_request(queue, contract, body)
     assignments: list[dict[str, JsonValue]] = []
     excluded = set(exclude_item_ids)
     while len(assignments) < limit:

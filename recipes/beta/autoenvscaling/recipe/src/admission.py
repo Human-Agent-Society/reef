@@ -33,7 +33,7 @@ COPY_FLAGS = re.compile(r"(?:--\S*\s+)*")
 MAX_WILDCARD_SOURCES = 100
 MAX_WILDCARD_CHARS = 4096
 #: A directive that makes another character than the backslash continue a line, which ``dockerfile_lines`` does not read.
-ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.M | re.I)
+ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.MULTILINE | re.IGNORECASE)
 HEREDOC_PATTERN = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
 SCAFFOLD_LINES = {
     "environment/Dockerfile": "Install or copy over any environment dependencies here",
