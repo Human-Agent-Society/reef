@@ -454,6 +454,40 @@ def test_an_archive_skips_a_wal_file_that_sqlite_removed_while_it_moved_the_file
     factory.close()
 
 
+def test_an_archive_that_stopped_after_the_database_puts_the_wal_files_beside_it(tmp_path, monkeypatch):
+    """An archive that stops after it moved the database leaves the WAL files, which a reader of another service can
+    hold open with committed frames. The next archive moves them beside that database, so the archive keeps every
+    commit."""
+    import reef.storage.sql.scenario.sqlite as sqlite_module
+
+    factory = SQLiteScenarioStorage(tmp_path)
+    reader = factory.open("math")
+    reader.append_commit(expected_commit_number=0, commit=commit())
+    database, wal, shm = factory.state_paths("math")
+    assert wal.exists()
+    move = sqlite_module.shutil.move
+
+    def stop_after_the_database(source: str, target: str) -> str:
+        if source != str(database):
+            raise OSError("control stopped")
+        return move(source, target)
+
+    monkeypatch.setattr(sqlite_module.shutil, "move", stop_after_the_database)
+    with pytest.raises(OSError, match="control stopped"):
+        factory.archive("math")
+    monkeypatch.undo()
+    assert not database.exists() and wal.exists()
+
+    archived = [Path(location) for location in factory.archive("math")]
+    assert [location.name for location in archived] == [wal.name, shm.name]
+    # One archive directory holds the database and its WAL files.
+    assert list((tmp_path / "archived").iterdir()) == [archived[0].parent] and not wal.exists()
+    reader.close()
+    with closing(SQLiteScenarioDatabase(archived[0].parent / database.name)) as stored:
+        assert len(stored.commit_history().records()) == 1
+    factory.close()
+
+
 def test_storage_close_preserves_existing_session_and_rejects_new_operations():
     factory = SQLiteScenarioStorage()
     with closing(factory.open("math")) as session:
