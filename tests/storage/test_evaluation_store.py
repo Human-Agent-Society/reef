@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from dataclasses import replace
 
@@ -20,6 +21,7 @@ from reef.storage.scenario.evaluations import (
     EvaluationStateConflictError,
     EvaluationStore,
     StoredEvaluation,
+    check_evaluation_labels,
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 
@@ -146,6 +148,7 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
             evaluations.stop_reasons,
             evaluations.pending_activations_table,
             evaluations.models,
+            evaluations.labels,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
 
@@ -170,6 +173,89 @@ def test_an_evaluation_keeps_the_artifact_that_served_through_each_read_and_stat
         assert own.model_artifact_id == REQUEST.artifact_id
         with pytest.raises(ValueError, match="only when it calls the served model"):
             replace(own, served_artifact_id="weights-1")
+
+
+def test_an_evaluation_keeps_the_labels_of_its_start_through_each_read_and_state(storage):
+    labels = {"title": "夜間　評価 👩\u200d💻", "team": "evals"}
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        start = EvaluationStart("start-1", "0" * 64, "{}")
+        parameters = {"owner": "service-a", "request": REQUEST, "created_at": 10.0}
+        created = evaluations.create(evaluation_id="e1", start=start, labels=labels, **parameters)
+        assert list(created.labels.items()) == [("team", "evals"), ("title", labels["title"])]
+        assert evaluations.create(evaluation_id="e2", **parameters).labels == {}
+        # A refused start stores no labels.
+        with pytest.raises(ValueError, match="stored already"):
+            evaluations.create(evaluation_id="e2", labels=labels, **parameters)
+        with pytest.raises(EvaluationStartConflictError):
+            evaluations.create(evaluation_id="e3", start=start, labels=labels, **parameters)
+        with evaluations.database._transaction(write=False) as connection:
+            assert len(connection.execute(evaluations.labels.select()).all()) == 1
+        assert evaluations.read_started(start.start_id, start.fingerprint) == (created, "{}")
+        for listed in (evaluations.newest(), evaluations.newest_for_list(), evaluations.active()):
+            assert [stored.labels for stored in listed] == [{}, labels]
+        evaluations.create(evaluation_id="queued", state="queued", labels=labels, **parameters)
+        changed = [
+            evaluations.begin("queued"),
+            evaluations.limit_rollouts("e1", 10),
+            evaluations.finish("e1", result=RESULT, finished_at=12.0, activation_pending=True),
+            *evaluations.pending_activations(),
+            *evaluations.read_for_list(["e1"]),
+            evaluations.reopen("e1"),
+            evaluations.fail("e1", error="cancelled", finished_at=13.0),
+        ]
+        assert [stored.labels for stored in changed] == [labels] * 7
+        assert evaluations.read("e1") == changed[-1] and changed[-1].to_json()["labels"] == labels
+        with pytest.raises(TypeError):
+            created.labels["team"] = "other"
+
+
+def test_labels_survive_a_restart_and_an_older_database_gets_their_table(open_durable_storage):
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        old = evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        # A database of an older Reef has no table of labels.
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(DropTable(evaluations.labels))
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        assert evaluations.read("old") == old and old.labels == {}
+        evaluations.create(
+            evaluation_id="new", owner="service-a", request=REQUEST, created_at=20.0, labels={"team": "evals"}
+        )
+    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        assert evaluations.read("new").labels == {"team": "evals"}
+        # A later Reef can accept more: this Reef still reads and lists what it stored.
+        later = {f"Name/{index}": "v" * 1000 for index in range(40)}
+        with evaluations.database._transaction(write=True) as connection:
+            connection.execute(evaluations.labels.update().values(labels_json=json.dumps(later)))
+        assert evaluations.read("new").labels == later
+        assert [stored.labels for stored in evaluations.newest_for_list()] == [later, {}]
+
+
+@pytest.mark.parametrize(
+    "labels", [{}, {f"k{index}": "v" for index in range(16)}, {"a" * 64: "v" * 256}, {"0_.-": "夜間　評価 👩\u200d💻"}]
+)
+def test_the_label_check_returns_the_labels_unchanged(labels):
+    assert check_evaluation_labels(labels) == labels
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, [], "title", {f"k{index}": "v" for index in range(17)}]
+    + [{name: "v"} for name in ("", "Title", "a:b", "a/b", "a=b", "-a", "a" * 65, "a\n", 1)]
+    + [{"title": value} for value in ("", " ", "v" * 257, 1, None, "a\nb", "a\tb", "a\0", "a\u2028b", "a\ud800")],
+)
+def test_the_label_check_refuses_other_names_and_values(labels):
+    with pytest.raises(ValueError, match="label"):
+        check_evaluation_labels(labels)
+
+
+@pytest.mark.parametrize("labels", [None, ["title"], "title", {"title": 1}, {1: "title"}])
+def test_a_stored_evaluation_refuses_labels_that_are_no_map_of_strings(labels):
+    with pytest.raises(TypeError, match="labels map strings to strings"):
+        StoredEvaluation("e1", "service-a", REQUEST, "running", 10.0, labels=labels)
 
 
 def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):

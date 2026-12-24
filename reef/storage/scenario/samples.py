@@ -205,8 +205,8 @@ class TrainingState(ABC):
         """The train counts of each ID of ``sample_ids`` that has one, by trainer."""
 
     @abstractmethod
-    def consumed_record_ids(self, trainer: str) -> frozenset[str]:
-        """The records that the stages of ``trainer`` consumed."""
+    def consumed_record_ids(self, trainer: str, *, prefix: str | None = None) -> frozenset[str]:
+        """The records that the stages of ``trainer`` consumed; when ``prefix`` is given, only IDs starting with it."""
 
     def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
         """Return ``(record_ids, next_sequence)`` for records consumed by ``trainer`` after ``after_sequence``."""
@@ -229,8 +229,11 @@ class MemoryTrainingState(TrainingState):
     def train_counts(self, sample_ids: Sequence[str]) -> dict[str, dict[str, int]]:
         return {}
 
-    def consumed_record_ids(self, trainer: str) -> frozenset[str]:
-        return frozenset(self.consumed.get(trainer, ()))
+    def consumed_record_ids(self, trainer: str, *, prefix: str | None = None) -> frozenset[str]:
+        values = self.consumed.get(trainer, ())
+        if prefix is None:
+            return frozenset(values)
+        return frozenset(record_id for record_id in values if record_id.startswith(prefix))
 
     def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
         if after_sequence <= 0:
@@ -284,14 +287,47 @@ class SampleStore(SampleListing):
         tasks. A page is empty only after the last such sample."""
         # The store filters by kind: a scenario can use many record items before its first sample.
         kinds = SAMPLE_KINDS if kind is None else (kind,)
+        defer_content = trainer is not None or kind == "task"
         while uses := self.data.uses.page(
-            self.owner, self.scenario, kinds=kinds, after=after_sequence, limit=min(limit, MAX_QUERY_LIMIT)
+            self.owner,
+            self.scenario,
+            kinds=kinds,
+            after=after_sequence,
+            limit=min(limit, MAX_QUERY_LIMIT),
+            content=not defer_content,
         ):
-            found = tuple(
-                stored for stored in self.stored(uses) if trainer is None or stored.component in (None, trainer)
-            )
-            if found:
-                return found
+            if trainer is None:
+                matched = list(uses)
+            else:
+                matched = [
+                    use
+                    for use in uses
+                    if (origin := self.own_origin(use.item)) is None or origin["component"] == trainer
+                ]
+            if matched:
+                if defer_content:
+                    trajectory_ids = [use.item.item_id for use in matched if use.item.kind == "trajectory"]
+                    if trajectory_ids:
+                        hydrated_by_id: dict[str, StoredItem] = {}
+                        for batch in batched(dict.fromkeys(trajectory_ids), MAX_QUERY_LIMIT):
+                            for item in self.data.read_many(self.owner, list(batch), content=True):
+                                hydrated_by_id[item.item_id] = item
+                        hydrated_matched: list[ItemUse] = []
+                        for use in matched:
+                            if use.item.kind != "trajectory":
+                                hydrated_matched.append(use)
+                            else:
+                                hydrated = hydrated_by_id.get(use.item.item_id)
+                                if (
+                                    hydrated is not None
+                                    and hydrated.sequence == use.item.sequence
+                                    # A replaced trajectory keeps its sequence, and comes again under its new use.
+                                    and hydrated.digest == use.item.digest
+                                ):
+                                    hydrated_matched.append(ItemUse(use.sequence, hydrated, use.split, use.held_set))
+                        matched = hydrated_matched
+                if matched:
+                    return self.stored(matched)
             after_sequence = uses[-1].sequence
         return ()
 
@@ -445,9 +481,13 @@ class SampleStore(SampleListing):
         """Every task that the scenario uses and that no stage of it made, in use order; only ``split``'s if given."""
         found: list[StoredSample] = []
         after_sequence = 0
-        while page := self.page(after_sequence=after_sequence, kind="task"):
-            found.extend(stored for stored in page if stored.component is None and split in (None, stored.split))
-            after_sequence = page[-1].sequence
+        while uses := self.data.uses.page(
+            self.owner, self.scenario, kinds=("task",), after=after_sequence, limit=MAX_QUERY_LIMIT, content=False
+        ):
+            matched = [use for use in uses if self.own_origin(use.item) is None and split in (None, use.split)]
+            if matched:
+                found.extend(self.stored(matched))
+            after_sequence = uses[-1].sequence
         return tuple(found)
 
     def listed_imported_tasks(self) -> tuple[ListedSample, ...]:
@@ -615,11 +655,13 @@ class TrainerSamples:
         use changes nothing. Raise ``ValueError``, and change nothing, for a sample that the stages of ``trainer`` did
         not make: an upload, an imported task, or another trainer's sample."""
         store = self.store
-        items = [
-            item
-            for item in store.data.read_many(store.owner, sample_ids, content=False)
-            if store.scenario in item.scenarios
-        ]
+        items: list[StoredItem] = []
+        for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
+            items.extend(
+                item
+                for item in store.data.read_many(store.owner, list(batch), content=False)
+                if store.scenario in item.scenarios
+            )
         others = sorted(
             item.item_id
             for item in items
@@ -628,6 +670,7 @@ class TrainerSamples:
         if others:
             raise ValueError(f"the stages of trainer {self.trainer!r} did not make the samples {others}")
         if items:
+            # One update, so that no job takes a part of the samples when it fails.
             store.data.update(store.owner, [item.item_id for item in items], {"scenarios": {store.scenario: None}})
 
     def consumed_record_ids(self) -> frozenset[str]:
@@ -687,8 +730,7 @@ class TrainerSamples:
         """The records that the stages of ``trainer`` ended (``end_records``), whether a commit names them or not."""
         return frozenset(
             record_id.removeprefix(ENDED_RECORD_PREFIX)
-            for record_id in self.store.state.consumed_record_ids(self.trainer)
-            if record_id.startswith(ENDED_RECORD_PREFIX)
+            for record_id in self.store.state.consumed_record_ids(self.trainer, prefix=ENDED_RECORD_PREFIX)
         )
 
 

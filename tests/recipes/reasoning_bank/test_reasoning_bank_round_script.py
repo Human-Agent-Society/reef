@@ -31,6 +31,7 @@ from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -280,7 +281,7 @@ def scripted_model() -> Iterator[ScriptedModel]:
 
 @pytest.fixture
 def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
-    """Starts the recipe directory on a scenario: ``start(config, seed=..., review_kinds=...)``. With the seed None,
+    """Starts the recipe directory on a scenario: ``start(config, seed=...)``. With the seed None,
     the harness of the scenario starts empty."""
     opened: list[Rounds] = []
 
@@ -288,16 +289,14 @@ def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
         config: Mapping[str, Any] | None = None,
         *,
         seed: HarnessTree | None = SEED,
-        review_kinds: tuple[str, ...] = (),
         extra: Mapping[str, str] | None = None,
     ) -> Rounds:
-        activation = {"module": "always", "config": {"review_kinds": list(review_kinds)}} if review_kinds else None
         _, live = harness_jobs(tmp_path, IdleMethod())
         runtime = InferenceProxyRuntime(model_path="served-model", base_url=model.url, api_key="provider-key")
         # No trainer of the scenario runs: only the rounds change the harness.
         dispatcher = harness_dispatcher(tmp_path, replace(live, runtime=runtime), hold_local_cycles=True)
         dispatcher.lifecycle.round_loop.stop()
-        create_harness_scenario(dispatcher, "s", seed or HarnessTree({}), activation=activation)
+        create_harness_scenario(dispatcher, "s", seed or HarnessTree({}))
         wait_for_serving(dispatcher, "s")
         data = pack_recipe_directory(RECIPE)
         sources = DirectorySources(tmp_path / "sources")
@@ -724,14 +723,27 @@ def test_a_record_whose_id_the_state_cannot_hold_is_left_out(start: Any) -> None
     assert [item["slug"] for item in rounds.bank()] == ["two"]
 
 
+def refuse_imports(patch: pytest.MonkeyPatch) -> None:
+    """Reef refuses the files of each imported harness while ``patch`` holds."""
+
+    def refused(*_: object) -> None:
+        raise ValueError("the agent cannot use these files")
+
+    patch.setattr(recipe_artifacts, "import_artifact", refused)
+
+
 @pytest.mark.integration
-def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(start: Any) -> None:
-    rounds = start(review_kinds=("skill",))
+def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(
+    start: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rounds = start()
     rounds.accept(recorded_call("i1", "one"))
-    notes = rounds.notes(judged("success"), extracted("One"))
-    assert "waits for a person's review" in notes["refused"]
+    with monkeypatch.context() as patch:
+        refuse_imports(patch)
+        notes = rounds.notes(judged("success"), extracted("One"))
+    assert "the agent cannot use these files" in notes["refused"]
     assert rounds.files() == dict(SEED.files) and rounds.banks() == []
-    # The run is spent, as one of a job whose harness Reef refuses.
+    # The run is spent.
     assert not rounds.is_due()
 
 

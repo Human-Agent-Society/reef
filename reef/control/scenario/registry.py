@@ -34,7 +34,7 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError, TrainingJobRunningError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import built_in_setting, check_rule_can_activate
+from reef.evaluation.activation import built_in_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
@@ -675,7 +675,7 @@ class ScenarioRegistry:
         stopped: list[Trainer] = []
         busy: set[str] = set()
         if current is None:
-            busy = self.factory.running_components(scenario) - trained
+            busy = self.factory.running_jobs(scenario).keys() - trained
         else:
             for entry in current.trainers:
                 if not entry.trainer.trains:
@@ -779,12 +779,25 @@ class ScenarioRegistry:
         warning: it activates no new artifact. So does a scenario whose rule a new mount
         refuses (``check_rule_can_activate``): the scenario keeps serving. A serving config
         that the runtime now refuses loads with a warning: the scenario serves with the
-        deployment's values, and the stored config stays for a person to change.
+        deployment's values, and the stored config stays for a person to change. A stored ``activation`` that Reef
+        now refuses loads with an error in the log: the rule is ``never`` (``ScenarioFactory.own_activation``) until a
+        person sets another one, and the stored value stays.
         Any other failure closes the instance.
         """
         try:
             settings = self.storage.read_settings(instance.name)
             self.apply_stored_settings_in_place(instance, settings)
+            if settings.activation is not None:
+                try:
+                    scenario_activation_reference(settings.activation)
+                except PluginConfigError as exc:
+                    logger.error(
+                        "scenario %r activates no new artifact: Reef refuses its stored activation (%s). Set another "
+                        "one with POST /reef/scenarios/%s/update",
+                        instance.name,
+                        exc,
+                        instance.name,
+                    )
         except BaseException:
             instance.close()
             raise

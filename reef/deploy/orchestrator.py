@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import resource
 import signal
 import socket
 import sys
@@ -63,8 +64,33 @@ from reef.routing.managed.deployment_controller_policy import RoutingDeploymentE
 from reef.routing.managed.docker_compose import DockerComposeRuntime
 
 
+#: The open files that a server process may have. vLLM and SGLang set the same limit when they start.
+OPEN_FILE_LIMIT = 65535
+
+
 class DeployStartupError(InternalError):
     """A deployment failed to start; includes its reason and local log location."""
+
+
+def raise_open_file_limit() -> None:
+    """Raise this process's soft limit on open files to ``OPEN_FILE_LIMIT``, or to its hard limit when that is lower.
+
+    Many systems give a process a soft limit of 256 or 1024 and a much higher hard limit. Each loaded scenario
+    keeps its database files open, and each request in progress keeps a connection, so a server reaches the soft
+    limit first. A soft limit that is already as high stays. A process that stays below ``OPEN_FILE_LIMIT`` logs
+    its limit, and the server starts all the same.
+    """
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft_limit == resource.RLIM_INFINITY or soft_limit >= OPEN_FILE_LIMIT:
+        return
+    raised_limit = OPEN_FILE_LIMIT if hard_limit == resource.RLIM_INFINITY else min(OPEN_FILE_LIMIT, hard_limit)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (raised_limit, hard_limit))
+    except (OSError, ValueError) as exc:
+        log_status(f"the limit of {soft_limit} open files stays: {exc}")
+        return
+    if raised_limit < OPEN_FILE_LIMIT:
+        log_status(f"this process may open {raised_limit} files, which is its hard limit")
 
 
 def _write_resolved_config(config: dict[str, Any]) -> Path:
@@ -316,6 +342,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     The process starts no other process: the inference engines, the other services and the shared store run on
     their own. It reads and checks the configuration as ``reef serve`` does (``load_deployment``).
     """
+    raise_open_file_limit()
     loaded = load_deployment(config_path, overrides)
     log_status(loaded.source)
     if local_model_required(loaded.resolved):
@@ -562,6 +589,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     selected_config = config_path or os.environ.get("REEF_CONFIG")
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
+    raise_open_file_limit()
     settings = service_config_from_mapping(load_config(selected_config))
     from reef.deploy.server.startup import build_app
     from reef.routing.lifecycle import LifecycleSettings

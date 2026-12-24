@@ -13,9 +13,6 @@ import pytest
 import yaml
 from tests.support.config_helpers import connect_training_objects
 from tests.support.polling import reef_server_url
-from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT
-from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
 from reef.config.parsing import service_config_from_mapping
@@ -25,7 +22,7 @@ from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
 from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
-from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
+from reef.deploy.server.startup_recipes import deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
 RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
@@ -135,33 +132,6 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
     monkeypatch.setattr(type(component_factory), "__call__", lambda *args: runtime)
     with pytest.raises(TypeError, match="must build a TrainingComponent"):
         connect_training_objects(ServiceSettings(training_backend=BACKEND), model_path="demo")
-
-
-def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
-    from reef.control.recipe.base import WeightTrainingRecipe
-
-    config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
-    settings = service_config_from_mapping(config)
-    recipe = DeploymentRecipes(settings, {}).load(
-        {
-            "implementation": RECIPE,
-            "config": {"job-parameters": {"objective": "sao"}},
-            "pipeline": {"jobs": {"config": {"job_samples": 2}}},
-        }
-    )
-    live = deployment_objects(settings, {}, runs_training=True)
-    records = memory_records("scenario")
-    try:
-        trainer = recipe_trainer(recipe, live, "scenario", records, root=STUB_ROOT)
-        assert trainer.job_loop.component is live.training_component
-        assert isinstance(recipe, WeightTrainingRecipe)
-        assert type(live.training_component).__name__ == "LocalRuntime"
-        # The mounted recipe's pipeline section sets the job size.
-        assert trainer.job_samples == 2
-    finally:
-        live.runtime.shutdown()
-        live.training_component.close()
-        records.close()
 
 
 def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypatch):

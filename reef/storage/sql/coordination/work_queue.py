@@ -48,7 +48,7 @@ from reef.storage.sql.coordination.schema import ready_item
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
-from reef.storage.sql.tables import batches, item_row_batches
+from reef.storage.sql.tables import batches
 
 
 class SQLWorkQueue(SQLWorkQueueBase):
@@ -235,8 +235,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 elif prior[0] != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 results.append(prior[1])
-            for chunk in item_row_batches(new_rows):
-                connection.execute(insert(self.table).values(chunk))
+            if new_rows:
+                connection.execute(insert(self.table), new_rows)
         return tuple(results)
 
     @queue_operation

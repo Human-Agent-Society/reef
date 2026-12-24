@@ -10,9 +10,11 @@ settings to keep with the candidate. Override ``evaluation_model`` if the harnes
 depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to
 both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario
 changes while the evaluation waits.
+An ``HttpInferenceHandler`` takes the headers of each call from an ``UpstreamRequestHeaders``, and starts each call
+under an ``UpstreamCallPolicy`` when it has one.
 
 The base classes of this kind: ``InferenceRuntime``, ``RuntimeFactory``, ``InferenceHandler``,
-``UpstreamRequestHeaders``, ``StartupReporter``.
+``UpstreamRequestHeaders``, ``UpstreamCallPolicy``, ``StartupReporter``.
 """
 
 from reef.artifact.artifact import (
@@ -53,6 +55,7 @@ from reef.inference.http import (
     HttpInferenceHandler,
     InferenceProxyRuntime,
     ProviderRequestHeaders,
+    UpstreamCallPolicy,
     UpstreamRequestHeaders,
     upstream_limit,
 )
@@ -161,6 +164,7 @@ __all__ = [
     "StartupStep",
     "StartupSteps",
     "StartupStoppedError",
+    "UpstreamCallPolicy",
     "UpstreamLimit",
     "UpstreamRequestHeaders",
     "UpstreamStatusError",

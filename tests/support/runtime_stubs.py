@@ -10,7 +10,6 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
@@ -397,19 +396,6 @@ def harness_live_objects(component: StubTrainingComponent, *, data_store: DataSt
     """The live objects of a test deployment that evolves a harness: ``component`` as the harness training
     component, and its facts (``StubFacts``). The deployment has no runtime."""
     return LiveObjects(harness=component, data_store=data_store)
-
-
-def job_sized_stages(
-    spec: PipelineSpec, section: Mapping[str, Any] | None = None, *, job_samples: int = 1
-) -> PipelineSettings:
-    """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
-
-    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
-    """
-    stages = {key: dict(value) for key, value in (section or {}).items()}
-    jobs = stages.setdefault("jobs", {})
-    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
-    return PipelineSettings.from_setting(stages, spec=spec, environ={})
 
 
 class RunningEngines(ServingEngines):

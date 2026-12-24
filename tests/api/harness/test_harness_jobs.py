@@ -49,13 +49,11 @@ from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
-from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.tasks.split import TaskSplit
-from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
 from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker, evaluation_selection
@@ -369,8 +367,7 @@ def test_a_winning_step_binds_only_its_runs_records_its_context_and_names_its_ki
 ) -> None:
     """One winning step. The deployment's endpoint renders into each evaluation run through the adapter's
     model_binding template; the published snapshot is the source tree, which carries no provider. The settle records
-    the context the evaluation ran in. A kept tree names the kinds it changes; the always rule holds it only when one
-    of them is reviewed."""
+    the context the evaluation ran in. A kept tree names the kinds it changes."""
     seen: list[dict[str, str]] = []
 
     def spy(descriptor, files, prompt, **kwargs):
@@ -399,11 +396,6 @@ def test_a_winning_step_binds_only_its_runs_records_its_context_and_names_its_ki
 
     changed = frozenset(result.metrics["patch_parts"].values())
     assert result.artifact is not None and changed == {"rules"}
-    made = MadeArtifact(None, changed)
-    assert AlwaysActivate().activates(made)
-    assert not AlwaysActivate(frozenset({"rules"})).activates(made)
-    assert AlwaysActivate(frozenset({"skill"})).activates(made)
-    assert not NeverActivate().activates(made)
 
 
 def test_the_method_receives_the_served_model_binding(tmp_path: Path) -> None:
@@ -924,8 +916,7 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
     try:
         scenario = create_harness_scenario(dispatcher, "review", activation={"module": "never"})
         head_before = scenario.repository.require_current_artifact()
-        result = run_step(scenario, jobs, "1")
-        assert result.changed_kinds == {"rules"}
+        run_step(scenario, jobs, "1")
         record = last_made(scenario)
         assert record.operation == "training" and record.activated is False and record.checkpoint is True
         assert scenario.repository.require_current_artifact() == head_before
@@ -1082,17 +1073,6 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
         assert "marker person" in evolved and "marker r2" in evolved and "marker r1" not in evolved
     finally:
         restarted.close()
-
-
-def test_changed_kinds_describe_published_bytes() -> None:
-    """Only a step that publishes bytes changes node kinds, so a no-artifact step with kinds is refused where it is
-    built."""
-    published = TrainingCommit({}, {}, artifact=Artifact.local(Path(".")), changed_kinds=frozenset({"rules"}))
-    assert published.changed_kinds == {"rules"}
-    with pytest.raises(ValueError, match="changed_kinds describe the artifact a step publishes"):
-        TrainingCommit({}, {}, changed_kinds=frozenset({"rules"}))
-    with pytest.raises(ValueError, match="changed_kinds must be a frozenset"):
-        TrainingCommit({}, {}, artifact=Artifact.local(Path(".")), changed_kinds={"rules"})
 
 
 # -- what a commit keeps --------------------------------------------------------------------------

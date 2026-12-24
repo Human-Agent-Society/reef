@@ -331,7 +331,8 @@ things:
      - A shared disk under ``storage.agent-record-dir``. Put the path of ``reef.recipe-sources`` on it too
 
 For PostgreSQL, install ``reef-infra[postgres]`` and give the database role the right to create schemas. At the
-start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``.
+start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``. The role must also
+own the tables in them, because a start can add a column or an index to a table that an earlier Reef made.
 
 With PostgreSQL, an autoscaler can read the open work of each queue from the view
 ``reef_records_coordination.reef_queue_backlog_v1``. Give its database role the ``USAGE`` right on the schema and the

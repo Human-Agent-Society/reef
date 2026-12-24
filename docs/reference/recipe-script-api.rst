@@ -1005,9 +1005,9 @@ Read what the agent and the verifier wrote in one rollout, for example to write 
        True also gives the conversation of the agent.
 
 **Returns:** a ``dict`` with ``task``, ``task_index``, ``repeat``, ``state``, ``score``, ``rewards``, ``error``,
-``reply`` (the agent's last reply with text, or None) and ``verifier_calls``. These are the first 16 model calls that
-the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each with ``label`` and ``reply``, where either can
-be None. The texts can come some seconds after the rollout ended.
+``reply`` (the agent's last reply with text, or None) and ``verifier_calls``. These are the first 16 `model calls that
+the task's verifier wrote <http-api-evaluation.rst#calls-that-a-verifier-writes>`__, each with ``label`` and ``reply``,
+where either can be None. The texts can come some seconds after the rollout ended.
 
 With ``messages=True``, it also has ``messages`` and ``messages_left_out``. ``messages`` is the conversation of the
 agent's last answered call, oldest message first and its reply last, or None without such a call.
@@ -1174,8 +1174,7 @@ Make an artifact a candidate of the round. Without tests, the last candidate ser
    * - Error
      - When
    * - 400
-     - The artifact is of another component than the recipe's ``target``, it changes a part of the harness that needs a
-       person's review, or the round has 64 candidates
+     - The artifact is of another component than the recipe's ``target``, or the round has 64 candidates
    * - 404
      - The scenario has no such artifact
 
@@ -1630,8 +1629,7 @@ What `artifact_tree`_ gives.
        The harness adapter, such as ``pi``.
 
    ``parts`` : ``dict[str, dict[str, Any]]``
-       What the adapter takes, such as ``rules``: its ``path``, ``format``, ``renders``, ``holds`` and ``review``. A
-       round cannot change a part with ``review: true``.
+       What the adapter takes, such as ``rules``: its ``path``, ``format``, ``renders`` and ``holds``.
 
    ``config_targets`` : ``tuple[str, ...]``
        The names that ``{name}`` takes in the path of the ``config`` part.

@@ -283,7 +283,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
 
 class SQLiteCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a SQLite file, ``<directory>/coordination.sqlite3``, or in memory without a
-    directory. It holds one connection and serializes its use with a lock, as the SQLite data store does."""
+    directory. It holds one connection and serializes its use with a lock."""
 
     def __init__(self, directory: Path | None) -> None:
         metadata = MetaData()

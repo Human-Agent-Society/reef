@@ -30,9 +30,10 @@ from tests.control.recipe.support import (
     train_job,
 )
 from tests.support.conversations import conversation
+from tests.support.harbor_tasks import task_for
 from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, generated_task_recipe
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
-from tests.support.task_service_stubs import StandInGenerator, task_for
+from tests.support.task_service_stubs import StandInGenerator
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -1017,10 +1018,7 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
     # The round reads the stored calls of each session in one read, in session order and call order. The trainer
     # reads only each report's reference alone, to check that it is stored.
     assert counted.batches == [
-        ("other/x-1", "other/x-2"),
-        ("other/y-1", "other/y-2"),
-        ("a-1", "a-2", "a-3"),
-        ("b-1", "b-2"),
+        ("other/x-1", "other/x-2", "other/y-1", "other/y-2", "a-1", "a-2", "a-3", "b-1", "b-2"),
     ]
     assert counted.reads == ["other/x-2", "other/y-2", "a-3", "b-2"]
     # Session x is left out, and the other sessions go to the generator in order, y with the IDs of its origin.
