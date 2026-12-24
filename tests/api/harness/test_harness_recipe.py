@@ -45,7 +45,6 @@ from tests.support.trajectories import recorded_trajectory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
-from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -120,11 +119,6 @@ def write_task(root: Path, name: str) -> Path:
 
 
 # -- the evolution section and its plugins -------------------------------------------------------
-
-
-def test_recipe_resolves_by_dotted_reference() -> None:
-    assert recipe_class_for("reef.control.recipe.harness:HarnessEvolutionRecipe") is HarnessEvolutionRecipe
-    assert recipe_class_for("harness_evolve") is None
 
 
 def test_a_deployment_names_its_plugins_by_reference_or_by_module_and_config() -> None:

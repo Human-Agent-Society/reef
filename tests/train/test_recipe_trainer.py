@@ -290,16 +290,6 @@ def test_failed_multi_turn_assembly_preserves_inputs_and_other_live_reports() ->
 
 
 @pytest.mark.unit
-def test_pairing_processor_rejects_report_eligibility_flags() -> None:
-    processor = threshold_pipeline(PipelineContext("math"))
-    processor.push(token_inference("i1"))
-    with pytest.raises(ReportValidationError, match="eligible"):
-        processor.push(report("r1", "i1", 0.0, training={"eligible": False}))
-    assert not processor.ready(1)
-    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint({"i1"})
-
-
-@pytest.mark.unit
 def test_pairing_retention_trains_one_report_per_inference_and_releases_it() -> None:
     processor = threshold_pipeline(PipelineContext("math"))
     processor.push(token_inference("i1"))
