@@ -484,6 +484,34 @@ def test_git_agent_and_bridge_run_uploads_concurrently(tmp_path: Path, monkeypat
     }
 
 
+def test_a_failed_relay_upload_waits_for_the_other_uploads_before_the_staging_directory_goes(
+    tmp_path: Path,
+) -> None:
+    hermes = get_adapter("hermes")
+    agent = AdapterAgent(
+        tmp_path, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0), bridge_port=4321
+    )
+
+    class FailingRelayUploadEnvironment(RecordingEnvironment):
+        async def upload_file(self, source, target) -> None:
+            if target.endswith("/relay.py"):
+                raise OSError("the relay upload failed")
+            if target.endswith("/secret"):
+                # The upload reads its source after the failure of the relay upload.
+                await asyncio.sleep(0.05)
+            await super().upload_file(source, target)
+
+    environment = FailingRelayUploadEnvironment()
+
+    async def exercise_bridge() -> None:
+        async with agent.bridged(environment):
+            return
+
+    with pytest.raises(OSError, match="the relay upload failed"):
+        asyncio.run(exercise_bridge())
+    assert len(environment.uploads["/tmp/reef-relay/secret"]) == 32
+
+
 @pytest.fixture
 def agent_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, ...]]:
     """The agent bundles that an agent asked for, as ``(package, version, cpu, libc)``, with its more packages and

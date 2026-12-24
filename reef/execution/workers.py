@@ -506,7 +506,14 @@ class QueueWorker(ServiceWorker):
                         self.next_requeue_at = schedule.next_at
                         should_requeue = False
                 if should_requeue:
-                    self.requeue_expired()
+                    try:
+                        self.requeue_expired()
+                    except Exception:
+                        # A scan that failed did not recover anything: let this worker and its siblings retry it.
+                        with schedule.lock:
+                            schedule.next_at = 0.0
+                        self.next_requeue_at = 0.0
+                        raise
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,

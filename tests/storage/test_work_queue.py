@@ -2347,3 +2347,32 @@ def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(open
     assert first.requeue_calls + second.requeue_calls == 1
     first.stop()
     second.stop()
+
+
+@pytest.mark.unit
+def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordination) -> None:
+    from reef.execution.workers import QueueWorker
+
+    class ScanningWorker(QueueWorker):
+        def __init__(self, queue, worker_id: str, *, fails: bool) -> None:
+            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=0.05)
+            self.fails = fails
+            self.requeue_calls = 0
+
+        def requeue_expired(self) -> None:
+            self.requeue_calls += 1
+            if self.fails:
+                raise OSError("the scan failed")
+
+        def run_item(self, item, lease_lost):
+            return {"ok": True}
+
+    queue = open_coordination().queue
+    first = ScanningWorker(queue, "w-a", fails=True)
+    second = ScanningWorker(queue, "w-b", fails=False)
+    with pytest.raises(OSError, match="the scan failed"):
+        first.run_once()
+    assert second.run_once() is False
+    assert (first.requeue_calls, second.requeue_calls) == (1, 1)
+    first.stop()
+    second.stop()
