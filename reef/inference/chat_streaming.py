@@ -88,12 +88,17 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
 def frame_ends_stream(path: str, frame: bytes) -> bool:
     """Whether the SSE ``frame`` tells a client of the route ``path`` that its stream is over.
 
-    True when a payload of the frame is the terminal event of ``path`` (``is_terminal_sse_payload``), or when the
-    frame reports a failure (``sse_failure``). A stream that ends with no such frame was cut.
+    True when the frame names the ``error`` event, or when one of its payloads (``frame_payloads``) reports a failure
+    (``payload_failure``) or is the terminal event of ``path`` (``is_terminal_sse_payload``). A stream that ends with
+    no such frame was cut.
     """
-    return sse_failure(frame) is not None or any(
-        is_terminal_sse_payload(path, data, parse_sse_payload(data)) for data in frame_payloads(frame)
-    )
+    if is_error_event(frame):
+        return True
+    for data in frame_payloads(frame):
+        payload = parse_sse_payload(data)
+        if payload_failure(payload) is not None or is_terminal_sse_payload(path, data, payload):
+            return True
+    return False
 
 
 async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:

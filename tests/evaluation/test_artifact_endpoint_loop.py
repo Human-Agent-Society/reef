@@ -300,6 +300,11 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
         pytest.param("/v1/chat/completions", [b"data: [DO", b"NE]\n\n"], id="chat-split"),
         pytest.param("/v1/chat/completions", [b"data: [DONE]"], id="chat-no-empty-line"),
         pytest.param("/v1/chat/completions", [b'data: {"error": {"message": "overloaded"}}\n\n'], id="chat-error"),
+        pytest.param(
+            "/v1/chat/completions",
+            [b'data: {"choices": []}\ndata: {"error": {"message": "overloaded"}}\n\n'],
+            id="chat-error-in-one-frame",
+        ),
         pytest.param("/v1/messages", [b'event: message_stop\ndata: {"type": "message_stop"}\n\n'], id="messages"),
         pytest.param("/v1/responses", [b'data: {"type": "response.completed"}\n\n'], id="responses"),
         pytest.param("/v1/responses", [b'data: {"type": "response.failed"}\n\n'], id="responses-failed"),
