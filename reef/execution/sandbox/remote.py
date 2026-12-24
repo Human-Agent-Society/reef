@@ -795,12 +795,9 @@ class TunnelPump:
         except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
             logger.warning("the sandbox tunnel response was interrupted: %s", exc)
             # Even after body bytes went out, the relay may have passed none on: it refuses an oversized head and
-            # closes the connection, and a reply POST that stalled never had its head read. The 502 below then
-            # reaches the caller; a relay that did take the head answers it with 410.
-            # An upstream that failed after its head went out leaves the relay's answer cut short. One that failed
-            # before it sent no head, so the 502 below answers the caller.
-            if upstream_failed and body_started:
-                return False
+            # closes the connection, and a reply POST that stalled never had its head read. Attempt the buffered 502
+            # even when the upstream failed after yielding a chunk: a relay that did accept the head answers with 410
+            # without altering the partial response, and an unclaimed request receives 502 promptly.
             if isinstance(exc, ClientResponseError) and exc.status == 410:
                 return True
             try:

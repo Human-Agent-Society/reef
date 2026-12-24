@@ -1648,3 +1648,77 @@ def test_expired_write_deadline_after_stream_finished_falls_back_to_502(monkeypa
         release.set()
     assert stalled == [True]
     assert served_results == [True]
+
+
+@pytest.mark.unit
+def test_upstream_failure_after_body_chunk_with_oversized_head_sends_502(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def exercise() -> None:
+        oversized_headers = {f"X-Pad-{index}": "x" * 7000 for index in range(10)}
+        oversized_headers["Content-Length"] = "1000"
+
+        async def huge_then_cut(request: web.Request) -> web.StreamResponse:
+            response = web.StreamResponse(status=200, headers=oversized_headers)
+            await response.prepare(request)
+            await response.write(b"first")
+            if request.transport is not None:
+                request.transport.close()
+            return response
+
+        local_app = web.Application()
+        local_app.router.add_get("/huge-cut", huge_then_cut)
+        relay = Relay("test-secret")
+        seen_ids: list[str] = []
+        original_enqueue = relay.enqueue
+
+        def tracking_enqueue(method: str, path: str, headers: dict[str, str], body: bytes):
+            pending = original_enqueue(method, path, headers, body)
+            seen_ids.append(pending.id)
+            return pending
+
+        monkeypatch.setattr(relay, "enqueue", tracking_enqueue)
+        served_results: list[bool] = []
+        serve_request = TunnelPump.serve
+
+        async def noted_serve(pump: TunnelPump, *args: Any) -> bool:
+            outcome = await serve_request(pump, *args)
+            served_results.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(TunnelPump, "serve", noted_serve)
+        relay_local = serve(relay.local_handler())
+        relay_tunnel = serve(relay.tunnel_handler())
+
+        async with TestServer(local_app) as local_server:
+            pump = TunnelPump(f"http://127.0.0.1:{relay_tunnel.server_port}", "test-secret", local_server.port)
+            await asyncio.to_thread(pump.start, 10)
+            try:
+
+                def fetch_status() -> int:
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{relay_local.server_port}/huge-cut", timeout=10
+                        ) as resp:
+                            return resp.status
+                    except urllib.error.HTTPError as err:
+                        return err.code
+
+                status = await asyncio.to_thread(fetch_status)
+                assert status == 502
+                deadline = time.monotonic() + 5.0
+                while seen_ids[0] not in pump.taken and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert served_results == [True]
+                assert seen_ids[0] in pump.taken
+                assert seen_ids[0] not in pump.unresolved
+            finally:
+                await asyncio.to_thread(pump.stop)
+                for server in (relay_local, relay_tunnel):
+                    server.shutdown()
+                    server.server_close()
+
+    asyncio.run(exercise())
