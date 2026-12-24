@@ -183,7 +183,7 @@ score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
   whole rollout.
 - Only decision turns are reported: tool calls that change the company (`DECISION_CALLS` in `harness/report.py`).
   Turns that only read are recorded but do not train. Turns over `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's
-  window) do not train either.
+  window) and turns whose reply reached its token limit do not train either.
 
 The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, the reports of one training job, 8 (`job_samples` of
 `config.json`). Before each model call, the harness reports the weeks whose credit window has closed. Then it waits

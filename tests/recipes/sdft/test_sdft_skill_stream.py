@@ -11,6 +11,7 @@ import logging
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -106,7 +107,7 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = object
     monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
-    for name in ("SDFT_STEPS", "SDFT_EPOCHS", "SDFT_PROMPTS_PER_STEP", "CUDA_VISIBLE_DEVICES", "REEF_PORT"):
+    for name in ("SDFT_STEPS", "SDFT_EPOCHS", "CUDA_VISIBLE_DEVICES", "REEF_PORT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("DOCKER_BRIDGE", raising=False)
     monkeypatch.setenv("RUN_DIR", str(tmp_path))
@@ -114,10 +115,17 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 @pytest.mark.unit
-def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(stream) -> None:
+def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
+    stream, skills, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert [stream.stage_steps(task) for task in stream.STAGES] == [252, 167]
     config = deep_merge(read_recipe_manifest(RECIPE).config, stream.run_config(167))
 
+    # The stage's runner, which has no config.json in its container, fills one job with each step.
+    monkeypatch.setenv("JUDGE_URL", "http://judge")
+    for task in stream.STAGES:
+        stage = _load("skill_stream_stage", EXAMPLE / "harbor" / task / "environment" / "stage.py")
+        assert config["job_samples"] == stage.PROMPTS_PER_STEP
     # One job is one optimizer step on the 32 reports of a step; the trainer's seq-length bounds the teacher.
     assert config == {
         "job_samples": 32,
@@ -272,24 +280,33 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, mon
         skills.wait_for_artifact("v1", -1)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("state", "training", "message"),
-    [
-        ("stopped", None, "no recipe run trains"),
-        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full"),
-    ],
-)
-def test_the_harness_ends_a_stage_whose_step_cannot_train(
-    monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str
-) -> None:
-    """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The package ``harness`` of the example under the name ``_skill_stream_harness``, loaded anew for each test."""
     install_harbor_protocol(monkeypatch)
     package = EXAMPLE / "harness"
     spec = importlib.util.spec_from_file_location(
         "_skill_stream_harness", package / "__init__.py", submodule_search_locations=[str(package)]
     )
     monkeypatch.setitem(sys.modules, "_skill_stream_harness", importlib.util.module_from_spec(spec))
+    yield
+    for name in [name for name in sys.modules if name.startswith("_skill_stream_harness.")]:
+        del sys.modules[name]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("state", "training", "message", "stages"),
+    [
+        ("stopped", None, "no recipe run trains", 0),
+        ("silent", None, "the stage did not start", 0),
+        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full", 1),
+    ],
+)
+def test_the_harness_ends_a_stage_whose_step_cannot_train(
+    harness, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
+) -> None:
+    """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
     for name, value in {
         "REEF_SCENARIO": "s",
         "REEF_TOKEN": "service-token",
@@ -300,11 +317,23 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
     trial.logger = logging.getLogger("test")
     assert "service-token" not in trial.stage_environment.values()
     runs = "/reef/scenarios/s/recipe-runs"
-    answers = {
-        runs: {"runs": [{"run_id": "r", "state": state}]},
-        f"{runs}/r": {"rounds": [{"training": None}, {"training": training}]},
-    }
-    trial.reef = SimpleNamespace(get=answers.__getitem__)
+    # The job of round 3 failed before this start of the stage: that alone does not end it.
+    old = {"round": 3, "training": {"state": "failed", "error": "an old failure"}}
+    rounds = iter([[old], [old, {"round": 4, "training": training}]])
+    # The first reads fail for now. The stage starts after one that succeeds, so the failure of round 4 is a new one.
+    busy = iter([True, True])
+
+    def get(path: str) -> dict:
+        if state == "silent" or next(busy, False):
+            raise TimeoutError
+        return {"runs": [{"run_id": "r", "state": state}]} if path == runs else {"rounds": next(rounds)}
+
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    monkeypatch.setattr(recipe_run, "WATCH_INTERVAL_S", 0.001)
+    monkeypatch.setattr(recipe_run, "FIRST_READ_INTERVAL_S", 0.001)
+    if state == "silent":
+        monkeypatch.setattr(recipe_run, "FIRST_READ_TIMEOUT_S", 0.05)
+    trial.reef = SimpleNamespace(get=get)
     ended = []
 
     async def endless_stage(command: str, env: dict[str, str], timeout_sec: int) -> None:
@@ -315,7 +344,7 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
 
     with pytest.raises(RuntimeError, match=message):
         asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
-    assert len(ended) == 1
+    assert len(ended) == stages
 
 
 @pytest.mark.unit
@@ -336,3 +365,24 @@ def test_the_task_s_containers_get_the_client_token_and_not_the_service_token(
         tokens = [service["environment"]["REEF_TOKEN"] for service in yaml.safe_load(text)["services"].values()]
         assert tokens == ["${REEF_CLIENT_TOKEN}"] * 2
         assert "${REEF_TOKEN" not in text
+
+
+@pytest.mark.unit
+def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    clock = [0.0]
+    tries = []
+
+    async def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def failed_jobs(client, scenario: str) -> None:
+        tries.append(clock[0])
+        clock[0] += 7  # the read fails after some time
+
+    monkeypatch.setattr(recipe_run, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(recipe_run, "failed_jobs", failed_jobs)
+    monkeypatch.setattr(recipe_run.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="the stage did not start"):
+        asyncio.run(recipe_run.jobs_failed_before(None, "math"))
+    assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S
