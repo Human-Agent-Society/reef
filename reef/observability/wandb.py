@@ -15,6 +15,7 @@ import re
 import sys
 import time
 import weakref
+from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -219,6 +220,18 @@ class ManagedLock:
         self.lock.release()
 
 
+@dataclass(frozen=True)
+class CheckpointUpload:
+    """One checkpoint upload of ``WandbExperimentTracker``: the run that logs it (``run_id``, ``run``), the read of its
+    files (``prepared``, whose result is the W&B artifact, or None when nothing is uploaded), and ``logged``, which is
+    done once its version is logged or skipped. ``submit_checkpoint_upload`` makes it, and ``log_versions`` ends it."""
+
+    run_id: str
+    run: Any
+    prepared: Future[object | None]
+    logged: Future[None]
+
+
 class WandbExperimentTracker(ExperimentTracker):
     """W&B observer for Reef's provider-neutral training commit events."""
 
@@ -243,9 +256,10 @@ class WandbExperimentTracker(ExperimentTracker):
         self.scenario_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
         self.upload_executor: ThreadPoolExecutor | None = None
         self.pending_uploads: dict[str, set[Future[None]]] = {}
-        # Per checkpoint artifact name, the upload submitted last. A later upload of the name logs its version after
-        # it, so that the versions of one name keep the order of the commits.
-        self.last_uploads: dict[str, Future[None]] = {}
+        # Per checkpoint artifact name, its uploads whose version is not logged yet, in the order of their commits, and
+        # the names whose versions a pool task logs now (``log_versions``).
+        self.upload_queues: dict[str, deque[CheckpointUpload]] = {}
+        self.logging_names: set[str] = set()
         self.closed = False
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._client_lock = RLock()
@@ -275,39 +289,20 @@ class WandbExperimentTracker(ExperimentTracker):
     def submit_checkpoint_upload(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
         """Upload the checkpoint of ``event`` as a version of its artifact name, without waiting.
 
-        A thread of the pool reads the files at once (``prepare_checkpoint``). The version is logged only once the
-        upload of the same name that was submitted before it is done, and a failed upload logs nothing but still waits,
-        so that the versions of one name keep the order of their commits. The wait holds no thread of the pool: the
-        version is logged in the thread that ends the later of the two."""
+        A thread of the pool reads the files at once (``prepare_checkpoint``). The versions of one name are logged in
+        the order of their commits by one pool task at a time (``log_versions``): a version waits for the read of each
+        earlier version of its name, and a failed read logs nothing. No thread waits for a read, and the submitting
+        thread logs nothing."""
         name = checkpoint_artifact_name(event)
         with self._lock:
             if self.closed:
                 return
             if self.upload_executor is None:
                 self.upload_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reef-wandb-upload")
-            earlier = self.last_uploads.get(name)
-            # Done once the version is logged, or skipped after a failure, and never before ``earlier``.
-            logged: Future[None] = Future()
-            prepared = self.upload_executor.submit(self.prepare_checkpoint, event)
-            self.pending_uploads.setdefault(run_id, set()).add(logged)
-            self.last_uploads[name] = logged
-
-        def log_version(_: object = None) -> None:
-            try:
-                artifact = prepared.result()
-                if artifact is not None:
-                    with self._run_lock(run_id):
-                        run.log_artifact(artifact)
-            except Exception as exc:
-                logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
-            finally:
-                logged.set_result(None)
-
-        def after_prepare(_: object) -> None:
-            if earlier is None:
-                log_version()
-            else:
-                earlier.add_done_callback(log_version)
+            executor = self.upload_executor
+            upload = CheckpointUpload(run_id, run, executor.submit(self.prepare_checkpoint, event), Future())
+            self.upload_queues.setdefault(name, deque()).append(upload)
+            self.pending_uploads.setdefault(run_id, set()).add(upload.logged)
 
         def cleanup(done: Future[None]) -> None:
             with self._lock:
@@ -316,11 +311,41 @@ class WandbExperimentTracker(ExperimentTracker):
                     entries.discard(done)
                     if not entries:
                         self.pending_uploads.pop(run_id, None)
-                if self.last_uploads.get(name) is done:
-                    self.last_uploads.pop(name)
 
-        logged.add_done_callback(cleanup)
-        prepared.add_done_callback(after_prepare)
+        def start_logging(_: object) -> None:
+            with self._lock:
+                queue = self.upload_queues.get(name)
+                if name in self.logging_names or not queue or not queue[0].prepared.done():
+                    return
+                self.logging_names.add(name)
+            executor.submit(self.log_versions, name)
+
+        upload.logged.add_done_callback(cleanup)
+        upload.prepared.add_done_callback(start_logging)
+
+    def log_versions(self, name: str) -> None:
+        """Log the versions of ``name`` whose read ended, in their order, until the next one is still being read.
+
+        The read of that one starts this task again when it ends: its future is done before its callbacks run, so
+        either this loop sees it done, or the callback finds no task of ``name`` and starts one."""
+        while True:
+            with self._lock:
+                queue = self.upload_queues.get(name)
+                if not queue or not queue[0].prepared.done():
+                    self.logging_names.discard(name)
+                    if not queue:
+                        self.upload_queues.pop(name, None)
+                    return
+                upload = queue.popleft()
+            try:
+                artifact = upload.prepared.result()
+                if artifact is not None:
+                    with self._run_lock(upload.run_id):
+                        upload.run.log_artifact(artifact)
+            except Exception as exc:
+                logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
+            finally:
+                upload.logged.set_result(None)
 
     def wait_for_uploads(self, run_id: str | None = None) -> None:
         while True:

@@ -216,7 +216,40 @@ def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(
     first_read.set()
     tracker.close()
     assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == logged
-    assert tracker.last_uploads == {}
+    assert tracker.upload_queues == {} and tracker.logging_names == set()
+
+
+@pytest.mark.unit
+def test_a_long_run_of_checkpoints_behind_a_slow_one_is_all_logged(tmp_path: Path) -> None:
+    """Many checkpoints of one job read while the first is still read are all logged once it ends, in order, and the
+    tracker closes: the versions are logged in a loop, not in a chain of callbacks."""
+    checkpoints = []
+    for number in (1, 2):
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            if self.files == {"weights.txt": "w1"}:
+                assert first_read.wait(10)
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(dataclasses.replace(_event(commit_number=7), checkpoint=checkpoints[0]))
+    for number in range(3000):
+        tracker.record(dataclasses.replace(_event(commit_number=8 + number), checkpoint=checkpoints[1]))
+    first_read.set()
+    closing_thread = threading.Thread(target=tracker.close, daemon=True)
+    closing_thread.start()
+    closing_thread.join(60)
+    assert not closing_thread.is_alive(), "an upload never ended, so close waits for ever"
+    assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == ["w1"] + ["w2"] * 3000
 
 
 @pytest.mark.unit
