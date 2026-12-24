@@ -61,6 +61,21 @@ def test_services_with_wrong_clocks_agree_on_the_items_in_postgres(postgres_conf
         assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 1)
 
 
+def test_a_claim_that_samples_the_clock_again_gets_a_whole_lease(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        # The last sample is due again and an hour behind the server.
+        started = time.monotonic() - 120
+        database.clock.record(started, started, time.time() - 3600)
+        assert database.clock.due
+        queue.append(NewWork("jobs", "a", "math", "job", {}), now=0)
+        database.clock.record(started, started, time.time() - 3600)
+        taken = queue.take("jobs", "w", ["job"])
+        assert taken is not None and taken.lease_expires_at > queue.current_time()
+        assert queue.start("jobs", "a", "w").state == "running"
+
+
 def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, local):

@@ -466,7 +466,6 @@ class SQLWorkQueue(SQLWorkQueueBase):
             raise ValueError(f"unknown fair_group {fair_group!r}")
         if not kinds:
             return None
-        moment = self.database.moment(now)
         item = self.table
         conditions = list(self.takeable)
         any_takeable = self.any_takeable
@@ -478,12 +477,13 @@ class SQLWorkQueue(SQLWorkQueueBase):
             named = item.c.item_id.in_(sorted(item_ids))
             conditions.append(named)
             any_takeable = any_takeable.where(named)
-        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": moment}
+        look = {"look_queue": queue, "look_kinds": list(kinds)}
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
         with self.database.read() as connection:
             dialect = connection.dialect.name
-            if connection.execute(any_takeable, look).first() is None:
+            # The time is read inside each transaction, whose start can sample the clock again.
+            if connection.execute(any_takeable, {**look, "look_moment": self.database.moment(now)}).first() is None:
                 return None
         base_query = select(item).where(*conditions)
         order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
@@ -522,7 +522,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            found = connection.execute(query, look).mappings().first()
+            moment = self.database.moment(now)
+            found = connection.execute(query, {**look, "look_moment": moment}).mappings().first()
             if found is None:
                 return None
             chosen = item_from_row(found)
