@@ -33,6 +33,7 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.evaluation.activation import AlwaysActivate, NeverActivate, activation_reference
 from reef.protocol.base import ReefError
+from reef.storage.data.items import ItemConflictError
 from reef.storage.data.queries import ItemFilter
 
 
@@ -225,6 +226,30 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
             assert everything["trajectory_count"] == 3
+
+            # A conflict of the last rollout refuses only its own items: the rollouts before it stay.
+            creates: list[list[str]] = []
+
+            def rollout_of_item(item_id: str) -> str:
+                return item_id.rsplit(".", 1)[0]
+
+            def conflicting_create(owner, items):
+                creates.append([item.item_id for item in items])
+                if any(rollout_of_item(item.item_id) == rollout_of_item(creates[0][-1]) for item in items):
+                    raise ItemConflictError("a replay with other content")
+                return original_create(owner, items)
+
+            monkeypatch.setattr(store, "create", conflicting_create)
+            conflict = {"evaluation_id": evaluation_id, "name": "conflict"}
+            with pytest.raises(ItemConflictError):
+                await asyncio.to_thread(processor.start, "s", "s", "run-conflict", conflict)
+            monkeypatch.undo()
+            (conflicting,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-conflict")
+            stayed = store.query("s", ItemFilter(kind="trajectory", trajectory_set=conflicting.name), content=False)
+            earlier = [
+                item_id for item_id in creates[0] if rollout_of_item(item_id) != rollout_of_item(creates[0][-1])
+            ]
+            assert earlier and sorted(item.item_id for item in stayed) == sorted(earlier)
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),

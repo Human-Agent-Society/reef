@@ -24,13 +24,28 @@ from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.protocol.base import JsonValue, ReefError
-from reef.storage.data.items import NewItem
+from reef.storage.data.items import ItemConflictError, NewItem
 from reef.storage.data.sets import RECIPE_RUN_SOURCE_KEY_PREFIX
 from reef.storage.data.store import DataStore
 
 REQUEST_KEYS = frozenset({"evaluation_id", "name", "min_score"})
 #: The kind of the stored set that a run writes.
 TRAJECTORY_SET = "trajectory_set"
+
+
+def write_rollouts(store: DataStore, owner: str, rollouts: list[list[NewItem]]) -> None:
+    """Create the items of ``rollouts`` of ``owner`` in one ``create``. When it raises ``ItemConflictError``, create
+    the items of each rollout alone, in order: the rollouts before the one that conflicts stay, as when each rollout
+    had a ``create`` of its own, and the error of that one is raised."""
+    items = [item for rollout in rollouts for item in rollout]
+    if not items:
+        return
+    try:
+        store.create(owner, items)
+    except ItemConflictError:
+        for rollout in rollouts:
+            if rollout:
+                store.create(owner, rollout)
 
 
 class ScoredRolloutProcessor(TrajectoryProcessor):
@@ -81,7 +96,8 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             attributes={"title": name, "source": source},
         )
         read = kept = trajectory_count = 0
-        pending: list[NewItem] = []
+        # The items of each rollout that is not written yet, by rollout.
+        pending: list[list[NewItem]] = []
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
             score = None if result is None else result.score.value
@@ -96,20 +112,21 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 scenario, evaluation_id, item, every_attempt=False, include_records=False
             )
             scored = [trajectory for trajectory in trajectories if trajectory["extra"]["reef"]["evaluation"]["scored"]]
-            pending.extend(
-                NewItem(
-                    f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
-                    trajectory,
-                    {"kind": "trajectory", "trajectory_sets": [written.name]},
-                )
-                for conversation, trajectory in enumerate(scored)
+            pending.append(
+                [
+                    NewItem(
+                        f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
+                        trajectory,
+                        {"kind": "trajectory", "trajectory_sets": [written.name]},
+                    )
+                    for conversation, trajectory in enumerate(scored)
+                ]
             )
             trajectory_count += len(scored)
-            if len(pending) >= 200:
-                store.create(owner, pending)
+            if sum(len(items) for items in pending) >= 200:
+                write_rollouts(store, owner, pending)
                 pending.clear()
-        if pending:
-            store.create(owner, pending)
+        write_rollouts(store, owner, pending)
         self.results[(scenario, owner, run_id)] = {
             "set": written.name,
             "read": read,

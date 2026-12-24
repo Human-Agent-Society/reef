@@ -41,7 +41,7 @@ from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.data.items import StoredItem
+from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
@@ -1630,7 +1630,7 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
 
     from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
-    from reef.control.operations.data import sync_touched
+    from reef.control.operations.data import delete_item, sync_touched
     from reef.control.operations.data_transfer import run_export
     from reef.core.work.data import DataExportRequest
     from reef.protocol.records import AgentRecord, RequestType
@@ -1757,3 +1757,10 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         assert run_export(data, FakeWriters(), three).items == 3
         assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
         assert held == [0, 1]
+
+        # A delete that another write overlapped answers not found, after it syncs the scenario that uses the item.
+        monkeypatch.setattr(store, "delete", lambda owner, item_id: False)
+        requested = queue.seq
+        with pytest.raises(ItemNotFoundError, match="another write deleted or replaced item 's/rec-1'"):
+            delete_item(data, "acme", "s/rec-1")
+        assert queue.seq == requested + 1
