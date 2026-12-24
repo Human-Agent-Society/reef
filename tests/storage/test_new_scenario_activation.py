@@ -22,21 +22,15 @@ from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
-
 TOKEN = "service-token"
-
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
-
 NEVER = {"module": "never", "config": {}}
-
 
 ALWAYS = {"module": "always", "config": {}}
 
-
 EVALUATED = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
-
 
 OWN_RULE = {"module": "tests.support.activation_rule_plugin:ScoredRule"}
 
@@ -137,3 +131,24 @@ def test_a_creation_whose_first_load_fails_keeps_the_rule(start: Start, monkeypa
             patch.setattr(dispatcher.lifecycle.registry.factory, "recover_scenario", fail)
             assert post(dispatcher, "/reef/scenarios", body)[0] == 400
         assert dispatcher.storage.read_settings("math").activation == NEVER
+
+
+@pytest.mark.parametrize("key", ["recipe", "samples_config", "training_mode"])
+def test_a_scenario_has_no_recipe_no_samples_config_and_no_training_mode(start: Start, monkeypatch, key) -> None:
+    with closing(start()) as dispatcher:
+        changes = stored_changes(dispatcher, monkeypatch)
+        # The keys are unknown, whatever their value is.
+        for value in (None, {}):
+            status, answer = post(dispatcher, "/reef/scenarios", {"name": "math", key: value})
+            assert status == 400 and key in str(answer)
+        assert not dispatcher.scenarios.has("math") and changes == []
+
+        status, created = post(dispatcher, "/reef/scenarios", {"name": "math"})
+        assert status == 201 and key not in created
+        before = dispatcher.storage.read_settings("math")
+        changes.clear()
+        for value in (None, {}):
+            assert post(dispatcher, "/reef/scenarios/math/update", {key: value})[0] == 400
+        assert dispatcher.storage.read_settings("math") == before and changes == []
+        assert key not in dispatcher.settings.scenario_settings("math")
+        assert key not in dispatcher.training_status.build()["scenarios"]["math"]

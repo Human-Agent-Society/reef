@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock
 
-from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, select
+from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
@@ -31,7 +31,7 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import ScenarioSettings, StoredRecipeError
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -50,6 +50,7 @@ from reef.storage.sql.scenario.evaluations import (
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.schema import (
+    RECIPE_SETTING,
     SCENARIO_FIRST_VERSION,
     SCENARIO_SCHEMA_STEPS,
     SCENARIO_VERSION_TABLE,
@@ -116,6 +117,7 @@ class PostgresRecordDatabase:
                     hashlib.sha256(f"reef-record-schema:{schema}".encode()).digest()[:8], "big", signed=True
                 )
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
+                self.refuse_stored_recipes(connection)
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 upgrade_schema(
                     connection,
@@ -133,6 +135,23 @@ class PostgresRecordDatabase:
     @property
     def schema(self) -> str:
         return self._schema
+
+    def refuse_stored_recipes(self, connection: Connection) -> None:
+        """Raise ``StoredRecipeError`` with the name of each scenario that is not archived and stores a recipe. It reads
+        columns that every version of the tables has, so it runs before the upgrade of the tables."""
+        inspector = inspect(connection)
+        if not all(
+            inspector.has_table(table.name, schema=self._schema) for table in (self._stores, self.settings_table)
+        ):
+            return
+        names = connection.scalars(
+            select(self._stores.c.name)
+            .join(self.settings_table, self.settings_table.c.storage_id == self._stores.c.storage_id)
+            .where(self._stores.c.active_key.is_not(None), self.settings_table.c.name == RECIPE_SETTING)
+            .order_by(self._stores.c.name)
+        ).all()
+        if names:
+            raise StoredRecipeError(names)
 
     def read_settings(self, name: str) -> ScenarioSettings:
         """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""

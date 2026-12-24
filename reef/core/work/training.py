@@ -206,7 +206,6 @@ CHECKS_CONTRACT = QueueContract(
     {
         ASKED_AT_KEY: "A number: the time in seconds when control last asked for the answer. The check worker drops "
         "a job or artifact check that control did not ask for within UNASKED_CHECK_SECONDS.",
-        ANSWER_READ_KEY: "A boolean: true once control read the answer, so that a later submit of the job asks "
-        "again.",
+        ANSWER_READ_KEY: "A boolean: true once control read the answer, so that a later submit of the job asks again.",
     },
 )

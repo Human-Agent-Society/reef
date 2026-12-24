@@ -5,7 +5,6 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from aiohttp import ClientPayloadError, web
@@ -23,7 +22,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.http.wire import ROLLOUT_HEADER
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.harness.adapters import get_adapter
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import HttpInferenceHandler
@@ -527,20 +525,6 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
     current = dispatcher.lifecycle.registry.get(scenario)
     current.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
     dispatcher.lifecycle.scenario_committed(current)
-
-
-@pytest.mark.unit
-def test_a_commit_asks_the_samples_service_for_a_selection_of_each_trainer_that_trains(
-    dispatcher_stack, tmp_path
-) -> None:
-    # A commit can end a job, and the job's end can make background work due, such as the next round of generated
-    # tasks. No record arrives to ask the samples service for it.
-    dispatcher = dispatcher_stack.enter_context(weight_dispatcher(tmp_path))
-    trains = SimpleNamespace(component="weights", trainer=SimpleNamespace(trains=True))
-    idle = SimpleNamespace(component="harness", trainer=SimpleNamespace(trains=False))
-    dispatcher.lifecycle.scenario_committed(SimpleNamespace(name="chat", trainers=(trains, idle)))
-    [selection] = dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="chat")
-    assert selection.payload == {"scenario": "chat", "component": "weights"}
 
 
 def serving_weight_dispatcher(tmp_path, *, training: bool = False) -> Dispatcher:

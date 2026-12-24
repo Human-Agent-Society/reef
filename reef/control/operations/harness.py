@@ -301,8 +301,7 @@ def locked_file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Iterator
     with dispatcher.lifecycle.access.locked(scenario_name) as scenario:
         if scenario.components.files_component is None:
             raise ArtifactNotFoundError(
-                f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness "
-                "evolution recipe on a deployment with a harness section."
+                f"scenario {scenario_name!r} serves no files: the deployment has no harness section"
             )
         yield scenario
 
@@ -331,8 +330,7 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
-            "on a deployment with a harness section."
+            f"scenario {scenario.name!r} serves no files: the deployment has no harness section"
         )
     files = (
         component_files(scenario.components, artifact, component)
@@ -342,8 +340,8 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     if files is None:
         raise ArtifactNotFoundError(
             f"scenario {scenario.name!r} serves no files: snapshot {artifact.ref.revision!r} holds no "
-            "harness tree. A root snapshot made from the default start holds the recipe's evolution.seed, so an empty seed serves "
-            "nothing until a step publishes a tree."
+            "harness tree. The default start of a harness is an empty tree: the scenario serves files after an import "
+            "or a training step makes a tree."
         )
     artifact_id = scenario.components.component_artifact(artifact, component).artifact_id
     catalog = scenario.artifact_catalog.artifacts()

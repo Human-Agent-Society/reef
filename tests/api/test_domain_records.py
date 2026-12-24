@@ -118,11 +118,6 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
     control.lifecycle.registry.get_or_create("s")
     assert data.lifecycle.publisher is None
 
-    def unexpected_control_work(current):
-        pytest.fail("Data must not schedule Control work after appending a record")
-
-    monkeypatch.setattr(data.records, "process_accepted_records", unexpected_control_work)
-
     async def run():
         async with TestClient(TestServer(record_app(data))) as client:
             item = record("first")
@@ -282,8 +277,6 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
         return original(dispatcher, action, body)
 
     monkeypatch.setattr("reef.data.routes.record_operation", observed)
-    wakeups = []
-    monkeypatch.setattr(control.records, "process_accepted_records", lambda current: wakeups.append(current.name))
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -315,7 +308,6 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert len(page["records"]) == 3
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
-                    assert wakeups == ["s", "s"]
                     assert await asyncio.to_thread(control.records.read_record, "s", "no-record") is None
                     with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
                         await asyncio.to_thread(control.records.read_record, "gone", "first")

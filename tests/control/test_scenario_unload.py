@@ -107,7 +107,7 @@ def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
     assert current is not None
     dispatcher.records.accept_records(scored_pair(name, step))
     dispatcher.records.accept_request(name, train_body(), request_id=f"request-{step}")
-    wait_until(lambda: current.commit_number == 3 * step and not current.trainer.holds_untrained_records())
+    wait_until(lambda: current.commit_number == 3 * step and not current.trainer.holds_waiting_work())
     return current
 
 
@@ -118,7 +118,7 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         before = trained(dispatcher, "math", 1)
         artifacts = before.snapshot_queries.snapshot_rows(before.commit_number)
 
-        # The samples of the step's records come from the samples queue, so the scenario is idle a moment later.
+        # The worker ends its cycle after the commit, so the scenario is idle a moment later.
         wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
         assert loaded_names(dispatcher) == []
         assert [row["scenario"] for row in dispatcher.scenarios.list()] == ["math"]
@@ -131,6 +131,22 @@ def test_idle_scenario_unloads_and_loads_again_with_its_history(tmp_path) -> Non
         assert [row["agent_record_id"] for row in dispatcher.records.read_records("math")["records"]] == ["i1", "r1"]
         # The reloaded scenario trains on, with a new local worker.
         trained(dispatcher, "math", 2)
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_records_that_no_request_trains_do_not_keep_a_scenario_loaded(tmp_path) -> None:
+    dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
+    try:
+        for index in (1, 2):
+            dispatcher.records.accept_records(scored_pair("math", index))
+        current = dispatcher.lifecycle.registry.require("math")
+        assert current.trainer.trains and not current.trainer.holds_waiting_work()
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
+        assert loaded_names(dispatcher) == []
+        # No job trained them, and a request of the reloaded scenario trains.
+        trained(dispatcher, "math", 1)
     finally:
         dispatcher.close()
 
@@ -168,12 +184,12 @@ def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> N
         monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
         current = dispatcher.lifecycle.registry.get_or_create("math")
         assert current is not None and current.training_requests is not None
-        assert not current.trainer.holds_untrained_records()
+        assert not current.trainer.holds_waiting_work()
         current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
         current.refresh_requests()
 
         # The trainer holds the request, so the refusal does not come from a lock that a cycle holds.
-        assert current.trainer.holds_untrained_records()
+        assert current.trainer.holds_waiting_work()
         assert not dispatcher.lifecycle.scenario_is_idle(current)
         assert not dispatcher.lifecycle.unload_if_idle("math")
         assert loaded_names(dispatcher) == ["math"]

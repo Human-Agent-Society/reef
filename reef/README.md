@@ -36,7 +36,7 @@ protocol definitions within Reef.
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
 - **`assembly/`**: the list of the parts that build a Reef service, for a deployment that hosts Reef in a process of its own: the settings, the stores, the application and its dispatcher, and the backends from the settings. It defines nothing.
 - **`plugins/`**: the catalog of what code outside Reef can write: one module for each kind of plugin, with its base classes, their values and errors, and the built-in classes. It defines nothing. `docs/reference/plugins.rst` is made from it.
-- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: a recipe's pipeline in memory, a recipe file loaded as control loads it, one generation of a task generator, and a Slime save root with a saved rollout.
+- **`testing/`**: tools for the tests of code on Reef, with no server or GPU, such as a Slime save root with a saved rollout.
 
 ### Control
 
@@ -58,15 +58,15 @@ Manages the scenarios and runs their training in the background.
 
 The features: samples, training, evaluation, serving and agents.
 
-- **`samples/`**: picks the records to train on and turns them into samples: the samples class that a recipe
-  writes, and the stage that Reef runs around it.
-  - `service/`: runs record selections, makes samples and generates tasks using `core/work/samples.py`.
-  - `generated_tasks/`: the samples class of a recipe that trains on generated tasks, with its task generator contract and
+- **`samples/`**: picks the records to train on and turns them into samples: the samples class of a trainer,
+  and the stage that Reef runs around it.
+  - `service/`: queues record sets with the messages of `core/work/samples.py`, and reads a trainer's records.
+  - `generated_tasks/`: the samples class that trains on generated tasks, with its task generator contract and
     training pool.
-  - `generator/`: a process that `reef serve` starts beside the services. It uses `core/http/generator.py` to exchange tasks and rollouts.
+  - `generator/`: the client of a task generator that runs as its own service. It uses `core/http/generator.py`.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
-  - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
+  - `jobs/`: puts samples together into the data of one training job.
   - `slime_backend/`: validates Slime jobs and runs them in a driver process; a job that directly continues the last one trains in that job's driver, on the same workers.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.

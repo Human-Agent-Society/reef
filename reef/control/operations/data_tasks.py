@@ -151,7 +151,7 @@ def store_task_items(
     if not isinstance(metadata, Mapping) or metadata.get("kind", "task") != "task":
         raise ValueError("the metadata of task items is an object whose kind is task")
     scenarios = check_scenarios(metadata.get("scenarios", {}), "task")
-    new_uses = {scenario: [new_use("task", split) for _ in tasks] for scenario, split in scenarios.items()}
+    new_uses = {scenario: [new_use("task") for _ in tasks] for scenario in scenarios}
     check_uses(data, owner, new_uses)
     store = data.require_store()
     stored = store.create(owner, [NewItem(name, files, {**metadata, "kind": "task"}) for name, files in tasks])

@@ -28,16 +28,15 @@ own builds them the same way. A plugin does not need this module: it needs the m
   and waits a limited time for their running work, before ``stop``. ``DataExport`` is the export of the data queue, whose worker is
   ``DataWorker`` in ``reef.plugins.work_queue``.
 - The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
-  ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and
-  ``recipe_sources`` the host and the sources of the recipes.
+  ``training_backend_facts`` and ``build_training_component`` the training backend, and
+  ``recipe_sources`` the store of the recipe sources.
 """
 
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
-from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
+from reef.control.api.app import get_dispatcher, own_dispatcher
 from reef.control.api.routes.data import download_seconds
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
 from reef.core.config import config_metadata, config_option
 from reef.core.errors import RequestStatusError
@@ -97,12 +96,10 @@ __all__ = [
     "config_option",
     "download_seconds",
     "get_dispatcher",
-    "get_recipe_calls",
     "load_service_settings",
     "open_coordination",
     "own_dispatcher",
     "postgres_url",
-    "recipe_host",
     "recipe_sources",
     "service_application",
     "training_backend_facts",

@@ -24,7 +24,7 @@ class TrainerStores:
     Purpose: control decides the value once for each scenario
     (``reef.control.scenario.factory_recovery.decided_trainer_stores``) and stores it
     (``ScenarioStorage.keep_trainer_stores``). It stores no value with an unknown owner. Every later load reads it, so
-    the mount of a recipe, or a training backend that goes and comes back, gives no trainer the stores of another one.
+    a training backend that goes and comes back gives no trainer the stores of another one.
     """
 
     owner: str | None

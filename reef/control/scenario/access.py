@@ -11,7 +11,6 @@ from threading import Lock, Thread, current_thread
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.storage.scenario.commits import UNLOCATED_SNAPSHOT
-from reef.storage.scenario.store import recipe_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ class ScenarioAccess:
     The dispatcher creates one access manager for its ``registry``, the loaded scenarios and
     their locks. Its services use ``locked`` to hold an instance during a read or change.
     ``runs_control`` is true when this process owns the newest commits. Other processes check
-    for newer commits and changed recipes and share one pending load per scenario.
+    for newer commits and share one pending load per scenario.
 
     Under ``lock``, ``loads`` maps a scenario name to its pending future and ``threads`` tracks
     workers through cleanup. Both start empty. A worker removes the name before completing
@@ -69,25 +68,16 @@ class ScenarioAccess:
             yield self.registry.require(scenario)
 
     def newer(self, current: Scenario) -> Future[None] | None:
-        """The load of the instance of ``current``'s scenario at its newest commit and with its stored recipe: the
-        one that runs, else one that starts now. None when ``current`` is at the newest commit and runs the stored
-        recipe (``ScenarioSettings.recipe``, which control changes without a commit), or after ``close``.
+        """The load of the instance of ``current``'s scenario at its newest commit: the one that runs, else
+        one that starts now. None when ``current`` is at the newest commit, or after ``close``.
 
         Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
         new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
         """
         history = current.store.history()
-        settings = self.registry.storage.read_settings(current.name)
-        behind = bool(history) and history[-1].commit_number > current.commit_number
-        recipe_changed = recipe_sha256(settings.recipe) != current.recipe_sha256
-        if not behind and not recipe_changed:
+        if not history or history[-1].commit_number <= current.commit_number:
             return None
-        if (
-            behind
-            and not recipe_changed
-            and current.store.durable
-            and settings.samples_config == current.samples_config
-        ):
+        if current.store.durable:
             new_records = tuple(record for record in history if record.commit_number > current.commit_number)
             contiguous = bool(new_records) and all(
                 record.commit_number == current.commit_number + offset + 1 for offset, record in enumerate(new_records)
@@ -101,6 +91,7 @@ class ScenarioAccess:
                 for record in new_records
             )
             if incremental:
+                settings = self.registry.storage.read_settings(current.name)
                 with current.commits.publication_lock:
                     for record in new_records:
                         if record.selection is not None:

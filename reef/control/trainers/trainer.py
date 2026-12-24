@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from threading import Lock
@@ -37,7 +36,6 @@ from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskReads, TaskStorage
-from reef.storage.scenario.record_items import used_records
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, TrainerSamples, memory_samples
 from reef.train.component import ScenarioRoot
@@ -282,8 +280,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         #: Whether the last job that the trainer tried to submit waits for the training component's check
         #: (``JobCheckPendingError``): the worker then polls, and the next poll submits the job again.
         self.job_check_waits = False
-        #: False while the scenario changes its recipe, and after it: the next instance takes the jobs (``stop_jobs``).
-        self.takes_jobs = True
         # The result of the last pending commit that went on record: committing it again is a second commit.
         self.recorded_result: TrainingCommit | None = None
         self._lock = Lock()
@@ -298,10 +294,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         self.data.close()
 
     def operational_metrics(self) -> dict[str, float | int]:
-        """Sample backlog and execution separately; a job of reserved data can be running.
+        """Reserved work and execution separately; a job of reserved data can be running.
 
-        Unread records are not necessarily trainable. Pipeline counts retain
-        their recipe-defined names rather than being guessed into a queue depth.
         A busy pipeline omits its gauges for this sample instead of blocking
         execution metrics behind record push or commit work.
         """
@@ -317,15 +311,9 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         if not self._lock.acquire(blocking=False):
             return values
         try:
-            values["records/unread_count"] = self._records.count(self.scenario, after_sequence=self._data_sequence)
-            oldest = self._records.replay_page(self.scenario, after_sequence=self._data_sequence, limit=1)
-            values["records/oldest_unread_age_seconds"] = (
-                max(0.0, time.time() - oldest[0][1].created_at) if oldest else 0.0
-            )
             values["training/reserved_job_data"] = int(
                 self.pending_commit is not None and self.pending_commit.data is not None
             )
-            values["training/auto_enabled"] = int(self._pipeline.context.training_mode == "auto")
             pipeline_metrics = {
                 **self._pipeline.status(),
                 "job_samples": self.job_samples,
@@ -341,11 +329,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
     @property
     def scenario(self) -> str:
         return self._scenario
-
-    def set_training_mode(self, training_mode: str) -> None:
-        """Serialize mode selection with record push and job data reservation (``TrainingPipeline.set_training_mode``)."""
-        with self._lock:
-            self._pipeline.set_training_mode(training_mode)
 
     def consumed_among(self, ids: Iterable[str]) -> frozenset[str]:
         """The IDs among ``ids`` that a commit of this trainer consumed, or that its recovery read as consumed."""
@@ -413,31 +396,13 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
         job of a request that names ``train_from`` (``JobLoop.accepts_job``). A failed request submits no job
         (``TrainerJobs.skip_failed_request``): it needs no start and waits for no job. The caller holds the lock."""
-        if self._job_loop is None or not self.takes_jobs:
+        if self._job_loop is None:
             return False
         request = self._pipeline.sample_reads.next_request()
         if request is not None and self._pipeline.requests.failure(request.id) is not None:
             return True
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
-
-    def stop_jobs(self, *, jobs_continue: bool) -> bool:
-        """Take no job any more, and return True. Return False and change nothing while a job is being submitted, up to
-        its commit: another instance of the scenario would not know the job. Do so too while a job runs, unless
-        ``jobs_continue``: the next instance of the scenario polls the jobs of this trainer's component."""
-        with self._lock:
-            pending = self.pending_commit
-            if pending is not None and pending.data is not None:
-                return False
-            if self._job_loop is not None and JobLoopState.from_dict(self._state).jobs and not jobs_continue:
-                return False
-            self.takes_jobs = False
-            return True
-
-    def take_jobs(self) -> None:
-        """Take jobs again after ``stop_jobs``."""
-        with self._lock:
-            self.takes_jobs = True
 
     def job_slot_free(self) -> bool:
         """Whether ``reserve_job`` can give job data now: data is reserved, or the trainer accepts a job."""
@@ -474,12 +439,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         return self._job_loop
 
     @property
-    def has_training_start(self) -> bool:
-        """Whether this trainer can start a job without a per-job artifact."""
-        with self._lock:
-            return self.trains and JobLoopState.from_dict(self._state).start is not None
-
-    @property
     def has_trained(self) -> bool:
         """Whether the trainer's committed state names a job: one that runs, or one that ended."""
         with self._lock:
@@ -506,41 +465,18 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                 return True
             return self.trains and self._pipeline.sample_reads.holds_job_data(self.job_samples)
 
-    def holds_untrained_records(self) -> bool:
-        """Whether this trainer has records that its jobs would still train on.
-
-        That is the case when rows are unread, job data is ready or reserved,
-        or a background job runs. A trainer that trains nothing (``trains``
-        is False) has none. The rows that the pipeline keeps for later job data do
-        not count, because a rebuilt trainer reads them again from storage.
-        """
+    def holds_waiting_work(self) -> bool:
+        """Whether this trainer has work that needs its scenario loaded: a commit in preparation, a waiting request
+        whose job data can be built, or background work. A trainer that trains nothing (``trains`` is False) has
+        none. Records alone are no work: a job trains only what its request names."""
         if not self.trains:
             return False
         with self._lock:
-            if (
+            return (
                 self.pending_commit is not None
                 or self._pipeline.background_jobs_running()
                 or self._pipeline.sample_reads.holds_job_data(self.job_samples)
-            ):
-                return True
-            if self._pipeline.sample_reads.has_unread_samples():
-                return True
-            if self._records.has_records(self.scenario, after_sequence=self._data_sequence):
-                return True
-            samples = self._pipeline.store.store
-            used = used_records(
-                samples.data, samples.owner, self.scenario, after_sequence=self._used_sequence, limit=1
             )
-            return bool(used[1])
-
-    def next_job_listing(self) -> Mapping[str, Any]:
-        """The trainer's training mode and the samples of its next automatic job (``TrainingPipeline.next_job_listing``)."""
-        with self._lock:
-            self._pipeline.sample_reads.read_store()
-            return {
-                "training_mode": self._pipeline.context.training_mode,
-                "samples": list(self._pipeline.sample_reads.next_job_listing()),
-            }
 
     def check_request(self, request: TrainingRequest) -> None:
         """Raise ``ValueError`` unless this trainer can run ``request`` (``TrainingPipeline.check_request``)."""

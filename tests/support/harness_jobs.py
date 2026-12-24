@@ -5,7 +5,7 @@ deployment's model binding, a pi seed tree, an in-memory artifacts reader of
 one component, and a harness training component and a backend. Tasks run the
 fake binary through the real adapter path, so render, launch and the
 trajectory read are the production code. ``harness_jobs`` gives the settings
-that a training request names in ``parameters.harness`` (``HarnessJobs``) and
+of the jobs (``HarnessJobs``) and
 the live objects of a deployment with a harness section. No recipe takes part.
 ``traced`` makes trace samples of prompts; ``job_services`` gives a method
 that runs on a workspace of its own the backend's services.
@@ -142,8 +142,7 @@ TASKS = ("task one",)
 class HarnessJobs:
     """What the training requests of a test give each harness job, and the tree that the test's scenario starts from.
 
-    Values: ``settings`` are the settings of each job, which a request names in ``parameters.harness``. ``seed`` is
-    the tree of the scenario's root snapshot.
+    Values: ``settings`` are the settings of each job. ``seed`` is the tree of the scenario's root snapshot.
     Purpose: ``harness_jobs`` makes one beside the live objects that run its jobs. ``HarnessJobs()`` is the one that it
     makes when a test gives it no evaluation, limits or seed.
     """
@@ -155,7 +154,10 @@ class HarnessJobs:
 
     @property
     def parameters(self) -> dict[str, Any]:
-        """The ``parameters`` of a training request of these jobs."""
+        """The ``parameters`` of a training request of these jobs. A request names only the method: the test's
+        component runs a job of ``TEST_METHOD`` with the objects of ``settings`` (``add_test_objects``)."""
+        if self.settings.method == TEST_METHOD:
+            return {"objective": TEST_METHOD}
         return {"harness": self.settings.to_json()}
 
 
@@ -242,16 +244,26 @@ def harness_live(
         agent=agent,
         worker_executor=worker_executor,
     )
-    component.add_job_objects(
+    add_test_objects(
+        component,
         JobObjects(
             settings,
             resolve_method(method),
             None if score is None else resolve_task_scorer(score),
             collector,
             policy_class or POLICY_CLASSES[settings.evaluation.policy],
-        )
+        ),
     )
     return replace(live, harness=component, harness_models=models_of_live)
+
+
+def add_test_objects(component: HarnessTrainingComponent, objects: JobObjects) -> None:
+    """Have ``component`` run the jobs of the settings of ``objects`` with ``objects``. A request's
+    ``parameters.objective`` names a method without an evaluation, so a job of ``TEST_METHOD`` that names nothing else
+    gets the same objects, with their evaluation."""
+    component.add_job_objects(objects)
+    if objects.settings.method == TEST_METHOD:
+        component.built_objects[HarnessJobSettings.of_parameters({"objective": TEST_METHOD}).key()] = objects
 
 
 def rebuilt_live(
@@ -281,13 +293,14 @@ def rebuilt_live(
         agent=component.agent,
         worker_executor=changes.pop("worker_executor", component.worker_executor),
     )
-    rebuilt.add_job_objects(
+    add_test_objects(
+        rebuilt,
         replace(
             objects,
             settings=settings,
             scorer=changes.pop("scorer", objects.scorer),
             policy_class=policy_class or POLICY_CLASSES[settings.evaluation.policy],
-        )
+        ),
     )
     if changes:
         raise TypeError(f"unknown changes: {sorted(changes)}")
@@ -359,7 +372,7 @@ def objects_of(holder: LiveObjects | HarnessTrainingComponent) -> JobObjects:
     """The one set of job objects that the harness training component ``holder`` (or that ``holder`` holds) has
     built or been given."""
     component = harness_component(holder) if isinstance(holder, LiveObjects) else holder
-    (objects,) = component.built_objects.values()
+    (objects,) = {id(built): built for built in component.built_objects.values()}.values()
     return objects
 
 

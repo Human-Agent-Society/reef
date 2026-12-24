@@ -71,7 +71,7 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         monkeypatch.setattr(
             dispatcher.lifecycle.registry.get_or_create("delivery").repository, "materialize", fail_materialize
         )
-        with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
+        with pytest.raises(ArtifactNotFoundError, match="the deployment has no harness section"):
             harness_manifest(dispatcher, "delivery")
 
 

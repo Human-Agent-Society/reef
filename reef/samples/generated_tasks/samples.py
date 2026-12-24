@@ -2,15 +2,13 @@
 
 The trainer's record selection, in control, feeds ``GeneratedTaskSamples`` the records, the time (``advance``) and the
 end of each job (``job_ended``). When a round is due, the stage makes a ``TaskGenerationRound`` and submits it as one
-generation job through its ``GenerationRequests``: control queues it as a ``generate_tasks`` item, which the samples
-service runs (``reef.samples.service.generating``), so the stage owns no thread. The job generates the tasks,
+generation job through its ``GenerationRequests``, so the stage owns no thread. The job generates the tasks,
 validates them, and publishes each valid task with its train/eval split in the scenario's task store
 (``generation.py``).
 
 The stage hands each train task of a complete generation to the pipeline
 (``made_samples``), which saves it as a task item that the scenario uses (``stage_item_id``). The
-tasks then train like any other sample: ``GeneratedTaskJobData`` (``reef.train.jobs.generated_tasks``) makes
-one task job of the next job's tasks, and the commit that submits the job counts them trained. The training
+tasks then train like any other sample: the jobs class makes one task job of the next job's tasks, and the commit that submits the job counts them trained. The training
 component rolls the tasks out on its own sampler and trains on their rollouts; Reef runs no rollout of them. When
 the job's end commits, the stage saves the result of each task of that job, and of an earlier job that a new training start
 cancelled, that has none, from the job's metrics; a task of a later job gets its result at that job's end. When

@@ -27,7 +27,7 @@ from reef.core.messages import (
     read_texts,
     stored_object,
 )
-from reef.core.work.queue import HELD_STATES, QueueContract, WorkItem, WorkKind
+from reef.core.work.queue import QueueContract, WorkKind
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.samples import Sample, sample_from_dict, sample_to_dict
 
@@ -494,26 +494,6 @@ def selection_key(scenario: str, component: str) -> str:
     return f"{RECORD_SELECTION_KIND}:{scenario}:{component}"
 
 
-def selection_triggers(item: WorkItem) -> list[JsonValue]:
-    """The triggers of the selection ``item``, each ``{"name", "at"}``, oldest first; empty for an older item."""
-    found = sorted(
-        (at, name.removeprefix(TRIGGER_METADATA_PREFIX))
-        for name, at in item.metadata.items()
-        if name.startswith(TRIGGER_METADATA_PREFIX) and isinstance(at, (int, float))
-    )
-    return [{"name": name, "at": at} for at, name in found]
-
-
-def running_progress(item: WorkItem) -> SelectionProgress | None:
-    """The counts so far of the attempt of the selection ``item`` that runs now; None when ``item`` is not held or
-    its attempt wrote no counts yet. The counts of an earlier attempt do not count."""
-    progress = item.metadata.get(PROGRESS_METADATA_KEY)
-    if item.state not in HELD_STATES or not isinstance(progress, dict):
-        return None
-    counts = SelectionProgress.from_json(progress)
-    return counts if counts.attempt == item.attempt_count else None
-
-
 @dataclass(frozen=True)
 class ProducedSamples(Message):
     """The result of a ``record_selection`` item: what one record selection did.
@@ -627,10 +607,3 @@ SAMPLES_CONTRACT = QueueContract(
         "background work. The samples worker doubles it for the next look while nothing changes.",
     },
 )
-
-
-def service_item_component(item: WorkItem) -> str:
-    """The component of the trainer that ``item``, a ``make_samples`` or ``generate_tasks`` item, works for."""
-    if item.kind == GENERATE_TASKS_KIND:
-        return GENERATE_TASKS_KIND_CONTRACT.payload_of(item).component
-    return MAKE_SAMPLES_KIND_CONTRACT.payload_of(item).component

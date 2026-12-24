@@ -1,9 +1,7 @@
 """Samples: one generation of tasks, and the generations that the task store holds.
 
 ``GeneratedTaskSamples`` (``samples.py``) submits a ``GenerationJob`` when a round is due, through its
-``GenerationRequests``: the samples service runs the job with ``GenerationRunner``
-(``reef.samples.service.generating.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
-job:
+``GenerationRequests``: ``LocalGenerations`` runs it at once with ``GenerationRunner``. A generation job:
 
 1. Asks the generator for tasks, with the round's source sessions when the round has any.
 2. Saves the candidates in the scenario's task store, and validates each task with the generator.
@@ -351,8 +349,7 @@ class GenerationRunner:
     ``split_seed`` is a non-bool int. ``unsaved_results`` is a FIFO queue of TaskRolloutResult values whose saves
     failed; it may be empty and contain repeated task names, since the store keeps only each task's first result.
 
-    Purpose: the samples service runs each job of a ``generate_tasks`` item with a runner that it builds for the item
-    (``reef.samples.service.generating.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
+    Purpose: ``LocalGenerations`` runs each job with the stage's own runner. The runner
     writes candidates, validation results, task publications and delivery markers. The stage reads them to schedule
     rounds and emit samples. The stage's job-end path calls ``save_result`` on its own runner, and saves the results
     that failed again before it asks for a delivery (``save_unsaved_results``). The scenario session owns and closes
@@ -668,8 +665,8 @@ class GenerationRequests(ABC):
     ``submit`` takes a job; ``poll`` returns how each job that ended since the last poll ended: a
     ``GenerationOutcome`` or ``DeliveryOutcome`` with the job's receipt, or ``Failed`` for a job that did not finish.
     Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) to its
-    ``LaterGenerations`` and polls them (``finished_rounds``). Control runs them: ``LocalGenerations`` runs each job in
-    control's process, and ``reef.samples.service.generating.QueuedGenerations`` sends it to the samples service.
+    ``LaterGenerations`` and polls them (``finished_rounds``). ``LocalGenerations`` runs each job in
+    the process of the pipeline.
     """
 
     @abstractmethod

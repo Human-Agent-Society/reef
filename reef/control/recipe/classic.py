@@ -18,7 +18,6 @@ from itertools import batched
 from typing import Any
 
 from reef.control.recipe.activation import ScenarioActivation
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.interface.algorithm import (
     ControlQueries,
     RecipeAlgorithm,
@@ -58,9 +57,9 @@ from reef.control.recipe.interface.events import (
     TrainingRequested,
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
-from reef.control.recipe.stages import NamedStage, PipelineSettings
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import Activate, ActivationRule, ArtifactEvaluated, ArtifactMade, KeepInactive
-from reef.core.plugins import PluginConfigError, class_reference
+from reef.core.plugins import class_reference
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import Failed
 from reef.protocol.base import JsonValue
@@ -166,21 +165,12 @@ class ClassicRecipe(RecipeAlgorithm):
         self.skipped: set[str] = set()
 
     @classmethod
-    def of(cls, recipe: Recipe, context: PipelineContext) -> ClassicRecipe:
-        """The classic recipe of the recipe value ``recipe``, with its stage classes built for ``context``."""
-        return cls.from_stages(recipe.stages(), context, recipe.activation_rule())
-
-    @classmethod
     def from_stages(
         cls, stages: PipelineSettings, context: PipelineContext, rule: ActivationRule | None = None
     ) -> ClassicRecipe:
         """The classic recipe of ``stages``: each class from its config, built for ``context``, the jobs class with
         the samples class, and the stages' staleness bound. A jobs class whose every job is a task job
-        (``Jobs.task_jobs_only``) judges no sample stale: a task rolls out with the weights that train it. Control
-        applies that rule when it loads a recipe (``WeightTrainingRecipe.max_artifact_lag``), except to a jobs class
-        of a recipe source, which it does not import; so the recipe applies it here too."""
-        if isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
-            raise PluginConfigError("a stage of a recipe source builds only in a recipe process, from the source")
+        (``Jobs.task_jobs_only``) judges no sample stale: a task rolls out with the weights that train it."""
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )

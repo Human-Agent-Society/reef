@@ -11,9 +11,8 @@ from typing import Any, cast
 
 import pytest
 
-from reef.core.activation import MadeArtifact
 from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import (
     ComparePolicy,
@@ -103,18 +102,6 @@ def test_the_sides_of_a_class_are_a_start_of_candidate_then_current() -> None:
 
             def accepts(self, scores: VersionScores) -> bool:
                 return True
-
-
-@pytest.mark.unit
-def test_one_evaluation_class_decides_for_a_weight_recipe() -> None:
-    weights = MadeArtifact("weights")
-    # Without sides: the class decides when training makes the version, and no evaluation is needed.
-    at_once = EvaluationActivation(EveryVersion())
-    assert not at_once.reads_scores() and at_once.activates(weights)
-    # With the candidate's scores: the version waits for its evaluation.
-    gated = EvaluationActivation(HalfOrMore())
-    assert gated.reads_scores() and not gated.activates(weights)
-    assert gated.accepts(VersionScores(scores(1.0, 0.0))) and not gated.accepts(VersionScores(scores(0.0)))
 
 
 @pytest.mark.unit

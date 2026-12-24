@@ -72,18 +72,16 @@ def item_json(item: StoredItem, *, content: bool) -> dict[str, Any]:
 class Use:
     """One item that one scenario is to use in a split other than before.
 
-    Values: ``trajectory`` is True exactly for a trajectory item. ``train_task`` is True exactly for a task item in
-    the ``train`` split.
+    Values: ``trajectory`` is True exactly for a trajectory item.
 
     Purpose: a write collects the new uses of each scenario, and ``check_uses`` checks them before the write.
     """
 
     trajectory: bool
-    train_task: bool
 
 
-def new_use(kind: str, split: str) -> Use:
-    return Use(kind == "trajectory", kind == "task" and split == "train")
+def new_use(kind: str) -> Use:
+    return Use(kind == "trajectory")
 
 
 def using_scenarios(store: DataStore, owner: str, metadata: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -131,9 +129,7 @@ def check_uses(data: DataAccess, owner: str, uses: Mapping[str, list[Use]]) -> N
             continue
         if scenario_owner != owner:
             raise ValueError(f"scenario {scenario!r} has the owner {scenario_owner!r}, not {owner!r}")
-        data.scenarios.check_use(
-            scenario, any(use.trajectory for use in scenario_uses), any(use.train_task for use in scenario_uses)
-        )
+        data.scenarios.check_use(scenario, any(use.trajectory for use in scenario_uses))
 
 
 def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -245,8 +241,8 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
                     except ValueError as exc:
                         raise ValueError(f"item {item.item_id!r} holds an image that cannot train: {exc}") from exc
     for checked in created:
-        for scenario, split in checked["scenarios"].items():
-            uses.setdefault(scenario, []).append(new_use(checked["kind"], split))
+        for scenario in checked["scenarios"]:
+            uses.setdefault(scenario, []).append(new_use(checked["kind"]))
     check_uses(data, owner, uses)
     store = data.require_store()
     stored = store.create(owner, list(items))
@@ -429,7 +425,7 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         after = patched["scenarios"]
         for scenario, split in after.items():
             if item.scenarios.get(scenario) != split:
-                uses.setdefault(scenario, []).append(new_use(item.kind, split))
+                uses.setdefault(scenario, []).append(new_use(item.kind))
     check_uses(data, owner, uses)
     # Validate named scenarios before writing so an invalid key cannot commit metadata without syncing.
     scenarios_patch = patch.get("scenarios")

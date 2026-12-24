@@ -45,35 +45,9 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     collection = TaskCollection.from_json({**body, "name": name})
     store = data.require_store()
     existing = {other.name: other for other in store.task_collections.read_all(owner)}
-    changed = {**existing, name: collection}
-    # Validate missing child collections and cycles before checking the scenarios that hold this collection.
-    after_benchmarks = set(collection_benchmarks(changed, name))
-    before_benchmarks = set(collection_benchmarks(existing, name)) if name in existing else set()
     affected_before = set(containing_collections(existing, name)) if name in existing else set()
-    affected = set(containing_collections(changed, name))
     before_holders = store.holds.holders(owner, "collection", sorted(affected_before)) if affected_before else ()
-    # Genuine additions fail before writing. When no benchmark looks new (including empty expansions), a refusing
-    # train holder disables new benchmarks under the write lock so removal-only edits succeed without allowing
-    # stale-snapshot additions.
-    allow_new_benchmarks = True
-    holders = store.holds.holders(owner, "collection", sorted(affected))
-    train_uses = {
-        scenario: [Use(False, True)]
-        for scenario in holders
-        if any(
-            hold.kind == "collection" and hold.name in affected and hold.split == "train"
-            for hold in store.holds.of_scenario(owner, scenario)
-        )
-    }
-    if train_uses:
-        if after_benchmarks - before_benchmarks:
-            check_uses(data, owner, train_uses)
-        else:
-            try:
-                check_uses(data, owner, train_uses)
-            except ValueError:
-                allow_new_benchmarks = False
-    store.task_collections.write(owner, collection, allow_new_benchmarks=allow_new_benchmarks)
+    store.task_collections.write(owner, collection)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
     after_holders = store.holds.holders(owner, "collection", containing_collections(stored, name))
     scenarios = sorted(set(before_holders) | set(after_holders))
@@ -133,15 +107,13 @@ def delete_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]
 
 def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: object) -> str:
     """``split`` when ``scenario`` of ``owner`` can hold a set of ``kind`` in it; ``ValueError`` for another value,
-    for a scenario of another owner, and for a hold that the scenario's recipe cannot train: a ``train`` hold of a
-    benchmark or a collection needs a recipe that trains imported tasks, and a hold of a trajectory set one that
-    takes uploaded trajectories."""
+    for a scenario of another owner, and for the hold of a trajectory set by a scenario that takes no uploaded
+    trajectories."""
     check_owner(owner)
     if split not in SPLIT_NAMES:
         raise ValueError(f"split is one of {', '.join(SPLIT_NAMES)}")
     check_hold(scenario, kind, "set", split)
-    trains_tasks = kind in ("benchmark", "collection") and split == "train"
-    check_uses(data, owner, {scenario: [Use(kind == "trajectory_set", trains_tasks)]})
+    check_uses(data, owner, {scenario: [Use(kind == "trajectory_set")]})
     return str(split)
 
 

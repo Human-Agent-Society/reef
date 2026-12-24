@@ -12,7 +12,7 @@ from tests.support.runtime_stubs import RecordingComponent
 from tests.support.samples import open_sample_store
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
+from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -20,13 +20,16 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
+from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot
+from reef.train.jobs.base import NoJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
@@ -34,8 +37,8 @@ from reef.train.types.results import TrainingCommit
 
 @pytest.mark.unit
 def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records() -> None:
-    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(), environ={})
-    spec = TrainerSpec(name="recipe", stages=stages)
+    stages = PipelineSettings(PluginReference(NoSamples), PluginReference(NoJobData))
+    spec = TrainerSpec(stages=stages)
 
     def components(*names: str) -> ScenarioComponents:
         return ScenarioComponents({name: ComponentSpec() for name in names})
@@ -47,12 +50,11 @@ def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records(
         (component_trainer,) = build(served)
         assert component_trainer.component == bound and not component_trainer.trainer.trains
         component_trainer.trainer.close()
-    # Of several components, a trainer binds the one that its recipe trains, and a recipe that trains none the
-    # records.
+    # Of several components, a trainer binds the one that it trains, and a trainer that trains none the records.
     (records,) = build(components("weights", "harness"))
     assert records.component == "records"
     records.trainer.close()
-    spec = TrainerSpec(name="recipe", stages=stages, component="harness")
+    spec = TrainerSpec(stages=stages, component="harness")
     (harness,) = build(components("weights", "harness"))
     assert harness.component == "harness"
     harness.trainer.close()

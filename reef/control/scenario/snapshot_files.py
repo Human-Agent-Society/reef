@@ -3,7 +3,7 @@
 ``ScenarioArtifactFiles`` reads the commit history and the artifact
 repository of one scenario. It is what ``reef.train.harness_backend.job_values.CommittedArtifacts``
 names: the harness backend reads its head tree through it, and the scenario
-factory hands it to the recipe when it builds the trainers.
+factory hands it to the trainers that it builds.
 """
 
 from __future__ import annotations

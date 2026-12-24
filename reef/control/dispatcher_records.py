@@ -9,7 +9,6 @@ from typing import Any
 from reef.control import ingest
 from reef.control.recipe.rounds.store import running_report_schema
 from reef.control.scenario.registry import ScenarioDirectory
-from reef.control.scenario.scenario import Scenario
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.recipe_rounds.report_schema import check_report_body
@@ -93,11 +92,9 @@ class DispatcherRecords:
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
             if self.record_access is not None:
-                stored, inserted = self.record_access.append(item)
+                stored, _ = self.record_access.append(item)
             else:
-                stored, inserted = ingest.append_record(current, item)
-            if inserted:
-                self.process_accepted_records(current)
+                stored, _ = ingest.append_record(current, item)
             return stored
 
     def check_report(self, item: AgentRecord, body: Mapping[str, Any]) -> None:
@@ -185,7 +182,7 @@ class DispatcherRecords:
                 )
 
     def accept_records(self, items: Sequence[AgentRecord]) -> tuple[AgentRecord, ...]:
-        """Validate an ordered import batch, commit it, then wake its consumer."""
+        """Validate an ordered import batch and store it whole."""
         if not items:
             raise ValueError("a record batch must not be empty")
         scenario = items[0].scenario
@@ -197,11 +194,9 @@ class DispatcherRecords:
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if self.record_access is not None:
-                stored, inserted = self.record_access.append_many(items)
+                stored, _ = self.record_access.append_many(items)
             else:
-                stored, inserted = ingest.append_records(current, items)
-            if inserted:
-                self.process_accepted_records(current)
+                stored, _ = ingest.append_records(current, items)
             return stored
 
     def listed_samples(
@@ -218,7 +213,3 @@ class DispatcherRecords:
         with self.work.access.locked(scenario) as current:
             samples = self.registry.storage.sample_store(scenario, current.store)
             return () if samples is None else samples.listed_imported_tasks()
-
-    def process_accepted_records(self, current: Scenario) -> None:
-        """Start consumption only after the accepted records are durable."""
-        self.work.consume_new_records(current, "records")

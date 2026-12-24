@@ -22,9 +22,8 @@ from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
-from reef.samples.context import PipelineContext
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
-from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.queries import ItemFilter
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -570,20 +569,22 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 dispatcher.data.store.query("s", ItemFilter(trajectory_set=result["set"], kind="trajectory"))
             )
 
-        def made_by_class(record, calls: list[str], **config) -> dict:
-            """The trajectory that the samples class of a scored rollout makes of ``record`` with ``calls``."""
+        def assembled(record, calls: list[str], **config) -> dict:
+            """The scored rollout of ``record`` with ``calls``, as Reef's sample assembly makes it."""
             records = dispatcher.lifecycle.registry.require("s").records
             inferences = tuple(records.read("s", call) for call in calls)
-            samples = ScoredRolloutSamples.from_config(config, context=PipelineContext("s"), environ={})
-            sample = samples.make_sample(ReportContext(record, record.payload["score"], inferences))
-            return json.loads(json.dumps(sample.trajectory))
+            score = record.payload["score"]
+            assembly = SampleAssembly(SampleAssemblySettings(**config))
+            sample = assembly.build(ReportContext(record, score, inferences), score)
+            made = sample.with_training(rollout_created_at=inferences[-1].created_at)
+            return json.loads(json.dumps(made.trajectory))
 
         calls = ["a1", "a2", "b1"]
         _, (item,) = await register("all", records=[{"record": "r", "calls": calls}])
-        assert dict(item.content) == made_by_class(scored, calls, accept_multi_turn_policy_samples=True)
+        assert dict(item.content) == assembled(scored, calls, accept_multi_turn_policy_samples=True)
         assert trained_replies(item.content) == ["first", "second", "other"]
         _, (item,) = await register("one", records=[{"record": "last", "calls": ["a2"]}])
-        assert dict(item.content) == made_by_class(last, ["a2"])
+        assert dict(item.content) == assembled(last, ["a2"])
         assert trained_replies(item.content) == ["second"]
 
         # One call of a conversation trains its reply alone, with a reward, a group and a weight of the script.

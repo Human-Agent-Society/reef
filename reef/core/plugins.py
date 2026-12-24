@@ -33,7 +33,6 @@ from reef.core.errors import ConfigError
 
 # Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
 OLDER_PLUGIN_CLASSES = {
-    "reef.core.reports:AnyComponentReport": "reef.core.reports.any_component:AnyComponentReport",
     "reef.core.reports:ScoredRolloutReport": "reef.core.reports.scored_rollout:ScoredRolloutReport",
     "reef.core.reports:TeacherContextReport": "reef.core.reports.teacher_context:TeacherContextReport",
     "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",

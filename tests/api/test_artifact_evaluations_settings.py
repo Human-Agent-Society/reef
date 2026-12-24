@@ -378,16 +378,12 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
             active = await created(client, tmp_path, "add")
             assert await settings_of(client) == {
                 "scenario": "s",
-                # A scenario that runs no recipe of its own trains on training requests alone.
-                "training_mode": "manual",
                 "artifact_evaluation": None,
                 "activation": None,
                 "effective_activation": {"module": "always", "config": {}},
                 "serving_config": {},
                 "effective_serving_config": {"weights": {}},
                 "served": {"weights": {active: 100}},
-                "samples_config": {},
-                "recipe": None,
                 "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }

@@ -688,85 +688,45 @@ def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> 
     served(dispatcher, check)
 
 
-def test_saving_a_collection_checks_train_task_capability_of_holders(
+def test_a_hold_whose_collection_another_request_deletes_does_not_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from reef.control import dispatcher_settings
     from reef.control.operations.collections import add_to_scenario
-    from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
+    from reef.storage.data.task_collections import CollectionNotFoundError
 
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    stored = "/reef/namespaces/acme/collections"
-    held = "/reef/namespaces/acme/scenarios/math/collections"
-    original_check_use = dispatcher_settings.DispatcherSettings.check_use
+    assert dispatcher.data.store is not None
+    collections = dispatcher.data.store.task_collections
 
-    def refuse_train_tasks(self, scenario: str, trajectory: bool, train_task: bool) -> None:
-        if train_task:
-            raise ValueError(f"scenario {scenario!r} cannot train imported tasks")
-        original_check_use(self, scenario, trajectory, train_task)
+    def raise_missing(owner: str):
+        raise CollectionNotFoundError("deleted after hold")
 
     async def check(client: TestClient) -> None:
         await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
-        assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})).status == 200
-        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "train"})).status == 200
-        # Refuse adding a new benchmark when the holding scenario cannot train imported tasks.
-        monkeypatch.setattr(dispatcher_settings.DispatcherSettings, "check_use", refuse_train_tasks)
-        refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full", "extra"]})
-        assert refused.status == 400
-        assert "cannot train imported tasks" in await refused.text()
-        current = await (await client.get(f"{stored}/base", headers=AUTH)).json()
-        assert current["benchmarks"] == ["lite", "full"]
-        # Partial removal (leaving a non-empty collection) still succeeds.
-        partial = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
-        assert partial.status == 200, await partial.text()
-        assert (await partial.json())["benchmarks"] == ["lite"]
-        # A stale pre-read that still sees "lite" cannot re-add it under the write lock after a concurrent clear.
-        assert dispatcher.data.store is not None
-        original_read_all = dispatcher.data.store.task_collections.read_all
-        stale = (TaskCollection("base", benchmarks=("lite",)),)
-        dispatcher.data.store.task_collections.write("acme", TaskCollection("base", benchmarks=()))
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale)
-        try:
-            stale_refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
-        assert stale_refused.status == 400
-        assert "cannot add benchmarks" in await stale_refused.text()
-        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["benchmarks"] == []
-        # Clearing the collection still succeeds.
-        removed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": []})
-        assert removed.status == 200, await removed.text()
-        # A stale empty expansion cannot add a child whose benchmarks grew before the write lock.
-        assert (await client.put(f"{stored}/child", headers=AUTH, json={"benchmarks": []})).status == 200
-        stale_empty = (TaskCollection("base"), TaskCollection("child"))
-        dispatcher.data.store.task_collections.write("acme", TaskCollection("child", benchmarks=("lite",)))
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale_empty)
-        try:
-            empty_refused = await client.put(f"{stored}/base", headers=AUTH, json={"collections": ["child"]})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
-        assert empty_refused.status == 400
-        assert "cannot add benchmarks" in await empty_refused.text()
-        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["collections"] == []
-        # Eval-only holds still allow adding benchmarks.
-        assert (await client.delete(f"{held}/base?split=train", headers=AUTH)).status == 200
-        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "eval"})).status == 200
-        allowed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["full"]})
-        assert allowed.status == 200, await allowed.text()
-
-        # A concurrent release and delete after hold() commits must not fail add_to_scenario with not-found.
-        assert dispatcher.data.store is not None
-        original_read_all = dispatcher.data.store.task_collections.read_all
-
-        def raise_missing(owner: str):
-            raise CollectionNotFoundError("deleted after hold")
-
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", raise_missing)
-        try:
+        stored = "/reef/namespaces/acme/collections/base"
+        assert (await client.put(stored, headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        # The hold is committed, and the collection is released and deleted before it is read again.
+        with monkeypatch.context() as patch:
+            patch.setattr(collections, "read_all", raise_missing)
             result = add_to_scenario(dispatcher.data, "acme", "base", {"scenario": "math", "split": "eval"})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
         assert result["holds"] == [] and result["synced"] is True
+
+    served(dispatcher, check)
+
+
+def test_a_scenario_that_trains_nothing_holds_train_tasks(tmp_path: Path) -> None:
+    # A recipe run reads the train tasks of its scenario, whatever its trainers read.
+    dispatcher = dispatcher_for(tmp_path)
+
+    async def check(client: TestClient) -> None:
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        for kind in ("benchmarks", "collections"):
+            held = f"/reef/namespaces/acme/scenarios/math/{kind}/base"
+            if kind == "collections":
+                stored = "/reef/namespaces/acme/collections/base"
+                assert (await client.put(stored, headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+            response = await client.put(held, headers=AUTH, json={"split": "train"})
+            assert response.status == 200, await response.text()
 
     served(dispatcher, check)
 

@@ -14,7 +14,6 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
-from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
 from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.training_request import TrainingRequest
@@ -61,13 +60,12 @@ def file_request(
     request keeps the samples that the first send queued, since the sets can hold other items by then.
 
     A retry of a request that the scenario queued before returns its item. Otherwise the request goes to the trainer
-    of one component when it names one, or when the scenario trains several components on requests
-    (``routed_component``); the queued request names that component. The text and ``requires``
-    must pass the screens (``training_request_refusal``), that trainer, or else one that trains, must take the
-    request's samples (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. The training mode does
-    not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, ``ReefError`` for a new
-    request whose job another scenario's training would refuse (``JobLoop.check_training``), and
-    ``RecordConflictError`` for an ID that the scenario queued with another payload.
+    of one component when it names one, or when the scenario trains several components (``routed_component``); the
+    queued request names that component. The text and ``requires`` must pass the screens
+    (``training_request_refusal``), that trainer, or else one that trains, must take the request's samples
+    (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. Raise ``ValueError`` for a
+    refused request, ``ReefError`` for a new request whose job another scenario's training would refuse
+    (``JobLoop.check_training``), and ``RecordConflictError`` for an ID that the scenario queued with another payload.
     """
     if current.training_requests is None:
         raise ValueError(f"scenario {current.name!r} takes no training requests: it has no training request queue")
@@ -83,19 +81,10 @@ def file_request(
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
         request, sets = TrainingRequest.from_command(payload, request_id=request_id)
-        if len(current.request_objectives) > 1 and not retry and "harness" in request.parameters:
-            # It names an evaluation and classes to import. A client that trains the weights must not choose those too.
+        if not retry and "harness" in request.parameters:
             raise ValueError("a training request takes no parameters.harness: parameters.objective names the method")
-        if request.isolated and not retry:
-            # A harness continues its previous job's method state even when given a different starting tree.
-            if len(trainers) != 1 or current.training_component is None:
-                raise ValueError("isolated training requires a single weight trainer")
-            trainer = trainers[0].pipeline.store.trainer
-            prefix = RecipeCall.training_prefix(current.name) + RecipeCall.key_prefix(trainer)
-            if not request_id.startswith(prefix) or request_id == prefix:
-                raise ValueError("only this scenario's recipe can request isolated training")
-            if not current.store.durable:
-                raise ValueError("isolated training requires a durable commit history")
+        if not retry and request.isolated:
+            raise ValueError("a training request takes no isolated")
         if queued is not None:
             unnamed = current.unnamed_request_component()
             if unnamed is None and len(training) == 1:
@@ -114,8 +103,8 @@ def file_request(
             for request_trainer in trainers:
                 # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
                 request_trainer.job_loop_required().check_training()
-            if start is not None and start.get("isolated") and not request.isolated:
-                # A live child would bypass the candidate's activation guard on its first checkpoint.
+            if start is not None and start.get("isolated"):
+                # An earlier Reef made it. A live child would bypass its activation guard on its first checkpoint.
                 selected = current.artifact_status()[start["component"]]
                 if request.train_from not in (selected["training_start"], selected["active"]):
                     raise ValueError("select this isolated candidate for activation or training before live use")
@@ -139,7 +128,7 @@ def request_start(current: Scenario, artifact_id: str) -> Mapping[str, Any]:
 
 def routed_component(current: Scenario, request: TrainingRequest, start_component: str | None) -> str | None:
     """The component of ``current`` that the new ``request`` trains, or None for a request that names none where the
-    scenario's trainers take each request: in a scenario of one component, and under a composite recipe.
+    scenario's one trainer takes each request: in a scenario of one component.
 
     ``start_component`` is the component of the artifact that the request's ``train_from`` names, or None without
     one. The component is the first of these:
@@ -199,17 +188,12 @@ def validate_record(current: Scenario, item: AgentRecord, preceding: Mapping[str
     try:
         # Reject a malformed report before it is appended. Then the producer's
         # POST fails with an error that names the broken field. Otherwise the
-        # record would fail silently at training time. A recipe without a
-        # report schema accepts every report. A scenario of several components
-        # accepts a report that any of its components accepts. Each trainer
-        # skips a report that has the shape of another component.
+        # record would fail silently later.
         if item.request_type is RequestType.REPORT:
             # An identical retry remains valid after capacity eviction.
             if (existing := current.records.existing_receipt(item)) is not None:
                 return existing
             validate_report_payload(item.payload)
-            if (report_type := current.report_type) is not None:
-                report_type.from_dict(item.payload)
             if len(set(item.references)) != len(item.references):
                 raise ReportValidationError("report references must be unique")
             for reference in item.references:
@@ -443,21 +427,15 @@ def append_records(current: Scenario, items: Sequence[AgentRecord]) -> tuple[tup
     return tuple(result.item for result in appended), any(result.inserted for result in appended)
 
 
-def check_use(current: Scenario, trajectories: bool, train_tasks: bool) -> None:
+def check_use(current: Scenario, trajectories: bool) -> None:
     """Raise ``ValueError`` unless ``current`` can train on the data items that it is to use.
 
-    ``trajectories`` says whether one or more trajectory item is new to it, and ``train_tasks`` whether one or more
-    task item is to be in the ``train`` split. A trajectory needs a trainer that accepts uploaded trajectories
-    (``TrainingPipeline.accepts_trajectories``). The check does not read the trajectories: the pipeline renders each
-    one when it reads it, and skips one that cannot train (``TrainingPipeline.trainable``). A train task needs a
-    trainer that reads imported tasks (``Trainer.accepts_imported_tasks``). The ``eval`` split is always open: an
-    artifact evaluation runs its tasks.
+    ``trajectories`` says whether one or more trajectory item is new to it. A trajectory needs a trainer that accepts
+    uploaded trajectories (``RecipeFacts.accepts_trajectories``). The check does not read the trajectories: a job
+    renders each one when it reads it, and skips one that cannot train. A task is always welcome: a recipe run and an
+    evaluation read the scenario's tasks, whatever its trainers read.
     """
     if trajectories and not any(
         component_trainer.trainer.pipeline.facts.accepts_trajectories for component_trainer in current.trainers
     ):
-        raise ValueError(f"the recipe of scenario {current.name!r} does not accept uploaded trajectories")
-    if train_tasks and not any(
-        component_trainer.trainer.pipeline.facts.accepts_imported_tasks for component_trainer in current.trainers
-    ):
-        raise ValueError(f"the recipe of scenario {current.name!r} does not train on imported tasks")
+        raise ValueError(f"scenario {current.name!r} does not accept uploaded trajectories: it trains nothing")
