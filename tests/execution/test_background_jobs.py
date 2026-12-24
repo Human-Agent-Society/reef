@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from tests.support.cancellation import cancel_twice
 from tests.support.polling import wait_for_value, wait_until
 
 from reef.execution.jobs import (
@@ -277,3 +278,23 @@ def test_job_execution_can_stop_without_stopping_its_worker() -> None:
     results = worker.poll()
     assert Failed("first") in results
     assert SupportsReceipt("second") in results
+
+
+def test_a_job_that_is_cancelled_twice_finishes_after_its_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+    context = JobContext()
+    release = threading.Event()
+    monkeypatch.setattr(context.processes, "wait_closed", lambda: release.wait(10))
+
+    async def run() -> None:
+        finishing = asyncio.create_task(context.finish())
+        await asyncio.sleep(0)
+        try:
+            await cancel_twice(finishing)
+            assert not context.finished.is_set()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await finishing
+
+    asyncio.run(run())
+    assert context.wait_closed(0)

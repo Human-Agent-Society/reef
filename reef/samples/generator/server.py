@@ -47,6 +47,7 @@ from pathlib import Path
 from aiohttp import web
 from reef_client.client import ReefClientError
 
+from reef.core.cancellation import wait_ended
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.http import generator
 from reef.core.http.generator import (
@@ -346,8 +347,9 @@ class CheckJob(Job):
             scope = CURRENT_PROCESS_SCOPE.get()
             if scope is not None:
                 scope.request_stop(grace_seconds=CLOSE_GRACE_S)
+            await wait_ended(pending)
             with contextlib.suppress(RuntimeError):
-                await pending
+                pending.result()
             raise
 
 

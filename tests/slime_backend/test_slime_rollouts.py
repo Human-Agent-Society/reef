@@ -28,6 +28,7 @@ from harbor.environments.docker.docker import DockerEnvironment
 from harbor.utils.import_path import import_class
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
+from tests.support.cancellation import cancel_twice
 
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
@@ -601,11 +602,12 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
 
 
 class HangingLab(AgentLab):
-    """A rollout that waits until it is cancelled, and then needs time to clean up."""
+    """A rollout that waits until it is cancelled, and then cleans up until ``release`` is set."""
 
     def __init__(self) -> None:
         super().__init__()
         self.started = threading.Event()
+        self.release = threading.Event()
         self.cleaned = threading.Event()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
@@ -613,7 +615,7 @@ class HangingLab(AgentLab):
         try:
             await asyncio.sleep(60)
         finally:
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(self.release.wait, 10)
             self.cleaned.set()
         return RolloutRow(rewards={"reward": 1.0})
 
@@ -628,8 +630,11 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     async def scenario() -> None:
         running = asyncio.create_task(session.run(name, Path(path), 0))
         assert await asyncio.to_thread(lab.started.wait, 5)
-        # Slime's abort cancels the task of a request-abortable generate function.
-        running.cancel()
+        # Slime's abort cancels the task of a request-abortable generate function, and its loop can cancel it again.
+        try:
+            await cancel_twice(running)
+        finally:
+            lab.release.set()
         with pytest.raises(asyncio.CancelledError):
             await running
 

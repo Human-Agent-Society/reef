@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
+from reef.core.cancellation import wait_ended
 from reef.execution.lifecycle import Execution, validate_wait_timeout
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 
@@ -106,7 +107,8 @@ class JobContext(Execution):
             try:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
-                await cleanup
+                await wait_ended(cleanup)
+                cleanup.result()
                 raise
         except Exception as exc:
             self.cleanup_error = exc
