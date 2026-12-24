@@ -240,6 +240,13 @@
     "credentials": []
   },
   {
+    "operation": "data.get_holds",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "data.put_hold",
     "method": "PUT",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}",
@@ -250,6 +257,13 @@
     "operation": "data.put_hold",
     "method": "PUT",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}",
+    "access": "manage",
+    "credentials": []
+  },
+  {
+    "operation": "data.put_hold",
+    "method": "PUT",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}",
     "access": "manage",
     "credentials": []
   },
@@ -265,6 +279,20 @@
     "method": "DELETE",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}",
     "access": "manage",
+    "credentials": []
+  },
+  {
+    "operation": "data.delete_hold",
+    "method": "DELETE",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}",
+    "access": "manage",
+    "credentials": []
+  },
+  {
+    "operation": "data.get_set_holds",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/holds",
+    "access": "read",
     "credentials": []
   },
   {

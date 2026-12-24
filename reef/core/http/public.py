@@ -13,7 +13,7 @@ from reef.core.http.routes import PublicRoute, ScopedCredential, check_routes
 from reef.core.work.data import DATA_EXPORT_KIND, DATA_IMPORT_KIND
 
 TRANSFER_KINDS = {"imports": DATA_IMPORT_KIND, "exports": DATA_EXPORT_KIND}
-HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set"}
+HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set", "collections": "collection"}
 
 DATA = "/reef/namespaces/{owner}/data"
 TRANSFER = DATA + "/{transfer:" + "|".join(TRANSFER_KINDS) + "}"
@@ -82,6 +82,7 @@ ROUTES = MappingProxyType(
         "data.get_holds": PublicRoute("GET", HOLDS, access="read"),
         "data.put_hold": PublicRoute("PUT", HOLDS + "/{name}", access="manage"),
         "data.delete_hold": PublicRoute("DELETE", HOLDS + "/{name}", access="manage"),
+        "data.get_set_holds": PublicRoute("GET", "/reef/namespaces/{owner}/holds", access="read"),
         "evaluations.get_newest": PublicRoute("GET", "/reef/scenarios/{scenario}/evaluations", access="read"),
         "evaluations.get_evaluation": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}", access="read"
