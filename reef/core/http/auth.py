@@ -62,7 +62,7 @@ PAGE_KEY_CONTEXT = b"reef-page\n"
 TOKEN_DIGEST = web.RequestKey("reef_token_digest", bytes)
 
 #: Where the middleware keeps the digest of the first sorted configured service token, for ``page_query`` and
-#: ``signed_download_url`` when a custom ``RequestAuthorizer`` authorizes a request without a presented service token.
+#: ``signed_download_url`` when a custom ``RequestAuthorizer`` gives a request an admin ``Caller``.
 SIGNING_DIGEST = web.RequestKey("reef_signing_digest", bytes)
 
 #: Where the middleware keeps whether authentication is enabled (service tokens or a custom ``RequestAuthorizer``).
@@ -135,8 +135,8 @@ def page_key_for_digest(digest: bytes, scenario: str) -> str:
 
 def page_query(request: web.Request, scenario: str) -> str:
     """The query a harness page link carries for ``scenario``: the scenario and, when ``request`` presented a service
-    token or service tokens are configured (``SIGNING_DIGEST``), that scenario's page key, so a browser opens the
-    page without the headers."""
+    token, or a custom authorizer gave it an admin ``Caller`` with service tokens configured (``SIGNING_DIGEST``),
+    that scenario's page key, so a browser opens the page without the headers."""
     digest = request.get(TOKEN_DIGEST)
     if digest is None:
         digest = request.get(SIGNING_DIGEST)
@@ -195,8 +195,8 @@ def signed_download_url(request: web.Request, expires_in_seconds: int) -> tuple[
 
     The URL is the request's raw path with its ``DOWNLOAD_PARAMETERS``, ``expires`` and ``signature``. Raise
     ``ValueError`` for an ``expires_in_seconds`` outside 1 to ``MAX_DOWNLOAD_URL_SECONDS``. Raise
-    ``RequestStatusError`` with status 403 and code ``forbidden`` when a signed download credential tries to issue
-    another download URL. Raise ``NotImplementedError`` when authentication is enabled without configured service
+    ``RequestStatusError`` with status 403 and code ``forbidden`` when authentication is enabled and the caller is not
+    an admin, such as a signed download credential that tries to issue another download URL. Raise ``NotImplementedError`` when authentication is enabled without configured service
     tokens, so Reef cannot sign the URL.
     """
     if not 1 <= expires_in_seconds <= MAX_DOWNLOAD_URL_SECONDS:
@@ -210,10 +210,8 @@ def signed_download_url(request: web.Request, expires_in_seconds: int) -> tuple[
         digest = request.get(SIGNING_DIGEST)
     if digest is None and request.get(AUTH_ENABLED, False):
         caller = request.get(CALLER)
-        if caller is not None and caller.principal == "download":
-            raise RequestStatusError(
-                "signed download credentials cannot issue download URLs", code="forbidden", status=403
-            )
+        if caller is not None and not caller.admin:
+            raise RequestStatusError("only an admin caller can issue download URLs", code="forbidden", status=403)
         raise NotImplementedError("signed download URLs require service tokens when custom authorization is enabled")
     if digest is not None:
         query.update(expires=str(expires_at), signature=download_signature(digest, raw_path, parameters, expires_at))
@@ -476,9 +474,9 @@ class RequestAuthorizer(ABC):
     custom subclass to enforce per-user or external authorization in place of the default ``BearerTokenAuthorizer``.
 
     When service ``tokens`` are configured alongside a custom authorizer, Reef still verifies its own HMAC-signed
-    scoped credentials (``reef-round.*`` round tokens, evaluation tokens, page keys, and signed downloads) and
-    signs page links and download URLs with those tokens before delegating external caller requests to
-    ``authorize``. Any ``reef-round.*`` credential that fails verification is rejected with 401 without calling
+    scoped credentials (``reef-round.*`` round tokens, evaluation tokens, page keys, and signed downloads) before
+    delegating external caller requests to ``authorize``, and signs page links and download URLs with those tokens
+    for an admin ``Caller`` alone. Any ``reef-round.*`` credential that fails verification is rejected with 401 without calling
     ``authorize``.
     """
 
@@ -609,9 +607,10 @@ def create_authentication_middleware(
 
     When a custom ``authorizer`` is supplied alongside service ``tokens``, Reef
     still verifies its own HMAC-signed scoped credentials (``reef-round.*``
-    round tokens, evaluation tokens, page keys, and signed downloads) and signs
-    page links and download URLs with the first sorted service token before
-    delegating external caller requests to ``authorizer``.
+    round tokens, evaluation tokens, page keys, and signed downloads) before
+    delegating external caller requests to ``authorizer``. It signs page
+    links and download URLs with the first sorted service token for an admin
+    ``Caller`` of ``authorizer`` alone.
 
     The middleware judges a request in this order:
 
@@ -635,7 +634,7 @@ def create_authentication_middleware(
        method (None for custom routes), and ``target`` comes from
        ``route.target`` (``RouteTarget(None, None)`` when ``route`` is None).
        For custom ``authorizer`` paths, when service ``tokens`` are configured
-       and ``authorize`` accepts the request, the middleware records
+       and ``authorize`` returns an admin ``Caller``, the middleware records
        ``SIGNING_DIGEST`` on the request. A raised ``RequestStatusError`` is
        translated with ``translate_model_error`` on model routes and
        ``translate_error`` elsewhere.
@@ -702,7 +701,9 @@ def create_authentication_middleware(
                     caller = scoped
                 else:
                     caller = await active.authorize(request, route, target)
-                    if signing_digest is not None:
+                    # A page key opens a whole scenario's pages and does not expire, and a signed URL skips the
+                    # authorizer: sign them for an admin caller alone, as only a service token could before.
+                    if signing_digest is not None and caller.admin:
                         request[SIGNING_DIGEST] = signing_digest
             else:
                 caller = await active.authorize(request, route, target)

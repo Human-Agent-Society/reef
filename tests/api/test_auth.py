@@ -633,8 +633,8 @@ def test_custom_authorizer_with_service_tokens_verifies_and_signs_scoped_credent
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
             del route, target
             calls.append(request.rel_url.path)
-            if request.headers.get("x-user") == "alice":
-                return Caller(principal="alice", admin=False)
+            if request.headers.get("x-user") == "root":
+                return Caller(principal="root", admin=True)
             raise RequestStatusError("login required", code="unauthenticated", status=401)
 
     app = service_application(tokens="svc", authorizer=ExternalAuthorizer())
@@ -690,9 +690,9 @@ def test_custom_authorizer_with_service_tokens_verifies_and_signs_scoped_credent
                 assert refused.status == 401
             assert calls == []
 
-            # Custom-authorized request receives a signed download URL; follow-up GET bypasses ExternalAuthorizer.
+            # An admin custom caller receives a signed download URL; follow-up GET bypasses ExternalAuthorizer.
             download_meta = await client.get(
-                "/reef/namespaces/team/data/item/archive?signed=1", headers={"x-user": "alice"}
+                "/reef/namespaces/team/data/item/archive?signed=1", headers={"x-user": "root"}
             )
             assert download_meta.status == 200
             signed_url = (await download_meta.json())["url"]
@@ -702,8 +702,8 @@ def test_custom_authorizer_with_service_tokens_verifies_and_signs_scoped_credent
             assert (await follow_download.json())["principal"] == "download"
             assert calls == ["/reef/namespaces/team/data/item/archive"]
 
-            # Custom-authorized request receives a keyed page query; follow-up GET bypasses ExternalAuthorizer.
-            page_meta = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "alice"})
+            # An admin custom caller receives a keyed page query; follow-up GET bypasses ExternalAuthorizer.
+            page_meta = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "root"})
             assert page_meta.status == 200
             query = (await page_meta.json())["query"]
             assert "key=" in query
@@ -725,7 +725,7 @@ def test_custom_authorizer_without_service_tokens_blocks_round_tokens_and_unsign
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
             del route, target
             calls.append(request.rel_url.path)
-            return Caller(principal="alice", admin=False)
+            return Caller(principal="root", admin=True)
 
     app = service_application(tokens=None, authorizer=ExternalAuthorizer())
 
@@ -779,8 +779,8 @@ def test_signed_download_caller_cannot_resign_or_mint_page_keys() -> None:
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
             del route, target
             calls.append(request.rel_url.path)
-            if request.headers.get("x-user") == "alice":
-                return Caller(principal="alice", admin=False)
+            if request.headers.get("x-user") == "root":
+                return Caller(principal="root", admin=True)
             raise RequestStatusError("login required", code="unauthenticated", status=401)
 
     async def download_handler(request: web.Request) -> web.Response:
@@ -794,7 +794,7 @@ def test_signed_download_caller_cannot_resign_or_mint_page_keys() -> None:
             calls.clear()
             app = service_application(tokens="svc", authorizer=authorizer)
             add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
-            auth_headers = {"x-user": "alice"} if authorizer is not None else {"Authorization": "Bearer svc"}
+            auth_headers = {"x-user": "root"} if authorizer is not None else {"Authorization": "Bearer svc"}
             async with TestClient(TestServer(app)) as client:
                 issued = await client.get(
                     "/reef/namespaces/team/data/item/archive?signed=1&expires_in=60", headers=auth_headers
@@ -886,5 +886,44 @@ def test_bearer_authorizer_subclass_uses_its_own_digests_for_scoped_credentials(
                 "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": f"Bearer {foreign_token}"}
             )
             assert refused.status == 401
+
+    asyncio.run(run())
+
+
+def test_a_non_admin_custom_caller_cannot_have_reef_sign_links() -> None:
+    """A page key opens the pages of a whole scenario and does not expire, and a signed URL skips the authorizer.
+    So Reef signs them for an admin caller alone, as it signed them for a service token alone before custom
+    authorizers. A non-admin caller gets an unkeyed page link, and a 403 for a signed download URL."""
+
+    class ExternalAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            user = request.headers.get("x-user", "")
+            if user in ("alice", "root"):
+                return Caller(principal=user, admin=user == "root")
+            raise RequestStatusError("login required", code="unauthenticated", status=401)
+
+    app = service_application(tokens="svc", authorizer=ExternalAuthorizer())
+
+    async def download_handler(request: web.Request) -> web.Response:
+        if request.query.get("signed") == "1":
+            url, expires_at = signed_download_url(request, 60)
+            return web.json_response({"url": url, "expires_at": expires_at})
+        return web.json_response({"query": page_query(request, "mine")})
+
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            path = "/reef/namespaces/team/data/item/archive"
+            page = await client.get(path, headers={"x-user": "alice"})
+            assert await page.json() == {"query": "scenario=mine"}
+            refused = await client.get(f"{path}?signed=1", headers={"x-user": "alice"})
+            assert refused.status == 403
+            assert (await refused.json())["error"]["code"] == "forbidden"
+
+            admin_page = await client.get(path, headers={"x-user": "root"})
+            assert "key=" in (await admin_page.json())["query"]
+            signed = await client.get(f"{path}?signed=1", headers={"x-user": "root"})
+            assert "signature=" in (await signed.json())["url"]
 
     asyncio.run(run())
