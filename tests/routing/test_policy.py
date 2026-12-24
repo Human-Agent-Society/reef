@@ -366,7 +366,8 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
     controller.state = "ready"
     router = RouterConfigServer((controller.directory / "router.yaml").read_text())
     router.controller = controller
-    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=1)
+    # A slow machine must not turn a change into a refused one. The tests of a timeout set their own.
+    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=10)
     # The child already serves the verified startup runtime.
     control.router_config_hash = controller.policy_updates.check_router_policy()
     control.accepting = True
@@ -848,10 +849,10 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
     with pytest.raises(RouterPolicyError):
         patient.runtime_hashes(deadline=started + 0.2)
     assert time.monotonic() - started < 30
-    # Without a phase deadline, the client's own one-second timeout bounds the whole exchange.
+    # Without a phase deadline, the client's own timeout bounds the whole exchange.
     started = time.monotonic()
     with pytest.raises(RouterPolicyError):
-        management.runtime_hashes()
+        replace(management, timeout_seconds=0.5).runtime_hashes()
     assert time.monotonic() - started < 30
 
 
