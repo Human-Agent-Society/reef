@@ -202,8 +202,17 @@ class SQLDataStore(DataStore, SQLDataDatabase):
                 found = ()
         return listed_sets(kind, groups, {each.name: each for each in found}, limit)
 
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
-        return self.item_writes.create(owner, items, generation=generation)
+    def create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        *,
+        generation: str | None = None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.create(
+            owner, items, generation=generation, expected_instance_ids=expected_instance_ids
+        )
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         return self.item_writes.replace_trajectories(owner, items, previous_ids)

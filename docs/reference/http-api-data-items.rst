@@ -686,7 +686,7 @@ code point. A set has:
    ``metadata`` : object or null
        The metadata of its first item; null for a stored set without an item.
 
-   ``source_key``, ``attributes``, ``created_at``, ``revision`` : string, object, number, integer or null
+   ``source_key``, ``attributes``, ``created_at``, ``revision``, ``instance_id`` : string, object, number, integer, string or null
        Those of its `stored set <#create-a-stored-set>`__; null for a set that only the metadata of its items names.
 
 **Errors:**
@@ -764,6 +764,11 @@ strong validator (``"<instance_id>:<revision>"``).
    ``revision`` : integer
        Starts at 1 and increases by 1 on each accepted update.
 
+   ``instance_id`` : string
+       The ID of this instance of the set. A set that is deleted and made again with the same name gets a new one.
+       Send it with an item write (`expected set instances <http-api-data-upload.rst#expected-set-instances>`__) or
+       a hold (`Hold a benchmark`_), so that the write cannot reach a later set of the same name.
+
 **Errors:**
 
 .. container:: errors
@@ -784,7 +789,8 @@ strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Read a stored set
 ~~~~~~~~~~~~~~~~~
@@ -821,7 +827,8 @@ incarnation-bound strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 1,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Update a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -871,7 +878,8 @@ incarnation-bound strong validator (``"<instance_id>:<revision>"``).
    .. code:: json
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard", "source_key": null,
-       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2}
+       "attributes": {"title": "Hard math"}, "created_at": 1767000000.0, "revision": 2,
+       "instance_id": "3f2a9c1b4d5e6f70"}
 
 Delete a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -1606,6 +1614,11 @@ Makes a scenario use the tasks of a benchmark in one split.
    ``split`` : string : required
        ``train`` or ``eval``.
 
+   ``set_instance_id`` : string : none
+       The ``instance_id`` of the `stored set <#create-a-stored-set>`__ that the client read. Reef then makes the hold
+       only while the stored set exists with this ``instance_id``. Without the key, Reef checks nothing; ``null`` is
+       refused with 400.
+
 **Response:** 200:
 
 .. container:: config
@@ -1627,7 +1640,11 @@ Makes a scenario use the tasks of a benchmark in one split.
 .. container:: errors
 
    400
-       Another ``split``, or a hold that the scenario cannot take.
+       Another ``split``, another key, an invalid ``set_instance_id``, or a hold that the scenario cannot take.
+   412
+       ``set_instance_id`` is given, and the stored set is absent or has another ``instance_id``, also after a delete
+       and a new create (``precondition_failed``). Reef makes no hold. Read the set again before you send another
+       hold.
 
 **Example:**
 
@@ -1637,7 +1654,7 @@ Makes a scenario use the tasks of a benchmark in one split.
 
       curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/scenarios/my-agent/benchmarks/math-hard \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -d '{"split": "train"}'
+        -d '{"split": "train", "set_instance_id": "3f2a9c1b4d5e6f70"}'
 
    .. code:: json
 
@@ -1748,6 +1765,9 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
    ``split`` : string : train
        Only ``train``: a trajectory always trains.
 
+   ``set_instance_id`` : string : none
+       As in `Hold a benchmark`_.
+
 **Response:** 200:
 
 .. container:: config
@@ -1769,7 +1789,9 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
 .. container:: errors
 
    400
-       Another ``split`` or another key, or a hold that the scenario cannot take.
+       Another ``split`` or another key, an invalid ``set_instance_id``, or a hold that the scenario cannot take.
+   412
+       As in `Hold a benchmark`_.
 
 **Example:**
 

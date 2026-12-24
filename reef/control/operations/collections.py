@@ -18,7 +18,7 @@ from typing import Any
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
-from reef.storage.data.sets import ScenarioHold, check_hold
+from reef.storage.data.sets import ScenarioHold, check_expected_instance_id, check_hold
 from reef.storage.data.task_collections import (
     CollectionNotFoundError,
     TaskCollection,
@@ -147,22 +147,40 @@ def hold_set(
     """Make ``scenario`` of ``owner`` hold the set or collection ``name`` of ``kind``, then sync the scenario;
     return ``{owner, scenario, kind, name, split, item_count, synced}``.
 
-    The body of a benchmark or a collection is ``{"split"}``. The body of a trajectory set is ``{}`` or
-    ``{"split": "train"}``: a trajectory always trains. The scenario uses each item of the set from then on, also an
-    item that joins it later. A collection gives the items of each of its benchmarks, also of a benchmark that joins
-    it later. No item changes. A scenario can hold one benchmark or collection in both splits, by two calls. Raise
-    ``ValueError`` for another body, and as ``checked_hold`` does, and ``CollectionNotFoundError`` for an unknown
-    collection.
+    The body of a benchmark is ``{"split", "set_instance_id"?}``, and of a collection ``{"split"}``. The body of a
+    trajectory set is ``{}`` or ``{"split": "train"}``, each with an optional ``set_instance_id``: a trajectory
+    always trains. ``set_instance_id`` is the ``instance_id`` of the stored set that the client read (RFC #2953): the
+    store then makes the hold only while the set has that instance, else ``SetRevisionConflictError``. The scenario
+    uses each item of the set from then on, also an item that joins it later. A collection gives the items of each
+    of its benchmarks, also of a benchmark that joins it later. No item changes. A scenario can hold one benchmark or
+    collection in both splits, by two calls. Raise ``ValueError`` for another body, and as ``checked_hold`` does,
+    and ``CollectionNotFoundError`` for an unknown collection.
     """
+    allowed = {"split", "set_instance_id"}
     if kind == "trajectory_set":
-        if body not in ({}, {"split": "train"}):
-            raise ValueError("a trajectory set is held for training: the body holds only 'split', which is train")
+        if not body.keys() <= allowed or body.get("split", "train") != "train":
+            raise ValueError(
+                "a trajectory set is held for training: the body holds 'split', which is train, and"
+                " 'set_instance_id', each optional"
+            )
         split = checked_hold(data, owner, scenario, kind, "train")
-    else:
+    elif kind == "collection":
         if body.keys() != {"split"}:
             raise ValueError("the body holds only 'split'")
         split = checked_hold(data, owner, scenario, kind, body["split"])
-    hold = data.require_store().holds.hold(owner, scenario, kind, name, split)
+    else:
+        if not {"split"} <= body.keys() <= allowed:
+            raise ValueError("the body holds 'split' and optionally 'set_instance_id'")
+        split = checked_hold(data, owner, scenario, kind, body["split"])
+    holds = data.require_store().holds
+    # A store plugin whose hold lacks the keyword still serves a hold without set_instance_id. A key with null is
+    # refused: only a missing key checks nothing.
+    if "set_instance_id" in body:
+        instance_id = body["set_instance_id"]
+        check_expected_instance_id(kind, instance_id)
+        hold = holds.hold(owner, scenario, kind, name, split, expected_instance_id=instance_id)
+    else:
+        hold = holds.hold(owner, scenario, kind, name, split)
     return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
 
 

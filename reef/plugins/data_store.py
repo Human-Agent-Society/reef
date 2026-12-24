@@ -7,6 +7,10 @@ keep outside their rows, and the ``DirectoryStore`` of a segment store the data 
 implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
 data service's reads.
 
+A store whose ``DataStore.create`` or ``ScenarioHolds.hold`` takes an expected set instance (RFC #2953) checks the
+argument with ``check_expected_instances`` or ``check_expected_instance_id``. Reef passes the argument only when a
+client sends one, so a store without the keyword serves the other writes.
+
 The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``, ``DataServiceCredentials``.
 """
 
@@ -66,6 +70,8 @@ from reef.storage.data.sets import (
     SetRevisionConflictError,
     StoredSet,
     StoredSets,
+    check_expected_instance_id,
+    check_expected_instances,
     held_sets,
 )
 from reef.storage.data.store import DataStore
@@ -162,6 +168,8 @@ __all__ = [
     "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
+    "check_expected_instance_id",
+    "check_expected_instances",
     "check_owner",
     "copied_record",
     "created_metadata",

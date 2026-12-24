@@ -74,9 +74,9 @@ EXPORT_READ_ITEMS = 16
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
-    An import body is ``{uri, metadata}`` (``DataImportRequest``); an export body is ``{uri}`` with ``ids``, ``set``,
-    or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for another owner
-    name or body.
+    An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); an export body is ``{uri}`` with
+    ``ids``, ``set``, or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for
+    another owner name or body.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
@@ -141,8 +141,10 @@ def run_import(
     item, another refusal of ``create_trajectory_items``, or an error of ``report_stored`` stops it there and keeps
     the items of the earlier transactions. The batches are the same in each run over the same files, and storing an
     item again with the same content changes nothing, so a run again stores only what an earlier run did not.
+    With ``request.set_instances``, each transaction checks the expected set instances (``store_items``): a
+    ``SetRevisionConflictError`` stops the import in the same way.
     """
-    owner, uri, metadata = request.owner, request.uri, request.metadata
+    owner, uri, metadata, set_instances = request.owner, request.uri, request.metadata, request.set_instances
     with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
         root = Path(work) / "files"
         root.mkdir()
@@ -161,7 +163,7 @@ def run_import(
                 if not name:
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
                 directories = [root.rename(Path(work) / name)]
-            create_task_directories(data, owner, directories, metadata, wait=False)
+            create_task_directories(data, owner, directories, metadata, set_instances=set_instances, wait=False)
             return ItemCount(len(directories))
         files = sorted(path for path in root.iterdir() if path.name.endswith(TRAJECTORY_FILE_SUFFIXES))
         if not files:
@@ -170,7 +172,7 @@ def run_import(
         deque(trajectory_batches(files), maxlen=0)
         stored = 0
         for batch in trajectory_batches(files):
-            create_trajectory_items(data, owner, batch, metadata, wait=False)
+            create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances, wait=False)
             stored += len(batch)
             report_stored(stored)
         return ItemCount(stored)
