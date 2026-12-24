@@ -25,6 +25,7 @@ from reef.core.http.auth import (
     page_query,
     round_credential,
     round_token_for,
+    signed_download_url,
 )
 from reef.core.http.errors import MODEL_ROUTES
 from reef.core.http.public import ROUTES
@@ -620,5 +621,135 @@ def test_add_signed_download_controls_head_route() -> None:
             assert (await client.head("/default")).status == 200
             assert (await client.get("/no-head")).status == 200
             assert (await client.head("/no-head")).status == 405
+
+    asyncio.run(run())
+
+
+def test_custom_authorizer_with_service_tokens_verifies_and_signs_scoped_credentials() -> None:
+    calls: list[str] = []
+
+    class ExternalAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            del route, target
+            calls.append(request.rel_url.path)
+            if request.headers.get("x-user") == "alice":
+                return Caller(principal="alice", admin=False)
+            raise RequestStatusError("login required", code="unauthenticated", status=401)
+
+    app = service_application(tokens="svc", authorizer=ExternalAuthorizer())
+
+    async def round_handler(request: web.Request) -> web.Response:
+        cred = round_credential(request)
+        caller = authorized_caller(request)
+        assert cred is not None and caller is not None
+        return web.json_response({"principal": caller.principal, "admin": caller.admin, "phase": cred.phase})
+
+    async def page_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response(
+            {"principal": caller.principal, "admin": caller.admin, "query": page_query(request, "mine")}
+        )
+
+    async def download_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        url, expires_at = signed_download_url(request, 60)
+        return web.json_response(
+            {"principal": caller.principal, "admin": caller.admin, "url": url, "expires_at": expires_at}
+        )
+
+    app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", round_handler)
+    app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
+
+    expires_at = int(time.time()) + 600
+    valid_token = round_token_for("svc", RoundCredential("mine", "run-1", 2, 1, "src", expires_at))
+    expired_token = round_token_for("svc", RoundCredential("mine", "run-1", 2, 1, "src", int(time.time()) - 1))
+    foreign_token = round_token_for("other", RoundCredential("mine", "run-1", 2, 1, "src", expires_at))
+    assert valid_token is not None and expired_token is not None and foreign_token is not None
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            # Valid reef-round token is admitted directly by Reef without calling ExternalAuthorizer.
+            ok_round = await client.get(
+                "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": f"Bearer {valid_token}"}
+            )
+            assert ok_round.status == 200
+            assert await ok_round.json() == {"principal": "round:mine:run-1", "admin": False, "phase": "src"}
+            assert calls == []
+
+            # Invalid or expired reef-round tokens fail 401 without calling ExternalAuthorizer.
+            for bad_token in (expired_token, foreign_token, "reef-round.invalid.sig"):
+                refused = await client.get(
+                    "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": f"Bearer {bad_token}"}
+                )
+                assert refused.status == 401
+            assert calls == []
+
+            # Custom-authorized request receives a signed download URL; follow-up GET bypasses ExternalAuthorizer.
+            download_meta = await client.get("/reef/namespaces/team/data/item/archive", headers={"x-user": "alice"})
+            assert download_meta.status == 200
+            signed_url = (await download_meta.json())["url"]
+            assert "expires=" in signed_url and "signature=" in signed_url
+            follow_download = await client.get(signed_url)
+            assert follow_download.status == 200
+            assert (await follow_download.json())["principal"] == "download"
+            assert calls == ["/reef/namespaces/team/data/item/archive"]
+
+            # Custom-authorized request receives a keyed page query; follow-up GET bypasses ExternalAuthorizer.
+            page_meta = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "alice"})
+            assert page_meta.status == 200
+            query = (await page_meta.json())["query"]
+            assert "key=" in query
+            follow_page = await client.get(f"/reef/harness/requests/req1/page?{query}")
+            assert follow_page.status == 200
+            assert (await follow_page.json())["principal"] == "page"
+            assert calls == [
+                "/reef/namespaces/team/data/item/archive",
+                "/reef/harness/requests/req1/page",
+            ]
+
+    asyncio.run(run())
+
+
+def test_custom_authorizer_without_service_tokens_blocks_round_tokens_and_unsigned_downloads() -> None:
+    calls: list[str] = []
+
+    class ExternalAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            del route, target
+            calls.append(request.rel_url.path)
+            return Caller(principal="alice", admin=False)
+
+    app = service_application(tokens=None, authorizer=ExternalAuthorizer())
+
+    async def download_handler(request: web.Request) -> web.Response:
+        url, _ = signed_download_url(request, 60)
+        return web.json_response({"url": url})
+
+    async def round_handler(request: web.Request) -> web.Response:
+        del request
+        return web.Response(text="ok")
+
+    app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", round_handler)
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            round_token_value = round_token_for(
+                "svc", RoundCredential("mine", "run-1", 1, 1, "src", int(time.time()) + 600)
+            )
+            assert round_token_value is not None
+            refused = await client.get(
+                "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": f"Bearer {round_token_value}"}
+            )
+            assert refused.status == 401
+            assert calls == []
+
+            unsigned = await client.get("/reef/namespaces/team/data/item/archive")
+            assert unsigned.status == 501
+            assert (await unsigned.json())["error"]["code"] == "not_implemented"
+            assert calls == ["/reef/namespaces/team/data/item/archive"]
 
     asyncio.run(run())
