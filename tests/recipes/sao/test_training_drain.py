@@ -156,12 +156,19 @@ def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeyp
 
 
 @pytest.mark.unit
-def test_the_time_between_two_waits_is_no_silence(monkeypatch) -> None:
-    waited = progress(monkeypatch, {"artifacts": [artifacts("created"), None, artifacts("trained", "created")]})
-    waited.wait(0)
-    assert waited.silent_since is not None
-    waited.silent_since = waited.refused_since = -5000.0
-    waited.wait(1)
+@pytest.mark.parametrize(("unread_s", "gone"), [(2000, False), (15, True)], ids=["a trial between", "checks go on"])
+def test_only_a_time_without_reads_ends_a_silence(monkeypatch, unread_s: int, gone: bool) -> None:
+    waited = progress(
+        monkeypatch, {"artifacts": [artifacts("created"), None, None, artifacts("trained", "created")]}, timeout_s=5000
+    )
+    waited.check()
+    # The silence began long ago, and the last read was unread_s ago.
+    waited.silent_since, waited.read_at = -1500.0, waited.read_at - unread_s
+    if gone:
+        with pytest.raises(RuntimeError, match="no full answer"):
+            waited.wait(1)
+    else:
+        waited.wait(1)
 
 
 @pytest.mark.unit

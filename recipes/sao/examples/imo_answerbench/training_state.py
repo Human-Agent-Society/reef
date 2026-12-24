@@ -22,6 +22,9 @@ GONE_AFTER_S = 60
 #: reads also while it loads a version, so a load needs no time here. A busy host may still miss some reads: 20 minutes
 #: is twice the step of the batch-128 runs, about 10 minutes with its load.
 SILENT_AFTER_S = 1200
+#: The seconds between two reads after which the first says nothing about the time to the second. A driver that waits
+#: reads again sooner: one check is at most four requests of 30 s, and then a poll.
+UNREAD_AFTER_S = 180
 
 
 def read_scenario(path: str) -> dict[str, Any] | None:
@@ -120,6 +123,9 @@ class TrainingProgress:
         now = time.time()
         if self.read_at is not None and now - self.read_at < self.poll_s:
             return self.trained
+        if self.read_at is not None and now - self.read_at > UNREAD_AFTER_S:
+            # The driver read nothing for a while, such as during a trial. That time says nothing about Reef.
+            self.refused_since = self.silent_since = None
         self.read_at = now
         try:
             listed, status, failures = read_scenario("artifacts"), read_scenario("inference/status"), failed_rounds()
@@ -154,8 +160,6 @@ class TrainingProgress:
     def wait(self, expected: int) -> None:
         """Block until ``expected`` steps since the start serve, or raise what ``check`` raises; ``TimeoutError`` after
         ``timeout_s``."""
-        # The time since the last wait, in which a driver may read nothing, says nothing about Reef.
-        self.refused_since = self.silent_since = None
         deadline = time.time() + self.timeout_s
         while time.time() < deadline:
             if self.check() >= expected:

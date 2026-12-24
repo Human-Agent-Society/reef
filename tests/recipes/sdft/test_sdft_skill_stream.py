@@ -356,3 +356,24 @@ def test_the_task_s_containers_get_the_client_token_and_not_the_service_token(
         tokens = [service["environment"]["REEF_TOKEN"] for service in yaml.safe_load(text)["services"].values()]
         assert tokens == ["${REEF_CLIENT_TOKEN}"] * 2
         assert "${REEF_TOKEN" not in text
+
+
+@pytest.mark.unit
+def test_the_last_try_before_the_stage_is_at_the_deadline(stream, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    clock = [0.0]
+    tries = []
+
+    async def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def failed_jobs(client, scenario: str) -> None:
+        tries.append(clock[0])
+        clock[0] += 7  # the read fails after some time
+
+    monkeypatch.setattr(recipe_run, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(recipe_run, "failed_jobs", failed_jobs)
+    monkeypatch.setattr(recipe_run.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="the stage did not start"):
+        asyncio.run(recipe_run.jobs_failed_before(None, "math"))
+    assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S

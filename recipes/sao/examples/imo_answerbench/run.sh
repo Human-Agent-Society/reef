@@ -62,10 +62,13 @@ if python3 -m reef recipe status sao-smoke 2> /dev/null | grep '"state": "runnin
         exit 1
     fi
 else
+    # The copies in work/ change only once Reef started the run. Reef refuses a second one, for the status above also
+    # fails when Reef does not answer it.
+    python3 -m reef recipe run sao-smoke "$PWD/../../recipe" --model "$SAO_MODEL_PATH" \
+        --config "@$PWD/work/new-config.json"
     mv work/new-config.json work/config.json
     rm -rf work/recipe
     cp -R ../../recipe work/recipe
-    python3 -m reef recipe run sao-smoke "$PWD/../../recipe" --model "$SAO_MODEL_PATH" --config "@$PWD/work/config.json"
 fi
 export SAO_BATCH
 

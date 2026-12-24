@@ -53,12 +53,13 @@ async def jobs_failed_before(client: ReefClient, scenario: str) -> frozenset[tup
         failed = await asyncio.to_thread(failed_jobs, client, scenario)
         if failed is not None:
             return frozenset(failed)
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise RuntimeError(
                 f"Reef did not say within {FIRST_READ_TIMEOUT_S:.0f}s how the recipe run of {scenario} stands; "
                 "the stage did not start"
             )
-        await asyncio.sleep(FIRST_READ_INTERVAL_S)
+        await asyncio.sleep(min(FIRST_READ_INTERVAL_S, remaining))
 
 
 async def watch_recipe_run(client: ReefClient, scenario: str, known: Collection[tuple[str, int]]) -> None:
