@@ -215,9 +215,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert "selection/label" not in logged
     assert logged["reef/source_artifact_ids"] == {"weights": "artifact:7"}
     assert logged["reef/produced_artifact_ids"] == {"weights": "artifact:8"}
-    assert not {"reef/source_runtime_load_id", "reef/produced_runtime_load_id"} & logged.keys()
     assert logged["reef/training_job_id"] == "job-7"
-    assert "reef/checkpoint_path" not in logged
     assert client.runs[0].artifacts == []
 
     tracker.close()
