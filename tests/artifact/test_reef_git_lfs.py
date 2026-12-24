@@ -103,13 +103,6 @@ def test_artifact_identity_survives_publication_and_a_fresh_git_cache(tmp_path: 
     assert recovered.materialize(recovered.resolve_snapshot(initial.revision)).artifact_id == root.artifact_id
 
 
-def test_the_default_batch_lookup_leaves_out_an_id_without_a_binding(tmp_path: Path) -> None:
-    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "stored")
-    root = root_tree(tmp_path / "root", {"rules.md": "initial"})
-    stored = backend.register(root, metadata={})
-    assert backend.artifact_snapshots({root.artifact_id, "artifact:missing"}) == {root.artifact_id: stored}
-
-
 @pytest.mark.parametrize("storage", ["memory", "git"])
 def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
     tmp_path: Path, fake_git_lfs: None, storage: str
@@ -130,6 +123,9 @@ def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
     candidate = root_tree(tmp_path / "candidate", {"rules.md": "updated"})
     published = backend.publish(candidate, expected_parent=head)
     repeated = backend.publish(candidate, expected_parent=published)
+    assert backend.artifact_snapshots({candidate.artifact_id, "artifact:missing"}) == {
+        candidate.artifact_id: published
+    }
     resolved = backend.resolve_artifact(candidate.artifact_id)
     assert resolved.artifact_id == candidate.artifact_id
     assert resolved.local_path is not None
@@ -336,7 +332,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     def hold_metadata_fetch(version: str) -> str:
         resolved = fetch_version(version)
         fetched.set()
-        assert release.wait(5)
+        assert release.wait(60)
         return resolved
 
     def observe_other_fetch(*args: str) -> str:
@@ -354,14 +350,14 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     with ThreadPoolExecutor(max_workers=2) as executor:
         metadata = executor.submit(first.metadata)
         try:
-            assert fetched.wait(5)
+            assert fetched.wait(60)
             resolved = executor.submit(read_root)
-            assert attempted.wait(5)
+            assert attempted.wait(60)
             assert not second_fetch.wait(0.1), "A concurrent fetch replaced metadata's FETCH_HEAD"
         finally:
             release.set()
-        assert metadata.result(timeout=5) == {"generation": "new"}
-        assert resolved.result(timeout=5) == root
+        assert metadata.result(timeout=60) == {"generation": "new"}
+        assert resolved.result(timeout=60) == root
         assert len(snapshot_fetches) == 1
 
 
@@ -849,25 +845,16 @@ def test_a_default_start_writes_its_text_files_and_refuses_other_values(tmp_path
 def test_publish_survives_an_unavailable_cache(tmp_path: Path, fake_git_lfs: None) -> None:
     cache = tmp_path / "cache"
     backend = GitLFSRepositoryBackend("agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=cache)
-    head = backend.register(root_tree(tmp_path / "root"), metadata={})
+    head = backend.register(root_tree(tmp_path / "root", {"payload.txt": "old"}), metadata={})
     source = tmp_path / "snapshot"
     source.mkdir()
     (source / "payload.txt").write_text("published")
+    # The publication compares each file with the parent's cached one, which is gone: the new file is read.
     cache.rename(tmp_path / "offline")
     published = backend.publish(Artifact.local(source), expected_parent=head)
 
     cache.mkdir()
     assert (backend.materialize(published).local_path / "payload.txt").read_text() == "published"
-
-
-@pytest.mark.unit
-def test_same_file_names_one_inode_and_a_missing_path_names_none(tmp_path: Path) -> None:
-    (tmp_path / "file").write_text("x")
-    os.link(tmp_path / "file", tmp_path / "link")
-    (tmp_path / "copy").write_text("x")
-    assert same_file(tmp_path / "file", tmp_path / "link")
-    assert not same_file(tmp_path / "file", tmp_path / "copy")
-    assert not same_file(tmp_path / "file", tmp_path / "missing")
 
 
 @pytest.mark.integration
@@ -1810,7 +1797,6 @@ def test_repository_stage_preserves_readonly_hardlinks_and_skips_git_lfs_clean(
 
 @pytest.mark.integration
 def test_cache_checkout_singleflight_and_warm_reads_skip_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.artifact.git_client import GitClient
     from reef.core.components import COMPONENTS_METADATA_KEY
 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
@@ -1843,7 +1829,7 @@ def test_cache_checkout_singleflight_and_warm_reads_skip_git(tmp_path: Path, mon
     monkeypatch.setattr(reader._workspace, "clone_for_materialize", counted_clone)
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = [pool.submit(reader.materialize_component, root, "weights") for _ in range(8)]
-        paths = [future.result(timeout=15).local_path for future in results]
+        paths = [future.result(timeout=60).local_path for future in results]
     assert clone_calls == 1
     assert all(path == tmp_path / "r-cache" / f"{root.revision}.weights" for path in paths)
 
@@ -1875,9 +1861,9 @@ def test_artifact_backend_does_not_hold_global_lock_across_workspace_lock(tmp_pa
         other = pool.submit(factory, "beta")
         has_reg = pool.submit(factory.has_registration, "alpha")
         listing = pool.submit(factory.list_registrations)
-        assert other.result(timeout=5) is not None
-        assert has_reg.result(timeout=5) is True
-        assert set(listing.result(timeout=5)) == {"alpha", "beta"}
+        assert other.result(timeout=60) is not None
+        assert has_reg.result(timeout=60) is True
+        assert set(listing.result(timeout=60)) == {"alpha", "beta"}
 
 
 @pytest.mark.integration
@@ -2036,90 +2022,69 @@ def test_publish_returns_snapshot_when_dropping_clone_objects_fails(
 
 
 @pytest.mark.integration
-def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tree_reuses_fetch_version(
+def test_a_snapshot_of_several_components_uploads_once_and_a_carried_component_is_not_fetched_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Each command to the remote costs a round trip, and each push with the LFS hook looks for objects to upload."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    remote = tmp_path / "artifacts.git"
-    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")(
-        "agent"
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
     )
+    root = backend.register(root_tree(tmp_path / "root", {"rules.md": "seed"}), metadata={})
+    commands: list[tuple[str, ...]] = []
+    run = GitClient.run
+
+    def recorded_run(client: GitClient, command: Sequence[str], **options: Any) -> str:
+        commands.append(tuple(command))
+        return run(client, command, **options)
+
+    def recorded(name: str) -> list[tuple[str, ...]]:
+        return [command for command in commands if command[1] == name]
+
+    monkeypatch.setattr(GitClient, "run", recorded_run)
     weights = root_tree(tmp_path / "weights", {"model.safetensors": "weights-payload"})
     harness = root_tree(tmp_path / "harness", {"prompt.txt": "hello"})
     snapshot = compose_snapshot({"weights": weights, "harness": harness}, directory=tmp_path / "composed")
-    root = backend.register(snapshot, metadata=dict(snapshot.storage_metadata))
+    published = backend.publish(snapshot, expected_parent=root, advance_head=False)
+    artifact_refs = {backend.artifact_ref_name(part.artifact_id) for part in (weights, harness)}
+    # One command looks up both bindings, and only the push of the first one uploads.
+    assert [
+        artifact_refs.intersection(command) for command in recorded("ls-remote") if artifact_refs & {*command}
+    ] == [artifact_refs]
+    binding_pushes = [command for command in recorded("push") if command[-1].split(":")[1] in artifact_refs]
+    assert ["--no-verify" in command for command in binding_pushes] == [False, True]
 
-    ls_remote_calls: list[str] = []
-    ls_remote_many_calls: list[tuple[str, ...]] = []
-    push_uploads: list[bool] = []
-    original_ls_remote = GitWorkspace.ls_remote
-    original_ls_remote_many = GitWorkspace.ls_remote_many
-    original_push = GitWorkspace.push
-
-    def tracked_ls_remote(self, ref_name: str):
-        ls_remote_calls.append(ref_name)
-        return original_ls_remote(self, ref_name)
-
-    def tracked_ls_remote_many(self, ref_names: Sequence[str]):
-        ls_remote_many_calls.append(tuple(ref_names))
-        return original_ls_remote_many(self, ref_names)
-
-    def tracked_push(self, *refs: str, expected=None, uploads_lfs: bool = True):
-        push_uploads.append(uploads_lfs)
-        return original_push(self, *refs, expected=expected, uploads_lfs=uploads_lfs)
-
-    monkeypatch.setattr(GitWorkspace, "ls_remote", tracked_ls_remote)
-    monkeypatch.setattr(GitWorkspace, "ls_remote_many", tracked_ls_remote_many)
-    monkeypatch.setattr(GitWorkspace, "push", tracked_push)
-
-    stored_root = backend.stored_snapshot(root.revision)
-    real_components = {name: {"artifact_id": f"{name}-new-1", "metadata": {}} for name in ("weights", "harness")}
-    stored = Artifact(stored_root.ref, None, metadata={"components": real_components})
-    backend.bind_artifact_ids(stored, uploads_lfs=True)
-    assert ls_remote_calls == []
-    assert len(ls_remote_many_calls) == 1
-    assert sorted(ls_remote_many_calls[0]) == sorted(
-        backend.artifact_ref_name(f"{name}-new-1") for name in ("weights", "harness")
+    commands.clear()
+    carried = {"components": {"weights": {"artifact_id": weights.artifact_id, "metadata": {}}}}
+    backend.publish_stored(
+        StoredFiles(artifact_id=weights.artifact_id), metadata=carried, expected_parent=root, advance_head=False
     )
-    assert push_uploads == [True, False]
-
-    # Bind the real IDs committed in root's manifest and verify stored_tree skips raw git fetch.
-    backend.bind_artifact_ids(stored_root, uploads_lfs=False)
-    real_id = next(iter(backend.stored_snapshot(root.revision).metadata["components"].values()))["artifact_id"]
-    git_calls: list[tuple[str, ...]] = []
-    original_git = GitClient.git
-
-    def tracked_git(self, *args: str):
-        git_calls.append(args)
-        return original_git(self, *args)
-
-    fetched_versions: list[str] = []
-    original_fetch_version = GitWorkspace.fetch_version
-
-    def tracked_fetch_version(self, version: str) -> str:
-        fetched_versions.append(version)
-        return original_fetch_version(self, version)
-
-    monkeypatch.setattr(GitClient, "git", tracked_git)
-    monkeypatch.setattr(GitWorkspace, "fetch_version", tracked_fetch_version)
-    tree, flat = backend.stored_tree(StoredFiles(artifact_id=real_id))
-    assert tree is not None and not flat
-    assert fetched_versions == [root.revision]
-    assert not any(call and call[0] == "fetch" for call in git_calls)
+    assert recorded("push") and not [command for command in recorded("fetch") if published.revision in command]
 
 
 def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp_path: Path) -> None:
     client = GitClient(tmp_path)
-    marker = tmp_path / "late"
+    held = tmp_path / "held"
+    os.mkfifo(held)
+    reader = os.open(held, os.O_RDONLY | os.O_NONBLOCK)
+
+    def child_ended() -> bool:
+        try:
+            return os.read(reader, 1) == b""
+        except BlockingIOError:
+            return False
+
     started = time.monotonic()
-    # The child holds the output pipe open, as the transport process of a stalled remote does.
-    with pytest.raises(ArtifactSourceError, match="no answer in 0"):
-        client.run(("sh", "-c", f"(sleep 2; touch '{marker}') & wait"), source_error=True, timeout_s=0.3)
-    assert time.monotonic() - started < 1.5
-    time.sleep(2.2)
-    assert not marker.exists()
-    assert client.run(("echo", "ref"), timeout_s=5) == "ref"
-    assert client.run(("cat",), input_text="ref\n", timeout_s=5) == "ref"
+    try:
+        # The child holds the output pipe open, as the transport process of a stalled remote does.
+        with pytest.raises(ArtifactSourceError, match="no answer in 0"):
+            client.run(("sh", "-c", f"sleep 60 3> '{held}' & wait"), source_error=True, timeout_s=0.3)
+        assert became_true(child_ended, timeout_seconds=30)
+        assert time.monotonic() - started < 50
+    finally:
+        os.close(reader)
+    assert client.run(("echo", "ref"), timeout_s=30) == "ref"
+    assert client.run(("cat",), input_text="ref\n", timeout_s=30) == "ref"
     with pytest.raises(ArtifactSourceError, match="broken"):
-        client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=5)
+        client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=30)

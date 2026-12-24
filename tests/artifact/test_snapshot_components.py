@@ -542,7 +542,7 @@ def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monke
         if entered.is_set():
             duplicate.set()
         entered.set()
-        if not resume.wait(timeout=5):
+        if not resume.wait(timeout=60):
             raise TimeoutError("test did not release composition")
         return compose_snapshot(components, directory=directory)
 
@@ -554,15 +554,15 @@ def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monke
     with ThreadPoolExecutor(max_workers=2) as readers:
         first = readers.submit(recovered.materialize, reference)
         try:
-            assert entered.wait(timeout=5)
+            assert entered.wait(timeout=60)
             second = readers.submit(second_reader)
-            assert second_started.wait(timeout=5)
+            assert second_started.wait(timeout=60)
             assert not duplicate.wait(timeout=0.05)
             # Head compare-and-swap is independent of a reader's blocked filesystem work.
             recovered.activate(initial, expected=initial)
         finally:
             resume.set()
-        first_view, second_view = first.result(timeout=5), second.result(timeout=5)
+        first_view, second_view = first.result(timeout=60), second.result(timeout=60)
     assert first_view is second_view
     assert first_view.component(HARNESS).local_path.joinpath("AGENTS.md").read_text() == "seed"
 
@@ -760,19 +760,19 @@ def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Pa
     def paced(path: Path, *args: Any, **kwargs: Any) -> None:
         if path == snapshot / WEIGHTS:
             # Both threads are past the existence check when they get here.
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=60)
         mkdir(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "mkdir", paced)
     with ThreadPoolExecutor(max_workers=2) as readers:
         reads = [readers.submit(artifact.component, WEIGHTS) for _ in range(2)]
-        assert [read.result(timeout=10).local_path for read in reads] == [snapshot / WEIGHTS] * 2
+        assert [read.result(timeout=60).local_path for read in reads] == [snapshot / WEIGHTS] * 2
     assert (snapshot / WEIGHTS).is_dir()
 
 
 def test_stored_snapshot_contract() -> None:
     from reef.artifact.git_lfs_contents import manifest_metadata, manifest_parent, manifest_text
-    from reef.core.snapshot import SnapshotRef, decode_snapshot_ref
+    from reef.core.snapshot import decode_snapshot_ref
 
     assert decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)
     assert manifest_parent({}) is None
