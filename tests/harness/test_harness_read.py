@@ -5,7 +5,7 @@ from contextlib import closing
 import pytest
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import configured_live, evolution_config
+from tests.support.harness_jobs import deployed_live
 from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
@@ -16,8 +16,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.core.errors import ScenarioNotFoundError
 from reef.harness.adapters import get_adapter
@@ -122,11 +120,8 @@ def test_harness_components_ignore_repository_bookkeeping(tmp_path) -> None:
 def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> None:
     (tmp_path / "harness").mkdir()
     (tmp_path / "weights").mkdir()
-    claude = load_recipe(
-        HarnessEvolutionRecipe, {"model": {"path": "small"}, **evolution_config(adapter="claude")}, {}
-    )
     harness = dispatcher_stack.enter_context(
-        _dispatcher(tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"}))
+        _dispatcher(tmp_path / "harness", recipe=Recipe(), live=deployed_live(harness={"adapter": "claude"}))
     )
     weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights", recipe=Recipe()))
     assert [(row["scenario"], row["adapter"]) for row in harness.scenarios.list()] == [("delivery", "claude")]
@@ -141,7 +136,5 @@ def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> 
 
 
 def test_a_deployment_names_the_adapter_of_its_harness_section() -> None:
-    config = {"model": {"path": "small"}, **evolution_config(adapter="claude")}
-    built = load_recipe(HarnessEvolutionRecipe, config, {})
-    assert harness_adapter(configured_live(built, harness={"adapter": "claude"})) == "claude"
+    assert harness_adapter(deployed_live(harness={"adapter": "claude"})) == "claude"
     assert harness_adapter(LiveObjects()) is None

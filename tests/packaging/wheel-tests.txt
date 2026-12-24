@@ -79,6 +79,7 @@ tests/samples/test_generator_server.py
 tests/samples/test_record_sets.py
 tests/samples/test_scored_rollout_samples.py
 tests/control/recipe/test_composite_recipe.py
+tests/control/test_deployment_components.py
 tests/control/recipe/test_generated_tasks.py
 tests/control/recipe/test_recipe_config_fields.py
 tests/control/recipe/test_recipe_runtime_model.py
@@ -105,6 +106,7 @@ tests/deploy/test_training_startup.py
 tests/deploy/test_worker_resource_config.py
 tests/api/harness/test_harness_channel.py
 tests/api/harness/test_harness_recipe.py
+tests/api/harness/test_harness_jobs.py
 tests/api/harness/test_harness_requests.py
 tests/api/harness/test_harness_step_record.py
 tests/api/harness/test_harness_sync.py
@@ -137,6 +139,7 @@ tests/api/test_domain_results.py
 tests/api/test_error_translation.py
 tests/api/test_learning_inspection.py
 tests/api/test_manual_training.py
+tests/api/test_training_requests.py
 tests/api/test_multi_scenario_training.py
 tests/api/test_queue_messages.py
 tests/api/test_queue_serving.py
