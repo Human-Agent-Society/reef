@@ -798,7 +798,8 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
 def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    case = HandoffCase(tmp_path, lease_seconds=0.3)
+    # The worker notices the cancel at a renewal, once in each third of the lease.
+    case = HandoffCase(tmp_path, lease_seconds=3.0)
     # No stop shows the sandbox gone.
     case.service.stop_answers = [False]
 

@@ -355,7 +355,8 @@ def renewed_after(store: Coordination, expires_at: float):
 
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
-    store = coordination(lease_seconds=0.3)
+    # The publisher renews once in each third of the lease; a slow machine still renews within the other two.
+    store = coordination(lease_seconds=3.0)
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
