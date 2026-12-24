@@ -1,12 +1,16 @@
 """Real Data Service business resources and role credentials for HTTP contract tests."""
 
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
+from dataclasses import replace
 from pathlib import Path
 
 from aiohttp.test_utils import TestServer
+from sqlalchemy import update
 
 from reef.core.http.web import service_application
+from reef.core.work.queue import WorkItem
 from reef.data.client import RemoteWorkQueue
 from reef.data.routes import register_internal_routes
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
@@ -43,3 +47,17 @@ def headers(role: str = "control", key: str = "request-1") -> dict[str, str]:
         "X-Reef-Deployment": DEPLOYMENT,
         "Idempotency-Key": key,
     }
+
+
+def expire_lease(local: SQLWorkQueue, item: WorkItem) -> WorkItem:
+    """``item`` as the queue keeps it once its lease ended a second ago. So the test needs no short lease, which a
+    slow machine loses before the test means it to."""
+    expired = replace(item, lease_expires_at=time.time() - 1)
+    # No operation shortens a lease, so the row is written directly.
+    with local.database.connection(write=True) as connection:
+        connection.execute(
+            update(local.table)
+            .where(local.table.c.queue == item.queue, local.table.c.item_id == item.id)
+            .values(lease_expires_at=expired.lease_expires_at)
+        )
+    return expired

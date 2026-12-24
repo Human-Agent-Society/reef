@@ -17,6 +17,7 @@ from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.polling import wait_until
+from tests.support.queue_transport import expire_lease
 from tests.support.runtime_stubs import (
     DeclaredFacts,
     RunningEngines,
@@ -1434,7 +1435,7 @@ def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason)
         queue.start(EVALUATIONS_QUEUE, rollout, "evaluation")
     if reason == "expired":
         # The lease ends only now: control returns an expired item at any moment, also between a take and a start.
-        assert queue.extend_lease(EVALUATIONS_QUEUE, rollout, "evaluation", now=1).lease_expires_at < time.time()
+        expire_lease(queue, queue.read(EVALUATIONS_QUEUE, rollout))
 
     read_items = queue.read_items
     reads = 0

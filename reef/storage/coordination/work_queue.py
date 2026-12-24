@@ -276,8 +276,9 @@ class WorkQueue(ABC):
     def extend_lease(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
-        """Set ``lease_expires_at = now + lease_seconds`` when ``worker_id`` holds the item, without changing
-        ``changed_sequence``; else raise ``WorkLeaseLostError``."""
+        """Set ``lease_expires_at`` to the later of its value and ``now + lease_seconds`` when ``worker_id`` holds the
+        item, without changing ``changed_sequence``; else raise ``WorkLeaseLostError``. So an extension never shortens
+        a lease, also when the clock was set back."""
 
     @abstractmethod
     def start(

@@ -182,8 +182,8 @@ class QueueStartupReporter(StartupReporter):
     def add(self, report: StartupReport) -> None:
         """Store ``report`` with the queue's time, because the startup status compares it with the item's times."""
         with self.lock:
-            report = replace(report, at=self.queue.current_time())
             try:
+                report = replace(report, at=self.queue.current_time())
                 if self.number is None:
                     current = self.queue.read(self.item.queue, self.item.id)
                     if (
@@ -263,7 +263,7 @@ class ServingWorker(QueueWorker):
         self.activated: dict[str, str] = {}
         # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
         # Other serving work clears it, because a later start can give another endpoint.
-        self.candidate_starts: dict[tuple[str, str], tuple[float, ServeArtifactResult]] = {}
+        self.candidate_starts: dict[tuple[str, str], tuple[int, ServeArtifactResult]] = {}
         # Retirement waits for serving work to commit its routes.
         self.serving_work_changed = threading.Condition()
         self.starting_items: set[int] = set()
@@ -476,9 +476,10 @@ class ServingWorker(QueueWorker):
                 else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
             )
             start = self.candidate_starts.get(key) if key is not None else None
-            if start is not None and item.created_at < start[0]:
+            if start is not None and item.created_sequence < start[0]:
                 return start[1].to_json()
-            began = self.queue.current_time()
+            # The claim of this item came before the start. The queue numbers both changes, so no clock decides.
+            began = item.changed_sequence
             try:
                 with serving_work(
                     lease_lost,

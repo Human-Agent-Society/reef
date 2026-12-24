@@ -388,9 +388,11 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
             self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
             try:
                 Thread(target=self.refresh_clock, name="reef-coordination-clock", daemon=True).start()
-            except BaseException:
+            except RuntimeError as error:
                 self.clock_lock.release()
-                raise
+                logger.warning(
+                    "could not start the thread that reads the time of the coordination database: %s", error
+                )
         return self.clock.current_time()
 
     def refresh_clock(self) -> None:

@@ -14,8 +14,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient
-from sqlalchemy import update
-from tests.support.queue_transport import headers, queue_server, remote
+from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.http.data import task_incarnation, task_response, utc_time
@@ -26,7 +25,6 @@ from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, Exper
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 KIND = "training_job:tinker"
 
@@ -409,20 +407,6 @@ def test_job_experiment_metadata_uses_the_same_parser_for_workers_and_producers(
                 assert retried.state == "queued" and JobMetadata.of(retried).experiment == run
 
     asyncio.run(run())
-
-
-def expire_lease(local: SQLWorkQueue, item: WorkItem) -> WorkItem:
-    """``item`` as the queue keeps it once its lease ended a second ago. So the test needs no short lease, which a
-    slow machine loses before the test means it to."""
-    expired = replace(item, lease_expires_at=time.time() - 1)
-    # No operation shortens a lease, so the row is written directly.
-    with local.database.connection(write=True) as connection:
-        connection.execute(
-            update(local.table)
-            .where(local.table.c.queue == item.queue, local.table.c.item_id == item.id)
-            .values(lease_expires_at=expired.lease_expires_at)
-        )
-    return expired
 
 
 def test_expired_claim_cannot_renew_or_overwrite_a_new_attempt_with_the_same_worker_id(tmp_path):

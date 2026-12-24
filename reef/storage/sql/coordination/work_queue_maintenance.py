@@ -56,14 +56,16 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
         with self.database.read() as connection:
             if connection.execute(self.any_expired, {"look_moment": moment}).first() is None:
                 return ()
-        query = select(self.table).where(
-            self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
-        )
-        if limit is not None:
-            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
-        if self.database.locks_rows:
-            query = query.with_for_update(skip_locked=True)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            # The estimate of the time can have changed while this call waited for the counter.
+            moment = self.database.moment(now)
+            query = select(self.table).where(
+                self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
+            )
+            if limit is not None:
+                query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
+            if self.database.locks_rows:
+                query = query.with_for_update(skip_locked=True)
             expired = [item_from_row(row) for row in connection.execute(query).mappings().all()]
             changed = []
             for item in expired:
