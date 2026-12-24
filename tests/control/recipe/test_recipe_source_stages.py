@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support.conversations import conversation
 from tests.support.recipe_sources import tar_gz
+from tests.support.records import report
 
 from reef.control.recipe.channel import RecipeFailedError
 from reef.control.recipe.host import HostedSampleWorkers, InProcessHost, SubprocessHost, recipe_host
@@ -157,12 +159,10 @@ def test_a_recipe_process_refuses_a_class_that_its_source_does_not_have(sources:
 
 @pytest.mark.unit
 def test_a_sample_worker_builds_a_samples_class_of_a_source(sources: DirectorySources) -> None:
-    from tests.samples.test_make_samples import call, report
-
     storage = SQLiteScenarioStorage()
     session = storage.open("math")
     try:
-        for record in (call("i1"), report("r1", "i1", 0.9)):
+        for record in (conversation("i1", 1, scenario="math"), report("r1", "i1", score=0.9)):
             session.records.append(record)
         work = SampleWork(
             "weights",

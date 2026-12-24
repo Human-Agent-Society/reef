@@ -24,10 +24,10 @@ from tests.support.component_recipes import (
     JudgedAtOnce,
     TextHarnessRecipe,
     WeightsRecipe,
-    _dispatcher,
-    _scenario,
     component_stages,
     harness_recipe,
+    recipe_dispatcher,
+    recipe_scenario,
     two_trainer_recipe,
 )
 from tests.support.component_trainers import HARNESS, WEIGHTS, checked_commit, finish_job, seeded_start
@@ -164,7 +164,7 @@ def composite_dispatcher(
     recipe is ``harness``; each default runs the threshold stages. Each trainer reads the stored samples of its
     component, so a rebuilt trainer finds the samples made live."""
     recipe = two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=weights), harness=harness)
-    dispatcher, _ = _dispatcher(
+    dispatcher, _ = recipe_dispatcher(
         tmp_path,
         recipe=recipe,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
@@ -176,7 +176,7 @@ def composite_dispatcher(
 
 def opened_scenario(dispatcher: Dispatcher) -> Scenario:
     """Scenario ``agent``, created, once its start artifact serves: an automatic job waits for it."""
-    scenario = _scenario(dispatcher)
+    scenario = recipe_scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return scenario
 

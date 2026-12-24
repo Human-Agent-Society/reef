@@ -27,7 +27,7 @@ from reef.samples.context import PipelineContext
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-def _dispatcher(recipe: Recipe | None = None) -> Dispatcher:
+def report_dispatcher(recipe: Recipe | None = None) -> Dispatcher:
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(),
@@ -36,7 +36,7 @@ def _dispatcher(recipe: Recipe | None = None) -> Dispatcher:
     ).start()
 
 
-def _report_record(agent_record_id: str, payload: dict) -> AgentRecord:
+def report_record(agent_record_id: str, payload: dict) -> AgentRecord:
     return AgentRecord.create(
         scenario="workload",
         request_type=RequestType.REPORT,
@@ -99,16 +99,16 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
 
 
 def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
-    class _ScoredRecipe(Recipe):
+    class ScoredRecipe(Recipe):
         @property
         def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(_ScoredRecipe(name="scored")))
+    dispatcher = dispatcher_stack.enter_context(report_dispatcher(ScoredRecipe(name="scored")))
     with pytest.raises(ReportValidationError, match="score must be a number"):
-        dispatcher.records.accept_record(_report_record("bad", {"score": "high"}))
+        dispatcher.records.accept_record(report_record("bad", {"score": "high"}))
     # A compliant report on the same scenario still lands.
-    stored = dispatcher.records.accept_record(_report_record("good", {"score": 1.0}))
+    stored = dispatcher.records.accept_record(report_record("good", {"score": 1.0}))
     assert stored.agent_record_id == "good"
     scenario = dispatcher.lifecycle.registry.get_or_create("workload")
     assert scenario is not None

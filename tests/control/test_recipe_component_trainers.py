@@ -15,12 +15,12 @@ from tests.support.component_recipes import (
     MAX_ARTIFACT_LAG,
     JudgedAtOnce,
     WeightsRecipe,
-    _append_records,
-    _dispatcher,
-    _records,
-    _scenario,
+    append_step_records,
     component_stages,
     harness_recipe,
+    recipe_dispatcher,
+    recipe_scenario,
+    step_records,
     two_trainer_recipe,
 )
 from tests.support.component_trainers import (
@@ -65,7 +65,7 @@ class RecipeDispatchers(Dispatchers):
     """``Dispatchers`` whose scenarios run the two trainer recipe, or the ``recipe`` given to ``open``."""
 
     def make(self, **options: Any) -> tuple[Dispatcher, dict[str, Any]]:
-        return _dispatcher(self.tmp_path, **options)
+        return recipe_dispatcher(self.tmp_path, **options)
 
 
 @pytest.fixture
@@ -89,11 +89,11 @@ def settle_samples(dispatcher: Dispatcher, name: str = "agent") -> None:
 
 def loaded(dispatcher: Dispatcher, *steps: int) -> Scenario:
     """Load the scenario and wait for its serving and sample selections before the test prepares training."""
-    scenario = _scenario(dispatcher)
+    scenario = recipe_scenario(dispatcher)
     if scenario.runtime is not None and scenario.runtime.serves_requests:
         wait_for_serving(dispatcher, "agent")
     settle_samples(dispatcher)
-    _append_records(scenario, *steps)
+    append_step_records(scenario, *steps)
     make_samples(scenario)
     return scenario
 
@@ -189,7 +189,7 @@ def test_a_report_settled_between_two_commits_stays_settled_after_a_restart(disp
     assert append_commit(scenario, HARNESS) is not None
     scenario.records.append(agent_report("r1b", "i1"))
     assert scenario.next_commit(HARNESS) is None
-    _append_records(scenario, 2)
+    append_step_records(scenario, 2)
     assert append_commit(scenario, HARNESS) is not None
     rebuilt = reload_agent(dispatcher)
     assert rebuilt.next_commit(HARNESS) is None
@@ -220,14 +220,14 @@ def test_a_report_on_an_inference_the_weights_job_trained_is_skipped_not_raised(
     weights = scenario.trainer_for(WEIGHTS)
     # The samples worker can skip the report before the job's final commit consumes the skipped ID.
     assert "r1b" in weights.skipped_record_ids | weights.consumed_record_ids
-    _append_records(scenario, 2)
+    append_step_records(scenario, 2)
     assert append_commit(scenario, HARNESS) is not None
     rebuilt = reload_agent(dispatcher)
     assert rebuilt.next_commit(HARNESS) is None
     assert append_commit(rebuilt, WEIGHTS) == [("i2", "r2")]
 
 
-class _SlotGrouping(ReportGrouping):
+class SlotGrouping(ReportGrouping):
     """Reports batch by the group and the retry slot named in their metadata; a group is ready at two slots."""
 
     def placement(self, context: ReportContext) -> tuple[Hashable | None, Hashable | None]:
@@ -238,16 +238,16 @@ class _SlotGrouping(ReportGrouping):
         return GroupDecision.READY if len(members) >= 2 else GroupDecision.INCOMPLETE
 
 
-class _SlottedSamples(ThresholdSamples):
-    """The threshold stage with ``_SlotGrouping``."""
+class SlottedSamples(ThresholdSamples):
+    """The threshold stage with ``SlotGrouping``."""
 
-    def make_grouping(self) -> _SlotGrouping:
-        return _SlotGrouping()
+    def make_grouping(self) -> SlotGrouping:
+        return SlotGrouping()
 
 
 def slotted_recipe() -> CompositeRecipe:
     """The two trainer recipe whose harness batches reports by group and retry slot."""
-    return two_trainer_recipe(harness=harness_recipe(component_stages(samples=_SlottedSamples)))
+    return two_trainer_recipe(harness=harness_recipe(component_stages(samples=SlottedSamples)))
 
 
 def slotted_report(record_id: str, reference: str, group: str, slot: int) -> AgentRecord:
@@ -269,7 +269,7 @@ def test_a_retry_settled_for_a_taken_slot_stays_settled_after_a_restart(
     dispatcher, _ = dispatchers.open(recipe=slotted_recipe(), hold_local_cycles=True)
     scenario = loaded(dispatcher)
     for step in (1, 2, 3):
-        scenario.records.append(_records(step, scenario.serving_artifact_id())[0])
+        scenario.records.append(step_records(step, scenario.serving_artifact_id())[0])
     scenario.records.append(slotted_report("r1", "i1", "G", 0))
     scenario.records.append(slotted_report("r1dup", "i3", "G", 0))
     scenario.records.append(slotted_report("r2", "i2", "G", 1))
@@ -277,14 +277,14 @@ def test_a_retry_settled_for_a_taken_slot_stays_settled_after_a_restart(
     assert append_commit(scenario, HARNESS) == [("i1", "r1"), ("i2", "r2")]
     assert scenario.records.read("agent", "r1dup") is not None
     rebuilt = reload_agent(dispatcher)
-    rebuilt.records.append(_records(4, rebuilt.serving_artifact_id())[0])
+    rebuilt.records.append(step_records(4, rebuilt.serving_artifact_id())[0])
     rebuilt.records.append(slotted_report("r4", "i4", "G", 2))
     # Live, slot 0 was never r1dup's: G holds r4 alone and waits.
     assert rebuilt.next_commit(HARNESS) is None
     assert "r1dup" in submission(rebuilt, HARNESS).consumed_ids
 
 
-class _RetiringRetriesSamples(JudgedTurns):
+class RetiringRetriesSamples(JudgedTurns):
     """A turn is judged once its successor arrives, and a retry of a turn already seen ends untrained, as OpenClaw-RL
     retires a client's duplicate turn; one-token stub samples, each judged as its sample is made."""
 
@@ -328,7 +328,7 @@ def computed_weights_recipe() -> CompositeRecipe:
     """The two trainer recipe whose weights trainer computes its own feedback: it trains the judged turns of
     ``_RetiringRetriesJudging``."""
     stages = component_stages(
-        _RetiringRetriesSamples, RetiringRetriesJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG}
+        RetiringRetriesSamples, RetiringRetriesJobData, samples_config={"max_artifact_lag": MAX_ARTIFACT_LAG}
     )
     return two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=stages))
 
@@ -380,7 +380,7 @@ def test_a_run_report_on_an_inference_both_trainers_trained_is_skipped_by_both(
     trained already. Each trainer then skips run, since one of its sources trained, instead of raising on it."""
     dispatcher, _ = dispatchers.open(training=WeightsJobComponent(tmp_path / "checkpoints"), hold_local_cycles=True)
     scenario = loaded(dispatcher, 1)
-    scenario.records.append(_records(2, scenario.serving_artifact_id())[0])
+    scenario.records.append(step_records(2, scenario.serving_artifact_id())[0])
     submitted = checked_commit(scenario, WEIGHTS)
     assert submitted is not None
     assert append_commit(scenario, HARNESS) is not None
@@ -410,7 +410,7 @@ def test_the_samples_service_of_another_process_follows_the_commits_of_control(d
         pipeline.job_ended = lambda outcome, *job: (ended.append(outcome.event), original(outcome, *job))[1]
         stage = pipeline.classic_recipe.stage
         control_stage = control.trainer_for(WEIGHTS).pipeline.classic_recipe.stage
-        _append_records(control, 1)
+        append_step_records(control, 1)
         samples_process.produce_samples(WEIGHTS)
         assert {"i1", "r1"} <= stage.releasable_record_ids()
         assert control_stage.releasable_record_ids() == frozenset()
@@ -485,7 +485,7 @@ def on_policy_weights(
     weights = WeightsRecipe(pipeline_stages=component_stages(samples_config=config))
     dispatcher, _ = dispatchers.open(recipe=two_trainer_recipe(weights=weights), hold_local_cycles=True, **options)
     without_samples_worker(dispatcher)
-    scenario = _scenario(dispatcher)
+    scenario = recipe_scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return dispatcher, scenario
 
@@ -497,9 +497,9 @@ def test_a_rollback_to_an_artifact_judged_before_waits_for_a_new_judgment(dispat
     new history, and that judgment marks it stale."""
     dispatcher, scenario = on_policy_weights(dispatchers)
     root = scenario.serving_artifact_id()
-    _append_records(scenario, 1)
+    append_step_records(scenario, 1)
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
-    _append_records(scenario, 2)
+    append_step_records(scenario, 2)
     make_samples(scenario)
     pipeline = scenario.trainer_for(WEIGHTS).pipeline
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
@@ -520,7 +520,7 @@ def test_a_stricter_staleness_rule_judges_the_stored_samples_again(dispatchers: 
     A scenario config with a lag of 0 is a new rule at the same served commit: the samples worker judges again
     and marks row 2 stale, and no automatic job takes it before that."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
-    _append_records(scenario, 1, 2)
+    append_step_records(scenario, 1, 2)
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     make_samples(scenario)
@@ -544,7 +544,7 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     """Staleness code that changed under the same class, config and bound, as after an upgrade, judges the stored
     samples again: a reload builds a new pipeline, which judges once whatever the stored judgments say."""
     dispatcher, scenario = on_policy_weights(dispatchers, max_artifact_lag=1)
-    _append_records(scenario, 1, 2)
+    append_step_records(scenario, 1, 2)
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
     make_samples(scenario)
@@ -579,7 +579,7 @@ def test_a_manual_weights_trainer_submits_the_samples_of_the_requested_set(
         training=training, hold_local_cycles=True, recipe=two_trainer_recipe(training_mode="manual")
     )
     scenario = loaded(dispatcher)
-    _append_records(scenario, 1)
+    append_step_records(scenario, 1)
     make_samples(scenario)
     # The samples worker stores the step's sample, but without a training request nothing trains.
     assert scenario.next_commit(WEIGHTS) is None

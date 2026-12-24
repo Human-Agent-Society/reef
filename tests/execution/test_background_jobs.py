@@ -29,28 +29,28 @@ pytestmark = pytest.mark.unit
 
 
 @dataclass(frozen=True)
-class _Job(SupportsReceipt):
+class StubJob(SupportsReceipt):
     receipt: str
 
 
 @dataclass(frozen=True)
-class _Answer(SupportsReceipt):
+class StubAnswer(SupportsReceipt):
     receipt: str
 
 
-class _Answers(BackgroundJobRunner):
+class StubAnswers(BackgroundJobRunner):
     async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        return _Answer(job.receipt)
+        return StubAnswer(job.receipt)
 
 
-class _Crashes(BackgroundJobRunner):
+class CrashingStub(BackgroundJobRunner):
     async def run(self, job: SupportsReceipt) -> SupportsReceipt:
         raise RuntimeError("boom")
 
 
 def test_worker_resolves_a_crashing_runner_as_failed() -> None:
-    worker = BackgroundJobWorker(_Crashes(), thread_name="test-jobs")
-    assert worker.submit(_Job("r1"))
+    worker = BackgroundJobWorker(CrashingStub(), thread_name="test-jobs")
+    assert worker.submit(StubJob("r1"))
     try:
         assert wait_for_value(lambda: worker.poll() or None) == [Failed("r1")]
     finally:
@@ -213,15 +213,15 @@ def test_worker_shutdown_does_not_need_an_available_executor_thread(monkeypatch:
 
 
 def test_repeated_receipts_are_distinct_submissions() -> None:
-    worker = BackgroundJobWorker(_Answers(), thread_name="repeated-receipts")
-    assert worker.submit(_Job("same"))
-    assert worker.submit(_Job("same"))
+    worker = BackgroundJobWorker(StubAnswers(), thread_name="repeated-receipts")
+    assert worker.submit(StubJob("same"))
+    assert worker.submit(StubJob("same"))
     results: list[SupportsReceipt] = []
     try:
         for _ in range(2):
             if len(results) < 2:
                 results.extend(wait_for_value(lambda: worker.poll() or None))
-        assert results == [_Answer("same"), _Answer("same")]
+        assert results == [StubAnswer("same"), StubAnswer("same")]
         assert worker.poll() == []
     finally:
         worker.close()
@@ -230,7 +230,7 @@ def test_repeated_receipts_are_distinct_submissions() -> None:
 def test_worker_lifecycle_wait_can_start_before_stop() -> None:
     from reef.execution.lifecycle import Execution
 
-    worker = BackgroundJobWorker(_Answers(), thread_name="lifecycle-wait")
+    worker = BackgroundJobWorker(StubAnswers(), thread_name="lifecycle-wait")
     lifecycle: Execution = worker
     assert not lifecycle.wait_closed(0)
     with ThreadPoolExecutor() as pool:

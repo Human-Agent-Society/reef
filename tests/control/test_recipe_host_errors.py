@@ -36,7 +36,7 @@ def test_worker_wait_handles_recipe_host_error_without_dying(
     ran = Event()
     fail_once = [True]
 
-    class _Trainer:
+    class StubTrainer:
         trains = True
 
         def needs_polling(self) -> bool:
@@ -45,7 +45,7 @@ def test_worker_wait_handles_recipe_host_error_without_dying(
                 raise RecipeHostError("recipe process exited")
             return False
 
-    scenario = SimpleNamespace(name="s", trainer_for=lambda component: _Trainer())
+    scenario = SimpleNamespace(name="s", trainer_for=lambda component: StubTrainer())
     workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
 
     def drain_and_signal(sc: str, component: str | None) -> None:

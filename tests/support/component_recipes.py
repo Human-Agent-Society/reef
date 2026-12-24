@@ -31,6 +31,7 @@ from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report
 from reef.samples.base import Samples
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.jobs.base import Jobs
@@ -99,7 +100,7 @@ class TextHarnessRecipe(HarnessEvolutionRecipe):
         super().__post_init__()
 
     @property
-    def report_type(self) -> None:  # type: ignore[override]
+    def report_type(self) -> type[Report] | None:
         return None
 
     def default_start(self) -> DefaultStart:
@@ -141,7 +142,7 @@ def two_trainer_recipe(
     )
 
 
-def _records(step: int, artifact_id: str, scenario: str = "agent") -> tuple[AgentRecord, AgentRecord]:
+def step_records(step: int, artifact_id: str, scenario: str = "agent") -> tuple[AgentRecord, AgentRecord]:
     """One inference, answered by the artifact ``artifact_id``, and the report on it; rows of scenarios other than
     ``agent`` carry the scenario's name."""
     prefix = "" if scenario == "agent" else f"{scenario}-"
@@ -161,22 +162,22 @@ def _records(step: int, artifact_id: str, scenario: str = "agent") -> tuple[Agen
     return inference, report
 
 
-def _append_records(scenario: Scenario, *steps: int) -> None:
+def append_step_records(scenario: Scenario, *steps: int) -> None:
     """Append each step's rows, answered by the artifact that ``scenario`` serves now, to the store directly, so the
     test, not a worker, owns when a trainer prepares."""
     for step in steps:
-        for record in _records(step, scenario.serving_artifact_id(), scenario.name):
+        for record in step_records(step, scenario.serving_artifact_id(), scenario.name):
             scenario.records.append(record)
 
 
-def _scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scenario:
+def recipe_scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scenario:
     """``component_trainers._scenario``, with each step's rows appended after its workers stopped."""
     scenario = component_trainers._scenario(dispatcher, name=name)
-    _append_records(scenario, *steps)
+    append_step_records(scenario, *steps)
     return scenario
 
 
-def _dispatcher(
+def recipe_dispatcher(
     tmp_path: Path,
     *,
     recipe: Recipe | None = None,
