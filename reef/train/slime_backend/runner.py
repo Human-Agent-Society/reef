@@ -856,8 +856,7 @@ def dispose_component_serving(
     A record with another lease is a later session, which can have the same name, and stays. The process holds the
     lock of the drivers until it ends (``SlimeTrainingComponent.dispose_session``), so no other component's driver
     starts or reuses a session before the record is gone. The component's own driver shares the lock. While that one
-    can still record a session, the caller sets ``keeps_record``: the call then leaves the file as it is, for a later
-    component.
+    still runs, the caller sets ``keeps_record``, and the call leaves the file as it is.
     """
     import ray
 

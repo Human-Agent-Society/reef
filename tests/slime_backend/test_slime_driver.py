@@ -2282,7 +2282,7 @@ def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path,
 
 
 #: A disposal of the serving session, which runs in the save root. It adds a line to ``disposals``, and it fails while
-#: the file ``unreachable`` exists.
+#: the file ``unreachable`` exists. As the real one, it keeps the record if the component asks for that.
 DISPOSAL = f"""
 import sys
 from pathlib import Path
@@ -2290,7 +2290,8 @@ with open("disposals", "a") as disposals:
     disposals.write("disposal\\n")
 if Path("unreachable").exists():
     sys.exit("the Ray cluster does not answer")
-Path({SERVING_FILE!r}).unlink()
+if sys.argv[1] == "--dispose":
+    Path({SERVING_FILE!r}).unlink()
 """
 
 
@@ -2319,7 +2320,7 @@ def test_a_log_that_another_service_left_does_not_keep_the_serving_session(stepp
     earlier_log.write_text("an earlier disposal\n")
     earlier_log.chmod(0o444)
     created = earlier_log.stat()
-    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
+    stepped.disposal = DISPOSAL
     (stepped.root / "unreachable").touch()
 
     def disposals() -> int:
@@ -2381,7 +2382,7 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     assert ran(stepped, sft_job(stepped)).state == "finished"
     process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
-    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
+    stepped.disposal = DISPOSAL
 
     with monkeypatch.context() as patch:
         if "driver" in failing:
@@ -2395,7 +2396,8 @@ def test_a_failed_close_releases_what_it_can_and_the_next_close_releases_the_res
     # The failure of one resource leaves the other released, and the error of each failure is in the traceback.
     assert (process.poll() is None) is ("driver" in failing)
     assert process.stdin.closed
-    assert session.exists() is ("session" in failing)
+    # The record stays after a failed disposal, and also after a successful one while the driver runs.
+    assert session.exists()
     if failing == ("driver", "session"):
         assert isinstance(raised.value.__context__, PermissionError)
     last_event = "stuck" if "driver" in failing else "close"
@@ -2438,7 +2440,7 @@ def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypa
     process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
     disposals = stepped.root / "disposals"
     disposals.touch()
-    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
+    stepped.disposal = DISPOSAL
     if has_session:
         write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
     with monkeypatch.context() as patch:
@@ -2467,6 +2469,68 @@ def test_a_later_close_leaves_the_session_of_another_component(stepped, monkeypa
     assert process.poll() is not None and stepped.idle_driver is None
     # Only the first close disposed a session.
     assert len(disposals.read_text().splitlines()) == (1 if has_session else 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stopped_by", "is_replaced"),
+    # A later close stops the driver, or the thread that hands the driver over to another service.
+    [("close", False), ("close", True), ("handover", False)],
+)
+def test_the_record_of_a_disposed_session_stays_until_the_idle_driver_ended(
+    stepped, monkeypatch, stopped_by, is_replaced
+):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
+    held_close = stepped.job_directory("job-0") / "held-close"
+    held_close.touch()
+    record = {"session": "rollout:abc", "lease": "0" * 32}
+    write_json(session, record)
+
+    def is_locked() -> bool:
+        lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+        if lock is not None:
+            os.close(lock)
+        return lock is None
+
+    try:
+        with monkeypatch.context() as patch:
+            refuse_signals(patch)
+            with pytest.raises(PermissionError, match="the driver takes no signal"):
+                stepped.close()
+        assert process.poll() is None and read_json(session) == record and is_locked()
+    finally:
+        held_close.unlink()
+        process.wait()
+
+    if is_replaced:
+        record = {"session": "rollout:abc", "lease": "1" * 32}
+        write_json(session, record)
+    else:
+
+        def _refuse(path: Path, missing_ok: bool = False) -> None:
+            raise PermissionError(f"cannot remove {path}")
+
+        # The driver ended, and the record cannot be removed yet. No other service can start a driver meanwhile.
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", _refuse)
+            with pytest.raises(PermissionError, match="cannot remove"):
+                stepped.close()
+        assert read_json(session) == record and is_locked()
+
+    if stopped_by == "close":
+        stepped.close()
+    else:
+        request = slime_component.locked_file(stepped.root / DRIVER_REQUEST_FILE)
+        try:
+            stepped.hand_over_idle_driver()
+        finally:
+            os.close(request)
+    assert stepped.idle_driver is None and not is_locked()
+    # Only the record of the disposed session is gone, and no call disposed a session again.
+    assert read_json(session) == (record if is_replaced else None)
+    stepped.close()
+    assert [event for _, event in driver_events(stepped)].count("disposed") == 1
 
 
 @pytest.mark.unit
@@ -2611,7 +2675,7 @@ def test_the_caller_that_stops_the_idle_driver_and_each_later_one_get_its_releas
     idle, save_root = stepped.idle_driver, scenario_save_root(stepped.root, "s")
     session = stepped.root / SERVING_FILE
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
-    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
+    stepped.disposal = DISPOSAL
     if marker == "killed":
         idle.process.kill()
         idle.process.wait()

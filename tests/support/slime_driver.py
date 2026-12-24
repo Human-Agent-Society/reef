@@ -161,16 +161,18 @@ driver.main()
 
 
 class ScriptedComponent(SlimeTrainingComponent):
-    """The component with a driver that runs ``script`` on the job's directory, and with ``SERVING_DISPOSAL``."""
+    """The component with a driver that runs ``script`` on the job's directory. The script ``disposal`` disposes the
+    serving session, with the arguments of the real command."""
 
     script = REUSABLE_DRIVER
+    disposal = SERVING_DISPOSAL
 
     def driver_command(self, directory: Path) -> list[str]:
         return [sys.executable, "-c", self.script, str(directory)]
 
     def dispose_command(self, lease: str) -> list[str]:
         # The arguments of the real command, after its ``-m`` and the module.
-        return [sys.executable, "-c", SERVING_DISPOSAL, *super().dispose_command(lease)[3:]]
+        return [sys.executable, "-c", self.disposal, *super().dispose_command(lease)[3:]]
 
 
 def stub_slime_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:

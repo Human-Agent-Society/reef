@@ -270,7 +270,8 @@ class SlimeTrainingComponent(SlimeJobs):
         self.close_lock = threading.Lock()
         #: The record in ``SERVING_FILE`` that ``close`` found first, None before that or without a session.
         self.closing_session: dict[str, Any] | None = None
-        #: Whether ``close`` has no session left to dispose.
+        #: Whether ``close`` has no session left to dispose. ``idle_driver_lock`` protects this field and
+        #: ``closing_session``.
         self.is_session_released = False
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
@@ -489,15 +490,17 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def dispose_command(self, lease: str) -> list[str]:
         """The command that disposes the Slime serving session recorded under ``lease``, in a Ray session of its own. A
-        later session, with another lease, stays. With ``has_unstopped_driver`` the record stays too: that driver can
-        still start, and then it records a session that a later component must find."""
+        later session, with another lease, stays. The record stays too while a driver of this component still runs.
+        With ``has_unstopped_driver`` that driver can still start, and then it records a session that a later component
+        must find. After an idle driver, ``stop_idle_driver`` removes the record."""
         python = os.environ.get("REEF_PYTHON", sys.executable)
         settings = self.settings
+        has_driver = self.idle_driver is not None or self.has_unstopped_driver
         return [
             python,
             "-m",
             "reef.train.slime_backend.driver",
-            "--dispose-and-keep-record" if self.has_unstopped_driver else "--dispose",
+            "--dispose-and-keep-record" if has_driver else "--dispose",
             str(self.root),
             lease,
             settings.ray_address,
@@ -716,9 +719,12 @@ class SlimeTrainingComponent(SlimeJobs):
     def stop_idle_driver(self) -> None:
         """Stop the idle driver, if there is one. It releases its workers and GPUs.
 
+        A ``close`` that disposed the serving session while the driver still ran kept the session's record
+        (``dispose_command``). The call removes it once the driver ended.
+
         ``RuntimeError``: this driver or an earlier one did not confirm the release (``release_failure``), also when
-        it ended by itself. Each further call raises too. ``OSError``: the driver still runs (``stop_driver``), and
-        the next call tries again.
+        it ended by itself. Each further call raises too. ``OSError``: the driver still runs (``stop_driver``), or the
+        record cannot be removed. The component then keeps ``driver_lock``, and the next call tries again.
         """
         with self.idle_driver_lock:
             idle = self.idle_driver
@@ -727,8 +733,16 @@ class SlimeTrainingComponent(SlimeJobs):
                     stop_driver(idle.process)
                 finally:
                     if idle.process.poll() is not None:
-                        self.idle_driver = None
                         self.check_release(idle.process, idle.job)
+                        record = self.root / SERVING_FILE
+                        # Without a session, ``close`` disposed none. Another record is that of a later session.
+                        if (
+                            self.is_session_released
+                            and self.closing_session is not None
+                            and read_json(record) == self.closing_session
+                        ):
+                            record.unlink()
+                        self.idle_driver = None
                         self.drop_driver_lock()
             if self.release_failure is not None:
                 raise RuntimeError(self.release_failure)
@@ -833,10 +847,12 @@ class SlimeTrainingComponent(SlimeJobs):
         try:
             self.stop_idle_driver()
         finally:
-            # The session outlives a driver, so a driver that could not stop must not keep it.
-            if not self.is_session_released:
-                self.dispose_session()
-                self.is_session_released = True
+            # The session outlives a driver, so a driver that could not stop must not keep it. Under the lock, a thread
+            # that stops this driver next (``watch_idle_driver``) knows that the session is disposed.
+            with self.idle_driver_lock:
+                if not self.is_session_released:
+                    self.dispose_session()
+                    self.is_session_released = True
 
     def dispose_session(self) -> None:
         """Dispose the serving session for ``close_resources``. A driver of another component that runs now can use the

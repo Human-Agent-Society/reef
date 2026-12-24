@@ -26,7 +26,7 @@ removes the file after their release. So a component that did not start this dri
 ``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE [LOCK_DESCRIPTOR]`` disposes the session that the
 save root records under ``LEASE``: the component runs it when it closes. The process holds the lock of
 ``LOCK_DESCRIPTOR`` until it ends, as a driver does. ``--dispose-and-keep-record``, with the same arguments, leaves
-the record: the component's own driver still runs and can change it.
+the record, because the component's own driver still runs.
 """
 
 from __future__ import annotations
