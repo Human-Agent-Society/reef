@@ -4,6 +4,7 @@ import json
 import shutil
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from tests.support.job_data import FixedBatches
@@ -25,6 +26,7 @@ from reef.storage.data.job_data import (
     job_data_samples,
     job_header,
     job_task_files,
+    job_task_samples,
     job_tasks,
     read_job_data,
     verify_job_data,
@@ -55,6 +57,7 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     write_job_data(trajectories, tmp_path / "trajectories")
     assert read_job_data(tmp_path / "trajectories", (), "s:data:1") == trajectories
     assert job_task_files(tmp_path / "trajectories") == ()
+    assert list(job_task_samples(tmp_path / "trajectories")) == []
     assert json.loads((tmp_path / "trajectories" / JOB_FILE).read_text()) == {
         "format": 2,
         "key": job_data_key(trajectories),
@@ -65,7 +68,11 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     # Two tasks with one directory name, in two partitions.
     first = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
-    second = stored_task(task_files, "two", task_dir(tmp_path / "b", "add", "exit 1"))
+    second = replace(
+        stored_task(task_files, "two", task_dir(tmp_path / "b", "add", "exit 1")),
+        source_agent_record_ids=("i1",),
+        metadata={"task": {"name": "generated"}},
+    )
     tasks = JobData("s:data:2", (first, second))
     write_job_data(tasks, tmp_path / "tasks")
     # The directory holds the two lines and the header, and no file of a task.
@@ -77,6 +84,10 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     ]
     assert all("task_path" not in line for line in lines)
     assert job_task_files(tmp_path / "tasks") == (first.files, second.files)
+    # Each task without its local directory: its path is the name of the directory.
+    assert list(job_task_samples(tmp_path / "tasks")) == [
+        replace(task, task_path=Path("add")) for task in (first, second)
+    ]
     paths = tuple(task_files.path(files.partition, files.digest) for files in job_task_files(tmp_path / "tasks"))
     assert read_job_data(tmp_path / "tasks", paths, "s:data:2") == tasks
     assert (
@@ -380,6 +391,8 @@ def test_deeply_nested_sample_json_raises_value_error(tmp_path):
         job_tasks(job)
     with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 names no valid task files: RecursionError"):
         job_task_files(job)
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 holds no valid task: RecursionError"):
+        list(job_task_samples(job))
     with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 is not JSON"):
         verify_job_data(job)
 
@@ -390,6 +403,7 @@ def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_
     job = tmp_path / "job"
     write_job_data(JobData("s:data:1", (task,)), job)
     assert job_task_files(job) == (task.files,)
+    assert [sample.task_path.name for sample in job_task_samples(job)] == ["a\\b"]
     with pytest.raises(ValueError, match="line 1 names no valid task"):
         job_tasks(job)
     # A tampered header kind must fail verify_job_data instead of making readers silently return empty.
@@ -405,6 +419,22 @@ def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_
         (job / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
         with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
             job_task_files(job)
+        with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
+            list(job_task_samples(job))
+
+
+@pytest.mark.parametrize("change", [{"repeat": 2}, {"kind": "other"}, {"metadata": None}])
+def test_the_tasks_of_a_job_are_refused_without_their_directories_as_a_read_refuses_them(tmp_path, change):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    job = tmp_path / "job"
+    write_job_data(JobData("s:data:1", (task,)), job)
+    line = json.loads((job / SAMPLES_FILE).read_text())
+    (job / SAMPLES_FILE).write_text(json.dumps({**line, **change}) + "\n")
+    with pytest.raises(ValueError):
+        read_job_data(job, (task.task_path,))
+    with pytest.raises(ValueError, match="line 1 holds no valid task"):
+        list(job_task_samples(job))
 
 
 class RepeatedBatches(FixedBatches):

@@ -601,6 +601,31 @@ def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
     return tuple(found)
 
 
+def job_task_samples(directory: Path) -> Iterator[TaskSample]:
+    """Each task of the job data directory ``directory``, in job order, as its line gives it; none for a job of
+    trajectories or of no sample. The ``task_path`` of a task is the name of its directory and not a local path: the
+    generator reads no task file store, and it holds one line at a time.
+
+    ``ValueError`` for another format, or for a line that ``job_task_files`` or ``job_data_rows`` refuses, or that names
+    no directory. A check that reads only the names or the metadata of a job's tasks calls it, because
+    ``JobDataRef.task_paths`` makes every task directory local.
+    """
+    if job_header(directory).kind != "task":
+        return
+    with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
+        for number, line in enumerate(lines, start=1):
+            try:
+                files = json.loads(line)["files"]
+                if FILES_DIGEST_PATTERN.fullmatch(files["digest"]) is None:
+                    raise ValueError("digest must be 64 lowercase hexadecimal characters")
+                (row,) = decode_rows([line], [Path(files["name"])], directory)
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} holds no valid task: {exc!r}") from exc
+            # ``decode_rows`` refuses a line of another kind, because the task path is then left over.
+            if isinstance(row.sample, TaskSample):
+                yield row.sample
+
+
 def verify_job_data(directory: Path) -> WrittenJobData:
     """The header of the job data directory ``directory``, after a check that ``samples.jsonl`` agrees with it.
 
@@ -864,6 +889,7 @@ __all__ = [
     "job_file",
     "job_header",
     "job_task_files",
+    "job_task_samples",
     "job_tasks",
     "key_encoding",
     "read_job_data",
