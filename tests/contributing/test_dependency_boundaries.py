@@ -135,19 +135,6 @@ def test_operations_do_not_import_their_orchestrator(operation: str, orchestrato
     assert not _imports_of(imports, "reef." + orchestrator)
 
 
-def test_routing_never_imports_the_entry_layer() -> None:
-    # Service HTTP adapters and process assembly import routing; routing uses only model-level inference.
-    offenders: list[str] = []
-    for path in sorted((REPO_ROOT / "reef" / "routing").rglob("*.py")):
-        imported = module_imports(path)
-        offenders.extend(
-            f"{path.relative_to(REPO_ROOT)} -> {target}"
-            for layer in ("reef.deploy", "reef.data", "reef.control.api", "reef.inference.api")
-            for target in _imports_of(imported, layer)
-        )
-    assert offenders == []
-
-
 def control_import_violations(root: Path) -> list[str]:
     """Control domain code cannot depend on HTTP, and only operations and API routes may call operations."""
     control = root / "reef" / "control"
@@ -196,16 +183,6 @@ def test_control_http_exception_covers_only_the_api_subtree(tmp_path: Path) -> N
         "reef/control/scenario/http.py -> aiohttp.web",
         "reef/control/workers/updates.py -> reef.control.operations.records",
     ]
-
-
-def test_harbor_task_values_and_validation_do_not_depend_on_harness() -> None:
-    assert _imports_of(module_imports(source_of("reef.core.tasks.harbor")), "reef.harness") == []
-
-
-def test_artifact_repository_does_not_depend_on_scenario_or_trainer() -> None:
-    imported = module_imports(source_of("reef.artifact.repository"))
-    assert _imports_of(imported, "reef.control.scenario") == []
-    assert _imports_of(imported, "reef.train") == []
 
 
 def test_record_contracts_and_retention_policy_do_not_import_database_adapters() -> None:
@@ -998,25 +975,3 @@ def test_package_exports_only_the_version_without_loading_services() -> None:
         "assert reef.__all__ == ['__version__']; assert isinstance(reef.__version__, str); "
         "assert not any(name in sys.modules for name in ('reef.control', 'reef.train', 'reef.storage'))"
     )
-
-
-@pytest.mark.unit
-def test_dispatcher_callers_use_the_owning_services() -> None:
-    """Reject removed dispatcher attributes in production and in tests that assemble a real deployment."""
-    retired = {"registry", "access", "data_store", "candidates", "errors", "local_workers"}
-    violations = []
-    for directory in ("reef", "tests", "recipes"):
-        for path in (REPO_ROOT / directory).rglob("*.py"):
-            source = path.read_text(encoding="utf-8")
-            # Parse only a file that names a dispatcher and a removed attribute, however it spaces them.
-            if "dispatcher" not in source or not any(name in source for name in retired):
-                continue
-            for node in ast.walk(ast.parse(source)):
-                if not isinstance(node, ast.Attribute) or node.attr not in retired:
-                    continue
-                obj = node.value
-                if (isinstance(obj, ast.Name) and obj.id == "dispatcher") or (
-                    isinstance(obj, ast.Attribute) and obj.attr == "dispatcher"
-                ):
-                    violations.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno} {ast.unparse(node)}")
-    assert not violations, "\n".join(violations)

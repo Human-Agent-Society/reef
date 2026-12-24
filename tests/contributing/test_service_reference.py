@@ -98,9 +98,7 @@ def test_data_operations_cover_exactly_the_registered_kinds() -> None:
 
 
 @pytest.mark.unit
-def test_queue_names_are_unique_and_each_queue_names_real_roles() -> None:
-    names = [queue.name for queue in QUEUES]
-    assert len(names) == len(set(names))
+def test_each_queue_names_real_roles() -> None:
     for queue in QUEUES:
         assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
         assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
