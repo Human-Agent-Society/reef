@@ -22,7 +22,7 @@ from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.distill import student_call
+from reef.samples.student_call import student_call
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 logger = logging.getLogger(__name__)

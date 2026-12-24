@@ -51,7 +51,8 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import consumed_sample_id, record_samples_set, stage_item_id

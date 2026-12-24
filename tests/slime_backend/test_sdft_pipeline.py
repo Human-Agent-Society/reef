@@ -27,7 +27,8 @@ from reef.core.trajectory.atif import source_record_id
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.distill import DEFAULT_CONTEXT_TEMPLATE, DemonstrationSamples, DemonstrationSettings, student_call
+from reef.samples.distill import DEFAULT_CONTEXT_TEMPLATE, DemonstrationSamples, DemonstrationSettings
+from reef.samples.student_call import student_call
 from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
 

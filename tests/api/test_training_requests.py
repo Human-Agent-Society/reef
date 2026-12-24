@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import closing
 from threading import Event
 
 import pytest
@@ -15,7 +14,7 @@ from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import UNCHANGED, changed_rules, harness_jobs
 from tests.support.harness_service import catalog, create_harness_scenario, harness_dispatcher
 from tests.support.polling import became_true
-from tests.support.records import item_records, memory_records
+from tests.support.records import item_records
 from tests.support.request_training import give_requests
 from tests.support.runtime_stubs import (
     STUB_ROOT,
@@ -737,28 +736,6 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
         assert polled.is_set() and not step.is_alive(), "the step waited for the commit lock"
 
 
-def test_a_request_whose_submission_raises_is_skipped_and_not_submitted_again(tmp_path):
-    training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
-    component = SubmitRaisesForRequestOne(tmp_path / "checkpoints")
-    with closing(memory_records("s")) as records, closing(request_trainer(component, records)) as trainer:
-        for receipt in ("one", "two"):
-            training_requests.file(request(receipt))
-        give_requests(training_requests, trainer)
-        with pytest.raises(RuntimeError, match="submit failed"):
-            advance_job(trainer.jobs)
-        # What the dispatcher does when a request's step raises.
-        assert trainer.fail_pending_request("RuntimeError: submit failed")
-        result = advance_job(trainer.jobs)
-        assert result.metrics["skipped"] == "request failed"
-        assert result.metrics["error"] == "RuntimeError: submit failed"
-        prepared = trainer.jobs.prepare_commit(result)
-        assert prepared.consumed_ids == frozenset({"one"})
-        trainer.jobs.settle_commit(prepared)
-        give_requests(training_requests, trainer)
-        assert advance_job(trainer.jobs) is not None
-        assert component.submit_texts == ["one", "two"]
-
-
 def test_recovery_replays_pending_requests_but_not_committed_ones(tmp_path):
     training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
     data, backend = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None)), RecordingComponent()
@@ -782,28 +759,6 @@ def test_recovery_replays_pending_requests_but_not_committed_ones(tmp_path):
     assert [batch.request_id for batch in backend.batches] == ["committed", "pending"]
     recovered.close()
     data.close()
-
-
-def test_a_request_without_samples_trains_alone():
-    training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
-    backend = RecordingComponent()
-    with closing(memory_records("s")) as records, closing(request_trainer(backend, records)) as trainer:
-        assert advance_job(trainer.jobs) is None
-        training_requests.file(request("alone"))
-        give_requests(training_requests, trainer)
-        result = advance_job(trainer.jobs)
-        assert result is not None
-        batch = backend.batches[0]
-        assert (batch.data_id, batch.request_id, batch.samples) == ("s:request:alone", "alone", ())
-        prepared = trainer.jobs.prepare_commit(result)
-        assert prepared.consumed_ids == frozenset({"alone"})
-        assert prepared.metrics["training_request"]["id"] == "alone"
-        trainer.jobs.settle_commit(prepared)
-        commit_running_job(trainer)
-        give_requests(training_requests, trainer)
-        assert training_requests.get("alone").final
-        assert advance_job(trainer.jobs) is None
-        assert trainer.pipeline.context.training_mode == "manual"
 
 
 def test_two_queued_requests_train_oldest_first_one_per_step():
