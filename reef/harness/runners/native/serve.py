@@ -403,7 +403,7 @@ class Server(ServeState, ArtifactUpdateListener):
             finally:
                 self._turn_lock.release()
 
-            requeue = False
+            drain_again = False
             try:
                 # Fetch the manifest outside _turn_lock so turns do not wait on network I/O.
                 prepared = self.prepare_manifest(pending)
@@ -424,7 +424,7 @@ class Server(ServeState, ArtifactUpdateListener):
                             settle_error = "superseded by a newer mount"
                         else:
                             self._pending = pending
-                            requeue = True
+                            drain_again = True
                     if settle_error is not None:
                         pending.settle({"mounted": False, **pending.identity, "error": settle_error})
                 else:
@@ -490,7 +490,9 @@ class Server(ServeState, ArtifactUpdateListener):
                                     {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]}
                                 )
                         self._drain_pending()
-                        return
+                        # Another preparation can requeue its request between this drain and the release of the turn
+                        # lock. Look at the queue again after the release, so that request does not wait for a turn.
+                        drain_again = True
                     finally:
                         self._turn_lock.release()
             finally:
@@ -498,7 +500,7 @@ class Server(ServeState, ArtifactUpdateListener):
                     self._preparing_count -= 1
                     if self._preparing_count == 0:
                         self._prepare_cond.notify_all()
-            if not requeue:
+            if not drain_again:
                 return
 
     def prepare_manifest(self, pending: _Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:

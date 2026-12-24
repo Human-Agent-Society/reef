@@ -300,6 +300,51 @@ def test_oversized_pages_shrink_without_skipping_items(action):
     assert [body["after_sequence"] for body in requests] == [start, start, start, start + 50]
 
 
+def test_a_page_size_that_keeps_failing_is_tried_less_often():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        if body["limit"] > 50:
+            return httpx.Response(413, content=b"response too large")
+        start = body["after_sequence"]
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(item) for item in stored[start : start + body["limit"]]],
+                "has_more": start + body["limit"] < len(stored),
+            },
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    # Two failures find the size 50. The size 100 is tried again after 2, 4 and 8 more pages.
+    assert limits == [200, 100, *[50] * 2, 100, *[50] * 4, 100, *[50] * 8, 100, *[50] * 6]
+
+
+def test_the_page_size_recovers_after_one_oversized_item():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        start = body["after_sequence"]
+        page = stored[start : start + body["limit"]]
+        if len(page) > 25 and page[0].created_sequence <= 10:
+            return httpx.Response(413, content=b"response too large")
+        return httpx.Response(
+            200,
+            json={"items": [task_response(item) for item in page], "has_more": start + len(page) < len(stored)},
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    assert limits == [200, 100, 50, 25, 25, 50, 50, 100, 100, 200, 200, 200, 200]
+
+
 def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_order():
     stored = {f"job-{sequence}": queued_item(sequence) for sequence in range(1, 221)}
     item_ids = (

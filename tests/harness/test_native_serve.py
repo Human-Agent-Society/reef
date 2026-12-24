@@ -946,6 +946,27 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
         assert fetched == ["r2"]
 
 
+def test_a_mount_requeued_after_the_last_drain_of_another_mount_lands(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    reef.publish("r3", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        requeued: list[serve._Pending] = []
+        real_drain = server._drain_pending
+
+        def drain_then_requeue():
+            real_drain()
+            if not requeued:
+                # A second preparation puts its request back while this mount still holds the turn lock.
+                assert server._turn_lock.locked()
+                requeued.append(server._enqueue(serve._Pending("r3", "release")))
+
+        server._drain_pending = drain_then_requeue
+        assert server.mount("r2") == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert requeued[0].wait(1.0) == {"mounted": True, "artifact_id": "r3", "error": None}
+        assert server.artifact_id == "r3"
+
+
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})

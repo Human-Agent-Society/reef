@@ -197,6 +197,9 @@ class RemoteWorkQueue(WorkQueue):
         changes: OrderedDict[str, WorkItem] = OrderedDict()
         page_size = READ_PAGE_SIZE
         consecutive_ok = 0
+        # A larger page size that fails doubles the number of successful pages before the next attempt to grow.
+        pages_before_growth = 2
+        page_size_grew = False
         while True:
             count = len(changes) if action == "changes" else len(found)
             if limit is not None and count >= limit:
@@ -211,6 +214,9 @@ class RemoteWorkQueue(WorkQueue):
             except RemoteQueueSizeError:
                 if page_limit == 1:
                     raise
+                if page_size_grew:
+                    pages_before_growth *= 2
+                    page_size_grew = False
                 consecutive_ok = 0
                 page_size = max(1, page_limit // 2)
                 continue
@@ -237,10 +243,14 @@ class RemoteWorkQueue(WorkQueue):
             if not sequences:
                 raise ValueError("an empty queue page cannot have more items")
             after_sequence = sequences[-1]
-            # Recover toward READ_PAGE_SIZE after two consecutive successes so constant-limit servers stay steady.
+            if page_size_grew:
+                # The larger size works, so the next growth needs no longer wait.
+                pages_before_growth = 2
+                page_size_grew = False
             consecutive_ok += 1
-            if page_size < READ_PAGE_SIZE and consecutive_ok >= 2:
+            if page_size < READ_PAGE_SIZE and consecutive_ok >= pages_before_growth:
                 page_size = min(READ_PAGE_SIZE, page_size * 2)
+                page_size_grew = True
                 consecutive_ok = 0
         return tuple(changes.values()) if action == "changes" else tuple(found)
 
