@@ -495,7 +495,9 @@ base URL. These arguments of its constructor control each call:
        a stream: such a call is silent until the generation ends. Some providers send the headers before the first
        token, so set a limit above the longest wait for that token. After a timeout, the stream of the client ends with
        a connection error. When Reef converts the call to the dialect of the client, the stream ends with an error
-       event of that dialect instead, and without its terminal event.
+       event of that dialect instead, and without its terminal event. A converted call that is silent before its
+       first event gets a 504, and a call of an evaluation that is silent before its first bytes fails before its
+       stream starts.
    * - ``allow_redirects``
      - ``True``
      - ``False`` refuses a redirect with a 502. No other address then gets the request and its headers.
