@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import batched
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
@@ -34,6 +35,9 @@ from reef.storage.scenario.records import RecordStore
 
 #: The most records that one ``register_set`` names.
 MAX_SET_RECORDS = 1000
+
+#: The records of one ``register_set`` whose calls ``set_trajectories`` holds at a time.
+SET_READ_RECORDS = 16
 
 #: The longest group that ``register_set`` names for a record, in characters.
 MAX_GROUP_CHARACTERS = 200
@@ -221,6 +225,12 @@ class RecordChoice:
     weight: float | None = None
     reward: float | None = None
 
+    @property
+    def gives_calls_alone(self) -> bool:
+        """Whether the record gives each call that it ends without the calls before it: it names a teacher or
+        teachers, whose request describes one call."""
+        return self.teacher is not None or self.teachers is not None
+
     @classmethod
     def of(cls, entry: Mapping[str, JsonValue]) -> RecordChoice:
         """The choice of the record object ``entry``; ``ValueError`` for a value that is not one of the above."""
@@ -401,17 +411,16 @@ def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
 
 
 def called_trajectory(
-    records: RecordStore, scenario: str, report: AgentRecord, calls: tuple[str, ...]
+    available: Mapping[str, AgentRecord], report: AgentRecord, calls: tuple[str, ...]
 ) -> Mapping[str, Any] | None:
     """The one trajectory of ``calls`` that ``report``, a report of ``scenario``, gives: the calls in this order, each
     reply of which trains, with the report's score as the reward, or no reward without one. Its metadata is that of a
-    scored rollout's sample (``ScoredRolloutSamples``), with ``calls`` as its ``references``. None when the
+    scored rollout's sample, with ``calls`` as its ``references``. None when the
     scenario no longer keeps each call; ``ValueError`` for a record that is no call, and for calls with different
     tools."""
-    read = records.read_many(scenario, calls)
-    if len(read) != len(calls):
+    if not all(call in available for call in calls):
         return None
-    inferences = tuple(read[call] for call in calls)
+    inferences = tuple(available[call] for call in calls)
     for record in inferences:
         if record.request_type is not RequestType.INFERENCE:
             raise ValueError(f"record {record.agent_record_id!r} is no call: a record's calls are inference records")
@@ -439,45 +448,103 @@ def set_trajectories(
     """The trajectories of a ``register_set`` request, each with the name of its item in the set,
     ``<record>.<index>``, and its group; and the records that give none (``register_set``'s ``skipped``). A record's
     choice (``chosen``) applies to each of its trajectories. It reads every record and writes nothing, so a refusal
-    (``ValueError``) leaves no trace."""
+    (``ValueError``) leaves no trace.
+
+    It holds the calls of ``SET_READ_RECORDS`` records at a time: each call holds its whole conversation, so the calls
+    of a full request can be larger than memory. ``group_trajectories`` reads each group, so the calls of one group
+    are no longer referenced when the next group is read."""
+    trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
+    skipped: list[str] = []
+    for group in batched(record_ids, SET_READ_RECORDS):
+        given, group_skipped = group_trajectories(dispatcher, scenario, group, chosen)
+        trajectories.extend(given)
+        skipped.extend(group_skipped)
+    return trajectories, skipped
+
+
+def group_trajectories(
+    dispatcher: Dispatcher, scenario: str, group: Sequence[str], chosen: Mapping[str, RecordChoice]
+) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
+    """``set_trajectories`` for the records ``group``, in their order. It reads without the scenario's lock, so
+    that new records do not wait for it."""
+    trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
+    skipped: list[str] = []
     with dispatcher.lifecycle.access.locked(scenario) as current:
         records = current.records
-        trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
-        skipped: list[str] = []
-        for record_id in record_ids:
-            stored = records.read_for_audit(scenario, record_id)
-            if stored is None:
-                # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
-                skipped.append(record_id)
-                continue
-            record = stored.item
-            choice = chosen.get(record_id, RecordChoice())
-            given: list[Mapping[str, Any]] = []
-            if choice.calls is not None:
-                if record.request_type is not RequestType.REPORT:
-                    raise ValueError(f"record {record_id!r} is no report: only a report names calls")
-                trajectory = called_trajectory(records, scenario, record, choice.calls)
-                if trajectory is not None:
-                    given.append(trajectory)
-            else:
-                ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-                # A teacher request describes the call that the record ends: the record then gives that call alone, as a
-                # distillation sample of it, so the teacher scores only that call's reply.
-                alone = choice.teacher is not None or choice.teachers is not None
-                ended = [(end,) if alone else records.trajectory(scenario, end) for end in ends]
-                read = records.read_many(scenario, [call for calls in ended for call in calls])
-                # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
-                if all(calls and all(call in read for call in calls) for calls in ended):
-                    for calls in ended:
-                        inferences = tuple(read[call] for call in calls)
-                        if record.request_type is RequestType.REPORT:
-                            given.append(reported_trajectory(record, inferences))
-                            continue
-                        sample = make_trajectory(inferences, None)
-                        given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
-            if not given:
-                skipped.append(record_id)
-                continue
-            for index, trajectory in enumerate(given):
-                trajectories.append((f"{record_id}.{index}", choice.applied(trajectory), choice.group))
-        return trajectories, skipped
+    available, paths = set_calls(records, scenario, group, chosen)
+    for record_id in group:
+        if record_id not in paths:
+            # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
+            skipped.append(record_id)
+            continue
+        record = available[record_id]
+        choice = chosen.get(record_id, RecordChoice())
+        given: list[Mapping[str, Any]] = []
+        if choice.calls is not None:
+            called = called_trajectory(available, record, choice.calls)
+            if called is not None:
+                given.append(called)
+        # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
+        elif all(calls and all(call in available for call in calls) for calls in paths[record_id]):
+            for calls in paths[record_id]:
+                inferences = tuple(available[call] for call in calls)
+                if record.request_type is RequestType.REPORT:
+                    given.append(reported_trajectory(record, inferences))
+                    continue
+                sample = make_trajectory(inferences, None)
+                given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
+        if not given:
+            skipped.append(record_id)
+            continue
+        for index, trajectory in enumerate(given):
+            trajectories.append((f"{record_id}.{index}", choice.applied(trajectory), choice.group))
+    return trajectories, skipped
+
+
+def set_calls(
+    records: RecordStore, scenario: str, record_ids: Sequence[str], chosen: Mapping[str, RecordChoice]
+) -> tuple[dict[str, AgentRecord], dict[str, tuple[tuple[str, ...], ...]]]:
+    """What ``set_trajectories`` reads for ``record_ids``: the stored records among them and the calls that they name,
+    by ID; and for each stored record, the calls of each trajectory that it gives, oldest first.
+
+    A record whose choice names ``calls`` gives those. A record with a teacher gives each call that it ends alone, so
+    the teacher scores only that call's reply. Any other record gives the whole trajectory of each call that it ends,
+    ``()`` for a call that the scenario does not keep. Only the calls of these whole trajectories are found by their
+    ancestors. ``ValueError`` for a record that names calls and is no report."""
+    available = records.read_many(scenario, record_ids)
+    paths: dict[str, tuple[tuple[str, ...], ...]] = {}
+    whole: dict[str, tuple[str, ...]] = {}
+    for record_id in record_ids:
+        record = available.get(record_id)
+        if record is None:
+            continue
+        choice = chosen.get(record_id, RecordChoice())
+        is_report = record.request_type is RequestType.REPORT
+        if choice.calls is not None and not is_report:
+            raise ValueError(f"record {record_id!r} is no report: only a report names calls")
+        ends = tuple(record.references) if is_report else (record_id,)
+        if choice.calls is not None:
+            paths[record_id] = (choice.calls,)
+        elif choice.gives_calls_alone:
+            paths[record_id] = tuple((end,) for end in ends)
+        else:
+            whole[record_id] = ends
+    wanted = [end for ends in whole.values() for end in ends]
+    # A call that the scenario does not keep has no entry.
+    resolved = records.trajectories(scenario, wanted) if wanted else {}
+    for record_id, ends in whole.items():
+        paths[record_id] = tuple(resolved.get(end, ()) for end in ends)
+    # A whole trajectory with a missing call gives nothing, so the content of its other calls is not read. The
+    # chosen calls and the calls of a teacher are read as the record names them: ``group_trajectories`` skips a
+    # record of which one is gone.
+    kept = {call for path in resolved.values() for call in path} | set(resolved) | set(available)
+    complete = [
+        given
+        for record_id, given in paths.items()
+        if record_id not in whole or all(calls and kept.issuperset(calls) for calls in given)
+    ]
+    named = dict.fromkeys(call for given in complete for calls in given for call in calls)
+    missing = [call for call in named if call not in available]
+    if missing:
+        available.update(records.read_many(scenario, missing))
+    return available, paths

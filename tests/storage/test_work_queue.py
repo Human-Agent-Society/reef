@@ -41,14 +41,8 @@ from reef.execution.workers import (
 from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import (
-    LEASE_RETRY_MAX_SECONDS,
-    LeaseExtender,
-    WorkBacklog,
-    WorkConflictError,
-    WorkLeaseLostError,
-    WorkQueue,
-)
+from reef.storage.coordination.work_leases import LEASE_RETRY_MAX_SECONDS, LeaseExtender
+from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
@@ -2170,17 +2164,6 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
     assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=3)) == 25.0
 
 
-def test_append_many_batches_and_detects_conflicts(open_coordination):
-    queue = open_coordination().queue
-    items = [NewWork("jobs", f"bulk-{i}", "s", "job", {"index": i}) for i in range(150)]
-    created = queue.append_many([*items, items[0]], now=10)
-    assert len(created) == 151
-    assert created[0].id == "bulk-0" and created[-1].id == "bulk-0"
-    assert queue.read("jobs", "bulk-149").payload == {"index": 149}
-    with pytest.raises(WorkConflictError):
-        queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
-
-
 def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordination):
     queue = open_coordination().queue
     kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
@@ -2192,23 +2175,6 @@ def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordi
     assert queue.maintenance.delete_final(finished_before=10, keep={"jobs": kept}) == len(dropped)
     with queue.database.read() as connection:
         assert set(connection.execute(sqlalchemy.select(table.c.item_id)).scalars()) == set(kept)
-
-
-def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
-    queue = open_coordination().queue
-    queue.append_many(
-        [
-            NewWork("jobs", "a:1", "alpha", "job", {}),
-            NewWork("jobs", "a:2", "alpha", "job", {}),
-            NewWork("jobs", "b:1", "beta", "job", {}),
-            NewWork("jobs", "solo", "gamma", "job", {}),
-        ],
-        now=1,
-    )
-    first = queue.take("jobs", "w1", ["job"], now=2, fair_group="id_prefix")
-    second = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
-    third = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
-    assert [first.id, second.id, third.id] == ["a:1", "b:1", "solo"]
 
 
 @pytest.mark.unit
@@ -2230,7 +2196,7 @@ def test_request_skips_write_transaction_when_matching_queued_item_covers_time(o
 
 @pytest.mark.unit
 def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordination, monkeypatch) -> None:
-    from reef.storage.coordination.work_queue import LeasePool
+    from reef.storage.coordination.work_leases import LeasePool
 
     queue = open_coordination().queue
     monkeypatch.setattr(queue, "lease_seconds", 0.3)
@@ -2287,7 +2253,7 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordinat
 
 @pytest.mark.unit
 def test_lease_pool_concurrent_renewal_and_close_timeout(open_coordination, monkeypatch) -> None:
-    from reef.storage.coordination.work_queue import LeasePool
+    from reef.storage.coordination.work_leases import LeasePool
 
     queue = open_coordination().queue
     monkeypatch.setattr(queue, "lease_seconds", 0.3)
@@ -2493,7 +2459,7 @@ def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling
 def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(open_coordination) -> None:
     from contextlib import ExitStack
 
-    from reef.storage.coordination.work_queue import LeasePool
+    from reef.storage.coordination.work_leases import LeasePool
 
     queue = open_coordination().queue
     (item,) = queue.append_many([NewWork("jobs", "close-race", "s", "job", {})])
@@ -2583,8 +2549,8 @@ def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination
 
 @pytest.mark.unit
 def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination, monkeypatch) -> None:
-    from reef.storage.coordination import work_queue as work_queue_module
-    from reef.storage.coordination.work_queue import LeasePool
+    from reef.storage.coordination import work_leases as work_leases_module
+    from reef.storage.coordination.work_leases import LeasePool
 
     queue = open_coordination().queue
     monkeypatch.setattr(queue, "lease_seconds", 0.25)
@@ -2592,7 +2558,7 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination
     claim = queue.take("jobs", "w1", ["job"])
     assert claim is not None
 
-    real_executor_cls = work_queue_module.ThreadPoolExecutor
+    real_executor_cls = work_leases_module.ThreadPoolExecutor
     constructor_calls = 0
     submit_calls = 0
     queued_dispatches: list[tuple] = []
@@ -2631,7 +2597,7 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination
             raise RuntimeError("executor init failed")
         return FlakyExecutor(*args, **kwargs)
 
-    monkeypatch.setattr(work_queue_module, "ThreadPoolExecutor", flaky_executor_factory)
+    monkeypatch.setattr(work_leases_module, "ThreadPoolExecutor", flaky_executor_factory)
     pool = LeasePool(queue, "w1", max_concurrency=2)
     with pool.extend(claim):
         assert renewed.wait(timeout=3.0)

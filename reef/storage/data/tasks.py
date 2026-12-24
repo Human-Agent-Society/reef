@@ -255,6 +255,20 @@ class TaskStoreReads(ABC):
     def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
         """Return the keys of ``S`` that start with ``prefix``, in increasing string order."""
 
+    def state_documents(self, *, prefix: str = "", nested: bool = True) -> Mapping[str, str]:
+        """Return the documents of ``S`` whose keys start with ``prefix``, by key, in increasing string order of the
+        keys. When ``nested`` is false, leave out each key that has a ``/`` after ``prefix``. This reads each document
+        on its own; a store that reads them together overrides it."""
+        keys = self.state_document_keys(prefix=prefix)
+        found = ((key, self.state_document(key)) for key in keys if nested or "/" not in key[len(prefix) :])
+        return {key: document for key, document in found if document is not None}
+
+    def latest_state_documents(self, *, prefix: str, count: int) -> Mapping[str, str]:
+        """Return the last ``count`` entries of ``state_documents(prefix=prefix)``, or all of them when it has fewer.
+        ``count`` is an integer from 1. This reads all of ``state_documents``; a store that reads the last ones alone
+        overrides it."""
+        return dict(list(self.state_documents(prefix=prefix).items())[-count:])
+
 
 class TaskStore(TaskStoreReads):
     """The generations, published tasks and documents of one named store of a scenario.

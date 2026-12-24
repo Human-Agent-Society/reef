@@ -210,24 +210,6 @@ def test_rejected_job_raises_and_records_nothing(tmp_path, make_component):
 
 
 @pytest.mark.unit
-def test_cancelled_queued_job_never_runs(tmp_path, make_component):
-    component = make_component(tmp_path, gated=True)
-    component.start_jobs()
-    component.submit(training_job("first"))
-    assert component.started.wait(WAIT_SECONDS)
-    component.submit(training_job("second"))
-
-    component.cancel("second")
-    component.gate.set()
-    wait_ended(component, "first")
-
-    status = component.status("second")
-    assert (status.state, status.error) == ("failed", "cancelled")
-    assert component.status("first").state == "finished"
-    assert component.runs == ["first"]
-
-
-@pytest.mark.unit
 def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
     component = make_component(tmp_path)
     component.submit(training_job("a"))

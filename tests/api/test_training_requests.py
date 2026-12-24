@@ -263,13 +263,11 @@ def test_the_train_route_needs_no_inference_and_a_retry_does_not_train_twice(tmp
 
 @pytest.mark.parametrize("trains", [False, True], ids=["record-only", "harness"])
 def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, trains):
-    """A scenario without a recipe trains on requests alone, in manual mode, when the deployment trains, and an update
-    that names a mode is refused and changes nothing."""
+    """A scenario has no training mode: an update that names one is refused as any unknown key, and changes nothing."""
     live = harness_jobs(tmp_path, lambda workspace, services: None)[1] if trains else LiveObjects()
     dispatcher = open_dispatcher(live)
     scenario = dispatcher.lifecycle.registry.get_or_create("s")
     processor = scenario.trainer.pipeline
-    mode = "manual" if trains else "auto"
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -286,18 +284,13 @@ def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, trains):
                 response = await client.post(url, json=invalid)
                 assert response.status == 400
             response = await client.post(url, json={"training_mode": "auto"})
-            assert "mount a recipe with config.training_mode" in await response.text()
+            assert "expected artifact_evaluation, activation, serving_config or served" in await response.text()
             response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
             assert response.status == 400
             assert not dispatcher.scenarios.has("missing")
             assert dispatcher.lifecycle.registry.get_or_create("s").trainer.pipeline is processor
-            assert processor.context.training_mode == mode
             settings = await (await client.get("/reef/scenarios/s/settings")).json()
-            assert settings["training_mode"] == mode
-            if trains:
-                # The status lists the scenarios that train; a record-only one does not.
-                status = await (await client.get("/reef/status")).json()
-                assert status["scenarios"]["s"]["training_mode"] == mode
+            assert "training_mode" not in settings
 
     asyncio.run(run())
 

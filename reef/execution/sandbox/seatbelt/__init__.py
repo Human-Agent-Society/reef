@@ -17,7 +17,6 @@ from reef.execution.sandbox.process import (
     SandboxExecutor,
     SandboxUnavailableError,
     inherited_environment,
-    run_process,
 )
 
 #: The rules every profile starts with. Reads and writes are denied except where a later rule allows them; the last
@@ -51,6 +50,7 @@ class SeatbeltExecutor(SandboxExecutor):
     """
 
     kind: ClassVar[str] = "seatbelt"
+    host_programs: ClassVar[tuple[str, ...]] = ("sandbox-exec",)
     base_paths: tuple[str, ...] = (
         "/usr",
         "/bin",
@@ -163,7 +163,6 @@ class SeatbeltExecutor(SandboxExecutor):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        self.preflight()
         # bubblewrap mounts a fresh /tmp; here each run gets its own directory, removed when the run ends.
         with tempfile.TemporaryDirectory(prefix="reef-run-") as directory:
             temporary = Path(directory)
@@ -183,4 +182,4 @@ class SeatbeltExecutor(SandboxExecutor):
                 "REEF_NATIVE_ENFORCE": "none",
                 ISOLATION_ENV: "seatbelt",
             }
-            return run_process(full, cwd=workspace, env=run_env, timeout=timeout, limits=self.limits)
+            return self.run_sandboxed(full, cwd=workspace, env=run_env, timeout=timeout)

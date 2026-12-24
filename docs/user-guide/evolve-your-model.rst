@@ -604,7 +604,7 @@ the options of ``config.json`` and four samples (`test_sdft_quickstart.py
 
 .. code:: bash
 
-   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py \
+   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_algorithm.py \
      tests/slime_backend/test_sdft_worker.py -q
 
 Use your own model

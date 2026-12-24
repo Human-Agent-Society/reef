@@ -1,21 +1,36 @@
-"""The stages of a recipe class for tests. This helper ends with the recipe classes."""
+"""The stages of a training pipeline for tests, by the names of their classes."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
+from reef.control.recipe.stages import PipelineSettings
+from reef.core.plugins import PluginReference
+from reef.samples.base import NoSamples, Samples
+from reef.train.jobs.base import Jobs, NoJobData
 
 
-def job_sized_stages(
-    spec: PipelineSpec, section: Mapping[str, Any] | None = None, *, job_samples: int = 1
-) -> PipelineSettings:
-    """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
+@dataclass(frozen=True)
+class StageClasses:
+    """The samples class and the jobs class of a pipeline."""
 
-    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
-    """
-    stages = {key: dict(value) for key, value in (section or {}).items()}
-    jobs = stages.setdefault("jobs", {})
-    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
-    return PipelineSettings.from_setting(stages, spec=spec, environ={})
+    samples: type[Samples] = NoSamples
+    jobs: type[Jobs] = NoJobData
+
+    def settings(
+        self,
+        samples: Mapping[str, Any] | None = None,
+        jobs: Mapping[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+        max_artifact_lag: int | None = 0,
+    ) -> PipelineSettings:
+        """The settings of the two classes, with ``samples`` and ``jobs`` as their configs."""
+        return PipelineSettings(
+            PluginReference(self.samples, dict(samples or {})),
+            PluginReference(self.jobs, dict(jobs or {})),
+            environ=environ or {},
+            max_artifact_lag=max_artifact_lag,
+        )

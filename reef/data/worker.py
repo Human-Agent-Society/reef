@@ -39,6 +39,7 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
+from reef.storage.data.sets import SetRevisionConflictError
 
 
 class DataJob(ABC):
@@ -181,13 +182,19 @@ class DataWorker(QueueWorker):
     """One worker of the data service.
 
     Values: as ``QueueWorker``, on the ``data`` queue of ``queue``; ``jobs`` maps each kind that it takes to the
-    job that runs it, one job per kind. A missing item, a conflicting item and a deployment without a data store
-    fail an item for good, as a bad payload does.
+    job that runs it, one job per kind. A missing item, a conflicting item, a stored set that is not the instance
+    that an import expects, and a deployment without a data store fail an item for good, as a bad payload does.
 
     Purpose: the process that runs the data service starts one or more.
     """
 
-    permanent_errors = (ValueError, ItemNotFoundError, ItemConflictError, DataStoreUnavailableError)
+    permanent_errors = (
+        ValueError,
+        ItemNotFoundError,
+        ItemConflictError,
+        SetRevisionConflictError,
+        DataStoreUnavailableError,
+    )
 
     def __init__(
         self, queue: WorkQueue, jobs: Sequence[DataJob], *, worker_id: str, poll_seconds: float = 0.2

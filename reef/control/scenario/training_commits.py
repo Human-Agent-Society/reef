@@ -51,7 +51,7 @@ class TrainingCommits:
 
         1. Ask the experiment tracker for the commit's correlation fields (``prepare_experiment``), unless the
            commit history holds the record already: then this call retries after a lost acknowledgment.
-        2. The trainer prepares the commit (``Trainer.prepare_commit``). The recipe's activation decides whether
+        2. The trainer prepares the commit (``Trainer.prepare_commit``). The scenario's activation decides whether
            the step's artifact serves (``activates``).
         3. A record that an earlier attempt left settles again (``recorded_retry``, ``finish_recorded_retry``).
         4. Else, a durable store first reads the backend's head and moves it to the chain tip
@@ -102,7 +102,7 @@ class TrainingCommits:
         prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
         activated = False
         if not prepared.isolated and not isinstance(result.publication, NoArtifactPublication):
-            # The recipe's activation decides whether the step's artifact serves. The training record keeps the
+            # The scenario's activation decides whether the step's artifact serves. The training record keeps the
             # result. The artifact has no ID yet, so the event names the commit. The commit of the job's submission
             # named its training request.
             job = committed_jobs(self.commits.store.history()).get(result.training_job_id or "")
@@ -167,7 +167,7 @@ class TrainingCommits:
         return observer.prepare(context, repository=None if result.artifact is None else self.commits.repository)
 
     def activates(self, made: ArtifactMade) -> bool:
-        """Whether the recipe's activation answers ``made`` with ``Activate`` of its artifact. ``ValueError``: the
+        """Whether the scenario's activation answers ``made`` with ``Activate`` of its artifact. ``ValueError``: the
         answer names another artifact."""
         decision = self.activation.handle(made)
         if decision.artifact_id != made.artifact_id:

@@ -82,8 +82,14 @@ jobs:
     if: '!github.event.pull_request.draft'
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
       python-versions: ${{ steps.select.outputs.python-versions }}
+      # For a push only: the pull request run that passed on the same files. Empty when the suites must run.
+      tested-run: ${{ steps.tested.outputs.run }}
     steps:
       - name: Select routine or full validation
         id: select
@@ -103,9 +109,47 @@ jobs:
             fi
           fi
           echo "python-versions=$versions" >> "$GITHUB_OUTPUT"
+      # When main did not move after the last run of a pull request, its merge gives main the exact files that the run
+      # tested. The test job of a pull request names an artifact after that Git tree. Accept only a run of this
+      # workflow that passed completely, from a branch of this repository, on the last head of the pull request that
+      # this push merged. Another branch can run another workflow file, but not on that head. If a request fails or
+      # takes more than a minute, the suites run.
+      - name: Look for a pull request run that passed on the same files
+        id: tested
+        if: github.event_name == 'push'
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=
+          if tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha) &&
+            MERGED_HEAD=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq 'map(select(.merge_commit_sha == env.GITHUB_SHA)) | .[0].head.sha // ""') &&
+            [ -n "$MERGED_HEAD" ] &&
+            candidates=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree" \
+              --jq '.artifacts[] | select(.expired | not) | .workflow_run.id'); then
+            export MERGED_HEAD
+            for candidate in $candidates; do
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate" --jq '
+                .path == ".github/workflows/ci.yml" and .event == "pull_request" and .conclusion == "success"
+                and .head_repository.full_name == .repository.full_name and .head_sha == env.MERGED_HEAD') ||
+                passed=false
+              if [ "$passed" = true ]; then
+                run=$candidate
+                break
+              fi
+            done
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "Run $run passed on the same files, so the source and sandbox suites do not run again:" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   test-suites:
     needs: [select-tests]
+    if: github.event_name != 'push' || needs.select-tests.outputs.tested-run == ''
     name: ${{ matrix.suite }} tests (${{ matrix.python-version }})
     # Nested bubblewrap jails require the verified Ubuntu 24.04 runner configuration.
     runs-on: ${{ matrix.suite == 'sandbox' && 'ubuntu-24.04' || 'blacksmith-8vcpu-ubuntu-2404' }}
@@ -219,8 +263,29 @@ jobs:
       # Missing training packages must fail here: pytest would skip the modules that need them.
       - name: Require the training packages
         run: python -c "import ray, slime, torch"
-      # Both suites collect tests/ and use complementary markers so new tests
-      # cannot be silently dropped from CI. Nothing is ignored today — what
+      # Pytest rewrites the assertions of each test file and keeps the result beside the file. In a fresh checkout,
+      # every worker repeats that for every file before its first test. Pytest 9.2 stores a hash of the source in the
+      # result and ignores a result that does not match, so an old cache costs time but cannot hide a changed test.
+      # Only main saves the cache, at most once an hour: half of the test files can change in a day. A pull request
+      # only reads it.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: matrix.suite == 'source'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: matrix.suite == 'source'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
+      # The suites use complementary markers so new tests cannot be silently
+      # dropped from CI. The source suite collects all of tests/. The sandbox
+      # suite collects only the test files that write pytest.mark.sandbox, as
+      # pytest would find them: it took a minute to collect every test for the
+      # few that it runs. The source suite
+      # fails when a test gets the marker in another way (tests/conftest.py).
+      # Nothing is ignored today — what
       # genuinely needs Megatron carries its own importorskip and reports as
       # skipped; any future exception must be an explicit --ignore here with a
       # comment saying why.
@@ -236,14 +301,41 @@ jobs:
       # one slow file cannot hold the run. The two sandbox tests run serially,
       # avoiding unnecessary worker startup.
       - name: Run tests with coverage
-        run: >
-          python -m pytest tests
-          -m "${{ matrix.suite == 'sandbox' && 'sandbox' || 'not sandbox' }}"
-          -n ${{ matrix.suite == 'sandbox' && '0' || '8' }} --dist worksteal
-          --cov --cov-report= --cov-fail-under=0
+        run: |
+          if [ "$SUITE" = sandbox ]; then
+            # Pytest applies norecursedirs and python_files only to the files that it finds, not to a file that the
+            # command names. So name only the test files that pytest would find.
+            sandbox_files=$(python - <<'PY'
+          import fnmatch
+          import tomllib
+          from pathlib import Path
+
+          options = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
+          ignored = options["norecursedirs"]
+          test_files = options.get("python_files", ["test_*.py", "*_test.py"])
+          for path in sorted(Path("tests").rglob("*.py")):
+              in_ignored = any(fnmatch.fnmatchcase(part, name) for part in path.parent.parts for name in ignored)
+              is_test = any(fnmatch.fnmatchcase(path.name, pattern) for pattern in test_files)
+              if is_test and not in_ignored and "mark.sandbox" in path.read_text(encoding="utf-8"):
+                  print(path)
+          PY
+            )
+            mapfile -t test_paths <<< "$sandbox_files"
+            selection=(-m sandbox -n 0)
+          else
+            test_paths=(tests)
+            selection=(-m "not sandbox" -n 8 --dist worksteal)
+          fi
+          python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
+          SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: ${{ steps.rewrite-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.12'
         with:
@@ -256,7 +348,11 @@ jobs:
   # The one required check per suite; Reef supports Python 3.12 only.
   test:
     needs: [select-tests, test-suites]
-    if: always() && !github.event.pull_request.draft
+    # On a push whose files a pull request run already tested, both suites and this job are skipped. That cannot
+    # happen on a pull request, where a skipped suite must fail this check.
+    if: >-
+      always() && !github.event.pull_request.draft
+      && (github.event_name != 'push' || needs.select-tests.outputs.tested-run == '')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     strategy:
@@ -302,6 +398,20 @@ jobs:
           retention-days: 3
           path: coverage.xml
           if-no-files-found: error
+      # The push that merges this pull request looks for this name; see select-tests. This is the last step, so the
+      # artifact exists only when the suites and the coverage floor passed.
+      - name: Name the tested files
+        id: tree
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" | tee tested-tree.txt >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-tree-${{ steps.tree.outputs.sha }}
+          retention-days: 1
+          path: tested-tree.txt
+          if-no-files-found: error
+          overwrite: true
 
   package:
     needs: [select-tests]
@@ -367,6 +477,7 @@ jobs:
           python - <<'PY'
           import importlib.util
           import os
+          import subprocess
           from importlib.metadata import distribution
           from pathlib import Path
 
@@ -390,7 +501,7 @@ jobs:
               if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
           }
           # harbor and reef-eval are core: reef.execution.sandbox implements Harbor's environment contract, and task
-          # directory runs, the task player and the generator play Harbor tasks.
+          # directory runs and the task player play Harbor tasks.
           expected_core = {
               "aiohttp",
               "harbor",
@@ -402,6 +513,7 @@ jobs:
               "reef-eval",
               "sqlalchemy",
               "tenacity",
+              "tokenizers",
               "tomli-w",
           }
           assert core == expected_core, core
@@ -446,6 +558,14 @@ jobs:
           expected_backend_files.add("reef/train/__init__.py")
           expected_backend_files.add("reef/inference/__init__.py")
           installed_files = {str(path) for path in reef.files or ()}
+          # The selection of the installed-wheel contracts relies on this check (.github/scripts/select_wheel_suite.py).
+          tracked_files = set(
+              subprocess.run(
+                  ["git", "ls-files", "-z", "reef"], cwd=source_root, check=True, capture_output=True, text=True
+              ).stdout.split("\0")
+          ) - {""}
+          shipped_files = {path for path in installed_files if path.startswith("reef/") and "__pycache__" not in path}
+          assert shipped_files == tracked_files, sorted(shipped_files ^ tracked_files)
           assert expected_backend_files <= installed_files
           assert not any(path.startswith("reef/runtime/") for path in installed_files)
           assert {
@@ -469,23 +589,15 @@ jobs:
           PY
       # Run outside the repo so `import reef` resolves to the installed wheel,
       # not the source tree. Proves the wheel is complete: core modules import,
-      # cookbook methods and named configs do not ship, entrypoint answers.
+      # the recipe cookbook does not ship, entrypoint answers.
       - run: |
           python -c "
-          import importlib.util, pathlib
-          import reef, reef.deploy
+          import importlib.util
+          import reef, reef.assembly
           import reef_client
-          import reef.control.recipe as rp
-          from reef.control.recipe.base import Recipe
-          from reef.control.recipe.registry import recipe_class_for
+          import reef.core.recipe_rounds.manifest
           assert importlib.util.find_spec('reef.train.slime_backend') is not None
           assert importlib.util.find_spec('recipes') is None
-          assert not hasattr(rp, 'register_kind')
-          assert recipe_class_for('recipe') is Recipe
-          assert recipe_class_for('sao') is None
-          leftover = sorted(p.name for p in (pathlib.Path(rp.__file__).parent / 'configs').glob('*.yaml'))
-          assert not leftover, f'named recipe configs are deployment data and must not ship: {leftover}'
-          print('core recipe:', recipe_class_for('recipe'))
           "
           reef --help
         working-directory: ${{ runner.temp }}
@@ -533,6 +645,18 @@ jobs:
         run: |
           ln -s "$GITHUB_WORKSPACE/recipes" "$RUNNER_TEMP/recipes"
           ln -s "$GITHUB_WORKSPACE/tests" "$RUNNER_TEMP/tests"
+      # The source suite of main saves this cache; see the test-suites job.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
       - name: Run installed-wheel contracts
         if: steps.wheel-suite.outputs.suite != 'skip'
         run: |

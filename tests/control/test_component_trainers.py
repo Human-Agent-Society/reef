@@ -660,8 +660,8 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
     harness = status[HARNESS]["active"]
     assert harness and status[HARNESS]["training_start"] == harness
     assert scenario.active_artifact_ids() == {HARNESS: harness}
-    assert scenario.trainer_for(HARNESS).has_training_start
-    assert not scenario.trainer_for(WEIGHTS).has_training_start
+    assert JobLoopState.from_dict(scenario.trainer_for(HARNESS).state).start is not None
+    assert JobLoopState.from_dict(scenario.trainer_for(WEIGHTS).state).start is None
 
     def activate(component: str) -> str:
         tree = tmp_path / component

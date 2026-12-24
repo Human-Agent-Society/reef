@@ -1,4 +1,4 @@
-"""Job data of distillation samples; ``reef.samples.distill`` makes the samples."""
+"""Job data that holds samples as they come."""
 
 from __future__ import annotations
 

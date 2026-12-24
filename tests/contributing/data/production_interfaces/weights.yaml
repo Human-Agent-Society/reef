@@ -1,5 +1,5 @@
-# A weight-training deployment that names a class of its own at each plug point; its recipe file,
-# weights.recipe.yaml, names the activation rule. Each class is a test double of this repository. The guide
+# A weight-training deployment that names a class of its own at each plug point. The file
+# weights.recipe.yaml beside it names the activation rule of a scenario. Each class is a test double of this repository. The guide
 # "Production interfaces" shows lines of this file, and tests/contributing/test_guide_code_blocks.py loads it.
 reef:
   host: 127.0.0.1

@@ -1,9 +1,7 @@
-"""The algorithms of a weight recipe, the ``objective`` of its jobs, and their resolution on a training backend.
+"""The training algorithms, the ``objective`` of a job, and their resolution on a training backend.
 
-A recipe names its algorithm in ``WeightTrainingRecipe.algorithm``: a built-in name, or one class for each backend.
-Each job's ``objective`` parameter is the name, or the ``package.module:Name`` reference of the class for the
-deployment's backend (``job_objective``). A name must be a built-in name of the backend (``check_objective_name``);
-control checks it when it mounts a recipe. The backend resolves the objective to one algorithm instance
+A job's ``objective`` parameter names its algorithm: a built-in name of the backend (``check_objective_name``), or the
+``package.module:Name`` reference of a class. The backend resolves the objective to one algorithm instance
 (``resolve_algorithm``): through its built-in names first, then as a reference that its environment imports
 (``reef.train.slime_backend.objectives``, ``reef.train.tinker_backend.objectives``). This module imports no backend.
 """
@@ -14,7 +12,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
-from reef.core.plugins import class_reference, import_plugin_class
+from reef.core.plugins import import_plugin_class
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import StepScheduling
 
@@ -39,7 +37,7 @@ class TrainingSignal:
 
 
 class WeightAlgorithm:
-    """The base class of a weight recipe's ``algorithm``: how one job trains the weights.
+    """The base class of an algorithm: how one job trains the weights.
 
     An algorithm has a name and two parts. :meth:`prepare_job` runs once for each job, before the training, and
     says whether the job trains and what its loss reads. The loss runs at each optimizer step in the training
@@ -51,12 +49,11 @@ class WeightAlgorithm:
     (``slime``, or ``tinker`` for Tinker and Spindle); a backend states its key as
     ``TrainingBackendFacts.algorithm_backend``. A concrete class declares ``name``, the algorithm's non-empty name.
     A job's ``objective`` parameter selects a built-in algorithm by its name, and any other class by its
-    ``package.module:Name`` reference (``job_objective``). ``loss_family`` is the name of the loss on the backend,
+    ``package.module:Name`` reference. ``loss_family`` is the name of the loss on the backend,
     and the prefix of its options there; a class that declares only ``name`` has it as ``loss_family`` too. A
     subclass of an algorithm that gives another ``name`` keeps the ``loss_family`` of its base: another algorithm
     with the same loss. A class that declares only ``loss_family`` has it as its name (``objective_name``).
-    Purpose: ``declared_classes`` reads the values of the classes that a recipe names. The training component
-    of the backend resolves a job's ``objective`` to one instance (``resolve_algorithm``), and calls its
+    Purpose: the training component of the backend resolves a job's ``objective`` to one instance (``resolve_algorithm``), and calls its
     :meth:`prepare_job` and its loss.
     """
 
@@ -118,69 +115,6 @@ def next_steps(state: Mapping[str, Any]) -> int:
     return steps + 1
 
 
-#: What a recipe's ``algorithm`` attribute holds: no algorithm, a built-in name or a reference, or its classes.
-AlgorithmDeclaration = None | str | type[WeightAlgorithm] | tuple[type[WeightAlgorithm], ...]
-
-
-def declared_classes(algorithm: AlgorithmDeclaration) -> dict[str, type[WeightAlgorithm]]:
-    """The algorithm class of each backend that a recipe's ``algorithm`` names, by its ``WeightAlgorithm.backend``.
-
-    ``algorithm`` is None (the recipe trains no job by default), a non-empty name (a built-in algorithm such as
-    ``sft``, or a ``package.module:Name`` reference), one algorithm class, or one class for each backend. The result
-    is empty for None and for a name. ``TypeError``: a value of another type, an empty name, a class without
-    ``backend`` or without a name, or two classes of one backend.
-    """
-    if algorithm is None:
-        return {}
-    if isinstance(algorithm, str):
-        if not algorithm.strip():
-            raise TypeError("a recipe's algorithm is a non-empty name, or its algorithm classes")
-        return {}
-    by_backend: dict[str, type[WeightAlgorithm]] = {}
-    for declared in algorithm if isinstance(algorithm, tuple) else (algorithm,):
-        if not (isinstance(declared, type) and issubclass(declared, WeightAlgorithm)):
-            raise TypeError(f"a recipe's algorithm is a name or algorithm classes, not {declared!r}")
-        if not declared.backend or not declared.loss_family:
-            raise TypeError(f"{declared.__name__} declares no name: an algorithm class sets name")
-        if declared.backend in by_backend:
-            raise TypeError(f"a recipe names one algorithm for each backend, and two for {declared.backend}")
-        by_backend[declared.backend] = declared
-    return by_backend
-
-
-def declared_max_artifact_lag(algorithm: AlgorithmDeclaration) -> int | None:
-    """The ``WeightAlgorithm.max_artifact_lag`` of the classes that a recipe's ``algorithm`` names, and the default of
-    ``WeightAlgorithm`` for no algorithm and for a name. ``TypeError``: ``declared_classes`` refuses ``algorithm``, or
-    two classes of it declare different bounds."""
-    bounds = {declared.max_artifact_lag for declared in declared_classes(algorithm).values()}
-    if len(bounds) > 1:
-        raise TypeError("a recipe's algorithm classes declare one max_artifact_lag for every backend")
-    return bounds.pop() if bounds else WeightAlgorithm.max_artifact_lag
-
-
-def job_objective(algorithm: AlgorithmDeclaration, algorithm_backend: str | None) -> str | None:
-    """The ``objective`` parameter of a job that trains a recipe's ``algorithm`` on a training backend whose
-    algorithm classes have the ``WeightAlgorithm.backend`` key ``algorithm_backend``.
-
-    ``algorithm_backend`` is the backend's ``TrainingBackendFacts.algorithm_backend``: None for a backend that
-    resolves only its built-in names. The result is None for no algorithm, the name itself for a name, and the
-    ``package.module:Name`` reference (``class_reference``) of the class of that backend for algorithm classes.
-    ``TypeError``: ``declared_classes`` refuses ``algorithm``. ``ValueError``: ``algorithm`` names classes and none of
-    them is of that backend.
-    """
-    classes = declared_classes(algorithm)
-    if algorithm is None or isinstance(algorithm, str):
-        return algorithm
-    declared = None if algorithm_backend is None else classes.get(algorithm_backend)
-    if declared is None:
-        provided = ", ".join(f"{backend} ({cls.__name__})" for backend, cls in sorted(classes.items()))
-        backend = (
-            "a backend that runs only its built-in algorithms" if algorithm_backend is None else algorithm_backend
-        )
-        raise ValueError(f"the recipe's algorithm has a class for {provided}, and none for {backend}")
-    return class_reference(declared)
-
-
 def check_objective_name(objective: str, builtin_names: Collection[str], backend: str) -> None:
     """Raise ``ValueError`` when a job's ``objective`` is a name that is not in ``builtin_names``.
 
@@ -205,7 +139,7 @@ def resolve_algorithm(objective: str, builtins: Mapping[str, str], base: type[Al
     """The algorithm that a job's ``objective`` parameter names, on the backend of ``base``.
 
     ``objective`` is a name of ``builtins`` (the backend's built-in names, as references), else itself a
-    ``package.module:Name`` reference, such as the class of a recipe's algorithm (``job_objective``). The class is
+    ``package.module:Name`` reference. The class is
     imported (``reef.core.plugins.import_plugin_class``) and built without arguments, at each call.
     ``ValueError``: the name is unknown (``check_objective_name``); the algorithm declares no name (and so no
     ``loss_family``), or a ``supports_multiple_epochs`` that is not a bool; or a name of ``builtins`` gives a class of

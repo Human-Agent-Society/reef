@@ -3,9 +3,8 @@
 A cycle prepares the trainer's next commit outside the scenario's registry
 lock, because the preparation can take a while (a job's submission, or the
 read of a job's checkpoints). Then it commits under that lock. A
-worker whose trainer has a training job or a pipeline background job (such
-as a judge call) running looks again every ``POLL_SECONDS``, since a job's
-checkpoints and a judgment arrive without a new record.
+worker whose trainer has a training job running looks again
+every ``POLL_SECONDS``, since a job's checkpoints arrive without a wake.
 A cycle that fails waits before the next one, longer after each failure in a
 row (``failed_cycle_delay_seconds``); a cycle that ends without an error
 clears the wait. A reload after a failure starts a new worker, which keeps the
@@ -25,7 +24,6 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Any, Literal
 
-from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.training_slot import TrainingBoundError
@@ -99,13 +97,9 @@ class LocalTrainingWorkers:
     closure therefore tries the cycle lock without waiting.
     """
 
-    def __init__(
-        self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool, automatic_jobs: bool = True
-    ) -> None:
+    def __init__(self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool) -> None:
         self.registry = registry
         self.errors = errors
-        #: Whether a trainer in ``auto`` mode starts jobs by Reef's own rule; false when a training manager decides.
-        self.automatic_jobs = automatic_jobs
         #: The coordination lock.
         self.lock = Lock()
         self.phase: Literal["held", "opening", "running", "stopping", "closed"] = "held" if held else "running"
@@ -191,16 +185,7 @@ class LocalTrainingWorkers:
     def wait(self, scenario: str, component: str | None, ready: Event) -> bool:
         current = self.registry.get_optional(scenario)
         trainer = None if current is None else current.trainer_for(component)
-        try:
-            polling = trainer is not None and trainer.needs_polling()
-        except RecipeHostError as exc:
-            logger.warning(
-                "local backend worker could not read polling state for scenario %r component %r: %s",
-                scenario,
-                component,
-                exc,
-            )
-            polling = True
+        polling = trainer is not None and trainer.needs_polling()
         timeout = POLL_SECONDS if polling else None
         retry = self.retry_wait_seconds(scenario, component)
         if retry > 0:
@@ -402,16 +387,12 @@ class LocalTrainingWorkers:
                 # Deleted while this worker waited for its turn.
                 return False
             if state is InstanceState.REPLACED:
-                # Reloaded while this worker waited: look again on the rebuilt instance, whose rows are unread.
+                # Reloaded while this worker waited: look again on the rebuilt instance.
                 return True
             try:
-                result = current.next_commit(component, automatic_jobs=self.automatic_jobs)
+                result = current.next_commit(component)
             except Exception as exc:
-                # A recipe process that failed is no result of the request: the reload starts the recipe again, and
-                # the request trains on the rebuilt instance.
-                repeated = None
-                if not isinstance(exc, RecipeHostError):
-                    repeated = self.settle_submission_error(current, exc, component)
+                repeated = self.settle_submission_error(current, exc, component)
                 self.reload_after_local_failure(current)
                 if repeated is not None:
                     raise repeated from exc
@@ -435,8 +416,8 @@ class LocalTrainingWorkers:
                     return False
                 if state is not InstanceState.CURRENT:
                     # A reload replaced the scenario, an unload detached it, or a delete removed it.
-                    # The result belongs to the old instance, so the step ends without a commit. A rebuilt
-                    # instance has not read these rows: look again on it.
+                    # The result belongs to the old instance, so the step ends without a commit. Look again on
+                    # a rebuilt instance.
                     if state is InstanceState.REMOVED and result.training_job_id is not None:
                         # Defer the deletion check outside the scenario lock; retain and retry on transient errors.
                         pending_cancel = PendingDeleteCancel(

@@ -8,6 +8,7 @@ from unittest.mock import ANY
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.polling import async_wait_until
 from tests.support.records import token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
@@ -29,6 +30,12 @@ from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.work.queue import NewWork
+from reef.core.work.samples import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    RecordSelection,
+)
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
@@ -366,22 +373,23 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
 
 @pytest.mark.unit
 def test_delete_scenario_over_http(dispatcher_stack) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+
     async def run() -> None:
-        client = TestClient(
-            TestServer(
-                create_app(
-                    dispatcher_stack.enter_context(
-                        assemble_dispatcher(
-                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-                        ).start()
-                    )
-                )
-            )
-        )
+        client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
             created = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert created.status == 201
+            # An earlier Reef left work of the samples queue, which no worker of this one takes.
+            queue = dispatcher.coordination.work_queue
+            work = RecordSelection("delivery", "weights")
+            left = RECORD_SELECTION_KIND_CONTRACT.new_work(
+                SAMPLES_QUEUE, "left", "delivery", RECORD_SELECTION_KIND, work
+            )
+            queue.append(left)
             deleted = await client.delete("/reef/scenarios/delivery")
             assert deleted.status == 200
             assert (await deleted.json())["scenario"] == "delivery"
@@ -390,6 +398,8 @@ def test_delete_scenario_over_http(dispatcher_stack) -> None:
             assert (await client.get("/reef/scenarios/delivery/artifacts")).status == 404
             again = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert again.status == 409 and "was deleted" in await again.text()
+            await async_wait_until(lambda: queue.read(SAMPLES_QUEUE, "left").final)
+            assert queue.read(SAMPLES_QUEUE, "left").error == SCENARIO_DELETED_ERROR
         finally:
             await client.close()
 
@@ -776,7 +786,7 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    assert scenarios.scenario_response("s", "o", {"main": "a"}, {})["artifact_id"] == "a"
-    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, {})
+    assert scenarios.scenario_response("s", "o", {"main": "a"})["artifact_id"] == "a"
+    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
     with pytest.raises(ValueError, match="reserved"):
         request_identifier({"agent_record_id": "training:1:s:recipe:1:r"}, training=True)

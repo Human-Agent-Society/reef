@@ -229,14 +229,13 @@ def recipe_by_service(theme: str, fonts) -> str:
 
 
 # Where each part of a deployment can run: what calls Reef, Reef's services, and where each part runs; the state below.
-CHOICES_WIDTH, CHOICES_HEIGHT = 920, 808
+CHOICES_WIDTH, CHOICES_HEIGHT = 920, 738
 CHOICE_COLUMNS = (24, 330, 646)
 CHOICE_WIDTHS = (246, 260, 250)
 # The middle column: the services, each with the line that says what it does.
 SERVICES = [
     ("inference", "inference", "serves the model, stores each call"),
     ("control", "control", "reports, jobs, versions"),
-    ("samples", "samples", "records into samples"),
     ("training", "training", "runs each job"),
     ("evaluation", "evaluation", "runs rounds, scores versions"),
     ("data", "data", "uploads and imports"),
@@ -245,13 +244,13 @@ SERVICES = [
 # The left column: what calls Reef. (title, lines, the index of the service that it calls)
 CALLERS = [
     ("Agents and apps", ["any OpenAI-compatible client", "Anthropic, Responses clients", "reef-client (Python)"], 0),
-    ("Coding agents", ["Claude Code · Codex", "OpenCode · pi", "reef-client harness connect"], 6),
+    ("Coding agents", ["Claude Code · Codex", "OpenCode · pi", "reef-client harness connect"], 5),
 ]
 # The right column: where each part runs. (palette key, title, lines, the index of the service that uses it)
 PROVIDERS = [
     ("inference", "Serving", ["SGLang or vLLM on your GPUs", "an upstream provider", "Tinker's sampler"], 0),
-    ("training", "Training", ["Slime on your GPUs", "Tinker · Spindle on Modal", "your own backend"], 3),
-    ("evaluation", "Task sandboxes", ["Docker on the host", "E2B · Modal"], 4),
+    ("training", "Training", ["Slime on your GPUs", "Tinker · Spindle on Modal", "your own backend"], 2),
+    ("evaluation", "Task sandboxes", ["Docker on the host", "E2B · Modal"], 3),
 ]
 # The band under the three columns: the state that every service reads and writes. (title, lines)
 STATE = [
@@ -270,7 +269,7 @@ def production_choices(theme: str, fonts) -> str:
         CHOICES_HEIGHT,
         "Where each part of a Reef deployment can run. Agents and apps call inference with any OpenAI-compatible, "
         "Anthropic or Responses client, or with reef-client. The coding agents Claude Code, Codex, OpenCode and pi "
-        "connect with reef-client harness connect. Reef's seven services run in one process or one process each. "
+        "connect with reef-client harness connect. Reef's six services run in one process or one process each. "
         "Serving runs on SGLang or vLLM on your GPUs, on an upstream provider, or on Tinker's sampler. Training "
         "runs on Slime on your GPUs, on Tinker, on Spindle on Modal, or on your own backend. Task sandboxes run on "
         "Docker on the host, on E2B or on Modal. Every service reads and writes the state: records and work queues "
@@ -381,21 +380,21 @@ def production_choices(theme: str, fonts) -> str:
 # The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
 # and the stores below. The deployment file selects each plug point, except the activation rule: a setting of each
 # scenario selects it.
-INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 818
+INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 748
 # The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
 # backquote is code.
 CLIENTS = [
     ("Any client", ["`POST /v1/chat/completions", "`POST /reef/report", "the client contract (HTTP)"], (0, 1)),
-    ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (6,)),
+    ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (5,)),
 ]
 # The right column: the plug points. (palette key, title, the setting, the note after the setting or "", the base class
 # or the built-in values, the index of the service that calls it)
 PLUG_POINTS = [
     ("inference", "Serving runtime", "inference.serving", "", "RuntimeFactory", 0),
     ("control", "Activation rule", "activation", "of each scenario", "always · never · evaluated", 1),
-    ("training", "Training backend", "training.backend", "", "TrainingDeployment", 3),
-    ("evaluation", "Sandbox", "sandbox", "", "RemoteExecutor", 4),
-    ("harness", "Harness adapter", "harness.adapter", "", "AdapterDescriptor", 6),
+    ("training", "Training backend", "training.backend", "", "TrainingDeployment", 2),
+    ("evaluation", "Sandbox", "sandbox", "", "RemoteExecutor", 3),
+    ("harness", "Harness adapter", "harness.adapter", "", "AdapterDescriptor", 5),
 ]
 # The advance of one DM Mono character, in pixels, at the size of a card's setting (12 px): 0.6 em.
 MONO_ADVANCE_12 = 7.2
@@ -414,7 +413,7 @@ def production_interfaces(theme: str, fonts) -> str:
         fonts,
         INTERFACES_WIDTH,
         INTERFACES_HEIGHT,
-        "The plug points of a Reef deployment around its seven services. On the left, any client calls inference "
+        "The plug points of a Reef deployment around its six services. On the left, any client calls inference "
         "with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent "
         "connects to the harness service with reef-client harness connect. On the right, a setting of the deployment "
         "file selects each plug point, except activation, which is a setting of each scenario. "
@@ -486,7 +485,7 @@ def production_interfaces(theme: str, fonts) -> str:
 
     # Right: the plug points. Each card sits beside the service that calls it, in the color of that service.
     out.append(cap(right, top + 44, "what Reef calls", palette["muted"], size=12))
-    card_height, card_gap, bottom = 86, 14, top + 62
+    card_height, card_gap, bottom = 80, 8, top + 62
     for kind, name, setting, note, base, service in PLUG_POINTS:
         y = max(bottom, service_y[service] - card_height / 2)
         bottom = y + card_height + card_gap

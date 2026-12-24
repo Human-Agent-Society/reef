@@ -1942,7 +1942,7 @@ def test_a_shared_handler_serializes_concurrent_prompt_renders():
             finally:
                 in_use.release()
 
-    handler._tokenizer = SingleThreadTokenizer()
+    handler._tokenizer = handler.decoding_tokenizer = SingleThreadTokenizer()
     request = {"messages": [{"role": "user", "content": "hi"}]}
     results: list[list[int]] = []
     errors: list[BaseException] = []

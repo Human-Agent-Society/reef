@@ -13,7 +13,7 @@ from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPubl
 from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
-from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
+from reef.artifact.sources import parse_huggingface_source
 from reef.core.snapshot import SnapshotRef
 
 
@@ -439,45 +439,10 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("org/model", HuggingFaceSource("org/model", None)),
-        ("hf://org/model", HuggingFaceSource("org/model", None)),
-        ("hf://org/model@version", HuggingFaceSource("org/model", "version")),
-    ],
-)
-def test_parse_huggingface_source(value, expected) -> None:
-    assert parse_huggingface_source(value) == expected
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(("value", "message"), [("hf://model", "org/model syntax"), ("hf://org/model@", "non-empty")])
 def test_parse_huggingface_source_refuses_another_form(value, message) -> None:
     with pytest.raises(ValueError, match=message):
         parse_huggingface_source(value)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("source", "request_fields"),
-    [
-        (HuggingFaceSource("org/model", "main"), {"repo_id": "org/model", "revision": "main"}),
-        (HuggingFaceSource("org/model"), {"repo_id": "org/model"}),
-    ],
-)
-def test_download_huggingface_snapshot_returns_the_locked_version(tmp_path: Path, source, request_fields) -> None:
-    snapshot = tmp_path / "models--org--model" / "snapshots" / "locked-sha"
-    snapshot.mkdir(parents=True)
-    calls = []
-
-    def download(**kwargs):
-        calls.append(kwargs)
-        return str(snapshot)
-
-    result = download_huggingface_snapshot(source, snapshot_download=download)
-    assert (result.local_path, result.version) == (snapshot, "locked-sha")
-    assert calls == [request_fields]
 
 
 @pytest.mark.unit

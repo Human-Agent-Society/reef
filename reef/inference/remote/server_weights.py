@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from reef.core.cancellation import wait_ended
 from reef.core.http import remote
 from reef.core.weight_layout import WeightFiles
 from reef.inference.remote.engine_group import LoadedAdapter
@@ -293,19 +294,14 @@ class RemoteInferenceWeights:
                     reader.abort(exc)
                     raise
                 finally:
-                    wait_cancelled = False
-                    while not extract_task.done():
-                        try:
-                            await asyncio.shield(extract_task)
-                        except asyncio.CancelledError:
-                            wait_cancelled = True
-                            reader.abort()
-                        except Exception:
-                            break
-                    if wait_cancelled:
+                    try:
+                        await asyncio.wait({extract_task})
+                    except asyncio.CancelledError:
+                        reader.abort()
+                        await wait_ended(extract_task)
                         with suppress(Exception):
                             extract_task.result()
-                        raise asyncio.CancelledError
+                        raise
                 extract_task.result()
             except BaseException:
                 failed = True

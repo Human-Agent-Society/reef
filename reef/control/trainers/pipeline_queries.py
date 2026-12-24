@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence, Set
-from typing import Any, Literal
+from collections.abc import Sequence, Set
+from typing import Literal
 
 from reef.control.recipe.interface.algorithm import (
     ControlQueries,
@@ -22,7 +22,7 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample, SampleKind
 from reef.samples.context import PipelineContext
-from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples
+from reef.storage.scenario.samples import ListedSample, TrainerSamples
 
 
 class PipelineReadsBase(ABC):
@@ -118,28 +118,12 @@ class PipelineReads:
             return
         self.pipeline.untrained.scan(self.pipeline.store, self.pipeline.facts, self.pipeline.recipe)
 
-    def has_unread_samples(self) -> bool:
-        """Whether the store holds samples after the store cursor that this trainer reads."""
-        return self.pipeline.context.training_mode == "auto" and bool(
-            self.pipeline.store.listing(after_sequence=self.pipeline.untrained.store_sequence, limit=1)
-        )
-
     def auto_sample_ids(self) -> tuple[str, ...]:
         """The sample IDs that the next automatic job takes, as the recipe chooses them, without reading content."""
         if self.pipeline.context.training_mode != "auto":
             return ()
         self.pipeline.queries.forget()
         return tuple(self.pipeline.recipe.automatic_job_samples(self.pipeline.queries))
-
-    def auto_entries(self) -> tuple[tuple[StoredSample, Sample], ...]:
-        """The samples that the next automatic job takes, as the recipe chooses them
-        (``RecipeAlgorithm.automatic_job_samples``), in store order, each with its stored sample. Reads sample content
-        only for the selected IDs. ``manual`` starts no automatic job, so it has none."""
-        selected = self.auto_sample_ids()
-        if not selected:
-            return ()
-        by_id = {stored.sample_id: stored for stored in self.pipeline.store.read(selected)}
-        return tuple((by_id[sample_id], by_id[sample_id].sample) for sample_id in selected if sample_id in by_id)
 
     def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], row_count: int) -> None:
         """Raise ``ValueError`` for a request whose stored samples have ``untrainable`` IDs that this trainer cannot
@@ -190,21 +174,6 @@ class PipelineReads:
                 raise ValueError("the request names no samples to train")
             return
         self.count_request_entries(request, all_stored=True)
-
-    def next_job_listing(self) -> tuple[Mapping[str, Any], ...]:
-        """The samples of the next automatic job (``auto_sample_ids``) as JSON: ``sample_id``, ``kind``, ``group``,
-        ``component`` and ``train_count`` of this trainer, read from held metadata without reading content."""
-        return tuple(
-            {
-                "sample_id": listed.sample_id,
-                "kind": listed.kind,
-                "group": listed.group,
-                "component": listed.component,
-                "train_count": listed.train_counts.get(self.pipeline.store.trainer, 0),
-            }
-            for sample_id in self.auto_sample_ids()
-            if (listed := self.pipeline.untrained.held.get(sample_id)) is not None
-        )
 
 
 class PipelineQueries(ControlQueries):

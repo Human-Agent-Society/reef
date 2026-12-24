@@ -19,7 +19,14 @@ import pytest
 from reef.core.evaluation.policy import PolicyModel, RolloutRequest
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError
 from reef.protocol.samples.generator import TaskRollout
-from reef.train.task_rollouts import ChatEndpoint, HarborSettings, RolloutChat, TrainingRolloutRunner, training_rollout
+from reef.train.task_rollouts import (
+    ChatEndpoint,
+    HarborSettings,
+    RolloutChat,
+    RolloutSettings,
+    TrainingRolloutRunner,
+    training_rollout,
+)
 
 
 def rollout(statuses: tuple[int, ...], answered: tuple[bool, ...]) -> TaskRollout:
@@ -310,3 +317,28 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
     assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("fraction", "valid"),
+    [
+        (None, True),
+        (0.5, True),
+        (0, False),
+        (1, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (10**400, False),
+        (True, False),
+    ],
+)
+def test_harbor_and_rollout_settings_validate_max_failed_fraction(fraction: object, valid: bool) -> None:
+    if valid:
+        assert HarborSettings(max_failed_fraction=fraction).max_failed_fraction == fraction
+        assert RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction
+    else:
+        with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
+            HarborSettings(max_failed_fraction=fraction)
+        with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
+            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction)

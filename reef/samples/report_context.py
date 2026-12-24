@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -38,12 +37,6 @@ class ReportContext:
         that trains one call trains an end, whose request holds its whole trajectory."""
         by_id = {record.agent_record_id: record for record in self.inferences}
         return tuple(by_id[reference] for reference in self.report.references if reference in by_id)
-
-    def require_score(self) -> float:
-        """Read a finite reward for a training method that needs one. Raise ``ValueError`` when the report has none."""
-        if self.score is None or not math.isfinite(self.score):
-            raise ValueError("training data requires a finite report score")
-        return self.score
 
 
 def reported_task(metadata: object) -> dict[str, Any] | None:

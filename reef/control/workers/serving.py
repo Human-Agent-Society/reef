@@ -57,7 +57,8 @@ from reef.inference.startup import (
 from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_leases import LeaseExtender
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 #: How often held serving work looks whether a newer request replaced it.

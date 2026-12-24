@@ -144,7 +144,5 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
         assert (first.component, first.parameters["objective"]) == ("harness", METHOD)
         assert [sample.trajectory["session_id"] for sample in first.data.read().samples] == ["t1"]
         assert second.parameters["objective"] == "reefine" and second.parameters["request"] is not None
-        settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()
-        assert settings["training_mode"] == "manual" and settings["recipe"] is None
 
     served(dispatcher, check)

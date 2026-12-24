@@ -397,13 +397,15 @@ class SandboxExecutor(ProgramExecutor):
     ``env`` is the deployment's explicit environment for every run; a run inherits no other host variable.
 
     Each subclass enforces these values with one host mechanism, which its ``kind`` names, and implements
-    :meth:`preflight` and :meth:`launch`.
+    :meth:`preflight` and :meth:`launch`, which starts its command with :meth:`run_sandboxed`.
     Purpose: :mod:`reef.execution.sandbox.config` builds one with :meth:`from_config` from a deployment's sandbox
     section, as it builds a ``RemoteExecutor``; a caller binds it to a program with :meth:`for_program`.
     """
 
     #: The host mechanism's name, as a deployment selects it.
     kind: ClassVar[str] = ""
+    #: The programs on the host's ``PATH`` that the mechanism runs.
+    host_programs: ClassVar[tuple[str, ...]] = ()
 
     egress_hosts: tuple[str, ...] = ()
     network: str = "default"
@@ -453,3 +455,55 @@ class SandboxExecutor(ProgramExecutor):
         if self.network != "isolated" or ports == self.forward_ports:
             return self
         return replace(self, forward_ports=ports)
+
+    def run_sandboxed(
+        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float
+    ) -> ProcessOutcome:
+        """Run ``argv``, the command that starts one program in this sandbox, on a host that passed :meth:`preflight`.
+
+        ``preflight`` runs first, unless it passed in this process for an equal :class:`HostProbe`. A sandbox that
+        does not start ends with a nonzero exit status and an empty standard output. After such an end the earlier
+        pass does not count: ``preflight`` runs again, and its ``SandboxUnavailableError`` says that the host cannot
+        isolate now, so no caller takes the end for the program's own.
+        """
+        probe = HostProbe(
+            executor=type(self),
+            programs=tuple(shutil.which(program) for program in self.host_programs),
+            network=self.network,
+            opens_network=bool(self.egress_hosts),
+            limits=self.limits,
+            base_paths=self.base_paths,
+        )
+        passed_before = probe in PASSED_PROBES
+        if not passed_before:
+            self.preflight()
+            PASSED_PROBES.add(probe)
+        outcome = run_process(argv, cwd=cwd, env=env, timeout=timeout, limits=self.limits)
+        if passed_before and outcome.exit_code != 0 and not outcome.stdout:
+            PASSED_PROBES.discard(probe)
+            self.preflight()
+            PASSED_PROBES.add(probe)
+        return outcome
+
+
+@dataclass(frozen=True)
+class HostProbe:
+    """The settings of a ``SandboxExecutor`` that can change the outcome of its ``preflight`` on one host.
+
+    Values: ``executor`` is the executor's class. ``programs`` holds the path of each of its ``host_programs``, or
+    None for one that is not on ``PATH``. ``opens_network`` is whether the executor has ``egress_hosts``. ``network``,
+    ``limits`` and ``base_paths`` are the executor's. ``env`` and ``forward_ports`` are not part of the value: no
+    ``preflight`` reads ``env``, a port is only a number in a rule, and each run can have other ports.
+    Purpose: ``SandboxExecutor.run_sandboxed`` makes one for each launch and looks for it in ``PASSED_PROBES``.
+    """
+
+    executor: type[SandboxExecutor]
+    programs: tuple[str | None, ...]
+    network: str
+    opens_network: bool
+    limits: SandboxLimits
+    base_paths: tuple[str, ...]
+
+
+#: The probes that passed in this process. Executors are values that callers copy, so the passes are not theirs.
+PASSED_PROBES: set[HostProbe] = set()

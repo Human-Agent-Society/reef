@@ -7,7 +7,6 @@ hold the dispatcher, the process-wide owner of every scenario:
 - ``dispatcher_lifecycle`` manages lease loss, deletion, idle unload and preload.
 - ``dispatcher_records`` reads records, accepts records and requests, and lists samples.
 - ``dispatcher_settings`` manages scenario settings, ownership, item sync and contracts.
-- ``dispatcher_manager`` builds training manager views and applies actions.
 - ``artifacts`` imports and syncs artifacts and selects the starting artifact for training.
 - ``assembly`` builds the service workers of each service role for the dispatcher.
 - ``evaluation_reads`` and ``evaluation_reads_calls`` query evaluations, rollouts and stored calls.
@@ -29,9 +28,8 @@ hold the dispatcher, the process-wide owner of every scenario:
 records into samples, samples into job data, and each job's progress into commits. ``operations`` holds the
 operations that a client can ask of Reef, without HTTP; a route of ``api`` calls one.
 
-``recipe`` holds the recipe contract that control runs on each scenario: the base recipe classes, their loading, and
-the decision interface between control and a recipe. A scenario mounts a recipe at runtime: a recipe file over
-``WeightTrainingRecipe``, or a class of the cookbook that subclasses these classes.
+``recipe`` holds the recipes: the uploaded recipe directories, the rounds of the recipe runs, the activation of a
+scenario, and the stage classes that the trainers run their jobs with.
 
 ``api`` is the entry layer that serves HTTP requests. The dispatcher, workers,
 operations and scenarios remain transport-independent and never import it.

@@ -10,7 +10,7 @@ The deployment file, ``serve.yaml`` (`The deployment file <../reference/configur
 of each plug point except the activation rule. That one is a setting of each scenario.
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, a setting of the deployment file selects each plug point, except activation, which is a setting of each scenario. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, with the built-in rules always, never and evaluated. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its six services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, a setting of the deployment file selects each plug point, except activation, which is a setting of each scenario. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation, with the built-in rules always, never and evaluated. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -1265,6 +1265,9 @@ The session's abstract methods, as the base class declares them:
    def stop(self) -> None:
        """Stop the sandbox."""
 
+A provider's ``open`` starts the relays with ``RemoteSession.forward_all(ports)``. It starts several ports at the same
+time, so these methods must accept calls from several threads.
+
 ``launch`` gets these arguments:
 
 .. list-table::
@@ -1946,8 +1949,8 @@ own takes the mapping form, with ``module`` and ``config``.
      - ``reef-infra[s3]``
      - The credential chain of boto3
      - Not a store: no version, record or task file lives in S3
-     - Fake: `test_artifact_sources.py <../../tests/artifact/test_artifact_sources.py>`__ replaces the S3
-       client for reads. The writer of exports has no test in the repository.
+     - Fake: `test_artifact_sources.py <../../tests/artifact/test_artifact_sources.py>`__ reads with boto3 from
+       a stand-in HTTP server. The writer of exports has no test in the repository.
 
 `Keep the state <../user-guide/production.rst#keep-the-state>`__ has the Hugging Face config, the backup and the
 upgrade.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the service diagrams: python3 docs/assets/render_service_architecture.py
 
-Writes services-light.svg and services-dark.svg: the seven services of a
+Writes services-light.svg and services-dark.svg: the six services of a
 deployment (``reef serve --service NAME``) around the shared store that they
 read and write, and the queues between them. The drawing is static. It embeds
 the fonts of render_architecture.py.
@@ -28,7 +28,6 @@ THEMES = {
         "tint": "#efedea",
         "control": "#0d6b62",
         "inference": "#2f62c4",
-        "samples": "#9a5f0b",
         "training": "#8f3168",
         "evaluation": "#3a7428",
         "data": "#6a4fb0",
@@ -43,7 +42,6 @@ THEMES = {
         "tint": "#2a2723",
         "control": "#4fc0b2",
         "inference": "#86a8f0",
-        "samples": "#e0a54b",
         "training": "#e07fb6",
         "evaluation": "#8fcb72",
         "data": "#b3a1f2",
@@ -102,13 +100,6 @@ RIGHT = [
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
     (
-        "samples",
-        "samples",
-        "N workers · no state",
-        ["takes make_samples", "makes samples of records"],
-        112,
-    ),
-    (
         "training",
         "training",
         "N workers · training.max-jobs each",
@@ -118,17 +109,17 @@ RIGHT = [
     ("evaluation", "evaluation", "N workers", ["takes recipe_rounds, evaluations", "serve_artifact → serving"], 112),
 ]
 # The label of each right-hand service's edge to the store.
-RIGHT_EDGES = ["items", "imports", "samples", "checkpoints", "scores"]
+RIGHT_EDGES = ["items", "imports", "checkpoints", "scores"]
 
 # The store's rows: (title, who writes and reads).
 STORE_ROWS = [
     ("served_models", "inference owner writes · replicas read"),
-    ("records", "inference appends · samples, data read"),
+    ("records", "inference appends · control, data read"),
     ("data items", "uploads · samples · record, artifact items"),
     ("commit history · control lease", "control writes"),
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
-    ("samples", "control, samples → control, samples"),
+    ("samples", "control → control"),
     ("jobs · training_checks", "control → training"),
     ("evaluations · recipe_rounds", "control → evaluation"),
     ("data · data_sync · harness_sync", "control, data, harness → data, control"),
@@ -201,13 +192,12 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
     elements = [
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
-            'aria-label="The seven services of a Reef deployment around the shared store. Inference reads '
+            'aria-label="The six services of a Reef deployment around the shared store. Inference reads '
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
             "the engines and takes the serving queue. Control, one active instance with standbys, runs the round loop "
             "and the trainers, commits versions and queues work for the other services. It takes training_requests, "
             "data_sync, harness_sync and scenario_deletes. Evaluation takes the recipe_rounds and the evaluations. "
-            "The samples service takes make_samples: it makes samples of records. Data, "
-            "harness, samples, training and evaluation take work from their queues and write their results back "
+            "Data, harness, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'
         ),
         f"<style>\n{faces}</style>",

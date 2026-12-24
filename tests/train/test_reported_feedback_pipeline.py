@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from tests.support.records import inference, report
@@ -111,8 +112,17 @@ class GroupPipeline(SamplePipeline):
 
 def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
     """Ingress of a scenario with several components admits what any accepts; this trainer keeps only its own."""
-    from reef.core.reports.any_component import any_component_report
     from reef.core.reports.scored_rollout import ScoredRolloutReport
+
+    class StepOrRolloutReport(Report):
+        """The wider contract of an ingress that several components share."""
+
+        @classmethod
+        def from_dict(cls, payload: Mapping[str, Any]) -> Report:
+            try:
+                return StepReport.from_dict(payload)
+            except ReportValidationError:
+                return ScoredRolloutReport.from_dict(payload)
 
     alone = SamplePipeline(report_type=StepReport)
     alone.push(inference("i1"))
@@ -122,7 +132,7 @@ def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
     # Told what the scenario's ingress admits, it releases such a report as another component's.
     processor = SamplePipeline(
         report_type=StepReport,
-        admitted_report_type=any_component_report((StepReport, ScoredRolloutReport)),
+        admitted_report_type=StepOrRolloutReport,
     )
     processor.push(inference("i1"))
     processor.push(inference("i2"))

@@ -21,7 +21,6 @@ torch = pytest.importorskip("torch")
 from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, student_and_teacher_rows
 
 from reef.train.slime_backend.objectives.distill import objective, teacher
-from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.sdft import worker
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
@@ -240,16 +239,3 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
     worker.sdft_actor_pre_train(actor, batch)
 
     assert calls == [(actor, batch)]
-
-
-@pytest.mark.unit
-def test_a_worker_resolves_the_two_functions_that_the_class_names() -> None:
-    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
-    args = Namespace(loss_family="sdft", loss_family_ref=BUILTIN_LOSS_FAMILIES["sdft"])
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_loss"
-    assert (
-        args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_actor_pre_train"
-    )

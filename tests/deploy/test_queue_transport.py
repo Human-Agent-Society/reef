@@ -20,11 +20,13 @@ from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.data import task_response
-from reef.core.work.samples import SAMPLES_QUEUE
+from reef.core.training_request import TrainingRequest
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
@@ -33,7 +35,6 @@ from reef.deploy.server import startup as server
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData
-from reef.samples.service.worker import request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import JobCheckPendingError
@@ -77,12 +78,12 @@ def test_unset_queue_environment_keeps_local_coordination(service: str) -> None:
     [
         (frozenset(SERVICE_NAMES), CLIENT_ENV, "one split service"),
         (frozenset({"data"}), CLIENT_ENV, "not queue client"),
-        (frozenset({"samples"}), {"REEF_QUEUE_DEPLOYMENT": "example"}, "REEF_QUEUE_URL"),
-        (frozenset({"samples"}), {"REEF_QUEUE_URL": "https://data.example.test"}, "REEF_QUEUE_DEPLOYMENT"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": ""}, "REEF_QUEUE_TOKEN"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": "secret\nheader"}, "REEF_QUEUE_TOKEN"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_DEPLOYMENT": "déployment"}, "REEF_QUEUE_DEPLOYMENT"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKENS": "{}"}, "only valid"),
+        (frozenset({"evaluation"}), {"REEF_QUEUE_DEPLOYMENT": "example"}, "REEF_QUEUE_URL"),
+        (frozenset({"evaluation"}), {"REEF_QUEUE_URL": "https://data.example.test"}, "REEF_QUEUE_DEPLOYMENT"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": ""}, "REEF_QUEUE_TOKEN"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": "secret\nheader"}, "REEF_QUEUE_TOKEN"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_DEPLOYMENT": "déployment"}, "REEF_QUEUE_DEPLOYMENT"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKENS": "{}"}, "only valid"),
     ],
 )
 def test_invalid_queue_opt_in_never_falls_back(components, environment, message) -> None:
@@ -111,7 +112,7 @@ def test_queue_url_rejects_credentials_and_non_http_targets(url: str) -> None:
     try:
         with pytest.raises(ValueError, match="REEF_QUEUE_URL"):
             configure_queue_transport(
-                coordination, {**CLIENT_ENV, "REEF_QUEUE_URL": url}, components=frozenset({"samples"})
+                coordination, {**CLIENT_ENV, "REEF_QUEUE_URL": url}, components=frozenset({"evaluation"})
             )
     finally:
         coordination.close()
@@ -139,7 +140,7 @@ def test_data_queue_credentials_are_explicit_and_separate(tokens: str) -> None:
     assert data_queue_settings({}, public_tokens=()) is None
 
 
-@pytest.mark.parametrize("service", ["control", "samples", "evaluation", "harness"])
+@pytest.mark.parametrize("service", ["control", "evaluation", "harness"])
 def test_dispatcher_captures_remote_queue_before_building_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: str
 ) -> None:
@@ -325,16 +326,18 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
             )
             try:
                 assert isinstance(control.coordination.work_queue, RemoteWorkQueue)
-                queued = await asyncio.to_thread(
-                    request_selection, control.coordination.work_queue, "demo", "weights", trigger="records"
+                requests_of_demo = TrainingRequestQueue(control.coordination.work_queue).of("demo")
+                request = TrainingRequest("train", "", "", id="queued")
+                await asyncio.to_thread(requests_of_demo.file, request)
+                observed = await asyncio.to_thread(
+                    control.coordination.work_queue.read, TRAINING_REQUESTS_QUEUE, "queued"
                 )
-                observed = await asyncio.to_thread(control.coordination.work_queue.read, SAMPLES_QUEUE, queued.id)
-                assert observed == queued
-                assert data.coordination.work_queue.read(SAMPLES_QUEUE, queued.id) == observed
+                assert observed is not None and observed.scenario == "demo"
+                assert data.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, "queued") == observed
                 assert control.coordination.work_queue.lock_queue is not None
                 # Separate database files make accidental local submission observable.
-                assert control.coordination.work_queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
-                assert not control.coordination.work_queue.lock_queue.items(SAMPLES_QUEUE)
+                assert control.coordination.work_queue.lock_queue.read(TRAINING_REQUESTS_QUEUE, "queued") is None
+                assert not control.coordination.work_queue.lock_queue.items(TRAINING_REQUESTS_QUEUE)
                 training = services.build_service_app(
                     "training",
                     service_settings(tmp_path / "training"),
@@ -373,7 +376,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                     assert component.submitted[0].job_id == job.job_id
                     assert len(status.checkpoints) == 1
                     assert not control.coordination.work_queue.lock_queue.items(JOBS_QUEUE)
-                    assert ("POST", "/internal/v1/samples/generations") in requests
+                    assert ("POST", "/internal/v1/training/requests") in requests
                     assert ("POST", "/internal/v1/training/checks") in requests
                     assert ("POST", "/internal/v1/training/checks/claim") in requests
                     assert ("POST", "/internal/v1/training/jobs") in requests
@@ -398,7 +401,7 @@ def test_dispatcher_setup_failure_closes_both_queue_resources(tmp_path: Path, mo
 
     monkeypatch.setattr(server, "deployment_objects", fail_objects)
     with pytest.raises(RuntimeError, match="deployment failed"):
-        server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"samples"}))
+        server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"evaluation"}))
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
     assert coordination.database.queue.http.client.is_closed

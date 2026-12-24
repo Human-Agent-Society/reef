@@ -116,7 +116,7 @@ class HeadWatch:
     The poll runs on its own thread every ``interval_s``.
 
     Values: ``_mounted`` is the artifact that runs here, or None. ``_announced`` is the last head that the listener
-    got, or None when the next head is news whatever it is. ``_forgotten`` is the head that ``forget`` took from
+    got, or None when the next head is news whatever it is. ``forgotten_head`` is the head that ``forget`` took from
     ``_announced``, or None; while it is set, ``_announced`` is None. The next head of a poll clears it, and a mount
     that lands (``mounted``) moves it back to ``_announced``. ``_lock`` guards the three.
     """
@@ -136,7 +136,7 @@ class HeadWatch:
         self._mounted = mounted
         self._announced: str | None = None
         # The head that ``forget`` took from ``_announced``, until a poll names a head or a mount lands.
-        self._forgotten: str | None = None
+        self.forgotten_head: str | None = None
         self._failure = ""
         self._failure_timed_out = False
         self._lock = threading.Lock()
@@ -148,15 +148,15 @@ class HeadWatch:
         counts as announced again: a poll must not undo the mount."""
         with self._lock:
             self._mounted = artifact_id
-            if self._forgotten is not None:
-                self._announced, self._forgotten = self._forgotten, None
+            if self.forgotten_head is not None:
+                self._announced, self.forgotten_head = self.forgotten_head, None
 
     def forget(self, artifact_id: str) -> None:
         """A head whose mount was lost: its manifest could not be fetched, or a mount that failed replaced it. The next
         poll that names it announces it again, unless another mount lands first (``mounted``)."""
         with self._lock:
             if self._announced == artifact_id:
-                self._announced, self._forgotten = None, artifact_id
+                self._announced, self.forgotten_head = None, artifact_id
 
     def _consider(self, artifact_id: str | None, source: str) -> None:
         with self._lock:
@@ -166,7 +166,7 @@ class HeadWatch:
             # poll; a head that runs here is announced too, so moving off it later is not news either.
             if artifact_id == self._announced:
                 return
-            self._announced, self._forgotten = artifact_id, None
+            self._announced, self.forgotten_head = artifact_id, None
             if artifact_id == self._mounted:
                 return
         try:
