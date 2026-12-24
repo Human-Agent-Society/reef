@@ -4690,7 +4690,7 @@ runtime = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14" },
-    { name = "boto3", marker = "extra == 's3'" },
+    { name = "boto3", marker = "extra == 's3'", specifier = ">=1.40.27" },
     { name = "connectrpc", marker = "extra == 'e2b'", specifier = ">=0.11.1,<0.15" },
     { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.61" },
     { name = "e2b", marker = "extra == 'slime'" },
