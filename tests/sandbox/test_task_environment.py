@@ -628,29 +628,20 @@ def test_reefs_modal_sandbox_creation_raises_reefs_error_for_modals_refusal(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("step", "refusal", "raised"),
-    [
-        # Modal refuses the sandbox itself.
-        ("creation", "no-resources", SandboxCapacityError),
-        ("creation", "invalid-request", SandboxRequestError),
-        # A step after the creation, such as the image's stream or the setup, fails with Modal's error: it stays
-        # Modal's, so a rollout whose sandbox exists does not fail for good or wait for capacity.
-        ("after-creation", "invalid-request", None),
-        ("after-creation", "no-resources", None),
-    ],
-    ids=["refused-creation", "rejected-creation", "invalid-after-creation", "exhausted-after-creation"],
+    "refusal",
+    ["invalid-request", "no-resources"],
 )
-def test_reefs_modal_start_names_only_the_refusals_of_the_sandbox_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, refusal: str, raised: type[Exception] | None
+def test_reefs_modal_start_keeps_modals_error_of_a_step_after_the_sandbox_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
+    """A step such as the image's stream or the setup fails with Modal's error: a rollout whose sandbox exists does not
+    fail for good or wait for capacity."""
     pytest.importorskip("modal")
     from harbor.environments.modal import ModalEnvironment
 
     error = modal_errors()[refusal]
 
     async def create_sandbox(environment: ModalEnvironment, **options: object) -> object:
-        if step == "creation":
-            raise error
         return object()
 
     environment = harbor_modal_environment(tmp_path)
@@ -663,12 +654,9 @@ def test_reefs_modal_start_names_only_the_refusals_of_the_sandbox_creation(
     monkeypatch.setattr(ModalEnvironment, "_create_sandbox", create_sandbox)
     # Harbor's own start runs, and calls its strategy.
     monkeypatch.setattr(environment._strategy, "start", start_strategy)
-    with pytest.raises(type(error) if raised is None else raised) as started:
+    with pytest.raises(type(error)) as started:
         asyncio.run(environment.start(force_build=False))
-    if raised is None:
-        assert started.value is error
-    else:
-        assert started.value.__cause__ is error
+    assert started.value is error
 
 
 @pytest.mark.unit
