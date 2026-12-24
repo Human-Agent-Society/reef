@@ -86,10 +86,12 @@ def test_worker_cancels_queued_jobs_without_running_them(monkeypatch: pytest.Mon
     monkeypatch.setattr("reef.execution.jobs.CLOSE_GRACE_S", 0.01)
     runner = BlockingJobRunner()
     worker = BackgroundJobWorker(runner, thread_name="queue-close", concurrency=1)
-    assert worker.submit(SupportsReceipt("running"))
-    assert runner.started.wait(5)
-    assert worker.submit(SupportsReceipt("queued"))
-    worker.close()
+    try:
+        assert worker.submit(SupportsReceipt("running"))
+        assert runner.started.wait(5)
+        assert worker.submit(SupportsReceipt("queued"))
+    finally:
+        worker.close()
     assert runner.calls == ["running"]
     results = worker.poll()
     assert sorted(result.receipt for result in results) == ["queued", "running"]
@@ -102,9 +104,9 @@ def test_worker_reports_incomplete_close_until_runner_finishes(monkeypatch: pyte
     monkeypatch.setattr("reef.execution.jobs.CLOSE_GRACE_S", 0.01)
     runner = BlockingJobRunner(defer_cancellation=True)
     worker = BackgroundJobWorker(runner, thread_name="deferred-close")
-    worker.submit(SupportsReceipt("job"))
-    assert runner.started.wait(5)
     try:
+        worker.submit(SupportsReceipt("job"))
+        assert runner.started.wait(5)
         worker.request_stop()
         assert runner.cancelled.wait(5)
         assert not worker.wait_closed(0.01)
@@ -201,9 +203,9 @@ def test_worker_shutdown_does_not_need_an_available_executor_thread(monkeypatch:
     monkeypatch.setattr("reef.execution.jobs.CLOSE_GRACE_S", 0.01)
     runner = SaturatedJobRunner()
     worker = BackgroundJobWorker(runner, thread_name="saturated-worker", concurrency=1)
-    worker.submit(SupportsReceipt("job"))
-    assert runner.started.wait(5)
     try:
+        worker.submit(SupportsReceipt("job"))
+        assert runner.started.wait(5)
         worker.request_stop()
         assert worker.wait_closed(3)
         assert worker.poll() == [Failed("job")]
