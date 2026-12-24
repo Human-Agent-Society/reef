@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import ssl
 import tarfile
 import threading
+import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -1736,8 +1738,22 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         assert result.items == 2
         assert read_many_calls == [["s/rec-2", "s/rec-1"]]
         assert written
-        # The export holds the content of ``EXPORT_READ_ITEMS`` items at a time.
+        # The export reads ``EXPORT_READ_ITEMS`` items at a time. When it reads the next ones, it holds only the item
+        # that it wrote last of the earlier ones.
         read_many_calls.clear()
-        monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 1)
-        assert run_export(data, FakeWriters(), export_req).items == 2
-        assert read_many_calls == [["s/rec-2"], ["s/rec-1"]]
+        earlier: list[weakref.ref[StoredItem]] = []
+        held: list[int] = []
+
+        def lifetime_read_many(owner, item_ids, *, content=True):
+            gc.collect()
+            held.append(sum(reference() is not None for reference in earlier))
+            found = spy_read_many(owner, item_ids, content=content)
+            earlier.extend(weakref.ref(item) for item in found)
+            return found
+
+        monkeypatch.setattr(store, "read_many", lifetime_read_many)
+        monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
+        three = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1", "s/rec-2"))
+        assert run_export(data, FakeWriters(), three).items == 3
+        assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
+        assert held == [0, 1]

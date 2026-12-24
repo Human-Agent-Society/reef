@@ -66,8 +66,8 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
-#: The items of an export by ID that ``run_export`` holds at a time. Each item holds its whole content, so the items
-#: of a full request can be larger than the memory of the worker.
+#: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
+#: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
 EXPORT_READ_ITEMS = 16
 
 
@@ -223,6 +223,8 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
                     if item is None:
                         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
                     yield item
+                # The next read must not hold this batch beside its own.
+                found.clear()
             return
         if request.set is None:
             exported = ItemFilter(kind=request.kind, scenario=request.scenario)
