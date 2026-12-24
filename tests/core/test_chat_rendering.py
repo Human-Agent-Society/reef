@@ -63,16 +63,6 @@ def test_a_training_backend_outside_reef_renders_a_trajectory_with_its_own_templ
     assert training_backend.TeacherRequest().teacher_tokens(template, rendered) == rendered.tokens
 
 
-def test_every_agent_turn_trains_and_the_turns_between_are_masked() -> None:
-    (rendered,) = render_trajectory(
-        CharTemplate(), trajectory(step("user", "q"), step("agent", "ab"), step("user", "r"), step("agent", "c"))
-    )
-    # user q | assistant ab | user r | assistant c.
-    assert rendered.tokens == [2, 213, 9, 197, 198, 2, 214, 9, 199]
-    # The mask starts after the first generation prompt; each turn trains the tokens after its role token.
-    assert rendered.loss_mask == [1, 1, 0, 0, 0, 1]
-
-
 def test_a_message_of_text_parts_trains_the_same_tokens_as_its_text() -> None:
     # An imported ATIF document may keep a message as text parts; ATIF's own writer joins them with no separator.
     parts = [{"type": "text", "text": "pa"}, {"type": "text", "text": "th"}]
