@@ -120,8 +120,9 @@ def read_task(
 
 
 def attach_lease(value: dict[str, JsonValue], secret: str, queue: WorkQueue, *, replayed: bool) -> None:
-    """Reconstruct a private credential from the token-free receipt only for its original principal. The lease must
-    hold at the time of ``queue``. For a ``replayed`` receipt, that is the lease that ``queue`` stores now."""
+    """Reconstruct a private credential from the token-free receipt only for its original principal. For a
+    ``replayed`` receipt, the lease that ``queue`` stores now must hold at the time of ``queue``. Any other lease is new:
+    its transaction just gave it, so a later sample of the time does not refuse a claim that is already stored."""
     item = work_item(value)
     if replayed:
         current = queue.read(item.queue, item.id)
@@ -132,7 +133,7 @@ def attach_lease(value: dict[str, JsonValue], secret: str, queue: WorkQueue, *, 
         ):
             raise WorkLeaseLostError("the original assignment no longer exists")
         item = current
-    if item.lease_expires_at is None or item.lease_expires_at <= queue.current_time():
+    if item.lease_expires_at is None or (replayed and item.lease_expires_at <= queue.current_time()):
         raise WorkLeaseLostError("the original lease expired")
     value["lease"] = {**claim_for(item, secret), "expires_at": utc_time(item.lease_expires_at)}
 
@@ -483,10 +484,12 @@ def register_internal_routes(
                     # seven days of receipts for every idle 200 ms worker tick.
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        # The read can sample the time of the database, so it must not block the event loop.
+                        server_time = await asyncio.to_thread(queue.current_time)
                         return web.json_response(
                             {
                                 "assignments": [],
-                                "server_time": utc_time(queue.current_time()),
+                                "server_time": utc_time(server_time),
                                 "poll_after_seconds": 0.2,
                             }
                         )

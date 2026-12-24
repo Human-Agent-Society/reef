@@ -42,8 +42,9 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
 
     def has_expired(self, *, now: float | None = None) -> bool:
         """Whether at least one held work item's lease has expired, checked without acquiring ``WORK_SEQUENCE``."""
+        moment = self.database.moment(now)
         with self.database.read() as connection:
-            return connection.execute(self.any_expired, {"look_moment": self.database.moment(now)}).first() is not None
+            return connection.execute(self.any_expired, {"look_moment": moment}).first() is not None
 
     @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:

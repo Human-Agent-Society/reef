@@ -58,6 +58,7 @@ from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.train.harness_backend.facts import HarnessFacts
 
 
@@ -893,10 +894,10 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
     runtime.serve_error = "server refused the weights"
+    # The queue's clock can differ from the clock of this process, which gives an evaluation its start and end. It is set
+    # before the workers start, so that no lease sees it change.
+    monkeypatch.setattr(SQLiteCoordinationDatabase, "current_time", lambda self: time.time() + queue_ahead_seconds)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
-    # The queue's clock can differ from the clock of this process, which gives an evaluation its start and end.
-    queue_database = dispatcher.coordination.work_queue.database
-    monkeypatch.setattr(queue_database, "current_time", lambda: time.time() + queue_ahead_seconds)
 
     async def run():
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))

@@ -79,6 +79,11 @@ class CoordinationDatabase(CoordinationResource):
         this process's clock, for a database that one host uses."""
         return time.time()
 
+    def transaction_time(self) -> float:
+        """``current_time`` for a caller that holds a transaction: it does no work that could delay the other writers.
+        The default is ``current_time`` itself."""
+        return self.current_time()
+
     def moment(self, now: float | None) -> float:
         """``now``, or ``current_time`` when it is None."""
         return self.current_time() if now is None else float(now)
@@ -225,7 +230,7 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
                     self.served_counter = None
 
     def current_time(self) -> float:
-        return self.parent.current_time()
+        return self.parent.transaction_time()
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
@@ -266,7 +271,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
         raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
 
     def current_time(self) -> float:
-        return self.parent.current_time()
+        return self.parent.transaction_time()
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
@@ -381,8 +386,8 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         return True
 
     def current_time(self) -> float:
-        """The database server's time. The call samples it first when the last sample is due, so every thread compares
-        with a sample of the last ``SAMPLE_SECONDS``. A sample that fails, or that says too little (``HostClock.record``),
+        """The database server's time. The call samples it first when the last sample is due, so a transaction uses
+        ``transaction_time`` instead. A sample that fails, or that says too little (``HostClock.record``),
         leaves the earlier one in use."""
         if self.clock.due:
             with self.clock_lock:
@@ -395,6 +400,10 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                         logger.warning("could not read the time of the coordination database: %s", error)
                     if self.clock.due:
                         self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
+        return self.clock.current_time()
+
+    def transaction_time(self) -> float:
+        """The database server's time by the last sample, also when the next one is due."""
         return self.clock.current_time()
 
     def sample_clock(self, connection: Connection) -> None:

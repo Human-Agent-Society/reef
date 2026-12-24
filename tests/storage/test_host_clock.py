@@ -106,6 +106,16 @@ def test_a_due_clock_is_sampled_once_and_a_failed_sample_waits(postgres_config, 
             times = list(threads.map(lambda _: database.current_time(), range(8)))
         assert times == pytest.approx([time.time()] * 8, abs=30)
         assert len(samples) == 2
+        # Every other write waits for the counter, so its holder takes no sample, also when one is due.
+        queue = SQLWorkQueue(database, lease_seconds=30)
+        queue.append(NewWork("jobs", "a", "math", "job", {}))
+        with queue.transaction() as bound:
+            database.clock.record(started, started, time.time() - 3600)
+            assert bound.current_time() == pytest.approx(time.time() - 3480, abs=30)
+            bound.write_metadata("jobs", "a", "note", "kept")
+        assert len(samples) == 2 and database.clock.due
+        queue.write_metadata("jobs", "a", "note", "changed")
+        assert len(samples) == 3
 
 
 def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
@@ -179,7 +180,9 @@ class QueueStartupReporter(StartupReporter):
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
+        """Store ``report`` with the queue's time, because the startup status compares it with the item's times."""
         with self.lock:
+            report = replace(report, at=self.queue.current_time())
             try:
                 if self.number is None:
                     current = self.queue.read(self.item.queue, self.item.id)

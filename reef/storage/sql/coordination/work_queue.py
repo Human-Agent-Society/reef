@@ -100,6 +100,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
         The yielded queue has this queue's settings and is valid only in the context. Exceptions roll back
         every operation, including a caught failure inside a nested queue operation. No network work belongs here.
         """
+        # A due sample of the time is taken here, because the operations inside the transaction take none.
+        self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             database = TransactionCoordinationDatabase(self.database, connection, counter)
             bound = SQLWorkQueue(
@@ -522,7 +524,10 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            found = connection.execute(query, look).mappings().first()
+            if now is None:
+                # The wait for the counter can be longer than a lease, which starts now.
+                moment = self.database.transaction_time()
+            found = connection.execute(query, {**look, "look_moment": moment}).mappings().first()
             if found is None:
                 return None
             chosen = item_from_row(found)
@@ -754,6 +759,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         require_text(error, "error")
         if RUN_SCOPE in metadata:
             raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        moment = self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
             if item is None or item.state != "failed":
@@ -762,7 +768,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 connection,
                 counter,
                 item,
-                self.database.current_time(),
+                moment,
                 error=error,
                 metadata_json=canonical_json({**item.metadata, **metadata}),
             )
@@ -834,8 +840,10 @@ class SQLWorkQueue(SQLWorkQueueBase):
         require_text(name, "name")
         if name == RUN_SCOPE:
             raise ValueError(f"{name} is reserved for queue assignments")
+        # A due sample of the time is taken before the transaction, which other writers wait for.
+        self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            moment = self.database.current_time()
+            moment = self.database.transaction_time()
             if lease is None:
                 item = self.row(connection, queue, item_id, lock=True)
             elif isinstance(lease, WorkItem):

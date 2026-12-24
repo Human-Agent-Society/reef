@@ -908,11 +908,14 @@ def test_startup_progress_resumes_after_an_ambiguous_write(tmp_path, monkeypatch
 
             first = StartupReport("artifact", "prepare", None, None, 1)
             second = StartupReport("artifact", "start", None, None, 2)
+            # Each report is stored with the time of the queue, not with the one of the process that made it.
+            monkeypatch.setattr(local.database, "current_time", lambda: item.created_at + 5)
             with monkeypatch.context() as patch:
                 patch.setattr(local, "append_progress", lose_reply)
                 reporter.add(first)
             reporter.add(second)
-            assert local.read("jobs", item.id).progress == (first.to_json(), second.to_json())
+            stored = tuple(replace(report, at=item.created_at + 5).to_json() for report in (first, second))
+            assert local.read("jobs", item.id).progress == stored
 
     asyncio.run(run())
 
