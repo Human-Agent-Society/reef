@@ -24,9 +24,9 @@ import yaml
 from reef_client.client import ReefClientError
 from tests.recipes.autoenvscaling.rounds import CLAUDE_TOKEN, E2B_KEY, RECIPE, SCENARIO, Designers, Rounds, ScoringLab
 from tests.recipes.autoenvscaling.support import result_json, seed_task, write_workspace_task
+from tests.support.harbor_tasks import DOCUMENT
 from tests.support.polling import written_pid
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import DOCUMENT
 
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check

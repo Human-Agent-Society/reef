@@ -39,6 +39,11 @@ repos:
         entry: python .github/scripts/check_antipatterns.py
         language: system
         pass_filenames: false
+      - id: code-conventions
+        name: Refuse new breaks of the naming, typing and error-handling conventions
+        entry: python .github/scripts/check_code_conventions.py
+        language: system
+        pass_filenames: false
       - id: unused-code-policy
         name: Refuse Reef code that only tests use
         entry: python .github/scripts/check_unused_code.py

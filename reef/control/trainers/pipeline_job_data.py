@@ -9,7 +9,7 @@ from typing import Any
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.recipe.interface.algorithm import RecipeFacts
-from reef.control.recipe.interface.decisions import RecipeDecision, StartJob
+from reef.control.recipe.interface.decisions import RecipeAnswer, StartJob
 from reef.control.recipe.interface.events import JobSlotFree, TrainingRequested
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline_requests import PipelineRequests
@@ -145,7 +145,7 @@ class PipelineStores:
     job_directories: JobDirectories | None = None
 
 
-type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeDecision, ...]]
+type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeAnswer, ...]]
 """Deliver one free slot or explicit training request to the pipeline's recipe.
 
 Finish pending task writes and refresh queries before handling the event. Apply the recipe's

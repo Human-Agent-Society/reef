@@ -380,7 +380,7 @@ class JobQueueComponent(TrainingComponent):
         raise InternalError("the training service checks a job; control asks it in submit")
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        raise InternalError("the training service checks the recipe's task jobs when it starts")
+        raise InternalError("the training service checks the parameters of a task job in check_job")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
         return checkpoint.changed_parts

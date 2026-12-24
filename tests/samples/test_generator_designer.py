@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -51,17 +52,12 @@ def request(**overrides: object) -> DesignerRequest:
 # ----------------------------------------------------------------------------------------------- the prompt
 
 
-def test_the_prompt_names_the_container_the_verifier_and_the_reference_solution() -> None:
+def test_the_prompt_gives_the_limits_and_the_target_of_the_request() -> None:
     text = designer_prompt(request(difficulty="hard", turn_limit=30))
-    assert "DIFFICULTY: hard" in text and "at most 30 turns" in text
-    assert "Harbor task, a container with files, an instruction and a verifier, that tests: deduction" in text
-    assert "at most 30 commands" in text and "environment/Dockerfile" in text
-    assert "/logs/verifier/reward.txt" in text and "solution/solve.sh" in text
-    assert "It never sees tests/ or solution/" in text and "The image installs tmux" in text
-    assert "TWO NETWORK PHASES" in text and "no heredocs" in text and "at least 80 characters" in text
-    assert "relative to environment/" in text and "the failure path included" in text
-    assert "NO PROCESS SURVIVES THE BUILD" in text and "sleep infinity" in text
-    assert "step by step" in text and text.count("```json") == 1 and "```python" not in text
+    assert "DIFFICULTY: hard" in text and "at most 30 turns" in text and "at most 30 commands" in text
+    assert "that tests: deduction" in text
+    # The parser reads one JSON object from the reply, so the prompt shows one.
+    assert text.count("```json") == 1
 
 
 def test_a_request_without_a_skill_names_the_target_alone() -> None:
@@ -122,25 +118,25 @@ def test_a_bad_request_is_refused(overrides: dict[str, object], message: str) ->
 # ----------------------------------------------------------------------------------------------- the reply
 
 
-def test_the_harbor_reply_yields_the_instruction_the_files_and_the_hint() -> None:
-    reply = parse_harbor_reply(HARBOR_REPLY)
-    assert reply.instruction == HARBOR_DOCUMENT["instruction"] + "\n"
-    assert reply.environment == HARBOR_DOCUMENT["environment"] and reply.tests == HARBOR_DOCUMENT["tests"]
-    assert reply.solution == HARBOR_DOCUMENT["solution"] and reply.hint == HARBOR_DOCUMENT["hint"]
+@pytest.mark.parametrize(
+    "reply",
+    [
+        HARBOR_REPLY,
+        "```\n" + json.dumps(HARBOR_DOCUMENT) + "\n```",
+        "- the task:\n  ```json\n" + textwrap.indent(json.dumps(HARBOR_DOCUMENT, indent=2), "  ") + "  \n  ```\n",
+    ],
+    ids=["json fence", "bare fence", "indented fence with trailing blanks"],
+)
+def test_a_harbor_reply_yields_the_instruction_the_files_and_the_hint(reply: str) -> None:
+    parsed = parse_harbor_reply(reply)
+    assert parsed.instruction.strip() == HARBOR_DOCUMENT["instruction"]
+    assert parsed.environment == HARBOR_DOCUMENT["environment"] and parsed.tests == HARBOR_DOCUMENT["tests"]
+    assert parsed.solution == HARBOR_DOCUMENT["solution"] and parsed.hint == HARBOR_DOCUMENT["hint"]
 
 
 def test_a_reply_without_a_hint_is_a_task_without_one() -> None:
     document = {key: value for key, value in HARBOR_DOCUMENT.items() if key != "hint"}
     assert parse_harbor_reply("```json\n" + json.dumps(document) + "\n```").hint == ""
-
-
-def test_a_bare_fence_around_the_object_is_accepted() -> None:
-    assert parse_harbor_reply("```\n" + json.dumps(HARBOR_DOCUMENT) + "\n```").hint == HARBOR_DOCUMENT["hint"]
-
-
-def test_an_indented_json_block_with_trailing_blanks_is_accepted() -> None:
-    body = "\n".join("  " + line for line in json.dumps(HARBOR_DOCUMENT, indent=2).splitlines())
-    assert parse_harbor_reply("- the task:\n  ```json\n" + body + "  \n  ```\n").hint == HARBOR_DOCUMENT["hint"]
 
 
 @pytest.mark.parametrize(

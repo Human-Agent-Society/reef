@@ -446,6 +446,12 @@ class RemoteInferenceBackend(InferenceBackend):
         if files.layout == "full":
             self.full_load_id = runtime_load_id
 
+    def can_load_adapters_while_serving(self) -> bool:
+        if not self.service.adapter_loads_while_serving:
+            return False
+        health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        return health.get("binding_uncertain") is not True and not remote.engines_lost(health, self.service.instance)
+
     def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
         if files.layout != "full":
             raise ValueError("only full weights are staged")
@@ -471,6 +477,8 @@ class RemoteInferenceService(InferenceService):
     are lost when the component reports another process or no engines in the group
     (``engines_lost``), and ``restart_engines`` starts them again.
     ``close`` stops the group's engines.
+    ``adapter_loads_while_serving`` is what the component's last start answer says
+    (``remote.adapter_loads_while_serving``), and False before the first start.
 
     ``request_pinning`` separates weight serving from uses that claim no artifact binding. Serving of published
     weights always sets it
@@ -521,6 +529,7 @@ class RemoteInferenceService(InferenceService):
         self.started = False
         self.closed = False
         self.instance: str | None = None
+        self.adapter_loads_while_serving = False
         self.request_pinning = request_pinning
         self.weight_layout = weight_layout
         self.drain_timeout_s = drain_timeout_s
@@ -582,6 +591,7 @@ class RemoteInferenceService(InferenceService):
             timeout_s=self.settings.startup_timeout_s,
         )
         self.instance = remote.started_instance(answer, pinned=self.request_pinning)
+        self.adapter_loads_while_serving = remote.adapter_loads_while_serving(answer)
         return max(1, self.num_gpus // int(self.engine_config.get("gpus_per_engine") or self.num_gpus))
 
     def engines_lost(self) -> bool:
