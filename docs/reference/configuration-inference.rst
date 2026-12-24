@@ -209,8 +209,8 @@ prefix but keep ``router-``. On the command line:
 - A flag such as ``--inference.options.mem-fraction-static`` changes one option. A whole object, such as
   ``--inference.options '{}'``, replaces all options.
 - With SGLang, ``router-*`` options set the router in front of the engines, such as
-  ``router-balance-abs-threshold: 64`` in the deployment file. Set a number there and without quotes: a value from the
-  command line is text, and the router refuses it. Reef sets these when you do not:
+  ``router-balance-abs-threshold: 64`` in the deployment file. Set a whole number there, without quotes: a single
+  flag of the command line gives text, and the router refuses it. Reef sets these when you do not:
 
   - With several engines, the router sends a request to the engine that holds its prompt prefix. It takes the engine with
     the fewest requests when the loads differ by more than ``router-balance-abs-threshold`` (10) and
