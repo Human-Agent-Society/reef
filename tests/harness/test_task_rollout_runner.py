@@ -1028,11 +1028,12 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
         lab=StandInLab({}),
     )
     calls = 0
+    digest = {"digest": "d"}
 
     def fake_identity(path: Path) -> dict[str, str]:
         nonlocal calls
         calls += 1
-        return {"name": path.name, "path": str(path)}
+        return {"name": path.name, "path": str(path), **digest}
 
     monkeypatch.setattr(rollouts_module, "task_identity", fake_identity)
     assert runner.cached_task_identity(task_dir) == runner.cached_task_identity(task_dir)
@@ -1041,7 +1042,7 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     # Symlink alias keeps a separate cache entry and requested path name.
     alias = tmp_path / "alias-task"
     alias.symlink_to(task_dir)
-    assert runner.cached_task_identity(alias) == {"name": "alias-task", "path": str(alias)}
+    assert runner.cached_task_identity(alias) == {"name": "alias-task", "path": str(alias), "digest": "d"}
     assert calls == 2
 
     # Editing another file in the task directory invalidates the cached identity.
@@ -1057,6 +1058,14 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     empty_dir.rmdir()
     runner.cached_task_identity(task_dir)
     assert calls == 5
+
+    # A read that failed gives no digest. The next report reads again, although the directory stays as it is.
+    (task_dir / "instruction.md").write_text("another prompt\n", encoding="utf-8")
+    digest.clear()
+    assert "digest" not in runner.cached_task_identity(task_dir)
+    digest["digest"] = "d"
+    assert runner.cached_task_identity(task_dir)["digest"] == "d"
+    assert calls == 7
 
 
 def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(

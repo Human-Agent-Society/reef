@@ -1018,9 +1018,12 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
 
         server.prepare_manifest = prepare_then_start_turn
         pending = server._enqueue(serve._Pending("r2", "release"))
-        server._drain_if_idle()
-        assert server._pending is pending
-        server._turn_lock.release()
+        try:
+            server._drain_if_idle()
+            assert server._pending is pending
+        finally:
+            if turn_started:
+                server._turn_lock.release()
         server._drain_if_idle()
         assert pending.wait(5.0) == {"mounted": True, "artifact_id": "r2", "error": None}
         assert fetched == ["r2"]

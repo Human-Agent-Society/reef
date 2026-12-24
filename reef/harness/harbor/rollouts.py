@@ -435,7 +435,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if cached is not None and stamp is not None and cached[0] == stamp:
                 return {**cached[1], "name": task_path.name, "path": str(task_path)}
         identity = task_identity(task_path)
-        if stamp is not None:
+        # A read that failed gives no digest and can succeed later, also when the directory stays as it is.
+        if stamp is not None and "digest" in identity:
             with self.task_identities_lock:
                 self.task_identities[cache_key] = (stamp, identity)
         return dict(identity)
