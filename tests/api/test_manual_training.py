@@ -30,17 +30,12 @@ from tests.support.harness_recipes import drive_trainer_job, harness_dispatcher,
 from tests.support.harness_service import job_backend
 from tests.support.harness_stages import records_pipeline, reports_pipeline
 from tests.support.polling import became_true
+from tests.support.recipe_stages import job_sized_stages
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import (
-    STUB_ROOT,
-    RecordingComponent,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
+from tests.support.request_training import give_requests
+from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent, StubTrainingComponent, live_objects
 from tests.support.samples_service import make_samples as produce_samples
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
-from tests.support.trainers import give_requests
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.app import create_app

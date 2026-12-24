@@ -16,15 +16,17 @@ from tests.control.test_deployment_components import (
     composite_live,
     config_facts,
     file_jobs_live,
-    serve,
     tree_facts,
 )
 from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.harness_recipes import evolution_config
 from tests.support.polling import wait_until
 from tests.support.recipe_files import recipe_config_from_file_layout
-from tests.support.runtime_stubs import StubTrainingComponent, job_sized_stages
+from tests.support.recipe_stages import job_sized_stages
+from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
@@ -34,6 +36,9 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
@@ -44,12 +49,11 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_components, default_start, scenario_components
 from reef.control.trainers import builder as trainer_builder
-from reef.core.plugins import PluginReference
 from reef.core.reports.any_component import AnyComponentReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.snapshot import RootSource
-from reef.evaluation.activation import AlwaysActivate, NeverActivate
+from reef.evaluation.activation import NeverActivate
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import resolve_proxy_runtime
@@ -61,6 +65,26 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.types.results import TrainingCommit
+
+
+def serve(
+    recipe: Recipe,
+    tmp_path: Path,
+    *,
+    live: LiveObjects,
+    hold_local_cycles: bool = False,
+) -> Dispatcher:
+    """A dispatcher over ``recipe`` and the objects of ``live``, with a data store of its own."""
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    return assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=replace(live, data_store=storage.data),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=storage,
+        coordination=memory_coordination(),
+        hold_local_cycles=hold_local_cycles,
+        recipes=FixedRecipe(recipe),
+    ).start()
 
 
 @dataclass(frozen=True)
@@ -648,8 +672,6 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
     checks = _CountedChecks()
     composite = CompositeRecipe(
         components={"harness": _TreeRecipe(), "weights": _ConfigRecipe()},
-        # A step that changes the "held" kind waits for a person to activate it.
-        activation=PluginReference(AlwaysActivate, {"review_kinds": ["held"]}),
     )
     live = composite_live(
         training=config_facts(DefaultStart()),
@@ -675,9 +697,10 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         assert served.artifact_ids(current.revision) == scenario.store.history()[0].components
         assert checks.count == 0
         head = scenario.repository.require_current_artifact()
+        # A held step waits for a person to activate it.
+        scenario.set_activation_rule(NeverActivate())
         scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three"), changed_kinds=frozenset({"held"})),
-            component="harness",
+            TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three")), component="harness"
         )
         assert scenario.repository.require_current_artifact() == head
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id

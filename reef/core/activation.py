@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.evaluation.policy import PolicyEvaluation
@@ -29,30 +29,24 @@ class MadeArtifact:
     """An artifact that a training step makes, as the activation rule sees it.
 
     Values: ``component`` is the non-empty name of the component whose trainer makes it, or None for the one
-    trainer of a scenario that serves no component. ``changed_kinds`` holds the harness node kinds that
-    the artifact changes from the tree it was trained from, and is empty for weights. Purpose: the committer
+    trainer of a scenario that serves no component. Purpose: the committer
     makes it when a training step publishes an artifact, and the scenario's ``ActivationRule`` reads it.
     """
 
     component: str | None
-    changed_kinds: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         if self.component is not None and (not isinstance(self.component, str) or not self.component):
             raise ValueError("a made artifact's component is None or a non-empty name")
-        if not isinstance(self.changed_kinds, frozenset) or any(
-            not isinstance(kind, str) or not kind for kind in self.changed_kinds
-        ):
-            raise ValueError("a made artifact's changed_kinds is a frozenset of non-empty kind names")
 
     def to_json(self) -> dict[str, Any]:
-        """This value as a JSON object, which ``from_json`` reads back. ``changed_kinds`` is sorted."""
-        return {"component": self.component, "changed_kinds": sorted(self.changed_kinds)}
+        """This value as a JSON object, which ``from_json`` reads back."""
+        return {"component": self.component}
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> MadeArtifact:
         """The value that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
-        return cls(value["component"], frozenset(value["changed_kinds"]))
+        return cls(value["component"])
 
 
 @dataclass(frozen=True)

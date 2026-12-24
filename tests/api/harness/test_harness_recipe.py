@@ -234,19 +234,10 @@ def test_the_activation_section_names_the_rule_that_decides_whether_a_kept_tree_
             built["activation"] = activation
         return built
 
-    reviewed, _ = from_config(config({"module": "always", "config": {"review_kinds": ["extension"]}}))
-    rule = reviewed.activation_rule()
-    assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
-    default = from_config(config())[0].activation_rule()
-    assert isinstance(default, AlwaysActivate) and default.review_kinds == frozenset()
+    assert isinstance(from_config(config())[0].activation_rule(), AlwaysActivate)
     assert isinstance(from_config(config({"module": "never"}))[0].activation_rule(), NeverActivate)
-    with pytest.raises(RecipeConfigError, match="review_kinds must be a list"):
-        from_config(config({"module": "always", "config": {"review_kinds": "rules"}}))
-    # review_kinds names parts of the adapter's tree; a name the tree does not have is refused.
-    with pytest.raises(
-        RecipeConfigError, match=r"activation\.config\.review_kinds names plugin, not a part of the pi tree"
-    ):
-        from_config(config({"module": "always", "config": {"review_kinds": ["plugin"]}}))[0].activation_rule()
+    with pytest.raises(RecipeConfigError, match="takes no config, got review_kinds"):
+        from_config(config({"module": "always", "config": {"review_kinds": ["rules"]}}))
 
 
 class OtherMethod(IdleMethod):

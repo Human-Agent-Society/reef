@@ -22,7 +22,7 @@ import copy
 import hashlib
 import pickle
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -344,7 +344,8 @@ class RecordLink:
 class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
     call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
-    first child that did either (``next_call``)."""
+    first child that did either (``next_call``). ``child_count``, zero or more, is the number of calls that the index
+    holds with this call as their parent."""
 
     sequence: int
     parent: str | None
@@ -355,6 +356,11 @@ class IndexedCall:
     continued: bool = False
     retried: bool = False
     next_call: str | None = None
+    child_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.child_count < 0:
+            raise ValueError("an indexed call's child_count is a non-negative int")
 
 
 @dataclass
@@ -433,6 +439,7 @@ class TrajectoryIndex:
         if parent is None:
             return
         call = self.calls[parent]
+        call.child_count += 1
         if call.entry_count < entry_count:
             call.continued = True
         else:
@@ -490,16 +497,24 @@ class TrajectoryIndex:
         for end in sorted(ends, key=lambda record_id: order[self.trajectory(record_id)[0]]):
             yield self.trajectory(end)
 
-    def forget(self, record_ids: Iterable[str]) -> None:
-        """Drop released records that no other call names as parent. Others stay as links of later calls."""
-        parents = {call.parent for call in self.calls.values()}
-        for record_id in record_ids:
-            self.keyless.discard(record_id)
-            if record_id in self.calls and record_id not in parents:
-                list_sha256 = self.calls.pop(record_id).list_sha256
-                # A call added with its link has no list hash (``add``).
-                if list_sha256:
-                    self.by_list[list_sha256].remove(record_id)
+    def forget(self, record_ids: Collection[str]) -> None:
+        """Drop released records that no other call names as parent at the start. Others stay as links of later calls:
+        a new call that branches off one of them still finds its path."""
+        self.keyless.difference_update(record_ids)
+        # A set: an ID that comes twice is one record.
+        ends = {
+            record_id for record_id in record_ids if record_id in self.calls and not self.calls[record_id].child_count
+        }
+        for record_id in ends:
+            call = self.calls.pop(record_id)
+            if call.parent is not None:
+                self.calls[call.parent].child_count -= 1
+            # A call added with its link has no list hash (``add``).
+            if call.list_sha256:
+                same_list = self.by_list[call.list_sha256]
+                same_list.remove(record_id)
+                if not same_list:
+                    self.by_list.pop(call.list_sha256)
 
 
 def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:

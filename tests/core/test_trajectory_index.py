@@ -11,6 +11,7 @@ from tests.support.conversations import conversation, turn
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
     CallKey,
+    IndexedCall,
     RecentRequestValues,
     RequestValues,
     TrajectoryIndex,
@@ -230,3 +231,18 @@ def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
     assert index.trajectory("call-2") == ("call-1", "call-2")
     assert index.trajectory("call-3") == ()
     assert index.trajectory("plain") == ()
+    # The release of its last later call leaves nothing that needs it.
+    index.forget(["call-2"])
+    assert index.trajectory("call-2") == () and index.trajectory("call-1") == ("call-1",)
+    index.forget(["call-1", "call-1", "missing"])
+    assert index.trajectory("call-1") == ()
+    assert all(index.by_list.values())
+    # Each call that the index still holds stays under its own list hash, and no released call does.
+    assert sorted(
+        (list_sha256, record_id) for list_sha256, ids in index.by_list.items() for record_id in ids
+    ) == sorted((call.list_sha256, record_id) for record_id, call in index.calls.items())
+
+
+def test_an_indexed_call_has_no_negative_child_count() -> None:
+    with pytest.raises(ValueError, match="child_count"):
+        IndexedCall(0, None, 0, "", 0, None, child_count=-1)

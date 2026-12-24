@@ -68,8 +68,8 @@ Checks
 ------
 
 Activate ``.venv`` and start with the smallest test that exercises the change. Give pytest its file, as in the last
-step of `Setup`_. The `test directory map <https://github.com/Human-Agent-Society/reef/blob/main/tests/AGENTS.md>`__
-says which directory owns a behavior. Keep test files in ``tmp_path`` and allocate ports dynamically.
+step of `Setup`_. The `test layout check
+<https://github.com/Human-Agent-Society/reef/blob/main/.github/scripts/check_test_layout.py>`__ says which directory owns a behavior. Keep test files in ``tmp_path`` and allocate ports dynamically.
 
 Before requesting review for Python changes, run:
 
@@ -87,25 +87,8 @@ dependencies. For the same environment, follow the install steps of the job ``te
 Generated pages
 ---------------
 
-Scripts write some reference pages and the layer diagram from the code. Do not edit these by hand. After a change
-below, run the script and commit its output:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 45 55
-
-   * - You changed
-     - Run
-   * - A setting of the deployment file
-     - ``python .github/scripts/check_settings_reference.py --write``
-   * - A service, a work queue or its messages
-     - ``python .github/scripts/check_service_reference.py --write``
-   * - A module of ``reef/plugins``, or the docstring of a class that it lists
-     - ``python .github/scripts/check_plugin_reference.py --write``
-   * - The packages of ``reef/``, after you update ``reef/README.md``
-     - ``python .github/scripts/check_codebase_structure.py --write``
-
-Without ``--write``, each script only checks, and fails when its page is out of date.
+Scripts write some reference pages and the layer diagram from the code. Do not edit these by hand. The tests of
+``tests/contributing/`` fail when one is out of date, and name the command that writes it again. Commit its output.
 
 Integration checks
 ------------------
@@ -149,8 +132,6 @@ When a check fails
      - Install the training packages (`Checks`_), or run only the test files of your change.
    * - A Git LFS test fails only on your machine
      - Set ``GIT_CONFIG_GLOBAL`` and ``GIT_CONFIG_SYSTEM`` to ``/dev/null``, as in `Checks`_.
-   * - A test says that a generated page or the diagram is out of date
-     - Run its script with ``--write`` (`Generated pages`_).
 
 Next, `find where your change belongs <codebase-structure.rst>`__, and open a pull request as `CONTRIBUTING.md
 <https://github.com/Human-Agent-Society/reef/blob/main/CONTRIBUTING.md#make-a-pull-request>`__ says.

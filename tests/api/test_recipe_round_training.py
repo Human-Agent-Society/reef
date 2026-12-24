@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
+from tests.support.harbor_tasks import task_for
 from tests.support.round_scripts import TOKEN, bearer
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for, served
 
 from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS

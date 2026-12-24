@@ -97,8 +97,7 @@ def start_from_serving(request: dict[str, Any]) -> None:
 
     ``parent`` is the harness that the job starts from. ``health`` counts the health evaluations, and ``started`` says
     whether the last one is started. ``first_wait`` is the first of the rounds in a row that waited for the model, or
-    None. ``result`` is None until the job has one (``ended``), and ``refused_in`` is the first round whose proposal of
-    it Reef refused, or None.
+    None. ``result`` is None until the job has one (``ended``).
     """
     request.update(
         job=request["job"] + 1,
@@ -107,7 +106,6 @@ def start_from_serving(request: dict[str, Any]) -> None:
         started=False,
         first_wait=None,
         result=None,
-        refused_in=None,
     )
 
 
@@ -208,8 +206,7 @@ def health_of(request: dict[str, Any], artifact: str) -> dict[str, Any] | str | 
 
 def reviewed_changes(parent: str, artifact: str) -> list[str]:
     """What ``artifact`` adds, changes or removes in the harness ``parent`` and a person must read: its files of the
-    parts of ``review_parts``, and of the parts that Reef always reviews. With ``all``, that is every file, and the
-    list is never empty."""
+    parts of ``review_parts``. With ``all``, that is every file, and the list is never empty."""
     before, tree = reef.artifact_tree(parent).files, reef.artifact_tree(artifact)
     changed = sorted(path for path in {*before, *tree.files} if before.get(path) != tree.files.get(path))
     if review_parts == "all":
@@ -217,7 +214,7 @@ def reviewed_changes(parent: str, artifact: str) -> list[str]:
     patterns = [
         re.compile("[^/]+".join(re.escape(text) for text in part["path"].split("{name}")))
         for name, part in tree.parts.items()
-        if name in review_parts or part["review"]
+        if name in review_parts
     ]
     return [path for path in changed if any(pattern.fullmatch(path) for pattern in patterns)]
 
@@ -291,25 +288,6 @@ def continued(request: dict[str, Any]) -> dict[str, Any]:
     return {**result, "round": number}
 
 
-def proposed(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
-    """Propose the harness of ``result``, and return what became of it, or None when the next round must tell.
-
-    Reef refuses a harness that changes a part which the scenario's own activation rule reviews. It compares with the
-    harness that serves now, so a harness that a person served since this round opened can be the reason too. The next
-    round sees which one serves: the request then starts again, or a second refusal says that a person must serve it.
-    """
-    try:
-        reef.propose(result["artifact"])
-    except ReefClientError as exc:
-        if exc.status != 400:
-            raise
-        if request["refused_in"] in (None, number):
-            request["refused_in"] = number
-            return None
-        return {**result, "result": "waits", "reason": f"{result['reason']}, and waits for a person: {exc.message}"}
-    return result
-
-
 request = progress["request"]
 if request is not None and is_over(request):
     request = None
@@ -324,21 +302,17 @@ after = {"new_records": 1, "after_sequence": progress["through"], "request_type"
 reason, end = "no request waits", {}
 if request is not None:
     result = continued(request)
-    end_of_request: dict[str, Any] | None = None
     if "round" not in result:
         after = result
-    else:
-        request["result"] = result
-        end_of_request = proposed(request, result) if result["result"] == "served" else result
-        if end_of_request is None or end_of_request["result"] == "served":
-            # The next round reads which harness serves.
-            after = {"at": time.time()}
-    if end_of_request is None:
         reason = f"request {key_of(request)} is under way"
     else:
-        request["result"] = end_of_request
-        reason = end_of_request["reason"]
-        end = {name: end_of_request[name] for name in ("result", "request_id", "artifact")}
+        if result["result"] == "served":
+            reef.propose(result["artifact"])
+            # The next round reads which harness serves.
+            after = {"at": time.time()}
+        request["result"] = result
+        reason = result["reason"]
+        end = {name: result[name] for name in ("result", "request_id", "artifact")}
         end["report"] = request["report"]
     save()
 print(reason)

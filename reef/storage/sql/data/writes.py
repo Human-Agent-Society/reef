@@ -38,7 +38,7 @@ from reef.storage.data.metadata import (
 from reef.storage.data.segments import SegmentLine
 from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
@@ -124,8 +124,8 @@ class ItemWrites:
         places: dict[str, SegmentLine] = {}
         partition = self.database.partition(owner)
         if partition is not None:
-            with self.database.transaction() as connection:
-                existing = self.database.rows(connection, owner, item_ids)
+            with self.database.transaction(read_only=True) as connection:
+                existing = self.database.rows(connection, owner, item_ids, content=False)
             new = [
                 (item.item_id, canonical_json(item.content))
                 for item, metadata, _ in prepared
@@ -338,10 +338,7 @@ class ItemWrites:
             # back all inserts of this batch.
             kept = [item_id for item_id in values if item_id not in sequences]
             stored_rows = self.database.rows(connection, owner, kept) if kept else {}
-            stored = {
-                item.item_id: item
-                for item in self.database.stored_items(connection, owner, list(stored_rows.values()), content=False)
-            }
+            stored = {item.item_id: item for item in stored_items(list(stored_rows.values()))}
             for item, _, digest in prepared:
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
                 if digest != row["digest"]:

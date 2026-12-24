@@ -19,7 +19,7 @@ from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
-from reef.storage.sql.tables import batches, item_row_batches
+from reef.storage.sql.tables import batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
@@ -91,15 +91,14 @@ class CallTotals(EvaluationCallTotalStore):
         if not rows:
             return
         table = self.database.call_totals_table
-        dialect_insert = postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert
-        for chunk in item_row_batches(rows):
-            upsert = dialect_insert(table).values(chunk)
-            connection.execute(
-                upsert.on_conflict_do_update(
-                    index_elements=list(CALL_TOTAL_KEY),
-                    set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
-                )
-            )
+        upsert = (postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert)(table)
+        connection.execute(
+            upsert.on_conflict_do_update(
+                index_elements=list(CALL_TOTAL_KEY),
+                set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
+            ),
+            rows,
+        )
         if sign < 0:
             for row in rows:
                 connection.execute(

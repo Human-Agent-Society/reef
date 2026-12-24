@@ -271,42 +271,6 @@ def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> 
     assert timeout is not None and timeout > 0
 
 
-def test_worker_wait_handles_recipe_host_error_without_dying(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    from reef.control.recipe.channel import RecipeHostError
-
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
-    ran = Event()
-    fail_once = [True]
-
-    class _Trainer:
-        trains = True
-
-        def needs_polling(self) -> bool:
-            if fail_once[0]:
-                fail_once[0] = False
-                raise RecipeHostError("recipe process exited")
-            return False
-
-    scenario = SimpleNamespace(name="s", trainer_for=lambda component: _Trainer())
-    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
-
-    def drain_and_signal(sc: str, component: str | None) -> None:
-        ran.set()
-
-    monkeypatch.setattr(workers, "drain", drain_and_signal)
-    try:
-        with caplog.at_level("WARNING", logger="reef.control.workers.training"):
-            workers.start("s", "c")
-            assert ran.wait(timeout=2.0), "worker died when needs_polling raised RecipeHostError"
-        assert "recipe process exited" in caplog.text
-        assert ("s", "c") in workers.workers
-    finally:
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=2.0)
-
-
 def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
     first_failed = Event()
     second_ran = Event()

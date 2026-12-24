@@ -4,12 +4,12 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from contextlib import suppress
 from pathlib import Path
 
 import pytest
 import yaml
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 from reef.cli import main as cli_main
 from reef.deploy import orchestrator
@@ -115,13 +115,10 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
     )
     try:
         # write_text makes the file before it writes the PID: wait for the PID, not for the file.
-        deadline = time.monotonic() + 10
-        while not (pid_file.exists() and pid_file.read_text()):
-            assert process.poll() is None
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
+        wait_until(lambda: process.poll() is not None or (pid_file.exists() and bool(pid_file.read_text())))
+        assert process.poll() is None
         process.terminate()
-        _, stderr = process.communicate(timeout=10)
+        _, stderr = process.communicate(timeout=WAIT_SECONDS)
         assert process.returncode == 0, stderr
         assert "Traceback" not in stderr
         with pytest.raises(ProcessLookupError):

@@ -170,8 +170,8 @@ The backend's tests list the built-in names. Add yours to them: `test_slime_obje
 A recipe directory names the algorithm in ``permissions.objectives`` and in ``reef.train(objective=...)``. Reef checks
 the name twice: at the start of a run against the backend's table, and at each ``reef.train`` against the manifest.
 
-The recipe and the examples of the algorithm go in ``recipes/<name>/``, beside a README (`recipes/AGENTS.md
-<../../recipes/AGENTS.md>`__). Do not put the class in ``recipes/``: the Reef wheel does not hold that directory.
+The recipe and the examples of the algorithm go in ``recipes/<name>/``, beside a README such as `SDPO's
+<../../recipes/sdpo/README.md>`__. Do not put the class in ``recipes/``: the Reef wheel does not hold that directory.
 
 What the training service calls
 -------------------------------
