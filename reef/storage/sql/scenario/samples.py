@@ -17,6 +17,7 @@ from sqlalchemy import BigInteger, Column, ForeignKey, Index, Integer, MetaData,
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX, TrainingState
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.setup import prefix_range
 from reef.storage.sql.tables import ScopedTable
 
 
@@ -102,14 +103,18 @@ class SQLTrainingState(TrainingState):
                 self.read_commit_number = commit_number
             return {sample_id: dict(self.counts[sample_id]) for sample_id in sample_ids if sample_id in self.counts}
 
-    def consumed_record_ids(self, trainer: str) -> frozenset[str]:
+    def consumed_record_ids(self, trainer: str, prefix: str | None = None) -> frozenset[str]:
         table = self.consumed.table
         with self.database._transaction(write=False) as connection:
-            return frozenset(
-                connection.execute(
-                    select(table.c.agent_record_id).where(self.consumed.condition(), table.c.trainer == trainer)
-                ).scalars()
-            )
+            statement = select(table.c.agent_record_id).where(self.consumed.condition(), table.c.trainer == trainer)
+            if prefix:
+                column = (
+                    table.c.agent_record_id
+                    if connection.dialect.name == "sqlite"
+                    else table.c.agent_record_id.collate("C")
+                )
+                statement = statement.where(prefix_range(column, prefix))
+            return frozenset(connection.execute(statement).scalars())
 
     def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
         log_table = self.consumed_log.table
