@@ -17,6 +17,7 @@ from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.polling import wait_until
+from tests.support.queue_transport import expire_lease
 from tests.support.runtime_stubs import (
     DeclaredFacts,
     RunningEngines,
@@ -667,6 +668,29 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
         assert replacement.opens == 1 and replacement.stops == [served]
     finally:
         standby.stop()
+
+
+@pytest.mark.unit
+def test_a_due_stop_runs_when_the_queue_time_goes_back_before_its_item_starts(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    [served] = set(control.coordination.served_models.read_scenario("math").values())
+    control.lifecycle.delete_scenario("math")
+    routes = control.coordination.served_models
+    stop = ScheduledStop(served, time.time() - 1)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    append_many = worker.queue.append_many
+
+    def append_and_go_back(works):
+        appended = append_many(works)
+        monkeypatch.setattr(worker.queue, "current_time", lambda: stop.stop_after - 1)
+        return appended
+
+    monkeypatch.setattr(worker.queue, "append_many", append_and_go_back)
+    assert worker.run_once()
+    assert runtime.stops == [served] and routes.due_stops(float("inf")) == ()
 
 
 @pytest.mark.unit
@@ -1411,7 +1435,7 @@ def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason)
         queue.start(EVALUATIONS_QUEUE, rollout, "evaluation")
     if reason == "expired":
         # The lease ends only now: control returns an expired item at any moment, also between a take and a start.
-        assert queue.extend_lease(EVALUATIONS_QUEUE, rollout, "evaluation", now=1).lease_expires_at < time.time()
+        expire_lease(queue, queue.read(EVALUATIONS_QUEUE, rollout))
 
     read_items = queue.read_items
     reads = 0

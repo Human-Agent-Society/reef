@@ -692,7 +692,7 @@ class QueueWorker(ServiceWorker):
                 self.queue_name,
                 item.id,
                 self.worker_id,
-                available_at=time.time() + delay_seconds,
+                available_at=self.queue.current_time() + delay_seconds,
                 error=reason,
                 deferred=True,
                 claim=item,
@@ -723,7 +723,7 @@ class QueueWorker(ServiceWorker):
         ``error`` first."""
         error = error.strip() or "the work item failed"
         delay = self.retry_delay(item) if retryable else 0.0
-        available_at = time.time() + delay if delay > 0 else None
+        available_at = self.queue.current_time() + delay if delay > 0 else None
         try:
             failed = self.queue.fail(
                 self.queue_name,

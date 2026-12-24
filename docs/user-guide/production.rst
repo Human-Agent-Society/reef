@@ -350,8 +350,8 @@ A queue without open work has no row. The view counts all scenarios, at the data
 - ``held``: items that a worker has.
 - ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
 
-`Services <../reference/services.rst>`__ lists the queues. The services write these times with their own clocks, so
-keep the clocks of the hosts in step.
+`Services <../reference/services.rst>`__ lists the queues. The services and the view use the clock of the database
+for these times.
 
 The versions can live on a shared disk or on Hugging Face. A shared disk must support file locks, as NFS does; a FUSE
 mount of an object store does not. A repository on Hugging Face:
