@@ -103,8 +103,6 @@ RESULT_RETRY_INTERVAL_S = 2.0
 KILL_AFTER_S = 10
 #: Seconds past that kill before Reef stops waiting for the process's exit status.
 EXIT_MARGIN_S = 30
-#: The exit status of coreutils' ``timeout`` when the limit ended the command, and when it had to kill it.
-TIMEOUT_STATUSES = (124, 137)
 
 
 def firewall_command(forward_ports: Sequence[int]) -> str:
@@ -594,14 +592,22 @@ class BoxdSession(RemoteSession):
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
-        seconds = max(math.ceil(timeout), 1)
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
         directory = f"/tmp/reef-process-{secrets.token_hex(6)}"
+        # The command can exit with timeout's own statuses, so a file holds the status of one that ended before its
+        # limit. The trap keeps this shell, and so the kill after KILL_AFTER_S, until the command ends.
+        watched = (
+            f"expired=; trap expired=1 TERM; /bin/sh -c {shlex.quote(command)}; status=$?; "
+            f'if [ -z "$expired" ]; then echo $status > {directory}/ended.partial; '
+            f"mv {directory}/ended.partial {directory}/ended; fi; exit $status"
+        )
         limited = (
             f"echo $$ > {directory}/session.partial; mv {directory}/session.partial {directory}/session; "
-            f"timeout --kill-after={KILL_AFTER_S} {seconds} /bin/sh -c {shlex.quote(command)} "
+            f"timeout --kill-after={KILL_AFTER_S} {max(timeout, 0.001):.3f} /bin/sh -c {shlex.quote(watched)} "
             f"< /dev/null > {directory}/stdout 2> {directory}/stderr; "
-            f"echo $? > {directory}/status.partial; mv {directory}/status.partial {directory}/status"
+            f"status=$?; if [ -s {directory}/ended ]; then status=$(cat {directory}/ended); "
+            "else case $status in 124|137) status=expired;; esac; fi; "
+            f"echo $status > {directory}/status.partial; mv {directory}/status.partial {directory}/status"
         )
         restarted = (
             f'elif [ "$(cat {BOOT_ID_FILE})" != {shlex.quote(self.boot_id)} ]; then echo restarted; '
@@ -609,9 +615,9 @@ class BoxdSession(RemoteSession):
             else ""
         )
         status_command = (
-            f"if [ -f {directory}/status ]; then cat {directory}/status; {restarted}"
+            f"if [ -s {directory}/status ]; then cat {directory}/status; {restarted}"
             f'elif [ -f {directory}/session ] && ! kill -0 "$(cat {directory}/session)" 2>/dev/null; then '
-            f"cat {directory}/status 2>/dev/null || echo ended; fi"
+            f"if [ -s {directory}/status ]; then cat {directory}/status; else echo ended; fi; fi"
         )
         same_boot = (
             f'[ "$(cat {BOOT_ID_FILE})" = {shlex.quote(self.boot_id)} ] || '
@@ -635,7 +641,7 @@ class BoxdSession(RemoteSession):
                 f"{same_boot}cd {shlex.quote(cwd)} || exit 1; "
                 f"nohup setsid /bin/sh -c {shlex.quote(limited)} >/dev/null 2>&1 </dev/null &"
             )
-            deadline = started + seconds + KILL_AFTER_S + EXIT_MARGIN_S
+            deadline = started + timeout + KILL_AFTER_S + EXIT_MARGIN_S
             status_text = ""
             while not status_text:
                 if time.monotonic() >= deadline:
@@ -651,12 +657,11 @@ class BoxdSession(RemoteSession):
                 raise ProgramLaunchError("the boxd machine restarted while the process ran")
             if status_text == "ended":
                 raise ProgramLaunchError("the process on the boxd machine ended without an exit status")
-            status = int(status_text)
-            if status in TIMEOUT_STATUSES and time.monotonic() - started >= timeout:
+            if status_text == "expired":
                 raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit on the boxd machine")
             result_deadline = time.monotonic() + RESULT_RETRY_S
             outcome = ProcessOutcome(
-                status,
+                int(status_text),
                 self.read_output(f"{directory}/stdout", result_deadline).decode(errors="replace"),
                 self.read_output(f"{directory}/stderr", result_deadline).decode(errors="replace"),
             )

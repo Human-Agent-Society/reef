@@ -110,6 +110,10 @@ def test_a_process_runs_jailed_on_an_isolated_boxd_machine_and_reaches_the_host(
         assert (workspace / "home.txt").read_text().strip() == "denied"
         assert (workspace / "sockets.txt").read_text().strip() == "denied"
         assert (workspace / "env-file.txt").read_text().strip() == "denied"
+        own_status = session.launch(["sh", "-c", "exit 124"], root=root, workspace=workspace, env={}, timeout=30)
+        assert own_status.exit_code == 124
+        with pytest.raises(ProgramTimeoutError):
+            session.launch(["sleep", "0.9"], root=root, workspace=workspace, env={}, timeout=0.3)
         with pytest.raises(ProgramTimeoutError):
             session.launch(["sleep", "60"], root=root, workspace=workspace, env={}, timeout=3)
     finally:

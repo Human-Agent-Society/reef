@@ -381,7 +381,7 @@ class ProcessMachines(Machines):
             return Result(stdout="/tmp/reef-download-x\n")
         if text.startswith("install -m 600 -o boxd "):
             self.source = shlex.split(text)[5]
-        if text.startswith("if [ -f /tmp/reef-process-"):
+        if text.startswith("if [ -s /tmp/reef-process-"):
             if self.errors:
                 raise self.errors.pop(0)
             self.polls -= 1
@@ -423,7 +423,7 @@ def test_a_process_runs_detached_in_the_jail_with_its_exit_status_and_output(tmp
     launched = launching[-1]
     assert launched.startswith(f"cd {REMOTE_BASE}/run/workspace || exit 1;")
     script = shlex.split(launched.split("nohup setsid ", 1)[1])[2]
-    assert f"timeout --kill-after={boxd_sandbox.KILL_AFTER_S} 30 /bin/sh -c" in script and "< /dev/null" in script
+    assert f"timeout --kill-after={boxd_sandbox.KILL_AFTER_S} 30.000 /bin/sh -c" in script and "< /dev/null" in script
     assert "exec bwrap" in script and f"{REMOTE_BASE}/run/workspace/out.txt" in script
     assert "DEPLOYMENT yes" in script and "CALLER 1" in script
     assert any(command[-1].startswith("rm -rf /tmp/reef-process-") for command in machines.commands)
@@ -515,17 +515,65 @@ def test_a_process_starts_only_in_the_boot_whose_firewall_rules_were_set(tmp_pat
 def test_a_process_past_its_limit_is_a_timeout_and_what_it_wrote_comes_back(tmp_path, monkeypatch) -> None:
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
-    machines = ProcessMachines("124")
+    machines = ProcessMachines("expired")
     session = process_session(monkeypatch, machines)
     pulled: list[Path] = []
     monkeypatch.setattr(session, "pull", lambda path, relative="": pulled.append(path))
-    clock = iter([0.0, 1.0, 31.0, 31.0])
-    monkeypatch.setattr(boxd_sandbox.time, "monotonic", lambda: next(clock))
     with pytest.raises(ProgramTimeoutError, match="past its 30 s limit"):
         session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
     assert pulled == [root]
-    killed = next(command for command in machines.commands if command[-1].startswith("pkill -KILL -s"))
+    directory = next(
+        command[-1].split()[-1] for command in machines.commands if command[-1].startswith("mkdir -m 700")
+    )
+    killed = next(command for command in machines.commands if command[-1].startswith("pkill"))
     assert killed[:4] == ["sudo", "-n", "-u", "root"]
+    assert killed[-1] == f'pkill -KILL -s "$(cat {directory}/session)"'
+
+
+def machine_status(tmp_path, monkeypatch, command: str, timeout: float, path: str = os.defpath) -> str:
+    """Run the script that ``launch`` gives the machine here, without the jail; answer the status it records."""
+    root = tmp_path / "run"
+    (root / "workspace").mkdir(parents=True)
+    machines = ProcessMachines("0")
+    session = process_session(monkeypatch, machines)
+    monkeypatch.setattr(boxd_sandbox, "KILL_AFTER_S", 0.2)
+    monkeypatch.setattr(boxd_sandbox, "protected_command", lambda command, *rest: command)
+    monkeypatch.setattr(boxd_sandbox, "remote_command", lambda argv, env, root: (argv[-1], env))
+    session.launch(["/bin/sh", "-c", command], root=root, workspace=root / "workspace", env={}, timeout=timeout)
+    directory = next(
+        command[-1].split()[-1] for command in machines.commands if command[-1].startswith("mkdir -m 700")
+    )
+    launching = next(command[-1] for command in machines.commands if "nohup setsid" in command[-1])
+    words = shlex.split(launching)
+    script = words[words.index("setsid") + 3].replace(directory, str(tmp_path))
+    subprocess.run(["setsid", "/bin/sh", "-c", script], check=True, timeout=10, env={"PATH": path})
+    return (tmp_path / "status").read_text().strip()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("command", "timeout", "status"),
+    [
+        ("exit 124", 5, "124"),
+        ("exit 137", 5, "137"),
+        ("sleep 5", 0.2, "expired"),
+        ("trap '' TERM; while :; do sleep 0.05; done", 0.2, "expired"),
+    ],
+)
+def test_the_machine_tells_a_process_past_its_limit_from_its_own_exit_status(
+    tmp_path, monkeypatch, command, timeout, status
+) -> None:
+    assert machine_status(tmp_path, monkeypatch, command, timeout) == status
+
+
+@pytest.mark.unit
+def test_a_limit_that_strikes_as_the_process_ends_keeps_its_exit_status(tmp_path, monkeypatch) -> None:
+    # A stand-in for ``timeout`` whose limit strikes after the command has ended.
+    late = tmp_path / "bin" / "timeout"
+    late.parent.mkdir()
+    late.write_text('#!/bin/sh\nshift 2\n"$@"\nexit 124\n')
+    late.chmod(0o755)
+    assert machine_status(tmp_path, monkeypatch, "exit 3", 5, f"{late.parent}:{os.defpath}") == "3"
 
 
 @pytest.mark.unit
