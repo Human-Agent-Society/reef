@@ -65,7 +65,7 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
     || { echo "run.sh: $MODEL_DIR/Qwen3.6-27B not found (hf download Qwen/Qwen3.6-27B)" >&2; exit 1; }
 # Protect the deployment admin token, including tokens left by older launchers.
 (umask 077 && mkdir -p -m 700 -- "$RUN_DIR")
-RUN_DIR="$(cd "$RUN_DIR" && pwd -P)"  # the stack mounts it at this same path
+RUN_DIR="$(cd "$RUN_DIR" && pwd)"  # the stack mounts it at this same path
 [ -O "$RUN_DIR" ] || { echo "run.sh: RUN_DIR must be owned by the launcher user" >&2; exit 1; }
 chmod 700 -- "$RUN_DIR"
 

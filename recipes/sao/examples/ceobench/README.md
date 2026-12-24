@@ -28,7 +28,8 @@ export ANTHROPIC_API_KEY="<your Anthropic key>"
 CEOBENCH_SEED=42 CEOBENCH_DAYS=500 ./run.sh
 ```
 
-`run.sh` writes a new token to `$RUN_DIR/token` and starts the stack with `docker compose up --wait`. It starts the
+`run.sh` writes a new token to `$RUN_DIR/token` on the first start and reuses it after. Only the launcher user can
+read `$RUN_DIR` and the token. `run.sh` then starts the stack with `docker compose up --wait`. It starts the
 [recipe directory](../../recipe/recipe.yml) with `reef recipe run` on the rollout's scenario, with
 [`config.json`](config.json). It then runs `run.py` in a temporary `uv` environment with `reef-eval[harbor]` and this
 harness. The rollout row goes to `work/lab`, and the trial's run directory to the trial's `agent/ceobench/`.
