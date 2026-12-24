@@ -9,8 +9,10 @@ from reef.inference.chat_streaming import (
     StreamedToolCall,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
+    frame_ends_stream,
     sse_failure,
     sse_frame,
+    sse_payloads,
     stream_error_frame,
 )
 
@@ -91,6 +93,25 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
         payload = json.loads(lines[1].removeprefix("data: "))
         assert payload == {"type": "error", "error": {"type": error_type, "message": "engine failed"}}
     assert sse_failure(frame) == "the provider reported a stream error"
+
+
+@pytest.mark.unit
+def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_own() -> None:
+    number = "1" * 5000
+    terminal = '{"type": "response.completed"}'
+    # One JSON value with an integer that Python does not convert: a line inside it is no event of its own.
+    one_value = f'data: {{"n": {number},\ndata: "a":\ndata: {terminal}\ndata: }}\n\n'.encode()
+    assert sse_payloads(one_value) == [f'{{"n": {number},\n"a":\n{terminal}\n}}']
+    assert not frame_ends_stream("/v1/responses", one_value)
+    # Several values, one on each line: each line is a payload.
+    several = f'data: {{"n": {number}}}\ndata: {terminal}\n\n'.encode()
+    assert sse_payloads(several) == [f'{{"n": {number}}}', terminal]
+    assert frame_ends_stream("/v1/responses", several)
+    # Data nested too deep to read is one payload, and no failure.
+    deep = ("data: " + "[" * 100000 + f"\ndata: {terminal}\n\n").encode()
+    assert sse_payloads(deep) == ["[" * 100000 + f"\n{terminal}"]
+    assert not frame_ends_stream("/v1/responses", deep)
+    assert sse_failure(deep) is None and sse_failure(f'data: {{"n": {number}}}\n\n'.encode()) is None
 
 
 @pytest.mark.unit

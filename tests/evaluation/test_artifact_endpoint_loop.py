@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import gc
 import http.client
 import json
 import socket
@@ -19,6 +20,13 @@ from reef.evaluation.service import artifact_endpoint_server
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.evaluation.service.artifact_endpoint_server import OpenedStream
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+
+
+@pytest.fixture(autouse=True)
+def collect_tasks_of_earlier_tests() -> None:
+    """Collect the tasks that the closed loops of earlier tests left, so that asyncio logs their destruction before
+    this test and not in the log that this test checks."""
+    gc.collect()
 
 
 def post_json(url: str, payload: dict, route: str = "/v1/chat/completions") -> tuple[int, bytes]:
@@ -260,6 +268,26 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
             "/v1/responses",
             [b'data: {"type": ["delta"]}\n\n', b'data: {"type": "response.completed"}\n\n'],
             id="responses-after-a-type-that-is-not-text",
+        ),
+        pytest.param(
+            "/v1/responses",
+            [b'data: {"n": ' + b"1" * 5000 + b"}\n\n", b'data: {"type": "response.completed"}\n\n'],
+            id="responses-after-a-number-too-long-to-read",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            [b'data: {"choices": []}\ndata: {"n": ' + b"1" * 5000 + b"}\n\n", b"data: [DONE]\n\n"],
+            id="chat-after-a-number-too-long-to-read-in-one-frame",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            [b'data: {"n": ' + b"1" * 5000 + b"}\ndata: [DONE]\n\n"],
+            id="chat-with-a-number-too-long-to-read-and-the-end-in-one-frame",
+        ),
+        pytest.param(
+            "/v1/responses",
+            [b'data: {"n": ' + b"[" * 100000 + b"}\n\n", b'data: {"type": "response.completed"}\n\n'],
+            id="responses-after-arrays-nested-too-deep-to-read",
         ),
     ],
 )
