@@ -3573,7 +3573,15 @@ def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monke
         store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
         store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
         assert store.benchmark_counts("acme", ["b1", "b2", "missing"]) == {"b1": 1, "b2": 2, "missing": 0}
-        assert store.collection_task_counts("acme", {"all": ["b1", "b2"], "empty": []}) == {"all": 2, "empty": 0}
+        sqlalchemy.event.listen(store.engine, "before_cursor_execute", capture)
+        try:
+            statements.clear()
+            collections = {"all": ["b1", "b2"], "same": ["b2", "b1"], "one": ["b1"], "empty": []}
+            assert store.collection_task_counts("acme", collections) == {"all": 2, "same": 2, "one": 1, "empty": 0}
+            # One query counts the collections of one benchmark, and one read serves all the others.
+            assert len([sql for sql in statements if "FROM data_item_set" in sql]) == 2
+        finally:
+            sqlalchemy.event.remove(store.engine, "before_cursor_execute", capture)
         # The counts of a collection's benchmarks and its distinct task count come from one read, so they agree.
         transaction = store.holds.database.transaction
         reads = 0

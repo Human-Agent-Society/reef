@@ -248,12 +248,33 @@ class ItemSets(ScenarioHolds):
         return {benchmark: counts.get(benchmark, 0) for benchmark in benchmarks}
 
     def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
-        """Map each collection name to its distinct task count using ``collection_count`` in one snapshot."""
+        """Map each collection name to its distinct task count, in one read-only snapshot.
+
+        The number of queries does not grow with the number of collections. ``set_counts`` counts the collections of
+        one benchmark. The others share one read of the members of their benchmarks, because a task of two benchmarks
+        counts once."""
         check_owner(owner)
-        if not collections:
-            return {}
+        expanded = {name: set(benchmarks) for name, benchmarks in collections.items()}
+        single = {benchmark for benchmarks in expanded.values() if len(benchmarks) == 1 for benchmark in benchmarks}
+        shared = {benchmark for benchmarks in expanded.values() if len(benchmarks) > 1 for benchmark in benchmarks}
+        members: dict[str, set[str]] = {benchmark: set() for benchmark in shared}
+        item_sets = self.database.item_sets_table
         with self.database.transaction(read_only=True) as connection:
-            return {name: self.collection_count(connection, owner, names) for name, names in collections.items()}
+            counts = self.set_counts(connection, owner, "benchmark", single)
+            for chunk in batches(sorted(shared)):
+                statement = select(item_sets.c.name, item_sets.c.item_id).where(
+                    item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(chunk)
+                )
+                for benchmark, item_id in connection.execute(statement):
+                    members[benchmark].add(item_id)
+        return {
+            name: (
+                sum(counts.get(benchmark, 0) for benchmark in benchmarks)
+                if len(benchmarks) <= 1
+                else len(set().union(*(members[benchmark] for benchmark in benchmarks)))
+            )
+            for name, benchmarks in expanded.items()
+        }
 
     def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
         """``DataStore.collection_counts``: ``set_counts`` and ``collection_count`` in one read-only snapshot."""
