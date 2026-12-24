@@ -14,6 +14,8 @@ from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.core.errors import CommitPendingError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, RETRY_WAIT_METADATA, rollout_item_id
+from reef.core.work.queue import NewWork
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
@@ -340,15 +342,8 @@ def test_transient_marker_read_failure_requeues_activation_retry(
 def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_returns_updated_items(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from reef.core.work.evaluation import (
-        EVALUATION_ROLLOUT_KIND,
-        EVALUATIONS_QUEUE,
-        RETRY_WAIT_METADATA,
-        rollout_item_id,
-    )
-
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("idle")
     dispatcher.lifecycle.registry.unload("idle")
@@ -366,8 +361,6 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
 
     dispatcher.lifecycle.create_scenario("active")
     item_id = rollout_item_id("e-wait", 0, 0)
-    from reef.core.work.queue import NewWork
-
     results.reads.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
     results.reads.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
     results.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")

@@ -1064,9 +1064,11 @@ def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
 def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again(
     tmp_path: Path, reef: FakeReef, manual_fails_first: bool
 ) -> None:
-    for artifact_id in ("r1", "r2"):
-        reef.publish(artifact_id, {**RULES, **tool_files("shout")})
+    reef.publish("r1", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
+        # The watch polls once at the start: let that poll see r1, so that only this test announces r2.
+        wait_until(lambda: server._watch._announced == "r1")
+        reef.publish("r2", {**RULES, **tool_files("shout")})
         fetching, fetched = threading.Event(), threading.Event()
         prepare_manifest = server.prepare_manifest
 
