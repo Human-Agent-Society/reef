@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import (
@@ -18,6 +18,7 @@ from reef.inference.chat_streaming import (
     parse_sse_payload,
     payload_failure,
     sse_frame,
+    sse_payloads,
 )
 from reef.inference.types import InferenceStream
 
@@ -320,12 +321,12 @@ class SSERelay:
                     continue
                 raise ValueError("the engine sent data after its terminal event")
             # A sender that leaves out the empty lines between events puts several payloads in one frame
-            # (``frame_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
+            # (``sse_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
             # ``stream_events`` reads it. The frame's event line is read once.
             payload = parse_sse_payload(data)
             failure = "the provider reported a stream error" if is_error_event(frame) else None
-            # Data of one line is one payload: only data of several lines can hold several (``frame_payloads``).
-            for part in frame_payloads(frame) if "\n" in data else (data,):
+            # Data of one line is one payload: only data of several lines can hold several (``sse_payloads``).
+            for part in sse_payloads(frame) if "\n" in data else (data,):
                 if part == SSE_DONE:
                     self.text_done = True
                     continue

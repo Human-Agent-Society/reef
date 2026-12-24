@@ -271,6 +271,16 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
             [b'data: {"choices": []}\ndata: {"n": ' + b"1" * 5000 + b"}\n\n", b"data: [DONE]\n\n"],
             id="chat-after-a-number-too-long-to-read-in-one-frame",
         ),
+        pytest.param(
+            "/v1/chat/completions",
+            [b'data: {"n": ' + b"1" * 5000 + b"}\ndata: [DONE]\n\n"],
+            id="chat-with-a-number-too-long-to-read-and-the-end-in-one-frame",
+        ),
+        pytest.param(
+            "/v1/responses",
+            [b'data: {"n": ' + b"[" * 100000 + b"}\n\n", b'data: {"type": "response.completed"}\n\n'],
+            id="responses-after-arrays-nested-too-deep-to-read",
+        ),
     ],
 )
 def test_an_event_stream_is_complete_only_with_an_event_that_ends_it(route, final_chunks, caplog) -> None:
