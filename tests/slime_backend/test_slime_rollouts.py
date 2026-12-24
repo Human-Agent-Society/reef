@@ -1136,11 +1136,11 @@ class EndTokenChat(Chat):
     ``<end>`` only without ``skip_special_tokens``, which is true by default, as in SGLang.
     """
 
-    def render(self, messages, template_kwargs):
+    def render(self, messages: list[dict[str, str]], template_kwargs: Mapping[str, Any]) -> list[int]:
         texts = [message["content"] + "<end>" for message in messages]
         return [9 if piece == "<end>" else ord(piece) for piece in re.findall("<end>|.", "".join(texts))]
 
-    def generate(self, body):
+    def generate(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         self.bodies.append(body)
         text = "ok" if body["sampling_params"].get("skip_special_tokens", True) else "ok<end>"
         log_probs = [[-0.1, token, None] for token in (ord("o"), ord("k"), 9)]
