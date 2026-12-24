@@ -123,6 +123,14 @@ RELEASED_EXIT_STATUSES = (0, 1, signal.SIGTERM)
 #: inherits the open file, so the lock lasts until the driver ends, also when the component's process ended before. The
 #: file stays, so all processes lock the same one.
 DRIVER_LOCK_FILE = "reef-driver.lock"
+#: In the component's save root, the empty file whose ``flock`` a component holds while it waits for the lock of
+#: ``DRIVER_LOCK_FILE``. One component at a time holds it, and no other one can start the next driver. The component
+#: whose driver is idle sees the request and stops the driver (``hand_over_idle_driver``). The request ends with the
+#: process that waits, so none is left for a later driver.
+DRIVER_REQUEST_FILE = "reef-driver-request.lock"
+#: Seconds that ``archive_scenario`` waits for the lock of the drivers. A component with an idle driver looks for a
+#: request each second.
+ARCHIVE_WAIT_S = 5
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
@@ -180,7 +188,8 @@ class SlimeTrainingComponent(SlimeJobs):
     A compatible continuation (``continues_job``) keeps the live fp32 master weights, the Adam state and a
     self-distillation teacher, even with weights-only checkpoints. The idle driver keeps its GPUs until the next job
     is incompatible or fails during setup, its last job's checkpoint is rejected, no attempt continues its last job
-    after a failure or lost lease, the scenario is archived or the component closes.
+    after a failure or lost lease, the scenario is archived, another component of the save root needs a driver or the
+    component closes.
     A new driver replaces an idle one only after the idle one confirmed the release of its workers, also when it ended
     by itself. If it ended after it accepted a job, that job must also not have started a rollout (``ROLLOUT_FILE``).
     Cancelled jobs, jobs whose scenario was archived during training and jobs whose result cannot be written leave no
@@ -193,7 +202,9 @@ class SlimeTrainingComponent(SlimeJobs):
     or that ``close`` interrupted, keeps its state, and only the log has the error.
     A driver can outlive the component's process. It then keeps the lock of ``DRIVER_LOCK_FILE``, which lets one
     component of the save root at a time have a driver. Until the lock is free, a job of another component waits,
-    ``archive_scenario`` raises, and ``close`` leaves the serving session.
+    ``archive_scenario`` raises after ``ARCHIVE_WAIT_S``, and ``close`` leaves the serving session. A job and an
+    archive that wait hold the lock of ``DRIVER_REQUEST_FILE``. The component with the driver looks for this request
+    when its job ends, and each second while the driver is idle, and then stops the driver. It interrupts no job.
     A finished job reports the metric ``driver_uptime_s``, the seconds from its driver's start to the job's end. A job
     that finished in a new driver also reports ``driver_started`` as 1. A new driver can load the checkpoint's
     optimizer state, so only ``optimizer_restarted`` (``SlimeJobRunner``) says that Adam started again.
@@ -241,12 +252,17 @@ class SlimeTrainingComponent(SlimeJobs):
         #: The descriptor of ``DRIVER_LOCK_FILE`` with its lock while a job of this component trains or it has a driver
         #: that still runs, else None.
         self.driver_lock: int | None = None
+        #: The descriptor of ``DRIVER_REQUEST_FILE`` with its lock while a job or an archive of this component waits
+        #: for ``driver_lock``, else None.
+        self.driver_request: int | None = None
         #: Whether ``run_job`` runs a job, which then keeps ``driver_lock`` until its end.
         self.is_job_active = False
         #: Whether a driver still ran after its job because no signal could stop it. This component then keeps
         #: ``driver_lock``, so ``close`` still knows the serving session as its own.
         self.has_unstopped_driver = False
-        #: Protects the six fields until the previous driver releases its GPUs. Never acquire it while holding
+        #: Whether a thread runs ``watch_idle_driver``.
+        self.is_idle_driver_watched = False
+        #: Protects the eight fields until the previous driver releases its GPUs. Never acquire it while holding
         #: ``jobs_lock``, which ``stopping`` takes while this lock is held.
         self.idle_driver_lock = threading.RLock()
         #: Held while ``close`` runs, so two calls do not release the same resource.
@@ -393,31 +409,37 @@ class SlimeTrainingComponent(SlimeJobs):
         name trains from the startup weights again. The component's own ``root`` stays where it is. An idle driver
         that trained ``scenario`` stops first. If that fails, nothing moves and the caller can retry. After a
         ``release_failure``, nothing moves until the operator's check, as the workers can still run and write there.
-        ``RuntimeError`` too while a driver of another component runs: a later call can move the save root.
+        ``RuntimeError`` too when a driver of another component still runs after ``ARCHIVE_WAIT_S``. The wait asks that
+        component to stop an idle driver, whatever scenario it trained, so a later call can move the save root.
         A running job can finish, then its driver stops."""
-        with self.idle_driver_lock:
-            if self.idle_driver is not None and self.idle_driver.job.scenario == scenario:
-                self.stop_idle_driver()
-            if self.release_failure is not None:
-                raise RuntimeError(self.release_failure)
-            root = scenario_save_root(self.root, scenario)
-            has_save_root = root.is_dir()
-            if has_save_root and self.take_driver_lock() is None:
-                raise RuntimeError(
-                    f"a Slime driver of an earlier training service still runs in {self.root}; the scenario can be "
-                    "archived after the driver ended"
-                )
-            # After the last refusal: a job whose scenario stays can still leave an idle driver.
-            if self.reusable_job is not None and self.reusable_job.scenario == scenario:
-                self.reusable_job = None
-            if not has_save_root:
-                return
-            try:
-                archive = self.root / ARCHIVED_SCENARIO_ROOTS
-                archive.mkdir(exist_ok=True)
-                root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
-            finally:
-                self.drop_driver_lock()
+        root = scenario_save_root(self.root, scenario)
+        deadline = time.monotonic() + ARCHIVE_WAIT_S
+        try:
+            while True:
+                with self.idle_driver_lock:
+                    if self.idle_driver is not None and self.idle_driver.job.scenario == scenario:
+                        self.stop_idle_driver()
+                    if self.release_failure is not None:
+                        raise RuntimeError(self.release_failure)
+                    has_save_root = root.is_dir()
+                    if not has_save_root or self.take_driver_lock() is not None:
+                        # After the last refusal: a job whose scenario stays can still leave an idle driver.
+                        if self.reusable_job is not None and self.reusable_job.scenario == scenario:
+                            self.reusable_job = None
+                        if has_save_root:
+                            archive = self.root / ARCHIVED_SCENARIO_ROOTS
+                            archive.mkdir(exist_ok=True)
+                            root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
+                        return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"a Slime driver of another training service still runs in {self.root}; the scenario can be "
+                        "archived after the driver ended"
+                    )
+                # Without ``idle_driver_lock``, so this component's own job can go on.
+                time.sleep(1)
+        finally:
+            self.drop_driver_lock()
 
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
@@ -599,15 +621,21 @@ class SlimeTrainingComponent(SlimeJobs):
         )
 
     def take_driver_lock(self) -> int | None:
-        """Take ``driver_lock``, unless this component has it, and return it. None: a driver of another component runs.
+        """Take ``driver_lock``, unless this component has it, and return it.
 
-        ``RuntimeError``: such a driver ended, also before this component started, and it did not confirm the release
-        of its workers (``release_failure``).
+        None: a driver of another component runs, or another component already waits. ``driver_request`` then stays
+        for the next call, so a caller that waits no more calls ``drop_driver_lock``. ``RuntimeError``: a driver of
+        another component ended, also before this component started, and it did not confirm the release of its workers
+        (``release_failure``).
         """
         with self.idle_driver_lock:
             if self.driver_lock is not None:
                 return self.driver_lock
-            driver_lock = locked_driver_file(self.root)
+            if self.driver_request is None:
+                self.driver_request = locked_file(self.root / DRIVER_REQUEST_FILE)
+                if self.driver_request is None:
+                    return None
+            driver_lock = locked_file(self.root / DRIVER_LOCK_FILE)
             if driver_lock is None:
                 return None
             try:
@@ -618,16 +646,20 @@ class SlimeTrainingComponent(SlimeJobs):
             except BaseException:
                 os.close(driver_lock)
                 raise
-            self.driver_lock = driver_lock
+            os.close(self.driver_request)
+            self.driver_lock, self.driver_request = driver_lock, None
             return driver_lock
 
     def drop_driver_lock(self) -> None:
-        """Close ``driver_lock`` unless a job of this component trains or a driver of it still runs."""
+        """Close ``driver_lock`` and ``driver_request`` unless a job of this component runs, which can also wait, or a
+        driver of it still runs."""
         with self.idle_driver_lock:
-            is_needed = self.is_job_active or self.idle_driver is not None or self.has_unstopped_driver
-            if self.driver_lock is not None and not is_needed:
-                os.close(self.driver_lock)
-                self.driver_lock = None
+            if self.is_job_active or self.idle_driver is not None or self.has_unstopped_driver:
+                return
+            for descriptor in (self.driver_lock, self.driver_request):
+                if descriptor is not None:
+                    os.close(descriptor)
+            self.driver_lock = self.driver_request = None
 
     def wait_for_driver_lock(self, job: TrainingJob, directory: Path) -> int | None:
         """``take_driver_lock`` for ``job``, whose directory is ``directory``, once no driver of another component
@@ -643,7 +675,7 @@ class SlimeTrainingComponent(SlimeJobs):
             if not is_waiting:
                 is_waiting = True
                 logger.warning(
-                    "job %s waits: a Slime driver of an earlier training service still runs in %s",
+                    "job %s waits: a Slime driver of another training service still runs in %s",
                     job.job_id,
                     self.root,
                 )
@@ -694,6 +726,35 @@ class SlimeTrainingComponent(SlimeJobs):
                         self.drop_driver_lock()
             if self.release_failure is not None:
                 raise RuntimeError(self.release_failure)
+
+    def hand_over_idle_driver(self) -> None:
+        """Stop the idle driver when another component waits for ``driver_lock``, which is then free. A job of this
+        component that already runs can still take the driver. The log has the error of a failed stop. While the
+        driver then still runs, the next call tries again."""
+        with self.idle_driver_lock:
+            idle = self.idle_driver
+            if idle is None or self.is_job_active:
+                return
+            try:
+                request = locked_file(self.root / DRIVER_REQUEST_FILE)
+                if request is not None:
+                    os.close(request)
+                    return
+                logger.info("the idle Slime driver of job %s stops for another training service", idle.job.job_id)
+                self.stop_idle_driver()
+            except (OSError, RuntimeError):
+                logger.exception("could not hand over the idle Slime driver of job %s", idle.job.job_id)
+
+    def watch_idle_driver(self) -> None:
+        """Call ``hand_over_idle_driver`` each second until this component has no idle driver. ``run_job`` starts it in
+        a thread of its own when a job leaves an idle driver, so no thread stays while a job trains."""
+        while True:
+            time.sleep(1)
+            with self.idle_driver_lock:
+                self.hand_over_idle_driver()
+                if self.idle_driver is None:
+                    self.is_idle_driver_watched = False
+                    return
 
     def check_release(self, driver: subprocess.Popen[bytes], job: TrainingJob) -> None:
         """Set ``release_failure`` unless the exit status of ``driver``, whose last job is ``job``, confirms that it
@@ -780,7 +841,7 @@ class SlimeTrainingComponent(SlimeJobs):
         with self.idle_driver_lock:
             if self.driver_lock is None:
                 # Not ``take_driver_lock``: workers that were not released do not keep the session.
-                self.driver_lock = locked_driver_file(self.root)
+                self.driver_lock = locked_file(self.root / DRIVER_LOCK_FILE)
             if self.driver_lock is None:
                 logger.warning("the serving session stays: another service's Slime driver still runs in %s", self.root)
                 return
@@ -802,7 +863,8 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def run_job(self, job_id: str) -> None:
         """Run the job. Then release its driver if cancellation won after ``driver_metrics`` checked the job for the
-        last time, or if the job's result could not be written.
+        last time, if the job's result could not be written, or if another component waits for a driver. The last check
+        comes before this component's next job, so a queue of jobs here does not keep the other component waiting.
 
         The error of that write is raised and ends the job thread. A restart resumes the job from its checkpoints.
         A closing component writes no result. ``close_resources`` then stops the driver and raises its error.
@@ -826,7 +888,12 @@ class SlimeTrainingComponent(SlimeJobs):
                         # A cancelled job stays cancelled, and the job thread goes on to the next job. The error of
                         # a failed write must reach the caller.
                         logger.exception("could not release the Slime driver of job %s", job_id)
+                self.hand_over_idle_driver()
                 self.drop_driver_lock()
+                if self.idle_driver is not None and not self.is_idle_driver_watched:
+                    name = f"reef-{self.facts.name}-idle-driver"
+                    threading.Thread(target=self.watch_idle_driver, name=name, daemon=True).start()
+                    self.is_idle_driver_watched = True
 
     def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
         """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
@@ -967,10 +1034,10 @@ class SlimeTrainingComponent(SlimeJobs):
         return result["metrics"]
 
 
-def locked_driver_file(root: Path) -> int | None:
-    """A new descriptor of ``DRIVER_LOCK_FILE`` in the save root ``root`` with the lock of the file, or None while
+def locked_file(path: Path) -> int | None:
+    """A new descriptor of the file ``path``, which the call creates, with the ``flock`` of the file, or None while
     another open file has the lock. The caller closes the descriptor. The lock ends when no process has it open."""
-    descriptor = os.open(root / DRIVER_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
