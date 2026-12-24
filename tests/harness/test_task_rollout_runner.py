@@ -1137,6 +1137,45 @@ def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_c
         assert asyncio.run(fail(is_cancelled, work_dir)) == 1
 
 
+class SlowStopLab(TemplateLab):
+    """A ``TemplateLab`` whose trials run until they are cancelled, and then take 20 ms times their number to stop
+    their sandbox. ``started`` is set once the second trial runs; ``stopped`` counts the stops that ended."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trials = 0
+        self.started = asyncio.Event()
+        self.stopped = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.trials += 1
+        number = self.trials
+        if number == 2:
+            self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02 * number)
+            self.stopped += 1
+        return RolloutRow(rewards={"reward": 1.0})
+
+
+def test_a_cancelled_batch_lets_each_rollout_end_the_stop_of_its_sandbox(reef, tmp_path) -> None:
+    # The cancel reaches each rollout once. The first rollout that stops ends the wait of the batch, and a second
+    # cancel of the slower rollout would cut the stop of its sandbox.
+    async def cancel() -> int:
+        lab = SlowStopLab()
+        run = runner(reef, tmp_path, lab)
+        batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, tmp_path, 2), asyncio.Semaphore(2)))
+        await lab.started.wait()
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        return lab.stopped
+
+    assert asyncio.run(cancel()) == 2
+
+
 class StoppingBuildLab(TemplateLab):
     """A ``TemplateLab`` whose environment build runs until it is cancelled and then takes a moment to stop its
     sandbox, and whose trials raise once that build runs. ``build_stopped`` tells whether that stop ended."""

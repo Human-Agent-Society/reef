@@ -148,11 +148,14 @@ class ReefEvalLab(TaskLab):
         return row.error
 
 
-async def stop_tasks(tasks: Sequence[asyncio.Future[Any]]) -> None:
-    """Cancel those of ``tasks`` that still run and wait for their cleanup. A cancel of this call raises after that
-    cleanup, so it does not interrupt a trial that stops its sandbox; a second cancel does."""
+async def stop_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    """Cancel those of ``tasks`` that still run and wait for their cleanup. A task that a cancel has already reached,
+    such as the cancel of a ``gather`` that awaits it, gets no second one, which would interrupt its cleanup. A cancel
+    of this call raises after that cleanup, so it does not interrupt a trial that stops its sandbox; a second cancel
+    does."""
     for task in tasks:
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
     cleanup = asyncio.gather(*tasks, return_exceptions=True)
     try:
         await asyncio.shield(cleanup)
@@ -572,7 +575,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         ]
-        builds: dict[Path, asyncio.Future[str]] = {}
+        builds: dict[Path, asyncio.Task[str]] = {}
 
         async def run_one(task_path: Path) -> TaskRollout:
             build_error = await builds[task_path] if task_path in builds else ""
@@ -596,8 +599,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
             # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
             for task_path in build_task_paths:
-                builds[task_path] = asyncio.ensure_future(self.build_task_environment(task_path, slots))
-            rollouts = [asyncio.ensure_future(run_one(task_path)) for task_path in task_paths]
+                builds[task_path] = asyncio.create_task(self.build_task_environment(task_path, slots))
+            rollouts = [asyncio.create_task(run_one(task_path)) for task_path in task_paths]
             try:
                 return list(await asyncio.gather(*rollouts))
             finally:
