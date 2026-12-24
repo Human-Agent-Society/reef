@@ -1630,7 +1630,7 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
 
     from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
-    from reef.control.operations.data import delete_item, sync_touched
+    from reef.control.operations.data import delete_item, delete_items, sync_touched
     from reef.control.operations.data_transfer import run_export
     from reef.core.work.data import DataExportRequest
     from reef.protocol.records import AgentRecord, RequestType
@@ -1764,3 +1764,12 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         with pytest.raises(ItemNotFoundError, match="another write deleted or replaced item 's/rec-1'"):
             delete_item(data, "acme", "s/rec-1")
         assert queue.seq == requested + 1
+
+        def overlapped_delete_many(owner, item_ids):
+            raise ItemNotFoundError("another write deleted or replaced item 's/rec-2'")
+
+        # So does a bulk delete, which deletes nothing then.
+        monkeypatch.setattr(store, "delete_many", overlapped_delete_many)
+        with pytest.raises(ItemNotFoundError, match="replaced item 's/rec-2'"):
+            delete_items(data, "acme", {"ids": ["s/rec-1", "s/rec-2"]})
+        assert queue.seq == requested + 2

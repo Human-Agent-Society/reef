@@ -572,7 +572,13 @@ def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     # Read the holders before the write, so that a failed read leaves the items. Add those of the deleted metadata,
     # which another writer can have changed.
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    deleted = store.delete_many(owner, [item.item_id for item in items])
+    try:
+        deleted = store.delete_many(owner, [item.item_id for item in items])
+    except ItemNotFoundError:
+        # Another write deleted or replaced an item since the read, and this one deleted nothing. That write can end
+        # before its sync, so sync the scenarios that the read found.
+        sync_touched(data, owner, touched)
+        raise
     touched |= using_scenarios(store, owner, [item.metadata for item in deleted])
     return {"owner": owner, "deleted": len(deleted), "synced": sync_touched(data, owner, touched)}
 

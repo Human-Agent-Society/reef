@@ -251,6 +251,25 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             ]
             assert earlier and sorted(item.item_id for item in stayed) == sorted(earlier)
 
+            # A failed read of a later rollout also keeps the rollouts read before it.
+            reconstruct = reads.iter_rollout_trajectories
+            reconstructed: list[int] = []
+
+            def failing_reconstruction(*args, **kwargs):
+                reconstructed.append(len(reconstructed))
+                if len(reconstructed) > 1:
+                    raise OSError("the rollout's calls are not readable")
+                return reconstruct(*args, **kwargs)
+
+            monkeypatch.setattr(reads, "iter_rollout_trajectories", failing_reconstruction)
+            with pytest.raises(OSError, match="not readable"):
+                await asyncio.to_thread(
+                    processor.start, "s", "s", "run-read", {"evaluation_id": evaluation_id, "name": "read"}
+                )
+            monkeypatch.undo()
+            (partial,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-read")
+            assert store.query("s", ItemFilter(kind="trajectory", trajectory_set=partial.name), content=False)
+
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),
                 ({"evaluation_id": evaluation_id}, "name is the non-empty title"),

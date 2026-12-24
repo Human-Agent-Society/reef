@@ -44,8 +44,7 @@ def write_rollouts(store: DataStore, owner: str, rollouts: list[list[NewItem]]) 
         store.create(owner, items)
     except ItemConflictError:
         for rollout in rollouts:
-            if rollout:
-                store.create(owner, rollout)
+            store.create(owner, rollout)
 
 
 class ScoredRolloutProcessor(TrajectoryProcessor):
@@ -96,36 +95,48 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             attributes={"title": name, "source": source},
         )
         read = kept = trajectory_count = 0
-        # The items of each rollout that is not written yet, by rollout.
+        # The items of each rollout that is not written yet, by rollout, and their count.
         pending: list[list[NewItem]] = []
-        for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
-            result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
-            score = None if result is None else result.score.value
-            if score is None:
-                continue
-            read += 1
-            if min_score is not None and score < min_score:
-                continue
-            kept += 1
-            rollout = rollout_of(item)
-            trajectories = self.reads.iter_rollout_trajectories(
-                scenario, evaluation_id, item, every_attempt=False, include_records=False
-            )
-            scored = [trajectory for trajectory in trajectories if trajectory["extra"]["reef"]["evaluation"]["scored"]]
-            pending.append(
-                [
-                    NewItem(
-                        f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
-                        trajectory,
-                        {"kind": "trajectory", "trajectory_sets": [written.name]},
-                    )
-                    for conversation, trajectory in enumerate(scored)
+        pending_items = 0
+        try:
+            for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
+                result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
+                score = None if result is None else result.score.value
+                if score is None:
+                    continue
+                read += 1
+                if min_score is not None and score < min_score:
+                    continue
+                kept += 1
+                rollout = rollout_of(item)
+                trajectories = self.reads.iter_rollout_trajectories(
+                    scenario, evaluation_id, item, every_attempt=False, include_records=False
+                )
+                scored = [
+                    trajectory for trajectory in trajectories if trajectory["extra"]["reef"]["evaluation"]["scored"]
                 ]
-            )
-            trajectory_count += len(scored)
-            if sum(len(items) for items in pending) >= 200:
-                write_rollouts(store, owner, pending)
-                pending.clear()
+                trajectory_count += len(scored)
+                if not scored:
+                    continue
+                pending.append(
+                    [
+                        NewItem(
+                            f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
+                            trajectory,
+                            {"kind": "trajectory", "trajectory_sets": [written.name]},
+                        )
+                        for conversation, trajectory in enumerate(scored)
+                    ]
+                )
+                pending_items += len(scored)
+                if pending_items >= 200:
+                    # A failed write is not tried again below: the group leaves ``pending`` first.
+                    group, pending, pending_items = pending, [], 0
+                    write_rollouts(store, owner, group)
+        except Exception:
+            # A failed read of a later rollout keeps the rollouts read before it, as when each had a create of its own.
+            write_rollouts(store, owner, pending)
+            raise
         write_rollouts(store, owner, pending)
         self.results[(scenario, owner, run_id)] = {
             "set": written.name,
