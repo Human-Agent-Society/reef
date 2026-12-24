@@ -8,6 +8,8 @@ from types import ModuleType
 import pytest
 
 BASE_MODULE = "import json\n\nfrom reef.core import values\n\n\ndef read(text):\n    return json.loads(text)\n"
+#: Files that git tracks in the checkout of these tests.
+CHECKOUT = ("README.md", ".gitignore", "docs/index.rst", "docs/assets/fonts/OFL-DM-Mono.txt", "reef/core/example.py")
 
 
 @pytest.fixture
@@ -23,7 +25,7 @@ def modified(selection: ModuleType, path: str) -> object:
 def test_changes_outside_the_package_and_its_inputs_skip_the_contracts(selection: ModuleType) -> None:
     changes = [modified(selection, path) for path in ("tests/api/test_scenario_api.py", "docs/index.rst")]
     changes.append(selection.ChangedPath("A", "recipes/sao/notes.md", "recipes/sao/notes.md"))
-    assert selection.wheel_suite(changes, {}, frozenset()) == selection.Selection(full=False, reasons=())
+    assert selection.wheel_suite(changes, {}, frozenset(), CHECKOUT) == selection.Selection(full=False, reasons=())
 
 
 def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleType) -> None:
@@ -32,7 +34,10 @@ def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleT
         + "import os\n"
     )
     result = selection.wheel_suite(
-        [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, head)}, frozenset()
+        [modified(selection, "reef/core/example.py")],
+        {"reef/core/example.py": (BASE_MODULE, head)},
+        frozenset(),
+        CHECKOUT,
     )
     assert result.full is False
 
@@ -53,7 +58,7 @@ def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleT
 def test_changes_to_the_shipped_files_or_packaging_run_every_contract(
     selection: ModuleType, status: str, path: str, previous_path: str
 ) -> None:
-    result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {}, frozenset())
+    result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {}, frozenset(), CHECKOUT)
     assert result.full is True
     assert len(result.reasons) == 1
 
@@ -74,11 +79,11 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
     change = selection.ChangedPath(status, path, previous_path)
     base = "" if status == "A" else BASE_MODULE
     assert selection.needs_sources(change, frozenset()) is (status != "D")
-    assert selection.wheel_suite([change], {path: (base, BASE_MODULE)}, frozenset()).full is False
+    assert selection.wheel_suite([change], {path: (base, BASE_MODULE)}, frozenset(), CHECKOUT).full is False
     if status != "D":
         needy = {path: (base, BASE_MODULE + "import numpy\n")}
-        assert selection.wheel_suite([change], needy, frozenset()).full is True
-        assert selection.wheel_suite([change], {}, frozenset()).full is True
+        assert selection.wheel_suite([change], needy, frozenset(), CHECKOUT).full is True
+        assert selection.wheel_suite([change], {}, frozenset(), CHECKOUT).full is True
 
 
 @pytest.mark.parametrize(
@@ -98,6 +103,10 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "from pathlib import Path as P\nTEXT = P('README.md').read_text()\n",
         "TEXT = (Path(ROOT) / 'README.md').read_text()\n",
         "TEXT = Path(ROOT).joinpath('docs/index.rst').read_text()\n",
+        "ROOT = 'docs'\nTEXT = (Path(ROOT) / 'assets/fonts/OFL-DM-Mono.txt').read_text()\n",
+        "ROOT = 'docs'\nTEXT = Path(ROOT).joinpath('assets', 'fonts', 'OFL-DM-Mono.txt').read_text()\n",
+        "from pathlib import Path as P\nTEXT = P('.gitignore').read_text()\n",
+        "from io import open as read_file\nDATA = read_file(b'README.md').read()\n",
     ],
 )
 def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(
@@ -107,14 +116,34 @@ def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contra
         [modified(selection, "reef/core/example.py")],
         {"reef/core/example.py": (BASE_MODULE, BASE_MODULE + added)},
         frozenset(),
+        CHECKOUT,
     )
     assert result.full is True
+
+
+def test_a_new_module_selects_the_contracts_for_the_start_or_the_end_of_a_tracked_path(selection: ModuleType) -> None:
+    """Literals that a path joins from start with the first kind of fragment and end with the second."""
+    assert selection.checkout_fragments(["docs/assets/logo.svg"]) == {
+        "docs",
+        "docs/assets",
+        "docs/assets/logo.svg",
+        "assets/logo.svg",
+        "logo.svg",
+    }
+    change = selection.ChangedPath("A", "reef/core/new.py", "reef/core/new.py")
+    for head, full in [
+        ("ROOT = './docs/'\n", True),
+        ("NAME = b'OFL-DM-Mono.txt'\n", True),
+        ("NAME = 'assets'\n", False),
+        ("NAME = 'reef.core'\n", False),
+    ]:
+        assert selection.wheel_suite([change], {change.path: ("", head)}, frozenset(), CHECKOUT).full is full
 
 
 def test_a_path_that_loses_its_root_runs_every_contract(selection: ModuleType) -> None:
     base = BASE_MODULE + "TEXT = Path(PACKAGE, 'README.md').read_text()\n"
     sources = {"reef/core/example.py": (base, base.replace("PACKAGE, ", ""))}
-    result = selection.wheel_suite([modified(selection, "reef/core/example.py")], sources, frozenset())
+    result = selection.wheel_suite([modified(selection, "reef/core/example.py")], sources, frozenset(), CHECKOUT)
     assert result.reasons == ("reef/core/example.py: reads the literal path 'README.md'",)
 
 
@@ -139,15 +168,16 @@ def test_code_that_the_contracts_run_selects_them_when_it_can_need_more_than_the
     """The contracts run without Reef's dev extra, from outside the checkout."""
     change = selection.ChangedPath(status, path, path)
     sources = {path: (base, head)} if selection.needs_sources(change, frozenset({LISTED})) else {}
-    assert selection.wheel_suite([change], sources, frozenset({LISTED})).full is full
+    assert selection.wheel_suite([change], sources, frozenset({LISTED}), CHECKOUT).full is full
 
 
 def test_an_unreadable_or_unparsable_module_runs_every_contract(selection: ModuleType) -> None:
-    missing = selection.wheel_suite([modified(selection, "reef/core/example.py")], {}, frozenset())
+    missing = selection.wheel_suite([modified(selection, "reef/core/example.py")], {}, frozenset(), CHECKOUT)
     broken = selection.wheel_suite(
         [modified(selection, "reef/core/example.py")],
         {"reef/core/example.py": (BASE_MODULE, "def broken(:\n")},
         frozenset(),
+        CHECKOUT,
     )
     assert missing.full is True
     assert broken.full is True

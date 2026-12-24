@@ -40,11 +40,6 @@ FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
 )
-#: A string that names a file or a directory of the checkout, from the root of the checkout.
-CHECKOUT_PATH = re.compile(
-    r"^(\./)?((\.github|docker|docs|recipes|reef|tests|third_party|tutorials)/"
-    r"|(README|AGENTS|CLAUDE|CONTRIBUTING|SECURITY|CITATION|LICENSE)\b|pyproject\.toml$|uv\.lock$)"
-)
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
 #: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
@@ -132,27 +127,53 @@ def literal_paths(source: str) -> set[str]:
     return paths
 
 
-def checkout_names(source: str) -> set[str]:
-    """The string literals of ``source`` that name a path of the checkout (``CHECKOUT_PATH``), in any expression. So a
-    read counts under any name of the function that reads. Raises ``SyntaxError`` if ``source`` does not parse."""
-    return {
-        node.value
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and CHECKOUT_PATH.match(node.value)
-    }
+def checkout_fragments(checkout_files: Iterable[str]) -> frozenset[str]:
+    """The start and the end of the path of each file in ``checkout_files``, in whole parts of the path.
+
+    For ``docs/assets/logo.svg`` these are ``docs``, ``docs/assets``, ``docs/assets/logo.svg``, ``assets/logo.svg``
+    and ``logo.svg``. A path that code puts together from literals starts with the first kind and ends with the second.
+    """
+    fragments = set()
+    for path in checkout_files:
+        parts = path.split("/")
+        for count in range(1, len(parts) + 1):
+            fragments.add("/".join(parts[:count]))
+            fragments.add("/".join(parts[-count:]))
+    return frozenset(fragments)
+
+
+def checkout_names(source: str, fragments: frozenset[str]) -> set[str]:
+    """The string and bytes literals of ``source`` that name the start or the end of a path of the checkout
+    (``checkout_fragments``), in any expression. So a read counts under any name of the function that reads and for
+    any way to join the parts of the path. Raises ``SyntaxError`` if ``source`` does not parse."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Constant):
+            continue
+        if isinstance(node.value, bytes):
+            text = node.value.decode("utf-8", "replace")
+        elif isinstance(node.value, str):
+            text = node.value
+        else:
+            continue
+        name = text.removeprefix("./").rstrip("/")
+        if name in fragments:
+            names.add(name)
+    return names
 
 
 def python_change_reasons(
-    path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
+    path: str, base_source: str, head_source: str, fragments: frozenset[str], first_party: frozenset[str] = FIRST_PARTY
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
-    ``first_party``, a new literal path, a new name of a checkout path, an added line that names a file location, a
-    package resource or the working directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds.
+    ``first_party``, a new literal path, a new name of a checkout path (``fragments``), an added line that names a file
+    location, a package resource or the working directory, or a version that does not parse. ``base_source`` is empty
+    for a module that the change adds.
     """
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
         new_paths = literal_paths(head_source) - literal_paths(base_source)
-        new_names = checkout_names(head_source) - checkout_names(base_source)
+        new_names = checkout_names(head_source, fragments) - checkout_names(base_source, fragments)
     except SyntaxError:
         return [f"{path}: a version does not parse"]
     reasons = [
@@ -188,7 +209,10 @@ def needs_sources(change: ChangedPath, contract_modules: frozenset[str]) -> bool
 
 
 def wheel_suite(
-    changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str, str]], contract_modules: frozenset[str]
+    changes: Iterable[ChangedPath],
+    sources: Mapping[str, tuple[str, str]],
+    contract_modules: frozenset[str],
+    checkout_files: Iterable[str],
 ) -> Selection:
     """Select the full suite when a change can make the wheel differ from the source tree, or can make code that the
     contracts run fail with the packages of the contracts only.
@@ -199,7 +223,9 @@ def wheel_suite(
             empty base for a file that the change adds. A change that needs its sources and that ``sources`` lacks
             selects the full suite.
         contract_modules: the test modules that ``CONTRACT_LIST`` names.
+        checkout_files: the files that git tracks at ``HEAD``.
     """
+    fragments = checkout_fragments(checkout_files)
     reasons = []
     for change in changes:
         paths = {change.path, change.previous_path}
@@ -211,7 +237,9 @@ def wheel_suite(
             if change.path not in sources:
                 reasons.append(f"{change.path}: its source could not be read")
             else:
-                reasons.extend(python_change_reasons(change.path, *sources[change.path], CONTRACT_FIRST_PARTY))
+                reasons.extend(
+                    python_change_reasons(change.path, *sources[change.path], fragments, CONTRACT_FIRST_PARTY)
+                )
         elif any(path.startswith("reef/") and not path.endswith(".py") for path in paths):
             reasons.append(f"{change.path}: a file under reef/ that is not Python")
         elif not needs_sources(change, contract_modules):
@@ -219,7 +247,7 @@ def wheel_suite(
         elif change.path not in sources:
             reasons.append(f"{change.path}: its source could not be read")
         else:
-            reasons.extend(python_change_reasons(change.path, *sources[change.path]))
+            reasons.extend(python_change_reasons(change.path, *sources[change.path], fragments))
     return Selection(full=bool(reasons), reasons=tuple(reasons))
 
 
@@ -272,7 +300,10 @@ def main(arguments: list[str]) -> int:
             for change in changes
             if needs_sources(change, contract_modules)
         }
-        selection = wheel_suite(changes, sources, contract_modules)
+        checkout_files = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.split("\0")
+        selection = wheel_suite(changes, sources, contract_modules, [path for path in checkout_files if path])
     except (subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as error:
         selection = Selection(full=True, reasons=(f"the changes could not be read: {error}",))
     if selection.full:
