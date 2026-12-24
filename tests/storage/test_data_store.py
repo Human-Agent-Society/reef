@@ -1547,6 +1547,29 @@ def test_an_owner_keeps_a_node_while_a_record_item_needs_its_messages(open_durab
         assert node_counts(store) == (1, 1)
 
 
+def test_excluding_an_origin_keeps_records_from_a_scenario_that_differs_only_in_case(store):
+    other = record_item(conversation("other", 1, scenario="Coding"))
+    store.create("acme", [*calls(1), other])
+    store.update("acme", [other.item_id], {"scenarios": {"coding": "train"}})
+
+    uses = store.uses.page("acme", "coding", kinds=("record",), excluding_origin="coding")
+    assert [use.item.item_id for use in uses] == ["Coding/other"]
+
+
+def test_sqlite_matches_the_whole_origin_even_after_a_nul():
+    origin = "a\0b"
+    own = record_item(conversation("one", 1, scenario=origin))
+    other = record_item(conversation("two", 1, scenario="a\0c"))
+    with closing(LocalTaskFileStore(None)) as files, closing(SQLiteDataStore(None, files)) as store:
+        store.create("acme", [own, other])
+        store.update("acme", [other.item_id], {"scenarios": {origin: "train"}})
+
+        uses = store.uses.page("acme", origin, kinds=("record",), excluding_origin=origin)
+        assert [use.item.item_id for use in uses] == [other.item_id]
+        items = store.query("acme", kind="record", scenario=origin, origin=origin)
+        assert [item.item_id for item in items] == [own.item_id]
+
+
 def test_query_and_count_keep_the_records_of_one_origin_and_request_type(store):
     report = AgentRecord.create(
         scenario="coding", request_type=RequestType.REPORT, payload={"score": 1.0}, agent_record_id="rep"
