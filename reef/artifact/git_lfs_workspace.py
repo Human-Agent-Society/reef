@@ -265,8 +265,12 @@ class ObjectLinking:
             # Reef imports on platforms without fcntl; a local repository needs it.
             import fcntl
 
-            # A reader that may not write the lock file can still lock it: flock needs no write access.
-            descriptor = os.open(self.lock_file, os.O_RDONLY | os.O_CREAT, 0o666)
+            # On NFS, an exclusive flock needs a descriptor open for writing. Elsewhere a reader that may not write
+            # the lock file can still lock it read-only.
+            try:
+                descriptor = os.open(self.lock_file, os.O_RDWR | os.O_CREAT, 0o666)
+            except PermissionError:
+                descriptor = os.open(self.lock_file, os.O_RDONLY)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
                 yield
