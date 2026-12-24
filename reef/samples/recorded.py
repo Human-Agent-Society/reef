@@ -1,6 +1,6 @@
 """Readers of recorded inferences, and the policy sample builders that samples classes use.
 
-The report reader ``report_score`` lives in ``reef.samples.reports``.
+The report reader ``report_score`` lives in ``reef.samples.report_context``.
 ``recorded_response_message`` reads the final assistant message of a
 recorded inference; the sample builders turn one inference
 record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
@@ -22,7 +22,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import flatten_content
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
-from reef.samples.reports import ReportContext, SkippedReport, reported_task
+from reef.samples.report_context import ReportContext, reported_task
 
 #: One response position's sampler top-k: token ids and their log-probs.
 TopkRow = tuple[list[int], list[float]]
@@ -64,18 +64,6 @@ def recorded_response(payload: Mapping[str, Any]) -> str:
     """The text of a recorded inference's response: the final assistant message, or empty when it has none."""
     message = recorded_response_message(payload)
     return "" if message is None else flatten_content(message.get("content"))
-
-
-def last_call_sample(context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
-    """The one call that a report references, as a trajectory with ``score`` whose last step is the recorded reply.
-    ``SkippedReport`` when the report references several calls, or when the call has no recorded reply."""
-    if len(context.ends) != 1:
-        return SkippedReport(f"it must reference one recorded request, and it references {len(context.ends)}")
-    sample = make_trajectory(context.ends, score)
-    last = sample.trajectory["steps"][-1]
-    if last["source"] != "agent" or last.get("is_copied_context"):
-        return SkippedReport("the recorded request that it references has no reply")
-    return sample
 
 
 def common_prefix_length(left: list[int], right: list[int]) -> int:

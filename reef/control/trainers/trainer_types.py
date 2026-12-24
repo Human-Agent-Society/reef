@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from reef.core.components import WEIGHTS_COMPONENT
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.training.job_data import JobData
 from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import consumed_sample_id
+from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
@@ -131,6 +134,33 @@ class CommittedJob:
             raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
+def job_component(record: CommitRecord) -> str | None:
+    """The component of the job that the training commit ``record`` reports, by the backend that ran it: ``harness``
+    for the harness backend, ``weights`` for a training backend. None for a commit that reports no job, such as the
+    skip row of a failed request."""
+    job = (record.metrics or {}).get("training_job")
+    backend = job.get("backend") if isinstance(job, Mapping) else None
+    if record.operation != "training" or backend is None:
+        return None
+    return HARNESS_COMPONENT if backend == HARNESS_COMPONENT else WEIGHTS_COMPONENT
+
+
+def record_component(record: CommitRecord, stores: TrainerStores) -> str | None:
+    """The component whose trainer ``record`` belongs to, in a scenario of several components: the one that it names,
+    else the one of its job (``job_component``), else the owner of the unnamed commits, which is None while it is unknown.
+    """
+    return record.component or job_component(record) or stores.owner
+
+
+def owns_record(record: CommitRecord, component: str, names: Sequence[str], stores: TrainerStores | None) -> bool:
+    """Whether the training commit or the training start ``record`` belongs to the trainer of ``component`` in a scenario
+    that serves the components ``names``. ``stores`` is the scenario's ``TrainerStores``, None in a scenario of one
+    component, where a record without a component is the only trainer's."""
+    if stores is not None and component in names:
+        return record_component(record, stores) == component
+    return record.component is None or (record.operation == "sync" and record.component == component)
+
+
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
     """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
     trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, a
@@ -147,7 +177,9 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         artifact_ids = record.artifact_ids if record.checkpoint else None
         artifact_id = None
         if artifact_ids:
-            artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+            # A commit that names no component can still name the artifact of each one.
+            made = record.component or job_component(record)
+            artifact_id = artifact_ids.get(made or "") or next(iter(artifact_ids.values()))
         tasks = known.generated_tasks
         if record.consumed_ids and not tasks:
             prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
@@ -180,4 +212,6 @@ __all__ = [
     "JobDataReservation",
     "PendingTrainingResult",
     "committed_jobs",
+    "job_component",
+    "record_component",
 ]

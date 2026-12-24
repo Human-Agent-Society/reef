@@ -41,7 +41,7 @@ def test_the_job_listing_names_the_run_that_records_each_job(tmp_path):
 
 def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, monkeypatch):
     tracker = RecordingExperimentTracker()
-    value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
+    value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
     scenario = value.lifecycle.registry.get_or_create("math")
     # The creation's artifact is the scenario's root snapshot.
     base_artifact = scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
@@ -57,8 +57,9 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         train(value, 1)
         monkeypatch.setattr(tracker, "record_train_from", blocked)
         trained = scenario.serving_artifact_id()
-        value.artifacts.train_from("math", base_artifact)
+        start = value.artifacts.train_from("math", base_artifact)
         assert entered.wait(5)
+        assert runtime.inference.inference_admission_status["open"]
         value.artifacts.train_from("math", trained)
         value.serving.activate("math", base_artifact)
         assert value.lifecycle.registry.get_or_create("math") is scenario
@@ -67,6 +68,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         value.lifecycle.registry.experiment_reports.flush()
         # The job's submission, checkpoint and end are steps 1 to 3.
         assert [event.commit_number for event in tracker.starts] == [4, 5]
+        assert tracker.starts[0].start_artifacts.components == {"weights": start.artifact_id}
     finally:
         release.set()
         value.close()

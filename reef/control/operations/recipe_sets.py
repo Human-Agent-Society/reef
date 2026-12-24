@@ -26,7 +26,7 @@ from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, report_score
+from reef.samples.report_context import ReportContext, report_score
 from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import RECIPE_ROUND_SOURCE_KEY_PREFIX, StoredSet, check_set_attributes

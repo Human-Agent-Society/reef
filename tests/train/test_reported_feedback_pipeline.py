@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from tests.support.records import inference, report
 from tests.support.samples import made_task
-from tests.support.step_recipe import StepReport
+from tests.support.step_report import StepReport
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.records import AgentRecord, RequestType
@@ -16,7 +16,8 @@ from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.train.jobs.base import Jobs
 
 

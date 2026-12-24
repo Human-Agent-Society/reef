@@ -18,7 +18,9 @@ from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.job_data import JobDataReader, JobDataRef
 from reef.storage.data.training_job import TrainingJob
+from reef.train.local_jobs import CHECKPOINTS_FILE
 from reef.train.objectives import TrainingSignal
 from reef.train.task_rollouts import (
     ChatEndpoint,
@@ -448,6 +450,78 @@ class RewardObjective(ImportanceSamplingLoss):
 
 
 TASK_OBJECTIVE = f"{__name__}:RewardObjective"
+
+
+class CountingReader(JobDataReader):
+    """The reader of ``ref`` that keeps the name of each local copy that a component asked for."""
+
+    def __init__(self, ref: JobDataRef) -> None:
+        self.reader = ref.reader
+        self.copies: list[str] = []
+
+    def job_directory(self, uri):
+        self.copies.append("job data")
+        return self.reader.job_directory(uri)
+
+    def job_task_paths(self, directory):
+        self.copies.append("tasks")
+        return self.reader.job_task_paths(directory)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("names", "is_refused"),
+    [
+        (("one", "add"), False),
+        # A task without a generated name has the name of its directory, "add".
+        ((None, None), True),
+        (("add", None), True),
+    ],
+)
+def test_a_task_job_is_checked_for_distinct_names_without_its_task_directories(tmp_path, names, is_refused):
+    component = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
+    )
+    tasks = tuple(
+        replace(harbor_task(tmp_path / str(index), "add"), metadata={} if name is None else {"task": {"name": name}})
+        for index, name in enumerate(names)
+    )
+    ref = job_data_ref(JobData("d", tasks))
+    reader = CountingReader(ref)
+    parameters = {"objective": TASK_OBJECTIVE, "rollout": ROLLOUT}
+    job = TrainingJob("job-0", "tinker", component.base_start, replace(ref, reader=reader), parameters, scenario="s")
+    try:
+        if is_refused:
+            with pytest.raises(ValueError, match="distinct names"):
+                component.check_job(job)
+        else:
+            component.check_job(job)
+    finally:
+        component.close()
+    assert reader.copies == ["job data"]
+
+
+@pytest.mark.unit
+def test_a_task_job_reads_its_data_once_and_a_resumed_job_not_at_all(tmp_path, monkeypatch):
+    monkeypatch.setattr(component_module, "run_train_tasks", lambda *args, **options: grouped())
+    client = Client()
+    component = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, client, Sampler())
+    )
+    ref = job_data_ref(JobData("d", (harbor_task(tmp_path, "add"),)))
+    reader = CountingReader(ref)
+    parameters = {"objective": TASK_OBJECTIVE, "rollout": ROLLOUT, "batch_size": 2}
+    job = TrainingJob("job-0", "tinker", component.base_start, replace(ref, reader=reader), parameters, scenario="s")
+    directory = tmp_path / "job"
+    try:
+        metrics = component.run(job, directory)
+        assert client.trained == [2] and reader.copies == ["job data", "tasks"]
+        # A restart after the rollouts and before the first checkpoint: the kept rollouts are all that the job reads.
+        (directory / CHECKPOINTS_FILE).unlink()
+        assert component.run(job, directory) == metrics
+        assert client.trained == [2, 2] and reader.copies == ["job data", "tasks"]
+    finally:
+        component.close()
 
 
 @pytest.mark.unit

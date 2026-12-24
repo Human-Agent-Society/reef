@@ -18,7 +18,7 @@ from typing import Any, cast
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import DirectorySource
