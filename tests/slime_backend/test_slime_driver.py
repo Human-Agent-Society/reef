@@ -6,7 +6,9 @@ import io
 import json
 import os
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -800,6 +802,37 @@ def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tm
         assert not (component.job_directory("job-0") / DRIVER_LOG).exists()
     finally:
         component.close()
+
+
+@pytest.mark.unit
+def test_two_drivers_that_refuse_a_job_together_keep_the_larger_step_count(tmp_path, monkeypatch) -> None:
+    """The first driver stops between its read and its write, while the second one records more steps."""
+    first_reads = threading.Event()
+    second_waits = threading.Event()
+    read_refusal = driver.recorded_refusal
+
+    def read_slowly(directory: Path) -> TooManyRolloutsFailedError | None:
+        recorded = read_refusal(directory)
+        if not first_reads.is_set():
+            first_reads.set()
+            # The lock holds the second driver, so this wait ends by its timeout.
+            second_waits.wait(timeout=0.3)
+        return recorded
+
+    monkeypatch.setattr(driver, "recorded_refusal", read_slowly)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            driver.record_failure, tmp_path, TooManyRolloutsFailedError("3 of 4", {"trained_steps": 0})
+        )
+        assert first_reads.wait(timeout=5.0)
+        second = pool.submit(
+            driver.record_failure, tmp_path, TooManyRolloutsFailedError("4 of 5", {"trained_steps": 1})
+        )
+        second.add_done_callback(lambda _: second_waits.set())
+        first.result(timeout=5.0)
+        second.result(timeout=5.0)
+    recorded = read_refusal(tmp_path)
+    assert recorded is not None and recorded.metrics == {"trained_steps": 1}
 
 
 WARM_DRIVER = """

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ from reef.train.slime_backend.objectives.loss_families import (
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
+from reef.train.slime_backend.rollout_state import read_task_rollout_results, untrained_rollout_metrics
 from reef.train.slime_backend.rollouts import check_task_job_options
 from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
@@ -53,16 +56,35 @@ DRIVER_LOG = "driver.log"
 SLIME_NATIVE_FAMILY = "slime"
 
 
+@contextmanager
+def refusal_lock(directory: Path) -> Iterator[None]:
+    """Exclude the other drivers of the job in ``directory`` while one reads and then replaces ``DRIVER_REFUSAL_FILE``.
+
+    A reader that does not write needs no lock, because ``write_json`` replaces the file in one step.
+    """
+    with (directory / f".{DRIVER_REFUSAL_FILE}.lock").open("a") as lock:
+        # Closing the file releases the lock, also when the driver dies.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
     """The refusal that a driver of the job in ``directory`` recorded, or None when no driver refused the job.
 
-    The message is that of ``DRIVER_REFUSAL_FILE``, and so are the metrics. ``trained_steps`` is the larger count of
-    that file and ``DRIVER_ERROR_FILE``: the drivers of a job continue from the same checkpoints, so the counts overlap.
+    The message is that of ``DRIVER_REFUSAL_FILE``. The metrics cover the work of every driver of the job:
+
+    - The rollout metrics count all rollouts that the job recorded, also those that ended after the refusal.
+    - ``trained_steps`` is the larger count of the refusal and ``DRIVER_ERROR_FILE``. The drivers of a job continue
+      from the same checkpoints, so the counts overlap.
     """
     refusal = read_json(directory / DRIVER_REFUSAL_FILE)
     if refusal is None:
         return None
     metrics = refusal["metrics"]
+    results = read_task_rollout_results(directory)
+    if results:
+        # The refusal names each task of the job, also one without a reward.
+        metrics.update(untrained_rollout_metrics(list(metrics["rollout_rewards"]), results))
     failure = read_json(directory / DRIVER_ERROR_FILE)
     if failure is not None:
         metrics["trained_steps"] = max(metrics["trained_steps"], failure["metrics"]["trained_steps"])

@@ -44,6 +44,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
     recorded_refusal,
+    refusal_lock,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
@@ -120,11 +121,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         except Exception as cleanup:
             # The component reports a recorded error in place of the end of the log, so the error names the failure.
             if failed:
-                for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
-                    recorded = read_json(path)
-                    if recorded is not None and "error" in recorded:
-                        error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
-                        write_json(path, {**recorded, "error": error})
+                with refusal_lock(directory):
+                    for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
+                        recorded = read_json(path)
+                        if recorded is not None and "error" in recorded:
+                            error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
+                            write_json(path, {**recorded, "error": error})
             raise
 
 
@@ -146,10 +148,11 @@ def record_failure(directory: Path, failure: Exception) -> None:
     if isinstance(failure, JobFailedWithMetricsError):
         metrics.update(failure.metrics)
     if isinstance(failure, TooManyRolloutsFailedError):
-        recorded = recorded_refusal(directory)
-        if recorded is not None:
-            metrics["trained_steps"] = max(metrics["trained_steps"], recorded.metrics["trained_steps"])
-        write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
+        with refusal_lock(directory):
+            recorded = recorded_refusal(directory)
+            if recorded is not None:
+                metrics["trained_steps"] = max(metrics["trained_steps"], recorded.metrics["trained_steps"])
+            write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
     elif isinstance(failure, JobFailedWithMetricsError):
         write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
     elif not (directory / DRIVER_ERROR_FILE).exists():

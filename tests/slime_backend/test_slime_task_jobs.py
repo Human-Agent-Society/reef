@@ -32,7 +32,12 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
+    TaskJobSource,
+    read_task_rollout_results,
+    task_job_metrics,
+)
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 OBJECTIVE = "slime_dataset"
@@ -425,7 +430,11 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
     directory.mkdir(parents=True)
     refusal = {
         "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
-        "metrics": {"failed_rollouts": 3, "trained_steps": refused_after},
+        "metrics": {
+            "rollout_rewards": {"task-0": [], "task-1": []},
+            "failed_rollouts": 3,
+            "trained_steps": refused_after,
+        },
     }
     owner, name = {"generate": (group, "generate"), "train": (stack.group, "async_train")}[refused_during]
     original = getattr(owner, name)
@@ -438,7 +447,11 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
     with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
         stack.component.run(job, directory)
     assert len(stack.group.train_calls) == trained_steps
-    assert caught.value.metrics == {"failed_rollouts": 3, "trained_steps": max(trained_steps, refused_after)}
+    metrics = caught.value.metrics
+    assert metrics["trained_steps"] == max(trained_steps, refused_after)
+    # The rewards that only the replacement earned stay in the result of the refused job.
+    rewards = task_job_metrics(["task-0", "task-1"], read_task_rollout_results(directory))["rollout_rewards"]
+    assert any(rewards.values()) and metrics["rollout_rewards"] == rewards
 
 
 @pytest.mark.unit
