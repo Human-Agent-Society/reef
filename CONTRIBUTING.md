@@ -283,10 +283,12 @@ does with it.
   them.
 - Check the plain type of a field where a value enters Reef without a static
   check: in `from_json` and `from_dict`, in a reader of configuration or of an
-  HTTP body, and in a type that recipe code constructs. Elsewhere mypy checks
-  the annotation, and the constructor does not repeat it with `isinstance`.
-  Remove such a repeated check only when you change its type for another
-  reason.
+  HTTP body, and in a type that recipe code constructs. mypy checks only
+  `reef/`, and it does not check the body of a function without annotations.
+  In the code that mypy checks, the constructor does not repeat the annotation
+  with `isinstance`. Annotate a function in `reef/` that makes a typed value,
+  so that mypy checks the call. Remove such a repeated check only when you
+  change its type for another reason.
 - Give each type one role. Split a type that has two jobs into two types. Do
   not use a base class as a loose category of different things.
 - If two values of the type can hold the same member, state what happens
