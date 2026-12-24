@@ -17,7 +17,8 @@ documentation, tests, examples, code, design proposals, and reviews.
 
 Use the [issue form](https://github.com/Human-Agent-Society/reef/issues/new/choose) that matches the work. Each form
 says what it is for and sets the title prefix and the first labels. Use a feature proposal while the scope needs no
-durable architecture decision, and an RFC when it does. Maintainer tasks and roadmaps are for maintainers.
+durable architecture decision, and an RFC when it does. File a task
+only as a maintainer or when a maintainer asks you to. Roadmaps are for maintainers.
 
 ### Issue and RFC writing
 
