@@ -12,8 +12,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any
@@ -2431,27 +2432,33 @@ def test_two_checkouts_that_link_one_lfs_object_at_the_same_time_keep_their_mode
     workspace = backend._workspace
     [stored] = [path for path in workspace.lfs_objects.glob("??/??/*") if path.is_file()]
     assert stored.stat().st_nlink == 1
-    executable_linking, plain_linking, plain_linked = Event(), Event(), Event()
-    link, object_path = os.link, git_lfs_workspace.lfs_object_path
+    executable_linking, plain_locking, plain_linked = Event(), Event(), Event()
+    link = os.link
 
-    def paused_object_path(objects: Path, object_id: str) -> Path:
-        if executable_linking.is_set():
-            plain_linking.set()
-        return object_path(objects, object_id)
+    class ObservedLinking(git_lfs_workspace.ObjectLinking):
+        @contextmanager
+        def held(self) -> Iterator[None]:
+            # Only the other checkout asks for the lock after the executable's checkout started to link.
+            if executable_linking.is_set():
+                plain_locking.set()
+            with super().held():
+                yield
 
     def paused_link(source: Path, destination: Path) -> None:
-        # The executable's checkout waits after its mode change, until the other checkout started to link the object.
+        # The executable's checkout waits after its mode change, until the other checkout asks for the lock.
         if not executable_linking.is_set():
             executable_linking.set()
-            assert plain_linking.wait(30)
-            # Without a lock, the other checkout changes the mode and links now.
-            plain_linked.wait(0.5)
+            assert plain_locking.wait(30)
+            # Without a lock that excludes it, the other checkout changes the mode and links now.
+            plain_linked.wait(1)
             link(source, destination)
             return
         link(source, destination)
         plain_linked.set()
 
-    monkeypatch.setattr(git_lfs_workspace, "lfs_object_path", paused_object_path)
+    monkeypatch.setattr(
+        workspace, "linking", ObservedLinking(workspace.linking.thread_lock, workspace.linking.lock_file)
+    )
     monkeypatch.setattr(git_lfs_workspace.os, "link", paused_link)
     with ThreadPoolExecutor(max_workers=2) as pool:
         executable = pool.submit(workspace.check_out, tmp_path / "executable" / "tree", commit, ("tool.bin",))
