@@ -19,8 +19,8 @@ class CallRecords:
     """The records of the calls that one inference replica answers.
 
     Values: ``storage`` holds each scenario's records. ``record`` appends the record of one answered request and
-    returns its ID; ``record_stream`` first builds the answer of a stream from what the engine sent. Both read the
-    storage and block, so a caller on the event loop runs them on a thread.
+    returns its ID; ``record_stream`` first builds the answer of a stream from what the engine sent. Both write to
+    the storage and block, so a caller on the event loop runs them on a thread.
 
     Purpose: ``InferenceReplica`` makes one, appends the record of a non-streaming call with it and gives it to its
     ``StreamRelay``, which appends the record of a stream when the stream ends.
