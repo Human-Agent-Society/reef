@@ -335,7 +335,10 @@ class RemoteInferenceWeights:
                 pins = group.pins
                 if pins.enabled:
                     # A new adapter name changes nothing that an admitted request uses, so its load needs no pause.
-                    if pins.uncertain or (adapter_name is None and (pins.accepting or pins.active)):
+                    live = adapter_name is not None and pins.changes_adapters_while_serving
+                    if pins.uncertain or (not live and (pins.accepting or pins.active)):
+                        # Recovery follows on uncertain engines, also when this load changed nothing.
+                        failed_while_owned = live and pins.uncertain
                         raise web.HTTPConflict(
                             text="pause and drain before loading weights; recover uncertain engines"
                         )
@@ -396,7 +399,8 @@ class RemoteInferenceWeights:
         try:
             async with self.control.lock(request, group):
                 backend = group.running_backend()
-                serving = pins.enabled and pins.accepting
+                live = pins.enabled and pins.accepting and pins.changes_adapters_while_serving
+                resume = pins.enabled and pins.accepting and not live
                 mutated = False
                 backend_unloaded = False
 
@@ -405,9 +409,12 @@ class RemoteInferenceWeights:
                     backend.unload_adapter(name)
                     backend_unloaded = True
 
+                if pins.enabled and pins.uncertain:
+                    # Refused before the drain, which would cancel the requests that still run.
+                    raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
                 try:
                     if pins.enabled:
-                        if not serving:
+                        if not live:
                             await pins.drain()
                         await pins.drain_adapter(name)
                         self.control.check_owner(request, group)
@@ -418,13 +425,19 @@ class RemoteInferenceWeights:
                             )
                     self.control.check_owner(request, group)
                     mutated = True
-                    if pins.enabled and not serving:
+                    if pins.enabled and not live:
                         await control_call(group, backend.pause)
                     await control_call(group, run_unload)
                     self.control.check_owner(request, group)
+                    if resume:
+                        await control_call(group, backend.resume)
+                        self.control.check_owner(request, group)
+                        pins.accepting = True
                 except BaseException as exc:
                     if pins.enabled and mutated:
                         pins.quarantine()
+                    elif resume and not pins.uncertain:
+                        pins.accepting = True
                     failed_while_owned = (
                         pins.uncertain
                         and isinstance(exc, Exception)

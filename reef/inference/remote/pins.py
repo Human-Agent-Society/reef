@@ -229,7 +229,9 @@ class RequestPins:
     Values: ``enabled`` is true for engines that serve published weights, whose owner always requests pinning.
     It is false before startup and for training rollouts or endpoint-only use, which claim no artifact binding.
     ``layout`` is "full" or "adapter" and ``drain_timeout_s`` is a positive, finite drain bound in seconds. A
-    pinned startup checks and sets both; they keep their defaults otherwise. The drain bound also limits waiting
+    pinned startup checks and sets both; they keep their defaults otherwise. ``changes_adapters_while_serving`` is
+    set by the same startup: true when the engine loads and unloads one adapter without an effect on the requests of
+    the others, so that neither needs a pause. The drain bound also limits waiting
     for the control lock when an owner sequence is supplied. ``full_load_id`` is None or an acknowledged
     full-weight load ID; ``adapters`` is the set of acknowledged immutable adapter names.
     ``base_load_id`` is None or, on an adapter stack, the load ID that the owner gave the base model before any load
@@ -255,6 +257,7 @@ class RequestPins:
         self.enabled = False
         self.layout: WeightLayout = "full"
         self.drain_timeout_s = 300.0
+        self.changes_adapters_while_serving = False
         self.accepting = False
         self.uncertain = False
         self.full_load_id: str | None = None

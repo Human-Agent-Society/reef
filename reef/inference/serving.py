@@ -509,8 +509,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         holds an untrained adapter, loads in the same way. Raise ``ReefError`` without ``scenario``.
 
         Generation goes on during the load when the engines allow it (``loads_adapters_while_serving``) and one more
-        adapter fits beside every scenario's current one. Otherwise the load pauses generation, and the scenario's own
-        adapter can make room for its new one.
+        adapter fits beside every scenario's current one (``has_room``). Otherwise the load pauses generation, and the
+        scenario's own adapter can make room for its new one.
 
         A capacity refusal that changed no adapter resumes generation as before. Any other failure leaves generation
         refused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.

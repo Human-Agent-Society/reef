@@ -2635,6 +2635,69 @@ def test_a_load_fails_when_another_request_leaves_the_engines_uncertain_meanwhil
     assert name not in default_group(server).pins.adapters
 
 
+def test_a_refused_load_on_uncertain_engines_cancels_no_running_request(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter", timeout=5)[1]
+    code, math = adapter_name("code", "owner:6"), adapter_name("math", "owner:7")
+    load_marker(backend, tmp_path, "B", "owner:6", adapter=code)
+    backend.resume()
+    engine = component[3][-1].engines
+    with ThreadPoolExecutor(2) as pool:
+        running = pool.submit(pinned_request, group_url(component[0]), server.engine, code, adapter=code, hold=True)
+        try:
+            assert engine.generation_started.wait(5)
+            default_group(server).pins.quarantine()
+            load = pool.submit(load_marker, backend, tmp_path, "A", "owner:7", adapter=math)
+            with pytest.raises(RuntimeError, match="recover uncertain engines before unloading"):
+                backend.unload_adapter(math)
+            with pytest.raises(TimeoutError):
+                load.result(timeout=0.3)
+            assert not running.done()
+        finally:
+            engine.release_generation.set()
+        assert running.result(timeout=5)["text"] == "BBB"
+        with pytest.raises(RuntimeError, match="recover uncertain engines"):
+            load.result(timeout=5)
+
+
+@pytest.mark.parametrize("engine_name", ["vllm"])
+def test_an_engine_without_live_adapter_changes_pauses_for_them(component, server, tmp_path):
+    service, backend = pinned_service(component, server, layout="adapter")
+    assert not service.adapter_loads_while_serving
+    name = adapter_name("math", "owner:6")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=name)
+    backend.resume()
+    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
+        load_marker(backend, tmp_path, "B", "owner:7", adapter=adapter_name("code", "owner:7"))
+    calls = len(component[1])
+    backend.unload_adapter(name)
+    operations = [event if isinstance(event, str) else event[0] for event in component[1][calls:]]
+    assert operations == ["pause", "unload", "resume"] and default_group(server).pins.accepting
+
+
+def test_a_publish_after_a_failed_unload_recovers_the_engines_first(component, server, tmp_path, monkeypatch):
+    runtime = adapter_runtime(component[0], capacity=3)
+    first, second = marked_adapter(tmp_path / "m1", "A"), marked_adapter(tmp_path / "m2", "B")
+    third = marked_adapter(tmp_path / "m3", "C")
+    try:
+        runtime.activate_checkpoint(first, scenario="math")
+        old = runtime.served_artifact(first.artifact_id, "math")
+        runtime.activate_checkpoint(second, scenario="math")
+
+        def refuse(engines, name):
+            raise RuntimeError("the toy engine refuses")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(FakeEngines, "unload_adapter", refuse)
+            runtime.stop_serving(old)
+        assert any(group.pins.uncertain for group in server.control.groups.values())
+        runtime.activate_checkpoint(third, scenario="math")
+        served = runtime.served_artifact(third.artifact_id, "math")
+        answer = pinned_request(served.url, server.engine, served.model_name, adapter=served.model_name)
+        assert answer["text"] == "CCC"
+    finally:
+        runtime.shutdown()
+
+
 @pytest.mark.parametrize("failure", ["the drain times out", "the engine refuses"])
 def test_a_failed_unload_lets_the_requests_of_other_adapters_end_before_it_reports(
     component, server, tmp_path, monkeypatch, failure
