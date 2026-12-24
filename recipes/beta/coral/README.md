@@ -171,8 +171,9 @@ make in the environment of Reef. It opens only the calls, reports and reads of `
 does not hold the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
 
 ```bash
-export REEF_TOKEN=$(REEF_TOKEN=$(cat ~/.reef-token) reef token create coral-demo --expires-in 30d)
-PYTHONPATH=/path/to/reef python run_coral.py
+export REEF_TOKEN=$(cat ~/.reef-token)    # the token of step 1
+CLIENT_TOKEN=$(reef token create coral-demo --expires-in 30d)
+REEF_TOKEN=$CLIENT_TOKEN PYTHONPATH=/path/to/reef python run_coral.py
 ```
 
 - The launcher puts `ReefGatewayMiddleware` inside CORAL's gateway. The middleware names the scenario, the agent and
