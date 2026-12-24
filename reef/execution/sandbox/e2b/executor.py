@@ -17,12 +17,14 @@ This module loads without the optional E2B SDK; opening a sandbox requires it (`
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -39,8 +41,8 @@ from reef.execution.sandbox.process import (
     parse_env_from,
 )
 from reef.execution.sandbox.remote import (
+    PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
-    TUNNEL_PORT_BASE,
     RemoteExecutor,
     RemoteSession,
     check_options,
@@ -70,6 +72,10 @@ CREATE_KEY_LABEL = "reef_create_key"
 CREATE_CAPACITY_FIRST_PAUSE_S = 1.0
 CREATE_CAPACITY_MAX_PAUSE_S = 16.0
 CREATE_CAPACITY_WAIT_S = 60.0
+#: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
+#: for, so that concurrent opens build a missing one once.
+CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
+TEMPLATE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 
 def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float | None) -> Any:
@@ -185,22 +191,35 @@ def template_alias(adapter: str, version: str) -> str:
     return f"reef-{adapter}-{version}-runs-v1".replace(".", "-").lower()
 
 
+def template_key(alias: str, api_key: str) -> tuple[str, str]:
+    """What identifies the template ``alias`` of one account: the SHA-256 of its ``api_key``, never the key, and the
+    alias."""
+    return hashlib.sha256(api_key.encode()).hexdigest(), alias
+
+
 def ensure_template(alias: str, npm_package: str, api_key: str) -> None:
-    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already."""
+    """Build ``alias`` from Node 22 with ``npm_package`` installed globally, unless it exists already.
+
+    A template that this process found or built is in :data:`CONFIRMED_TEMPLATES`, and E2B is not asked for it again.
+    """
     from e2b import Template
 
-    if Template.alias_exists(alias, api_key=api_key):
-        return
-    logger.warning(
-        "building the E2B template %s with %s; the first run takes about a minute longer", alias, npm_package
-    )
-    Template.build(
-        Template().from_node_image("22").apt_install("bubblewrap").npm_install(npm_package, g=True),
-        alias=alias,
-        cpu_count=2,
-        memory_mb=2048,
-        api_key=api_key,
-    )
+    template = template_key(alias, api_key)
+    with TEMPLATE_LOCKS.setdefault(template, threading.Lock()):
+        if template in CONFIRMED_TEMPLATES:
+            return
+        if not Template.alias_exists(alias, api_key=api_key):
+            logger.warning(
+                "building the E2B template %s with %s; the first run takes about a minute longer", alias, npm_package
+            )
+            Template.build(
+                Template().from_node_image("22").apt_install("bubblewrap").npm_install(npm_package, g=True),
+                alias=alias,
+                cpu_count=2,
+                memory_mb=2048,
+                api_key=api_key,
+            )
+        CONFIRMED_TEMPLATES.add(template)
 
 
 @dataclass(frozen=True)
@@ -255,15 +274,17 @@ class E2BExecutor(RemoteExecutor):
             return 0
         from e2b import Sandbox, SandboxQuery
 
+        def _kill(sandbox_id: str) -> bool:
+            return Sandbox.kill(sandbox_id, api_key=self.api_key)
+
         pages = Sandbox.list(query=SandboxQuery(metadata=self.labels()), api_key=self.api_key)
-        stopped = 0
+        sandbox_ids: list[str] = []
         while pages.has_next:
-            for info in pages.next_items():
-                if (info.metadata or {}).get("reef_owner") == self.owner and Sandbox.kill(
-                    info.sandbox_id, api_key=self.api_key
-                ):
-                    stopped += 1
-        return stopped
+            sandbox_ids += [
+                info.sandbox_id for info in pages.next_items() if (info.metadata or {}).get("reef_owner") == self.owner
+            ]
+        with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
+            return sum(pool.map(_kill, sandbox_ids))
 
     def preflight(self) -> None:
         if not self.api_key:
@@ -352,6 +373,9 @@ class E2BExecutor(RemoteExecutor):
         try:
             sandbox = create_sandbox(create_arguments, call_request_timeout_s)
         except Exception as exc:
+            if isinstance(exc, SandboxCreateError) and exc.status == 404:
+                # The template is gone since this process confirmed it: the next open looks for it again.
+                CONFIRMED_TEMPLATES.discard(template_key(self.template, self.api_key))
             raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
         # Sandbox.create keeps request_timeout on connection_config; restore the session timeout before use.
         if request_timeout is None:
@@ -370,8 +394,7 @@ class E2BExecutor(RemoteExecutor):
                 logger.exception("failed to kill E2B sandbox")
             raise
         try:
-            for index, port in enumerate(self.forward_ports):
-                session.forward(port, TUNNEL_PORT_BASE + index)
+            session.forward_all(self.forward_ports)
         except BaseException:
             session.close()
             raise

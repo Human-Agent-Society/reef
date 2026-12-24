@@ -26,6 +26,7 @@ import shlex
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, override
 
@@ -41,6 +42,7 @@ from reef.core.errors import InternalError
 from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_images_from_json
 from reef.execution.sandbox.prepared_images import select_prepared_image
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
+from reef.execution.sandbox.remote import PROVIDER_CALL_THREADS
 from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, e2b_trial_environment
 
 logger = logging.getLogger(__package__)
@@ -609,7 +611,7 @@ class TrialSandboxClient(ABC):
 
     @abstractmethod
     def kill(self, sandbox_id: str) -> bool:
-        """Stop the sandbox ``sandbox_id`` and return whether it existed and was stopped."""
+        """Stop the sandbox ``sandbox_id`` and return whether it existed and was stopped. Several threads call it."""
 
 
 class _E2BTrialSandboxClient(TrialSandboxClient):
@@ -645,7 +647,16 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
         raise ValueError("owner must be a non-empty string")
     active_client = _E2BTrialSandboxClient() if client is None else client
 
-    stopped = 0
+    def _kill(sandbox_id: str) -> bool:
+        try:
+            return active_client.kill(sandbox_id)
+        except Exception as exc:
+            logger.warning(
+                "could not stop leftover trial sandbox %s for owner %s: %s", sandbox_id, resolved_owner, exc
+            )
+            return False
+
+    sandbox_ids: list[str] = []
     for sandbox in active_client.list_by_owner(resolved_owner):
         metadata = getattr(sandbox, "metadata", None)
         if not isinstance(metadata, dict) or (
@@ -656,15 +667,9 @@ def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None
         sandbox_id = getattr(sandbox, "sandbox_id", None)
         if not isinstance(sandbox_id, str) or not sandbox_id:
             continue
-        try:
-            killed = active_client.kill(sandbox_id)
-        except Exception as exc:
-            logger.warning(
-                "could not stop leftover trial sandbox %s for owner %s: %s", sandbox_id, resolved_owner, exc
-            )
-            continue
-        if killed:
-            stopped += 1
+        sandbox_ids.append(sandbox_id)
+    with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
+        stopped = sum(pool.map(_kill, sandbox_ids))
     if stopped:
         logger.warning("stopped %d leftover trial sandbox(es) for owner %s", stopped, resolved_owner)
     return stopped

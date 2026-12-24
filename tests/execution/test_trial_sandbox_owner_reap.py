@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,11 +31,14 @@ class _FakeSandboxClient(TrialSandboxClient):
         self.fail_ids = fail_ids
         self.missing_ids = missing_ids
         self.killed: list[str] = []
+        self.stopping: threading.Barrier | None = None
 
     def list_by_owner(self, owner: str) -> list[Any]:
         return list(self.sandboxes)
 
     def kill(self, sandbox_id: str) -> bool:
+        if self.stopping is not None:
+            self.stopping.wait(timeout=10)
         if sandbox_id in self.fail_ids:
             raise RuntimeError("transient error")
         if sandbox_id in self.missing_ids:
@@ -91,6 +95,8 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
         fail_ids={"sbx-2"},
         missing_ids={"sbx-missing"},
     )
+    # The four stops of this owner's trials wait for each other: they run at the same time.
+    client.stopping = threading.Barrier(4)
     stopped = reap_trial_sandboxes("svc-a", client=client)
-    assert client.killed == ["sbx-1", "sbx-3"]
+    assert sorted(client.killed) == ["sbx-1", "sbx-3"]
     assert stopped == 2

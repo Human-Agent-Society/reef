@@ -19,6 +19,7 @@ import math
 import shlex
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -32,6 +33,7 @@ from reef.execution.sandbox.process import (
     parse_env_from,
 )
 from reef.execution.sandbox.remote import (
+    PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
     TUNNEL_PORT_BASE,
     RemoteExecutor,
@@ -142,12 +144,15 @@ class ModalExecutor(RemoteExecutor):
             return 0
         import modal
 
-        stopped = 0
-        for sandbox in modal.Sandbox.list(app_id=self.app().app_id, tags=self.labels()):
-            if sandbox.get_tags().get("reef_owner") == self.owner:
-                sandbox.terminate()
-                stopped += 1
-        return stopped
+        def _terminate(sandbox: Any) -> bool:
+            if sandbox.get_tags().get("reef_owner") != self.owner:
+                return False
+            sandbox.terminate()
+            return True
+
+        sandboxes = list(modal.Sandbox.list(app_id=self.app().app_id, tags=self.labels()))
+        with ThreadPoolExecutor(PROVIDER_CALL_THREADS, thread_name_prefix="reef-reap") as pool:
+            return sum(pool.map(_terminate, sandboxes))
 
     def preflight(self) -> None:
         try:
@@ -202,8 +207,7 @@ class ModalExecutor(RemoteExecutor):
             raise ProgramLaunchError(f"the Modal sandbox did not start: {exc}") from exc
         session = ModalSession(sandbox, env=self.env)
         try:
-            for port, tunnel_port in zip(self.forward_ports, ports, strict=True):
-                session.forward(port, tunnel_port)
+            session.forward_all(self.forward_ports)
         except BaseException:
             session.close()
             raise
