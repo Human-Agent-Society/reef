@@ -331,7 +331,8 @@ class RolloutCalls(CaptureObserver):
 
     ``pending`` counts the calls that the data store does not keep yet, with those of the worker's other rollouts.
     ``submitted`` is the number of calls given to the writer thread, at most ``next_index``, and ``truncated`` the
-    number of those whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), at most ``submitted``.
+    number of those whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), at most ``submitted``. A call
+    that ends after ``close`` changes none of these values, so the result of the trial is fixed once it is closed.
 
     Purpose: ``EvaluationRolloutWorker.score`` gives one to the rollout's runner, and closes it when the trial ends.
     One writer thread keeps the calls in call order, so neither the agent nor the end of the rollout waits for the
@@ -402,7 +403,18 @@ class RolloutCalls(CaptureObserver):
         is_tool_call = isinstance(turn.request, dict) and has_tools(turn.request) and bool(turn.request["tools"])
         with self.lock:
             index = self.next_index
+            call = evaluation_call(turn, self.rollout, self.attempt, index)
+            self.pending.add()
+            try:
+                self.writer.submit(self.keep, call)
+            except RuntimeError:
+                # A call that ends after ``close`` is not kept, and neither the attempt's count nor its refusals
+                # and failures count it: the result of the trial no longer changes.
+                self.pending.done()
+                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
+                return
             self.next_index += 1
+            self.submitted += 1
             self.all_answered += answered
             self.all_refusals.add(answered, refusal)
             self.last_call_refusal = refusal
@@ -417,16 +429,6 @@ class RolloutCalls(CaptureObserver):
             if self.last_failed:
                 self.service_failures += 1
                 self.service_failure_seconds += turn.duration_s
-            call = evaluation_call(turn, self.rollout, self.attempt, index)
-            self.pending.add()
-            try:
-                self.writer.submit(self.keep, call)
-            except RuntimeError:
-                # A call that ends after ``close`` is not kept, and the attempt's count leaves it out.
-                self.pending.done()
-                logger.warning("call %d of rollout %s ended after its trial; not kept", index, self.rollout.item_id())
-                return
-            self.submitted += 1
             # Only the calls that the store gets count, as in ``submitted``: the calls route lists those.
             self.truncated += call.summary.finish_reason in TRUNCATED_FINISH_REASONS
 

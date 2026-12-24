@@ -292,6 +292,16 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
 
 
 @pytest.mark.unit
+def test_a_call_that_fails_after_its_trial_ended_changes_no_count_of_the_trial() -> None:
+    # A stream that the end of the rollout cut lands in the capture after the worker closed the calls.
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    calls.call_captured(timed_turn(200, 1000.0, 10.0))
+    calls.close()
+    calls.call_captured(timed_turn(502, 1011.0, 1.0))
+    assert (calls.next_index, calls.submitted, calls.answered, calls.service_failure()) == (1, 1, 1, None)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(("route", "ending"), list(STREAMS))
 def test_a_stream_that_ends_before_its_terminal_event_is_a_failed_call_of_the_service(route, ending):
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
