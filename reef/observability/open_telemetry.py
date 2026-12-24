@@ -22,15 +22,15 @@ import logging
 import math
 import queue
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from numbers import Real
 from threading import Lock, Thread
 from typing import Any
 
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, SpanKind, TraceFlags, set_span_in_context
 from opentelemetry.util.types import AttributeValue
@@ -50,6 +50,14 @@ INSTRUMENTATION_SCOPE = "reef"
 DEFAULT_MAX_SPAN_QUEUE_SIZE = 32768
 #: Export batch size for ``BatchSpanProcessor``.
 DEFAULT_MAX_EXPORT_BATCH_SIZE = 512
+#: The bytes of spans in one export request. An OpenTelemetry Collector refuses a request above 20 MiB by default.
+MAX_EXPORT_REQUEST_BYTES = 8 * 1024 * 1024
+#: The bytes that ``span_bytes`` counts for the names, ids, times and short values of a span, and for each link.
+SPAN_OVERHEAD_BYTES = 1024
+LINK_OVERHEAD_BYTES = 256
+#: The seconds of failed requests after which the rest of a batch is dropped. A request to a backend that is down
+#: fails after 6 to 10 seconds, so a batch waits for one such request and not for each of its requests.
+MAX_FAILED_EXPORT_SECONDS = 5.0
 #: Maximum pending record/commit notifications waiting for the background trace worker.
 DEFAULT_MAX_PENDING_EVENTS = 16384
 #: Flush the span processor after this many emitted child spans within one commit.
@@ -109,6 +117,75 @@ class PlannedIdGenerator(IdGenerator):
         return planned.span_id
 
 
+def span_bytes(span: ReadableSpan) -> int:
+    """About the bytes of ``span`` in an export request: its text attributes, lists of texts included, and a fixed
+    size for the rest."""
+    text_bytes = 0
+    for value in (span.attributes or {}).values():
+        texts = value if isinstance(value, Sequence) and not isinstance(value, str) else (value,)
+        for text in texts:
+            if isinstance(text, str):
+                text_bytes += len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+    return SPAN_OVERHEAD_BYTES + LINK_OVERHEAD_BYTES * len(span.links) + text_bytes
+
+
+class SizeLimitedSpanExporter(SpanExporter):
+    """Send each batch to ``exporter`` in requests of at most ``max_request_bytes``, by the count of ``span_bytes``.
+
+    ``BatchSpanProcessor`` limits a batch by its number of spans only, and an inference span holds the text of its
+    exchange. A backend refuses a request that is too large, and then every span in it is lost. A span that is
+    larger than the limit goes in a request of its own.
+    """
+
+    def __init__(self, exporter: SpanExporter, max_request_bytes: int = MAX_EXPORT_REQUEST_BYTES) -> None:
+        self.exporter = exporter
+        self.max_request_bytes = max_request_bytes
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        """Export ``spans`` in their order. ``FAILURE`` when a request failed.
+
+        The requests after a failed one are still sent, until the failed requests took ``MAX_FAILED_EXPORT_SECONDS``
+        together. Then the rest of the batch is dropped, with a warning.
+        """
+        result = SpanExportResult.SUCCESS
+        failed_seconds = 0.0
+        sent_count = 0
+        for request in self.requests(spans):
+            if failed_seconds >= MAX_FAILED_EXPORT_SECONDS:
+                logger.warning(
+                    "dropped %d OpenTelemetry spans: the backend did not accept the spans before them for %.0f s",
+                    len(spans) - sent_count,
+                    failed_seconds,
+                )
+                break
+            started_at = time.monotonic()
+            if self.exporter.export(request) is not SpanExportResult.SUCCESS:
+                result = SpanExportResult.FAILURE
+                failed_seconds += time.monotonic() - started_at
+            sent_count += len(request)
+        return result
+
+    def requests(self, spans: Sequence[ReadableSpan]) -> Iterator[list[ReadableSpan]]:
+        """The spans of each request, in the order of ``spans``."""
+        request: list[ReadableSpan] = []
+        request_bytes = 0
+        for span in spans:
+            size = span_bytes(span)
+            if request and request_bytes + size > self.max_request_bytes:
+                yield request
+                request, request_bytes = [], 0
+            request.append(span)
+            request_bytes += size
+        if request:
+            yield request
+
+    def shutdown(self) -> None:
+        self.exporter.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self.exporter.force_flush(timeout_millis)
+
+
 class OpenTelemetryRecordObserver(RecordObserver):
     """Export accepted records and commits as OpenTelemetry spans over OTLP/HTTP on a background thread."""
 
@@ -125,7 +202,7 @@ class OpenTelemetryRecordObserver(RecordObserver):
             shutdown_on_exit=False,
         )
         self._processor = BatchSpanProcessor(
-            span_exporter,
+            SizeLimitedSpanExporter(span_exporter),
             max_queue_size=DEFAULT_MAX_SPAN_QUEUE_SIZE,
             max_export_batch_size=DEFAULT_MAX_EXPORT_BATCH_SIZE,
         )

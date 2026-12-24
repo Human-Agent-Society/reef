@@ -506,6 +506,100 @@ def test_large_commit_emits_spans_off_lock_without_drops() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    ["x" * 1000, "é" * 500, ("x" * 100,) * 10],
+    ids=["ASCII", "two bytes for each character", "a list of texts"],
+)
+def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[str, ...]) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import SPAN_OVERHEAD_BYTES, SizeLimitedSpanExporter
+
+    class SecondRequestFails(SpanExporter):
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+
+        def export(self, spans):
+            self.requests.append([span.name for span in spans])
+            return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
+
+    exporter = SecondRequestFails()
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=2 * (SPAN_OVERHEAD_BYTES + 1000))
+    small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
+    large = ReadableSpan(name="large", attributes={"text": text * 10})
+
+    result = limited.export([*small[:3], large, *small[3:]])
+
+    assert exporter.requests == [["small-0", "small-1"], ["small-2"], ["large"], ["small-3", "small-4"]]
+    assert result is SpanExportResult.FAILURE
+
+
+@pytest.mark.unit
+def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability import open_telemetry
+
+    class BackendIsDown(SpanExporter):
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+
+        def export(self, spans):
+            self.requests.append([span.name for span in spans])
+            time.sleep(0.02)
+            return SpanExportResult.FAILURE
+
+    monkeypatch.setattr(open_telemetry, "MAX_FAILED_EXPORT_SECONDS", 0.01)
+    exporter = BackendIsDown()
+    limited = open_telemetry.SizeLimitedSpanExporter(exporter, max_request_bytes=1)
+
+    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(4)])
+
+    assert exporter.requests == [["span-0"]]
+    assert result is SpanExportResult.FAILURE
+    assert "dropped 3 OpenTelemetry spans" in caplog.text
+
+
+@pytest.mark.unit
+def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import MAX_EXPORT_REQUEST_BYTES, OpenTelemetryRecordObserver
+
+    class RequestSizes(SpanExporter):
+        def __init__(self) -> None:
+            self.request_bytes: list[int] = []
+            self.span_count = 0
+
+        def export(self, spans):
+            self.request_bytes.append(encode_spans(spans).ByteSize())
+            self.span_count += len(spans)
+            return SpanExportResult.SUCCESS
+
+    exporter = RequestSizes()
+    observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
+    for _ in range(20):
+        observer.record_accepted(
+            AgentRecord.create(
+                scenario="math",
+                request_type=RequestType.INFERENCE,
+                payload={"model": "m", "messages": [{"role": "user", "content": "x" * 1024 * 1024}]},
+            )
+        )
+    observer.close()
+
+    assert exporter.span_count == 20
+    assert max(exporter.request_bytes) <= MAX_EXPORT_REQUEST_BYTES
+
+
+@pytest.mark.unit
 def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from reef.observability import open_telemetry
