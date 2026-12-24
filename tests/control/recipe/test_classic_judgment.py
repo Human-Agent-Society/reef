@@ -37,8 +37,10 @@ class Stored:
 
 @dataclass
 class JudgedSamples(ControlQueries):
-    """The untrained samples of one scenario in memory. ``stale`` holds the IDs that a ``MarkStale`` named, which
-    leave the untrained samples. ``reads`` holds one sample ID for each content read, in order."""
+    """The untrained samples of one scenario in memory, in insertion order. ``stale`` holds the IDs that a
+    ``MarkStale`` named, which leave the untrained samples. ``reads`` holds one sample ID for each content read, in
+    the order of the reads: an ID comes again when the recipe reads that content again. ``samples`` adds the IDs
+    before it reads, so a failed read counts too. ``judge`` empties ``reads`` before it gives its event."""
 
     entries: dict[str, Stored] = field(default_factory=dict)
     stale: set[str] = field(default_factory=set)
