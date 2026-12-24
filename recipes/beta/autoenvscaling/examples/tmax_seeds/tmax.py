@@ -22,8 +22,9 @@ extracted directory and downloads nothing. Each task directory with a ``task.jso
 
 TMax v1.1 (``TMaxxx/tmax-13k-v1.1-harbor``) ships Harbor tasks already. With ``--harbor``, ``--tasks`` names its
 extracted ``tasks.zip``, and each task directory with a ``task.toml`` becomes one seed (:func:`harbor_task_seed`): its
-instruction, environment and verifier as they are, its own timeouts and environment settings, the tool steps added
-to its Dockerfile, and the same do-nothing ``solution/solve.sh``. Its verifier is binary: 1 when every test
+instruction, environment and verifier as they are, its own timeouts and environment settings with runner variable
+references removed, the tool steps added to its Dockerfile, and the same do-nothing ``solution/solve.sh``.
+Its verifier is binary: 1 when every test
 passes. A task that the v1.1 audit did not validate, one with a known verifier defect, one whose answer leak kept its
 original image, or one with a binary file is refused.
 
@@ -42,9 +43,11 @@ import json
 import re
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from harbor.utils.env import embedded_env_var_templates, is_env_template
 
 from recipes.beta.autoenvscaling.recipe.src.admission import FILE_PATTERN
 from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, write_harbor_task
@@ -278,12 +281,21 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
     return task, definition
 
 
+def strip_host_references(table: dict[str, object], key: str, is_reference: Callable[[str], object]) -> None:
+    """Drop assignments that Harbor would resolve using the runner's environment."""
+    values = table.get(key)
+    if isinstance(values, dict):
+        table[key] = {
+            name: value for name, value in values.items() if not (isinstance(value, str) and is_reference(value))
+        }
+
+
 def harbor_task_seed(task_dir: Path) -> HarborTask:
     """The seed task of one TMax v1.1 Harbor task directory. Raises ``ValueError`` for a task it refuses.
 
     The task keeps its instruction, its environment and its verifier; its Dockerfile gains the tool steps, and its
-    solution does nothing. Its ``[agent]``, ``[verifier]`` and ``[environment]`` tables stay as the v1.1 audit
-    validated them.
+    solution does nothing. It keeps the audited execution settings except for the build timeout, the network
+    setting's spelling and references to runner variables in environment assignments and MCP headers.
     """
     for required in ("task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh"):
         if not (task_dir / required).is_file():
@@ -310,12 +322,24 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
     metadata: dict[str, object] = {"tmax_task": task_dir.name, "tmax_release": "v1.1"}
     metadata.update({key: audit[key] for key in HARBOR_METADATA_KEYS if isinstance(audit.get(key), str)})
     environment_config = dict(config.get("environment", {}))
-    # Harbor 0.23, which reef reads, names the network setting network_mode; v1.1's newer schema says allow_internet.
+    verifier_config = dict(config.get("verifier", {}))
+    strip_host_references(environment_config, "env", is_env_template)
+    strip_host_references(verifier_config, "env", is_env_template)
+    verifier_environment = verifier_config.get("environment")
+    if isinstance(verifier_environment, dict):
+        strip_host_references(verifier_environment, "env", is_env_template)
+    # Harbor also resolves embedded references in the agent's task-supplied MCP headers.
+    mcp_servers = environment_config.get("mcp_servers")
+    if isinstance(mcp_servers, list):
+        for server in mcp_servers:
+            if isinstance(server, dict):
+                strip_host_references(server, "headers", embedded_env_var_templates)
+    # Normalize the older allow_internet setting to network_mode.
     if "allow_internet" in environment_config:
         environment_config["network_mode"] = "public" if environment_config.pop("allow_internet") else "no-network"
     task_config = {
         "agent": dict(config.get("agent", {})),
-        "verifier": dict(config.get("verifier", {})),
+        "verifier": verifier_config,
         "environment": {**environment_config, "build_timeout_sec": HARBOR_BUILD_TIMEOUT_SEC},
     }
     try:

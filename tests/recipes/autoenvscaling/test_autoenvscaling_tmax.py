@@ -151,6 +151,44 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
 
 
 @pytest.mark.unit
+def test_imported_harbor_settings_keep_literals_and_drop_runner_references(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    source = harbor_task(tasks, "task_000007_ab12cd34") / "task.toml"
+    with source.open("a", encoding="utf-8") as config:
+        config.write(
+            """
+[environment.env]
+MODE = "test"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[verifier.env]
+MODE = "verify"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR:-fallback}"
+
+[verifier.environment.env]
+MODE = "separate"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[[environment.mcp_servers]]
+name = "example"
+url = "https://example.invalid/mcp"
+
+[environment.mcp_servers.headers]
+X-Mode = "test"
+X-Imported = "prefix ${REEF_TEST_RUNNER_VAR}"
+"""
+        )
+
+    seeds = tmp_path / "seeds"
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(seeds)]) == 0
+    task = read_harbor_task(seeds / "task-000007-ab12cd34")
+    assert task.config["environment"]["env"] == {"MODE": "test"}
+    assert task.config["verifier"]["env"] == {"MODE": "verify"}
+    assert task.config["verifier"]["environment"]["env"] == {"MODE": "separate"}
+    assert task.config["environment"]["mcp_servers"][0]["headers"] == {"X-Mode": "test"}
+
+
+@pytest.mark.unit
 def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     harbor_task(tasks, "task_000001_aaaaaaaa", status="not_validated")
