@@ -7,8 +7,8 @@ import multiprocessing
 import subprocess
 import sys
 import textwrap
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event
@@ -604,6 +604,31 @@ def test_no_record_lands_after_the_archive_of_another_service_returned(
         with pytest.raises(ScenarioDeletedError):
             replica.append_record(record("i3"))
         assert control.data.read("acme", "math/i3") is None
+
+
+def test_an_append_that_starts_during_an_archive_of_its_storage_waits_and_lands_nowhere(
+    open_durable_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The storage kept the record store of the scenario. An append of the same storage that starts while the storage
+    archives the scenario waits for the archive, and is then refused, as the append of a session is."""
+    appends: list[Future[AppendResult]] = []
+    with closing(open_durable_storage()) as storage, ThreadPoolExecutor(1) as pool:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+        storage.append_record(record("i1"))
+        delete_scenario = storage.data.delete_scenario
+
+        def delete_during_an_append(owner: str, scenario: str) -> int:
+            appends.append(pool.submit(storage.append_record, record("i2")))
+            # An append that does not wait lands in this time.
+            with suppress(TimeoutError):
+                appends[0].result(timeout=0.5)
+            return delete_scenario(owner, scenario)
+
+        monkeypatch.setattr(storage.data, "delete_scenario", delete_during_an_append)
+        storage.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            appends[0].result(timeout=10)
+        assert storage.data.read("acme", "math/i2") is None
 
 
 def test_a_storage_keeps_the_record_stores_of_the_last_scenarios_until_it_closes(

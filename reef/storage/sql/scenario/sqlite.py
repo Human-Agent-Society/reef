@@ -385,10 +385,12 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 raise
 
     def holds_scenario(self, scenario: str) -> bool:
-        self._ensure_open()
-        if self._directory is None:
-            return scenario in self._memory_settings
-        return (self._directory / f"{self._scenario_key(scenario)}.sqlite3").exists()
+        # The lock makes an archive of this storage end first.
+        with self._lock:
+            self._ensure_open()
+            if self._directory is None:
+                return scenario in self._memory_settings
+            return (self._directory / f"{self._scenario_key(scenario)}.sqlite3").exists()
 
     def stored_records(self, scenario: str) -> ItemRecordStore | None:
         with self._lock:

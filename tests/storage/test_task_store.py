@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import tempfile
 import tracemalloc
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -276,6 +276,49 @@ def test_task_reads_read_the_stored_state_without_a_session(open_durable_storage
         writer.archive("math")
         with pytest.raises(ScenarioDeletedError), storage.task_reads("math"):
             pass
+
+
+def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(open_durable_storage, monkeypatch):
+    """A read of the same storage that starts while the storage archives the scenario waits for the archive, and then
+    finds the scenario deleted, as a session does. So the round check of a script refuses its call."""
+    reads: list[Future[str | None]] = []
+
+    def read() -> str | None:
+        with storage.task_reads("math") as tasks:
+            return tasks.open("runs").state_document("run-1")
+
+    with closing(open_durable_storage()) as storage, ThreadPoolExecutor(1) as pool:
+        with closing(storage.open("math")) as session:
+            session.tasks.open("runs").write_state_document(key="run-1", document="running")
+        delete_scenario = storage.data.delete_scenario
+
+        def delete_during_a_read(owner: str, scenario: str) -> int:
+            reads.append(pool.submit(read))
+            # A read that does not wait finds the run in this time.
+            with suppress(TimeoutError):
+                reads[0].result(timeout=0.5)
+            return delete_scenario(owner, scenario)
+
+        monkeypatch.setattr(storage.data, "delete_scenario", delete_during_a_read)
+        storage.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            reads[0].result(timeout=10)
+
+
+def test_a_postgres_task_read_is_refused_once_the_storage_closes(postgres_config, tmp_path):
+    url, schema = postgres_config
+    storage = PostgresScenarioStorage(url, tmp_path, schema=schema)
+    with closing(storage.open("math")):
+        pass
+    with ThreadPoolExecutor(1) as pool:
+        # An operation in progress holds the close, which refuses each new use of the storage.
+        with storage.operation("other"):
+            closed = pool.submit(storage.close)
+            with storage.condition:
+                storage.condition.wait_for(lambda: storage.closing, timeout=10)
+            with pytest.raises(RuntimeError, match="closed"), storage.task_reads("math"):
+                pass
+        closed.result(timeout=10)
 
 
 def test_postgres_task_reads_are_one_snapshot_that_waits_for_no_writer(postgres_config, tmp_path):

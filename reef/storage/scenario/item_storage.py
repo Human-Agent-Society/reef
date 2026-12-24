@@ -82,7 +82,8 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
     @abstractmethod
     def holds_scenario(self, scenario: str) -> bool:
         """Whether the storage holds settings of ``scenario`` now. It does not before the first write of them and after
-        an archive, also one of another process. ``RuntimeError`` after ``close``."""
+        an archive, also one of another process. An ``archive`` of the scenario in this storage ends first, so an
+        append does not land during it. ``RuntimeError`` after ``close``."""
 
     @abstractmethod
     def stored_records(self, scenario: str) -> ItemRecordStore | None:
