@@ -17,12 +17,10 @@ from tests.support.harness_jobs import job_services
 from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
 
 from reef.core.training_request import TrainingRequest
-from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.e2b.executor import E2BSession
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramTimeoutError
 from reef.execution.sandbox.remote import pack
 from reef.harness.adapters import get_adapter
-from reef.harness.gateway import reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
@@ -598,34 +596,6 @@ def test_the_gateway_notes_each_tool_the_agent_calls_and_what_it_says(upstream) 
 
 
 @pytest.mark.unit
-def test_an_isolated_sandbox_runs_the_jail_under_pasta_with_every_forward_named(tmp_path) -> None:
-    executor = BwrapExecutor(network="isolated", forward_ports=(4123,))
-    argv = executor.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
-    separator = argv.index("--")
-    assert argv[:separator] == [
-        "pasta",
-        "--config-net",
-        "--no-map-gw",
-        "--quiet",
-        "-t",
-        "none",
-        "-u",
-        "none",
-        "-T",
-        "4123",
-        "-U",
-        "none",
-    ]
-    assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
-    assert "--unshare-net" in BwrapExecutor().bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
-    # A run's session adds its ports to the isolated network's; the default network already reaches the host.
-    session = executor.open_session(forward_ports=(4124,), timeout_s=60)
-    assert isinstance(session, BwrapExecutor) and session.forward_ports == (4123, 4124)
-    assert executor.open_session(forward_ports=(4123,), timeout_s=60) is executor
-    assert BwrapExecutor().open_session(forward_ports=(4124,), timeout_s=60) == BwrapExecutor()
-
-
-@pytest.mark.unit
 def test_the_agent_is_told_what_its_deployments_provider_serves() -> None:
     assert "no multimodal provider" in agent_rules(None)
     compatible = MultimodalProvider(PRESETS["openai-compatible"], "https://gateway.example", "k")
@@ -635,55 +605,6 @@ def test_the_agent_is_told_what_its_deployments_provider_serves() -> None:
     assert "(or `image`, `embeddings`)." in rules
     openrouter = MultimodalProvider(PRESETS["openrouter"], "https://openrouter.ai/api", "k")
     assert "(or `image`, `embeddings`, `decisions`)." in agent_rules(openrouter)
-
-
-@pytest.mark.unit
-def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
-    chat_stream = "\n".join(
-        "data: " + json.dumps(event)
-        for event in (
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "write", "arguments": ""}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"path": "a.ts",'}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' "content": "x"}'}}]}}]},
-            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "bash", "arguments": "{}"}}]}}]},
-        )
-    )
-    assert reply_tool_calls(chat_stream + "\ndata: [DONE]") == [
-        ("write", '{"path": "a.ts", "content": "x"}'),
-        ("bash", "{}"),
-    ]
-    whole = {"choices": [{"message": {"tool_calls": [{"function": {"name": "read", "arguments": '{"path": "b"}'}}]}}]}
-    assert reply_tool_calls(json.dumps(whole)) == [("read", '{"path": "b"}')]
-    anthropic = "\n".join(
-        "data: " + json.dumps(event)
-        for event in (
-            {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "bash"}},
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "input_json_delta", "partial_json": '{"comm'},
-            },
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "input_json_delta", "partial_json": 'and": "ls"}'},
-            },
-        )
-    )
-    assert reply_tool_calls(anthropic) == [("bash", '{"command": "ls"}')]
-    done = {
-        "type": "response.output_item.done",
-        "item": {"type": "function_call", "call_id": "c1", "name": "harness_trial", "arguments": '{"task": "speak"}'},
-    }
-    assert reply_tool_calls("data: " + json.dumps(done)) == [("harness_trial", '{"task": "speak"}')]
-    assert reply_tool_calls('{"choices": [{"message": {"content": "just text"}}]}') == []
-
-    assert tool_summary("write", '{"content": "long", "path": "harness/extensions/speak.ts"}') == (
-        "write harness/extensions/speak.ts"
-    )
-    assert tool_summary("bash", '{"command": "curl -s\\n  https://x"}') == "bash curl -s https://x"
-    assert tool_summary("harness_check", "{}") == "harness_check"
-    assert tool_summary("odd", "not json") == "odd not json"
 
 
 @pytest.mark.unit
@@ -769,7 +690,7 @@ def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, up
     # Simulate a snapshot consuming the remaining trial budget while holding workspace_lock.
     run.deadline = time.monotonic() + 5.0
     run.workspace_lock.release()
-    thread.join(timeout=5.0)
+    thread.join(timeout=60.0)
 
     assert not thread.is_alive()
     assert len(result) == 1

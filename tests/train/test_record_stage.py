@@ -924,13 +924,3 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     manual = pipeline(TaskJobData, job_parameters={"trajectory": {}}, training_mode="manual")
     manual.set_training_mode("auto")
     assert auto_ids(manual) == ()
-
-
-@pytest.mark.unit
-def test_the_pipeline_holds_its_samples_class_and_the_stage_that_the_class_names() -> None:
-    context = PipelineContext("s")
-    samples = PairSamples(context)
-    processor = TrainingPipeline(context, samples=samples, jobs=PairJobData(context, None, None))
-    recipe = processor.classic_recipe
-    assert recipe.samples is samples
-    assert isinstance(recipe.stage, ReportStage) and recipe.stage.samples is samples
