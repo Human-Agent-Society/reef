@@ -61,6 +61,9 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
     )
     assert parameters.dataset == DatasetSettings(Path("/d.jsonl"), 2)
     assert parameters.harbor is None
+    assert SlimeJobParameters.from_parameters(
+        {"objective": "sft", "harbor": {**HARBOR, "max_failed_fraction": 0.5}}
+    ).harbor == HarborSettings(**HARBOR, max_failed_fraction=0.5)
 
 
 @pytest.mark.parametrize(
@@ -75,6 +78,11 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
         ({"dataset": {"path": "relative.jsonl"}}, "dataset.path must be an absolute path"),
         ({"dataset": {"path": "/d.jsonl", "shuffle": True}}, "dataset parameter is an object"),
         ({"harbor": {"verifier_timeout_reward": float("inf")}}, "verifier_timeout_reward must be a finite number"),
+        ({"harbor": {"max_failed_fraction": 0}}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"harbor": {"max_failed_fraction": 1}}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"harbor": {"max_failed_fraction": float("nan")}}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"harbor": {"max_failed_fraction": float("inf")}}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"harbor": {"max_failed_fraction": True}}, "max_failed_fraction must be a number between 0 and 1"),
         ({"harbor": None}, "needs the harbor parameter as an object"),
         ({"harbor": {"n_samples_per_prompt": 4}}, r"harbor parameter takes no \['n_samples_per_prompt'\]"),
         ({"harbor": {"rollouts_per_task": 4}}, r"harbor parameter takes no \['rollouts_per_task'\]"),
@@ -133,6 +141,9 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "algorithm_options": {"": 1}}), "an option has a name"
     assert not task.is_valid({**complete, "options": {"micro-batch-size": 1}}), "the deployment sets the layout"
     assert not task.is_valid({**complete, "options": {"lr": [1]}}), "a flag's value is a scalar"
+    for fraction, valid in ((0.5, True), (None, True), (0, False), (1, False), (True, False), ("half", False)):
+        harbor = {**HARBOR, "max_failed_fraction": fraction}
+        assert task.is_valid({"objective": "sft", "harbor": harbor}) == valid, fraction
 
 
 def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:

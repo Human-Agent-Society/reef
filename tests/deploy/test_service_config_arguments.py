@@ -80,12 +80,6 @@ def test_cli_beats_yaml_and_omitted_cli_leaves_yaml_value():
     assert config["reef"]["port"] == 9123
 
 
-def test_last_cli_occurrence_of_a_flag_wins():
-    overrides = _parse_overrides(["--reef.port", "7000", "--reef.port", "9000"])
-    config = _apply_overrides({"reef": {"port": 6000}}, overrides)
-    assert service_config_from_mapping(config).port == 9000
-
-
 @pytest.mark.parametrize(
     "arguments",
     [

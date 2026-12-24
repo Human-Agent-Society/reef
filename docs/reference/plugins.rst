@@ -26,7 +26,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 4
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
-     - 2
+     - 3
    * - `harbor_task`_
      - A Harbor task: its directory, and the lab and the agent of its rollouts.
      - 1
@@ -168,7 +168,7 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_instance_id``, ``check_expected_instances``, ``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 
@@ -185,12 +185,14 @@ Import from ``reef.plugins.data_store``.
 evaluation
 ----------
 
-The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a harness (``PolicyHarness``) and a model (``PolicyModel``). The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
+The evaluation service prepares the sandbox templates of each task with a ``TaskTemplateBuilder``, runs each rollout in a ``TaskLab``, and shows each finished trial to the deployment's ``TrialObserver`` before it removes the trial's directory. A ``RolloutPreparer`` prepares each attempt of a rollout before its trial, and ends the preparation after the score. It gives a ``PreparedRollout``: the harness that the attempt runs, and the lab around its trial. No setting selects a preparer. A deployment that builds its own ``EvaluationRolloutWorker`` (``reef.plugins.work_queue``) gives it to the worker as ``rollout_preparer``. ``ArtifactEvaluationRequest`` is the request of one evaluation, and ``PolicyEvaluation`` its result for a harness (``PolicyHarness``) and a model (``PolicyModel``). ``ROLLOUT_FAILURE_CAUSES`` lists the names that ``EvaluationReads`` gives as the ``cause`` of a rollout with no score. The ``harness`` kind holds ``ModelCalls``, the budget and the record of the model calls of one run.
 
 Import from ``reef.plugins.evaluation``.
 
 **Base classes to implement**
 
+- ``RolloutPreparer``: Prepares each attempt of an evaluation rollout before its trial runs, and ends the preparation after it.
+  Abstract: ``prepare``.
 - ``TaskTemplateBuilder``: Makes the sandbox templates of one task ready, so that the task's trials only start sandboxes.
   Abstract: ``build_for_version``.
 - ``TrialObserver``: Reads each trial of the evaluation service before the worker removes its directory.
@@ -206,15 +208,15 @@ Import from ``reef.plugins.evaluation``.
 
 **Other classes and values**
 
-``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``ReefEvalLab``, ``RolloutRow``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``VerifierRewardScorer``.
+``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationRollout``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``Message``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``PreparedRollout``, ``ReefEvalLab``, ``RolloutRow``, ``ServedArtifact``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``TreeHarnessSpec``, ``VerifierRewardScorer``.
 
 **Constants**
 
-``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
+``ROLLOUT_FAILURE_CAUSES``, ``SERVICE_FAILURE_SHARE``, ``TEMPLATE_BUILD_SLOTS``.
 
 **Errors**
 
-``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
+``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
 
 harbor_task
 -----------
@@ -334,7 +336,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``Activate``, ``KeepInactive``, ``Plugin``, ``PluginReference``, ``PluginSettings``.
+``Plugin``, ``PluginReference``.
 
 **Constants**
 

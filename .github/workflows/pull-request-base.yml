@@ -12,7 +12,10 @@ permissions: {}
 
 jobs:
   base-is-main:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # Most events of a pull request, such as an edit of its description, have the right base. The job then needs no
+    # runner: GitHub shows it as skipped, which also replaces an earlier failure.
+    if: github.base_ref != 'main'
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require main as the base branch

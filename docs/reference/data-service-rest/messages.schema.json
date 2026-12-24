@@ -2322,6 +2322,27 @@
           "additionalProperties": {
             "$ref": "#/$defs/JsonValue"
           }
+        },
+        "set_instances": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "benchmark",
+              "trajectory_set"
+            ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
         }
       },
       "required": [
@@ -3121,7 +3142,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.plugins.samples:InferenceSamples",
+            "samples": "my_package.samples:MySamples",
             "samples_config": {},
             "report_type": null,
             "sets": [
@@ -3141,7 +3162,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.plugins.samples:GeneratedTaskSamples",
+            "samples": "my_package.samples:MyTaskSamples",
             "samples_config": {},
             "report_type": null,
             "generation": 0,
@@ -3356,7 +3377,7 @@
           "payload": {
             "component": "weights",
             "trainer": "",
-            "samples": "reef.plugins.samples:GeneratedTaskSamples",
+            "samples": "my_package.samples:MyTaskSamples",
             "samples_config": {},
             "report_type": null,
             "generation": null,

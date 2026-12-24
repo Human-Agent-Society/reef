@@ -38,7 +38,7 @@ class EvaluationSettings(Settings):
     count ≥ 0. ``collector`` needs ``collect_failures``. ``agent_host`` is a
     non-empty host name or address: an agent that plays a Harbor task in the
     task's container reaches Reef's model route there.
-    Purpose: the harness recipe parses it, and the harness training component
+    Purpose: ``HarnessJobSettings`` holds it, and the harness training component
     builds the evaluator, the task source and the publication policy from it.
     """
 

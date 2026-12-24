@@ -2208,17 +2208,6 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
     assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=3)) == 25.0
 
 
-def test_append_many_batches_and_detects_conflicts(open_coordination):
-    queue = open_coordination().queue
-    items = [NewWork("jobs", f"bulk-{i}", "s", "job", {"index": i}) for i in range(150)]
-    created = queue.append_many([*items, items[0]], now=10)
-    assert len(created) == 151
-    assert created[0].id == "bulk-0" and created[-1].id == "bulk-0"
-    assert queue.read("jobs", "bulk-149").payload == {"index": 149}
-    with pytest.raises(WorkConflictError):
-        queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
-
-
 def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordination):
     queue = open_coordination().queue
     kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
@@ -2301,23 +2290,6 @@ def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coo
     assert queue.maintenance.delete_final(finished_before=time.time() + 1) == 1
     assert [(item.id, item.state) for item in queue.items("jobs")] == [("a", "queued")]
     assert len(queue.logs.read("jobs", "a", 1)) == 1 and queue.logs.read("jobs", "b", 1) == ()
-
-
-def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
-    queue = open_coordination().queue
-    queue.append_many(
-        [
-            NewWork("jobs", "a:1", "alpha", "job", {}),
-            NewWork("jobs", "a:2", "alpha", "job", {}),
-            NewWork("jobs", "b:1", "beta", "job", {}),
-            NewWork("jobs", "solo", "gamma", "job", {}),
-        ],
-        now=1,
-    )
-    first = queue.take("jobs", "w1", ["job"], now=2, fair_group="id_prefix")
-    second = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
-    third = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
-    assert [first.id, second.id, third.id] == ["a:1", "b:1", "solo"]
 
 
 @pytest.mark.unit

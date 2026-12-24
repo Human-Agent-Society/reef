@@ -41,16 +41,6 @@ Samples classes, each with its stage:
   trajectory's calls (``reef.core.trajectory.index``). The default sample is the trajectory with the report's score;
   a recipe overrides ``make_sample``, and its ``ReportGrouping`` decides which reports train and how they form
   groups.
-* ``InferenceSamples`` (``traces.py``): a ``TrajectorySamples`` whose every call is its own run: each recorded request,
-  as served, into one unscored trace sample, for harness evolution without reports. ``FinishedRunSamples``, in the
-  same module, keeps only the calls that end a run with a final reply.
-* ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
-  teacher's request (``TeacherRequest``), which the training component renders with the chat template.
-  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request.
-* ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
-  its target response.
-* ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by
-  itself, with the time of its last call; SAO's examples use it.
 * ``GeneratedTaskSamples`` (subpackage ``generated_tasks``): the samples class of the generated-task method: new
   Harbor tasks from a description and, optionally, from recorded sessions.
   Its stage gives each published train task to the pipeline (``made_samples``), which stores it as a sample; the
@@ -69,9 +59,7 @@ Values and shared parts:
   report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
   sample.
 
-The subpackage ``generator``, which this module does not import, is the generator process. It runs the slow steps
-that need containers (the designer prompt, the authoring rules, the oracle check, and the task rollouts) in a
-process beside the Reef server.
+The subpackage ``generator``, which this module does not import, holds the client that calls a task generator over HTTP.
 
 The subpackage ``generated_tasks`` holds ``GeneratedTaskSamples``, the task generator contract, the generation
 runner, the training pool and the task results. It also reads and writes the scenario's task store

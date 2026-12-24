@@ -30,8 +30,7 @@ class TraceJobDataSettings(JobsSettings):
     evaluation_split: bool = config_option(
         False,
         help=(
-            "Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on. "
-            "A harness recipe sets it from evolution.evaluation.imported_tasks."
+            "Whether each job names the task paths of the scenario's eval split, which a harness step evaluates on."
         ),
     )
 
@@ -40,15 +39,15 @@ class TraceJobData(DistillJobData):
     """Put trace samples into job data unmodified; the backends consume them without more processing.
 
     Values: as ``DistillJobData``, except that ``job_samples`` defaults to 1,
-    so each trace starts a step unless the recipe file sets
-    ``recipe.jobs.job-samples``.
+    so each trace starts a step unless its settings
+    name another number.
     In ``manual`` a queued request takes the samples that it names,
     possibly none, so the method reads the request beside them. Uploaded ATIF trajectories are trace samples too
     (``accepts_trajectories``): a step reads each one as a client's trace.
 
     ``job_parameters(data, evaluation_tasks)`` is the stage's parameters (``Jobs.job_parameters``); data with no sample, such as a
-    request's, takes the recipe's parameters of trajectory jobs, since a harness recipe gives every kind the same
-    (``HarnessEvolutionRecipe.parameters_by_kind``), with the request's parameters over them (``request_over_recipe``). It adds what a harness step reads beside its data:
+    request's, takes the parameters of trajectory jobs, with the request's parameters over them
+    (``request_over_recipe``). It adds what a harness step reads beside its data:
     ``request``, the job's training request (``request_parameter``), or None; and, with ``evaluation_split``,
     ``evaluation_tasks``, the task paths of the eval split of the scenario's imported tasks in arrival order, which
     the step evaluates on instead of its configured tasks. Control reads those paths and passes them
@@ -103,21 +102,4 @@ class TraceJobData(DistillJobData):
         return parameters
 
 
-class TrainTaskJobData(TraceJobData):
-    """``TraceJobData`` that also trains the scenario's imported train tasks: offline harness evolution.
-
-    Values: as ``TraceJobData``, and the stage accepts imported tasks
-    (``accepts_imported_tasks``). Each imported ``train`` task is a buffer
-    sample, in upload order. One job's data holds samples of one kind, so a
-    step either reads traces or rolls out train tasks; ``job_samples`` and
-    ``buffer_size`` set how many tasks one step rolls out. The scenario's training
-    state counts how many jobs held each task, and ``auto`` trains a task once.
-    Purpose: a deployment names the class in ``pipeline.jobs`` for an
-    offline run. The harness backend rolls a job's tasks out on the head tree
-    before the method runs, and the method reads the runs as traces.
-    """
-
-    accepts_imported_tasks = True
-
-
-__all__ = ["TraceJobData", "TraceJobDataSettings", "TrainTaskJobData"]
+__all__ = ["TraceJobData", "TraceJobDataSettings"]

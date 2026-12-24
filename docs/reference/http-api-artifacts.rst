@@ -58,9 +58,6 @@ Lists the artifacts of a scenario, newest first.
    ``metrics`` : object
        The metrics of a training or sync row.
 
-   ``record_progress`` : object
-       ``high_water_sequence`` and ``high_water_offset`` of the records that a training step used.
-
 **Example:**
 
 .. container:: example

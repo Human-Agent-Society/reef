@@ -19,8 +19,8 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
 from reef.control.scenario.registration import ModelStart
-from reef.deploy import build_app
 from reef.deploy.server import startup as assembly
+from reef.deploy.server.services import build_app
 from reef.inference.contracts import InferenceHandler
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

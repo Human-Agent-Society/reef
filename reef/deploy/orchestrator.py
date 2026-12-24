@@ -9,9 +9,7 @@ lives in :mod:`reef.deploy.server.startup`; CLI syntax lives in :mod:`reef.deplo
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
-import re
 import resource
 import signal
 import socket
@@ -26,7 +24,6 @@ from typing import Any
 import yaml
 
 from reef.config.layout import (
-    RECIPE_SECTIONS,
     component_config_arguments,
     normalize_component_config,
     normalize_component_layout,
@@ -38,7 +35,6 @@ from reef.config.layout import (
 from reef.config.loading import interpolate_environment, load_config, recipe_source_root
 from reef.config.parsing import check_component_sections, normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
-from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import config_value, interpolate_config
 from reef.core.errors import DeployConfigError, InternalError, RuntimeConfigError
 from reef.deploy.cli import (
@@ -53,7 +49,6 @@ from reef.deploy.cli import (
 )
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_selection, validate_processes
-from reef.deploy.generator import attach_generator_process
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
 from reef.deploy.process import log_status
 from reef.deploy.stack import _Stack
@@ -138,27 +133,16 @@ class ResolvedConfig:
     weight_training: bool
 
 
-#: A ``${...}`` reference to a value of a recipe section, which a deployment file does not hold.
-RECIPE_REFERENCE = re.compile(rf"\$\{{(?:{'|'.join(RECIPE_SECTIONS)})[.}}][^}}]*\}}?")
-
-
 def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, source: str | Path) -> ResolvedConfig:
     """Resolve a public layout, its selected schemas, ``overrides`` and the environment of the file ``source``.
 
     It adds no process, starts nothing and downloads no model. Raise ``DeployConfigError`` for an invalid
-    configuration, a value that ``ServiceSettings`` refuses, an unknown override, or an override of a recipe
-    section.
+    configuration, a value that ``ServiceSettings`` refuses, or an unknown override.
     """
     resolved_config_path = Path(source).resolve()
     config = translate_layout(config)
     overrides = overrides or {}
     reject_former_settings({}, overrides)
-    for key in overrides:
-        if key.partition(".")[0] in RECIPE_SECTIONS:
-            raise DeployConfigError(
-                f"--{key} sets a recipe, and the deployment file holds none: set it in the config of the recipe "
-                "directory (docs/user-guide/recipes/recipe-directory.rst)"
-            )
     selected, source_root = _component_selection(config, overrides, resolved_config_path)
     if source_root is not None:
         log_status(f"recipe package resolves from {source_root}")
@@ -175,11 +159,6 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
                 raise DeployConfigError(f"unknown configuration flag --{key}")
         config = _apply_overrides(config, overrides, arguments=arguments)
         config = translate_references(config, arguments)
-        recipe_reference = RECIPE_REFERENCE.search(json.dumps(config))
-        if recipe_reference is not None:
-            raise DeployConfigError(
-                f"{recipe_reference[0]} refers to a recipe, and the deployment file holds none: give the value itself"
-            )
         config = interpolate_environment(config, resolved_config_path)
         # A deployment trains weights exactly when it names a training backend; ${VAR} is applied by now.
         training = bool(config_value(config, "reef", "training_backend"))
@@ -245,7 +224,6 @@ def assemble_processes(resolved: ResolvedConfig, source: str | Path) -> None:
             assemble_training_processes(resolved.config)
         else:
             assemble_provider_processes(resolved.config)
-        attach_generator_process(resolved.config)
     except DeployConfigError:
         raise
     except ValueError as exc:
@@ -355,7 +333,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     log_status(f"service: {service}")
     try:
         app = build_service_app(service, settings)
-    except (RecipeConfigError, RuntimeConfigError):
+    except RuntimeConfigError:
         raise
     except ValueError as exc:
         raise DeployConfigError(str(exc)) from exc
@@ -407,7 +385,9 @@ def _run_orchestrator(
         if any(process_executor_selection(config, process).settings.backend != "uni" for process in processes):
             raise DeployConfigError("managed routing requires uni execution for every process")
         if len(processes) != 1 or processes[0]["name"] != "reef":
-            raise DeployConfigError("managed routing requires a record-only Reef server with external providers")
+            raise DeployConfigError(
+                "managed routing requires a Reef server that trains nothing and external providers"
+            )
         routing_controller = RoutingDeploymentController(
             settings.routing_deployment, settings.routed_service(), DockerComposeRuntime()
         )

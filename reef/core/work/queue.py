@@ -327,7 +327,7 @@ class QueueContract:
     """The protocol of one work queue: its items, who adds them, and who runs them.
 
     Values: ``name`` is the queue name in the store. ``summary`` says in one sentence what the queue is for.
-    ``producers`` and ``consumers`` are non-empty tuples of service names (``reef.execution.workers.SERVICE_NAMES``):
+    ``producers`` and ``consumers`` are non-empty tuples of names (``reef.execution.workers.QUEUE_ROLES``):
     the services that add items and the services whose workers take them. ``kinds`` holds one ``WorkKind`` for each
     kind of item, and no stored kind matches two of them. ``metadata`` maps each metadata key that code writes on the
     queue's items to one sentence about its value and its readers.

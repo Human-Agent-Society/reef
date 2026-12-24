@@ -184,27 +184,6 @@ class StartJob(RecipeDecision):
 
 
 @dataclass(frozen=True)
-class CallModel(RecipeDecision):
-    """Call the model ``model`` with the chat request ``request``; the result arrives as ``CallFinished(call_id)``.
-
-    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``model`` is the non-empty name of a model that
-    the deployment configures. ``request`` is the JSON body of an OpenAI chat completion request.
-    """
-
-    kind: ClassVar[str] = "call_model"
-    call_id: str
-    model: str
-    request: Mapping[str, Any]
-
-    def __post_init__(self) -> None:
-        check_name(self.call_id, "call_id")
-        check_name(self.model, "model")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {"call_id": self.call_id, "model": self.model, "request": dict(self.request)}
-
-
-@dataclass(frozen=True)
 class RequestSamples(RecipeDecision):
     """Ask the samples service for the samples of the record sets ``sets``; the results arrive as ``SamplesMade``.
 
@@ -478,59 +457,3 @@ class LogMetrics(RecipeDecision):
 #: What a recipe answers an event with: a decision of this module, or an answer to an event of an artifact
 #: (``reef.core.activation``).
 type RecipeAnswer = RecipeDecision | Activate | KeepInactive
-
-
-def decision_from_json(value: Mapping[str, Any]) -> RecipeAnswer:
-    """The decision that ``to_json`` of a ``RecipeAnswer`` wrote as ``value``.
-
-    Raise ``ValueError`` for an unknown ``kind``, and ``KeyError``, ``TypeError`` or ``ValueError`` for malformed fields.
-    """
-    kind = value["kind"]
-    if kind == MakeSamples.kind:
-        return MakeSamples(
-            tuple(value["record_ids"]), tuple(SampleSet.from_json(entry) for entry in value["sets"]), value["stale"]
-        )
-    if kind == MakeNamedSample.kind:
-        return MakeNamedSample(value["name"], sample_from_dict(value["sample"]), value["stale"])
-    if kind == SkipRecords.kind:
-        return SkipRecords(tuple(value["record_ids"]), value["reason"])
-    if kind == MarkStale.kind:
-        return MarkStale(tuple(value["sample_ids"]))
-    if kind == StartJob.kind:
-        return StartJob(JobPlan.from_json(value["plan"]), dict(value["parameters"]), value["request_id"])
-    if kind == Activate.kind:
-        return Activate(value["artifact_id"])
-    if kind == KeepInactive.kind:
-        return KeepInactive(value["artifact_id"])
-    if kind == CallModel.kind:
-        return CallModel(value["call_id"], value["model"], dict(value["request"]))
-    if kind == RequestSamples.kind:
-        return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
-    if kind == GenerateTasks.kind:
-        return GenerateTasks(value["call_id"], dict(value["request"]))
-    if kind == ProcessTrajectories.kind:
-        return ProcessTrajectories(value["call_id"], dict(value["request"]), deadline=value.get("deadline"))
-    if kind == RequestTraining.kind:
-        return RequestTraining(
-            value["call_id"],
-            dict(value["request"]),
-            value.get("cancel_request_id", None),
-            deadline=value.get("deadline"),
-        )
-    if kind == StartEvaluation.kind:
-        return StartEvaluation(
-            value["call_id"], dict(value["request"]), value.get("cancel", False), deadline=value.get("deadline")
-        )
-    if kind == SaveTaskResults.kind:
-        return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
-    if kind == StorePublishedTasks.kind:
-        return StorePublishedTasks(tuple(TaskToStore.from_json(entry) for entry in value["tasks"]))
-    if kind == WriteTaskDocuments.kind:
-        return WriteTaskDocuments(tuple((entry["key"], entry["text"]) for entry in value["documents"]))
-    if kind == WithdrawSamples.kind:
-        return WithdrawSamples(tuple(value["sample_ids"]))
-    if kind == PutState.kind:
-        return PutState(value["key"], value["value"])
-    if kind == LogMetrics.kind:
-        return LogMetrics(value["namespace"], dict(value["values"]))
-    raise ValueError(f"unknown recipe decision kind {kind!r}")
