@@ -271,10 +271,14 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
         ),
     )
     monkeypatch.setattr(
-        client_module, "create_full_training_client", lambda sdk, service, model: created.append(model) or trainer
+        client_module,
+        "create_full_training_client",
+        lambda sdk, service, model, *, timeout_seconds: created.append(model) or trainer,
     )
     unloaded = []
-    monkeypatch.setattr(client_module, "unload_model", lambda sdk, holder, model_id: unloaded.append(model_id))
+    monkeypatch.setattr(
+        client_module, "unload_model", lambda sdk, holder, model_id, *, timeout_seconds: unloaded.append(model_id)
+    )
     infos = []
     service = SimpleNamespace(
         create_rest_client=lambda: SimpleNamespace(
@@ -388,30 +392,33 @@ def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monke
 
     monkeypatch.setattr(client_module, "post_request", create_model)
     service = SimpleNamespace(holder=SessionHolder(info))
-    trainer = client_module.create_full_training_client(tinker, service, MODEL)
+    trainer = client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
     assert sent == [("/api/v1/create_model", MODEL, {"type": "full"})]
     assert isinstance(trainer, tinker.TrainingClient) and trainer.model_id == "model-7"
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("unload_fails", [False, True])
-def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_fails) -> None:
+@pytest.mark.parametrize(
+    "unload_error", [None, TimeoutError(), ValueError("Error retrieving result: no such model with status 404")]
+)
+def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_error) -> None:
     tinker = pytest.importorskip("tinker")
     sent = []
 
-    def answer(sdk, holder, path, body, response_type):
+    def answer(sdk, holder, path, body, response_type, *, timeout_seconds=None):
         sent.append((path, body.get("model_id")))
         if path == "/api/v1/create_model":
             return sdk.types.CreateModelResponse(model_id="model-7")
-        if unload_fails:
-            raise tinker.TinkerError("the engine is gone")
+        assert timeout_seconds == 5
+        if unload_error is not None:
+            raise unload_error
         return sdk.types.UnloadModelResponse(model_id="model-7")
 
     monkeypatch.setattr(client_module, "post_request", answer)
     service = SimpleNamespace(holder=SessionHolder(LookupError("no description")))
     # The job reports why it has no client, also when the unload fails.
     with pytest.raises(LookupError, match="no description"):
-        client_module.create_full_training_client(tinker, service, MODEL)
+        client_module.create_full_training_client(tinker, service, MODEL, timeout_seconds=5)
     assert sent == [("/api/v1/create_model", None), ("/api/v1/unload_model", "model-7")]
 
 
