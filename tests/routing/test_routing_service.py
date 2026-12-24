@@ -400,7 +400,9 @@ def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
                                     "stream": stream,
                                 },
                             )
-                            assert response.status == 200 and "ok" in await response.text()
+                            body = await response.text()
+                            assert response.status == 200 and '"content": "ok"' in body
+                            assert body.endswith("data: [DONE]\n\n") == stream
                         session = connections.session
                         assert session is not None and session.connector is not None
                         assert session.connector.limit == 4
