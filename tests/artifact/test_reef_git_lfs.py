@@ -151,6 +151,52 @@ def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("prefix", ["", "git+lfs://"])
+def test_snapshot_rejects_option_shaped_selectors_before_git(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    backend = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )("agent")
+
+    def unexpected_git(*args: str) -> str:
+        pytest.fail(f"invalid snapshot selector reached Git: {args}")
+
+    monkeypatch.setattr(backend._workspace.client, "git", unexpected_git)
+    with pytest.raises(ArtifactNotFoundError, match="snapshot does not exist"):
+        backend.resolve_snapshot(prefix + "--invalid-revision")
+    with pytest.raises(ArtifactPublicationError, match="invalid snapshot revision"):
+        backend._workspace.ensure_commit("--invalid-revision")
+
+
+@pytest.mark.integration
+def test_snapshot_resolves_remote_branch_and_annotated_tag(tmp_path: Path, fake_git_lfs: None) -> None:
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")(
+        "agent"
+    )
+    root = backend.register(root_tree(tmp_path / "root"), metadata={})
+    run_git("-C", str(remote), "update-ref", "refs/heads/snapshot-branch", root.revision)
+    run_git(
+        "-C",
+        str(remote),
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "tag",
+        "-a",
+        "-m",
+        "snapshot",
+        "snapshot-tag",
+        root.revision,
+    )
+
+    assert backend.resolve_snapshot("git+lfs://snapshot-branch") == root
+    assert backend.resolve_snapshot("refs/tags/snapshot-tag") == root
+
+
+@pytest.mark.integration
 def test_each_scenario_registers_its_own_root_snapshot_with_no_parent(tmp_path: Path, fake_git_lfs: None) -> None:
     """A registration pushes a commit with no parent to the scenario's ref; a second registration of the scenario
     stores nothing and gets the winner's head; another scenario gets a distinct root. No shared ref exists."""
@@ -2053,6 +2099,7 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
     ls_remote_calls: list[str] = []
     ls_remote_many_calls: list[tuple[str, ...]] = []
     push_uploads: list[bool] = []
+    pushed_refspecs: list[str] = []
     original_ls_remote = GitWorkspace.ls_remote
     original_ls_remote_many = GitWorkspace.ls_remote_many
     original_push = GitWorkspace.push
@@ -2067,6 +2114,7 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
 
     def tracked_push(self, *refs: str, expected=None, uploads_lfs: bool = True):
         push_uploads.append(uploads_lfs)
+        pushed_refspecs.extend(refs)
         return original_push(self, *refs, expected=expected, uploads_lfs=uploads_lfs)
 
     monkeypatch.setattr(GitWorkspace, "ls_remote", tracked_ls_remote)
@@ -2075,7 +2123,12 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
 
     stored_root = backend.stored_snapshot(root.revision)
     real_components = {name: {"artifact_id": f"{name}-new-1", "metadata": {}} for name in ("weights", "harness")}
-    stored = Artifact(stored_root.ref, None, metadata={"components": real_components})
+    invalid = Artifact(SnapshotRef("--invalid-revision", None), None, metadata={"components": real_components})
+    with pytest.raises(ArtifactPublicationError, match="rev-parse"):
+        backend.bind_artifact_ids(invalid)
+    assert not pushed_refspecs
+
+    stored = Artifact(SnapshotRef(root.revision[:12], None), None, metadata={"components": real_components})
     backend.bind_artifact_ids(stored, uploads_lfs=True)
     assert ls_remote_calls == []
     assert len(ls_remote_many_calls) == 1
@@ -2083,6 +2136,7 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
         backend.artifact_ref_name(f"{name}-new-1") for name in ("weights", "harness")
     )
     assert push_uploads == [True, False]
+    assert sorted(pushed_refspecs) == sorted(f"{root.revision}:{name}" for name in ls_remote_many_calls[0])
 
     # Bind the real IDs committed in root's manifest and verify stored_tree skips raw git fetch.
     backend.bind_artifact_ids(stored_root, uploads_lfs=False)

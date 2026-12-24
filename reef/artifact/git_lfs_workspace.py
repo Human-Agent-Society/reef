@@ -778,7 +778,14 @@ class GitWorkspace:
         if expected is not None:
             name, revision = expected
             options.append(f"--force-with-lease={name}:{revision}")
-        self.client.git("push", *options, "origin", *refs)
+        self.client.git("push", *options, "--", "origin", *refs)
+
+    def resolve_commit(self, revision: str) -> str:
+        """Resolve a local revision to the full ID of a commit before using it in a refspec."""
+        commit = self.client.git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+        if not COMMIT_SHA.fullmatch(commit):
+            raise ArtifactPublicationError(f"invalid commit ID for revision {revision!r}")
+        return commit
 
     def fetch_version(self, version: str) -> str:
         """Fetch ``version`` from the remote and return its commit id.
@@ -794,6 +801,8 @@ class GitWorkspace:
         review without moving the head, has no remote commit of its own to stop
         the scan.
         """
+        if not version or version.startswith("-"):
+            raise ArtifactPublicationError(f"invalid snapshot revision: {version!r}")
         with self.lock:
             if version in self.fetched_commits:
                 try:
@@ -803,9 +812,9 @@ class GitWorkspace:
                 except ArtifactPublicationError:
                     # A new clone took the place of the old one, or Git pruned the commit.
                     self.fetched_commits.discard(version)
-            self.client.git("fetch", "origin", version)
-            self.client.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
-            commit = self.client.git("rev-parse", "FETCH_HEAD")
+            self.client.git("fetch", "--", "origin", version)
+            commit = self.resolve_commit("FETCH_HEAD")
+            self.client.git("update-ref", FETCHED_SNAPSHOT_REF, commit)
             self.fetched_commits.add(commit)
             self.remember_local_commit(commit)
             return commit
@@ -833,7 +842,7 @@ class GitWorkspace:
         """Fetch ``commits``, in groups that fit on a command line."""
         ordered = sorted(commits)
         for start in range(0, len(ordered), FETCH_BATCH_COMMITS):
-            self.client.git("fetch", "origin", *ordered[start : start + FETCH_BATCH_COMMITS])
+            self.client.git("fetch", "--", "origin", *ordered[start : start + FETCH_BATCH_COMMITS])
 
     def cache_checkout(
         self,
@@ -909,17 +918,17 @@ class GitWorkspace:
         self.client.run(("git", "remote", "add", "origin", self.repository), cwd=destination)
         self._install_lfs(destination)
         if self.local_repository is not None:
-            self.client.run(("git", "fetch", "--depth", "1", "origin", version), cwd=destination)
+            self.client.run(("git", "fetch", "--depth", "1", "--", "origin", version), cwd=destination)
         else:
             try:
                 self.client.run(
-                    ("git", "fetch", "--depth", "1", "--filter=blob:none", "origin", version), cwd=destination
+                    ("git", "fetch", "--depth", "1", "--filter=blob:none", "--", "origin", version), cwd=destination
                 )
             except ArtifactPublicationError:
                 try:
-                    self.client.run(("git", "fetch", "--depth", "1", "origin", version), cwd=destination)
+                    self.client.run(("git", "fetch", "--depth", "1", "--", "origin", version), cwd=destination)
                 except ArtifactPublicationError:
-                    self.client.run(("git", "fetch", "origin", version), cwd=destination)
+                    self.client.run(("git", "fetch", "--", "origin", version), cwd=destination)
         if paths is not None:
             self.client.run(
                 ("git", "sparse-checkout", "set", "--no-cone", *(f"/{path}" for path in paths)), cwd=destination
