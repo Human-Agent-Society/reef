@@ -3094,26 +3094,37 @@ def test_a_hold_is_made_only_while_its_expected_set_instance_is_current(store, t
     assert store.holds.hold("acme", "coding", "benchmark", "plain", "eval").item_count == 1
 
 
-def test_concurrent_creates_keep_the_set_instance_check_of_each_create(open_durable_store):
-    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
-        day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
+def test_a_stale_set_instance_in_a_shared_transaction_refuses_only_its_own_create(store, monkeypatch):
+    day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
+    writes = store.item_writes
+    batch_sizes = []
+    commit_creates = writes.commit_creates
 
-        def create(index: int) -> str:
-            # Creates of one group can share a transaction: a refused one must not refuse the others.
-            instance_id = day.instance_id if index % 2 == 0 else "other"
-            try:
-                store.create(
-                    "acme",
-                    [trajectory(f"t{index}", trajectory_sets=["day-1"])],
-                    expected_instance_ids={"trajectory_set": {"day-1": instance_id}},
-                )
-            except SetRevisionConflictError:
-                return "refused"
-            return "stored"
+    def counted(owner, batch):
+        batch_sizes.append(len(batch))
+        return commit_creates(owner, batch)
 
-        assert list(pool.map(create, range(16))) == ["stored", "refused"] * 8
-        stored = {item.item_id for item in store.query("acme", ItemFilter(kind="trajectory"))}
-    assert stored == {f"t{index}" for index in range(0, 16, 2)}
+    monkeypatch.setattr(writes, "commit_creates", counted)
+    # Three creates wait in one group, so that one transaction takes them all.
+    group = ("acme", frozenset())
+    writes.waiting[group] = [
+        writes.prepare_create(
+            "acme",
+            [trajectory(f"t{index}", trajectory_sets=["day-1"])],
+            None,
+            {"trajectory_set": {"day-1": instance_id}},
+        )
+        for index, instance_id in enumerate((day.instance_id, "other", day.instance_id))
+    ]
+    pending = list(writes.waiting[group])
+    writes.commit_group(group)
+
+    # The shared transaction fails, and each create is then written alone.
+    assert batch_sizes == [3, 1, 1, 1]
+    assert isinstance(pending[1].outcome, SetRevisionConflictError)
+    assert [item.item_id for item in pending[0].outcome + pending[2].outcome] == ["t0", "t2"]
+    assert {item.item_id for item in store.query("acme", ItemFilter(kind="trajectory"))} == {"t0", "t2"}
+    assert not writes.waiting
 
 
 def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
