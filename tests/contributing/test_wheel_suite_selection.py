@@ -37,11 +37,9 @@ def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleT
 @pytest.mark.parametrize(
     ("status", "path", "previous_path"),
     [
-        ("A", "reef/core/new.py", "reef/core/new.py"),
-        ("D", "reef/core/old.py", "reef/core/old.py"),
-        ("R", "reef/core/new.py", "reef/core/old.py"),
-        ("R", "reef/core/moved.py", "recipes/sao/moved.py"),
-        ("C", "reef/core/copy.py", "reef/core/original.py"),
+        ("A", "reef/harness/adapters/pi/new.ts", "reef/harness/adapters/pi/new.ts"),
+        ("D", "reef/harness/adapters/pi/old.ts", "reef/harness/adapters/pi/old.ts"),
+        ("R", "reef/core/table.py", "reef/core/table.yaml"),
         ("M", "reef/harness/adapters/pi/adapter.yaml", "reef/harness/adapters/pi/adapter.yaml"),
         ("M", "pyproject.toml", "pyproject.toml"),
         ("M", "third_party/reef-client", "third_party/reef-client"),
@@ -55,6 +53,29 @@ def test_changes_to_the_shipped_files_or_packaging_run_every_contract(
     result = selection.wheel_suite([selection.ChangedPath(status, path, previous_path)], {}, frozenset())
     assert result.full is True
     assert len(result.reasons) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "path", "previous_path"),
+    [
+        ("A", "reef/core/new.py", "reef/core/new.py"),
+        ("D", "reef/core/old.py", "reef/core/old.py"),
+        ("R", "reef/core/new.py", "reef/core/old.py"),
+        ("C", "reef/core/copy.py", "reef/core/original.py"),
+    ],
+)
+def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
+    selection: ModuleType, status: str, path: str, previous_path: str
+) -> None:
+    """The package job checks on every change that the wheel ships the tracked files."""
+    change = selection.ChangedPath(status, path, previous_path)
+    base = "" if status == "A" else BASE_MODULE
+    assert selection.needs_sources(change, frozenset()) is (status != "D")
+    assert selection.wheel_suite([change], {path: (base, BASE_MODULE)}, frozenset()).full is False
+    if status != "D":
+        needy = {path: (base, BASE_MODULE + "import numpy\n")}
+        assert selection.wheel_suite([change], needy, frozenset()).full is True
+        assert selection.wheel_suite([change], {}, frozenset()).full is True
 
 
 @pytest.mark.parametrize(
@@ -136,7 +157,11 @@ def test_the_script_reads_renames_from_git_and_falls_back_to_the_full_suite(
 
     git("init", "-q")
     (tmp_path / "reef").mkdir()
+    (tmp_path / "recipes").mkdir()
+    (tmp_path / "tests/packaging").mkdir(parents=True)
+    (tmp_path / "tests/packaging/wheel-tests.txt").write_text("")
     (tmp_path / "reef/example.py").write_text(BASE_MODULE * 3)
+    (tmp_path / "recipes/step.py").write_text("import numpy\n" + BASE_MODULE * 2)
     git("add", ".")
     git("commit", "-q", "-m", "base")
     base = git("rev-parse", "HEAD")
@@ -149,4 +174,11 @@ def test_the_script_reads_renames_from_git_and_falls_back_to_the_full_suite(
     assert selection.changed_paths(base) == [selection.ChangedPath("R", "reef/renamed.py", "reef/example.py")]
     assert selection.main([base]) == 0
     assert selection.main(["0" * 40]) == 0
-    assert output.read_text() == "suite=full\nsuite=full\n"
+    assert output.read_text() == "suite=skip\nsuite=full\n"
+
+    # The wheel did not ship this module before, so its unchanged import of NumPy is new to the wheel.
+    renamed = git("rev-parse", "HEAD")
+    git("mv", "recipes/step.py", "reef/step.py")
+    git("commit", "-q", "-m", "move into the package")
+    assert selection.main([renamed]) == 0
+    assert output.read_text() == "suite=skip\nsuite=full\nsuite=full\n"

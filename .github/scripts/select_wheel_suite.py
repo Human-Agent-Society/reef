@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Choose whether a pull request runs the installed-wheel contracts.
 
-The package job always builds the wheel, checks its metadata and dependency boundaries, imports it and starts it. The
-installed-wheel contracts (``tests/packaging/wheel-tests.txt``) also run tests against the installed wheel. They find
-three faults that the source suite cannot find:
+The package job always builds the wheel, checks its metadata and dependency boundaries, imports it and starts it. It also
+checks that the wheel ships exactly the files that git tracks under ``reef/``. The installed-wheel contracts (``tests/packaging/wheel-tests.txt``) also run tests against the installed wheel. They find three faults that the source
+suite cannot find:
 
 - the wheel does not ship a file that the code reads;
 - the code imports a module that the wheel does not declare as a dependency;
@@ -135,7 +135,7 @@ def runs_in_contracts(path: str, contract_modules: frozenset[str]) -> bool:
 def needs_sources(change: ChangedPath, contract_modules: frozenset[str]) -> bool:
     """Whether ``wheel_suite`` reads the base and head source of ``change``."""
     if change.path.startswith("reef/"):
-        return change.status == "M" and change.path.endswith(".py")
+        return change.status != "D" and change.path.endswith(".py")
     return change.status != "D" and runs_in_contracts(change.path, contract_modules)
 
 
@@ -164,10 +164,10 @@ def wheel_suite(
                 reasons.append(f"{change.path}: its source could not be read")
             else:
                 reasons.extend(python_change_reasons(change.path, *sources[change.path], CONTRACT_FIRST_PARTY))
-        elif change.status != "M":
-            reasons.append(f"{change.path}: status {change.status} changes the files under reef/")
-        elif not change.path.endswith(".py"):
+        elif any(path.startswith("reef/") and not path.endswith(".py") for path in paths):
             reasons.append(f"{change.path}: a file under reef/ that is not Python")
+        elif not needs_sources(change, contract_modules):
+            continue
         elif change.path not in sources:
             reasons.append(f"{change.path}: its source could not be read")
         else:
@@ -203,8 +203,12 @@ def file_at(revision: str, path: str) -> str:
 
 
 def base_source(base: str, change: ChangedPath) -> str:
-    """The source of ``change`` at ``base``: empty for an added file, the previous file for a rename or a copy."""
-    return "" if change.status == "A" else file_at(base, change.previous_path)
+    """The source of ``change`` at ``base``: the previous file for a rename or a copy, and empty for an added file.
+
+    A file that comes into ``reef/`` from another directory counts as added: the wheel did not ship it before."""
+    if change.status == "A" or (change.path.startswith("reef/") and not change.previous_path.startswith("reef/")):
+        return ""
+    return file_at(base, change.previous_path)
 
 
 def main(arguments: list[str]) -> int:

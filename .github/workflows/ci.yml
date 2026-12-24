@@ -398,6 +398,7 @@ jobs:
           python - <<'PY'
           import importlib.util
           import os
+          import subprocess
           from importlib.metadata import distribution
           from pathlib import Path
 
@@ -477,6 +478,14 @@ jobs:
           expected_backend_files.add("reef/train/__init__.py")
           expected_backend_files.add("reef/inference/__init__.py")
           installed_files = {str(path) for path in reef.files or ()}
+          # The selection of the installed-wheel contracts relies on this check (.github/scripts/select_wheel_suite.py).
+          tracked_files = set(
+              subprocess.run(
+                  ["git", "ls-files", "-z", "reef"], cwd=source_root, check=True, capture_output=True, text=True
+              ).stdout.split("\0")
+          ) - {""}
+          shipped_files = {path for path in installed_files if path.startswith("reef/") and "__pycache__" not in path}
+          assert shipped_files == tracked_files, sorted(shipped_files ^ tracked_files)
           assert expected_backend_files <= installed_files
           assert not any(path.startswith("reef/runtime/") for path in installed_files)
           assert {
