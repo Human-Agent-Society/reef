@@ -309,6 +309,17 @@ def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_not
             b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"engine failed"}}\n\n',
             "the provider reported a stream error",
         ),
+        # JSON can write each letter of a checked word as an escape.
+        (
+            "/v1/chat/completions",
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"\\u0061bort"}]}\n\n',
+            INFERENCE_ABORT_ERROR,
+        ),
+        (
+            "/v1/messages",
+            b'data: {"type":"\\u0065rror","\\u0065rror":{"type":"api_\\u0065rror","message":"engine stopped"}}\n\n',
+            "the provider reported a stream error",
+        ),
     ],
 )
 def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_event(
@@ -328,3 +339,11 @@ def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_e
     assert asyncio.run(relay.feed(plain + terminal)) is True
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain))
+
+
+def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> None:
+    terminal = b'data: {"type":"message_\\u0073top"}\n\n'
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/messages", sink, for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(terminal)) is True
+    assert relay.terminal == terminal and sink.written == []

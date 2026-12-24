@@ -28,10 +28,12 @@ WEB_SEARCH_CALL_ITEM = "web_search_call"
 #: The bytes that a frame holds when ``SSERelay`` must read its JSON: a failure or an abort (``is_error_event``,
 #: ``payload_failure``), the terminal event of a dialect (``is_terminal_sse_payload``), or the item that
 #: ``frame_for_codex_from_payload`` rewrites. Each of those checks compares a key or a string value that has one of
-#: these ASCII texts, and a JSON encoder writes ASCII letters as they are. So a frame without a match passes every
-#: check. A match can be text of the model: the relay then reads the frame, and the checks decide.
+#: these ASCII texts. JSON can also write a character of such a text as an escape, ``\u0020`` to ``\u007f``, and a
+#: custom handler can use one, so such an escape is a match. A frame without a match passes every check. A match can
+#: be text of the model: the relay then reads the frame, and the checks decide.
 CHECKED_FRAME_BYTES = re.compile(
     rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
+    rb"|\\u00[2-7]"
 )
 
 
