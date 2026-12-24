@@ -494,7 +494,7 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
         return [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
 
     # The job can end before the samples worker reads the backlog, and a close stops that worker.
-    assert became_true(lambda: newest_sample()["records/unread_count"] == 0, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
+    assert became_true(lambda: newest_sample().get("records/unread_count") == 0, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
     dispatcher.close()
     final = newest_sample()
     assert final["records/unread_count"] == 0
