@@ -26,12 +26,12 @@ many samples. It takes whole groups, so it can hold more.
 A client can also upload an ATIF trajectory. It is not a record; the recipe renders it into its training sample
 when a job takes it (``Samples.uploaded_sample``), and it waits in the store with the other samples, in store order.
 
-The trainer's record selection gives the recipe the records and the served artifacts (``Trainer.produce_samples``);
+The recipe gets the records and the served artifacts in a step (``push``, ``mark_stale``, ``produce``);
 the trainer's worker asks for each job's data. The automatic jobs leave a sample that carries a stale mark out.
 
 The path of one sample, in ``auto`` mode:
 
-1. ``Trainer.read_records`` reads a record and gives it to ``push``, which gives it to the recipe (``RecordArrived``,
+1. ``TrainerData.read_records`` reads a record and gives it to ``push``, which gives it to the recipe (``RecordArrived``,
    ``give``).
 2. The recipe decides ``MakeSamples``, now or at a later ``produce``. ``carry_out`` stores the sample
    (``write_record_samples``), and ``read_store`` holds its listing in ``held``.
@@ -56,7 +56,6 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.host import InProcessHost, RecipeHost
 from reef.control.recipe.interface.algorithm import RecipeAlgorithm
 from reef.control.recipe.interface.decisions import RecipeAnswer
 from reef.control.recipe.interface.events import (
@@ -77,7 +76,6 @@ from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, Pi
 from reef.control.trainers.pipeline_job_data import PipelineJobData, PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
 from reef.control.trainers.pipeline_requests import PipelineRequests
-from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
@@ -101,7 +99,6 @@ from reef.samples.service.making import QueuedSampleSets
 from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import TrainerSamples, memory_samples
 from reef.train.jobs.base import Jobs, NoJobData
 
@@ -131,8 +128,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
     the others) run under the trainer's lock, whichever thread calls them (the
     trainer's worker, the worker's ``background_jobs_running``), and must not block on network or model
     latency. The samples service does the work that calls models: a judge in
-    ``make_samples``, and the rounds of a generated-task stage
-    (``reef.control.trainers.builder.send_samples``). A stage releases what it
+    ``make_samples``, and the rounds of a generated-task stage. A stage releases what it
     holds in ``close``, which the owning scenario calls when it drops the
     pipeline. State that lives only in memory is
     rebuilt after a restart: the trainer replays the records that no committed
@@ -145,20 +141,12 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         stages: PipelineSettings,
         context: PipelineContext,
         stores: PipelineStores | None = None,
-        *,
-        host: RecipeHost | None = None,
-        data_service: DataServiceReads | None = None,
-        recipe_calls: RecipeCalls | None = None,
     ) -> TrainingPipeline:
-        """Start the recipe on the given host or in control's process by default.
-
-        Task-only jobs ignore the lag bound. A remote host can use ``data_service`` for scenario reads.
-        """
-        recipe_host = InProcessHost() if host is None else host
+        """The pipeline of the classic recipe of ``stages``, built for ``context``. Task-only jobs ignore the lag
+        bound."""
         return cls(
             context,
-            recipe_calls=recipe_calls,
-            recipe=recipe_host.start(stages, context, data_service),
+            recipe=ClassicRecipe.from_stages(stages, context),
             staleness_rule=staleness_rule(stages),
             stores=stores,
         )
@@ -173,7 +161,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         staleness_rule: str | None = None,
         max_artifact_lag: int | None = 0,
         recipe: RecipeAlgorithm | None = None,
-        recipe_calls: RecipeCalls | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -181,9 +168,9 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
             raise ValueError("a pipeline takes a recipe, or its samples and jobs classes, not both")
 
         # The recipe.
-        #: The trainer's recipe, which control reaches only through ``RecipeAlgorithm``: the ``recipe`` given, such as
-        #: one in another process, else the classic recipe of the samples class and the jobs class, which judges the
-        #: samples against ``max_artifact_lag``.
+        #: The trainer's recipe, which control reaches only through ``RecipeAlgorithm``: the ``recipe`` given, else the
+        #: classic recipe of the samples class and the jobs class, which judges the samples against
+        #: ``max_artifact_lag``.
         self.recipe: RecipeAlgorithm = (
             ClassicRecipe(
                 NoSamples() if samples is None else samples,
@@ -225,15 +212,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         #: The runner with the task generator, on the same store, which runs the stage's jobs in this process when
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
-        #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
-        #: ``RequestTraining``, ``ProcessTrajectories``); None in a process that makes none.
-        self.recipe_calls = recipe_calls
-
         self.stores = PipelineStores() if stores is None else stores
         #: Only an in-memory store created on first use belongs to the pipeline.
         self.memory_store: DataStore | None = None
 
-        # The step of the record selection that runs now (``Trainer.produce_samples``).
+        # The step of the record selection that runs now.
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
         #: None outside a step.
         self.selection: Selection | None = None
@@ -279,10 +262,9 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
 
     @property
     def classic_recipe(self) -> ClassicRecipe:
-        """The recipe of the stage classes as an object of this process. ``TypeError``: the recipe runs in another
-        process (``RecipeHost``), and control reaches it only through ``RecipeAlgorithm``."""
+        """The recipe of the stage classes. ``TypeError``: the pipeline was built with another recipe."""
         if not isinstance(self.recipe, ClassicRecipe):
-            raise TypeError(f"the recipe of scenario {self.scenario!r} runs in another process")
+            raise TypeError(f"the recipe of scenario {self.scenario!r} is not a recipe of stage classes")
         return self.recipe
 
     def set_training_mode(self, training_mode: str) -> None:
@@ -377,9 +359,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
     def job_ended(self, outcome: JobOutcome, request_id: str | None = None, artifact_id: str | None = None) -> None:
         """Give the recipe the outcome of a job whose end the trainer committed (``JobEnded``), with the training
         request that the job answered and the artifact of its last checkpoint, when the trainer knows them."""
-        prefix = RecipeCall.training_prefix(self.scenario) + RecipeCall.key_prefix(self.store.trainer)
-        call_id = request_id[len(prefix) :] if request_id is not None and request_id.startswith(prefix) else None
-        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id, recipe_call_id=call_id or None))
+        self.give(JobEnded(outcome.job_id, outcome, request_id, artifact_id))
 
     def mark_stale(self, served: ServedArtifacts) -> bool:
         """Give the recipe the artifacts that the scenario served (``ServedChanged``) when it must judge the stored
@@ -504,8 +484,8 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         return samples
 
     def use_generations(self, generations: GenerationRequests) -> None:
-        """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
-        such as ``reef.samples.service.generating.QueuedGenerations``. Call it before the pipeline gives a record."""
+        """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``.
+        Call it before the pipeline gives a record."""
         self.generations = generations
 
     def generated_task_samples(self) -> GeneratedTaskSamples:
@@ -560,13 +540,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         1. The samples that the samples service made since the last call (``SamplesMade``).
         2. How each generation job ended since the last call, and each job that the generations refused
            (``CallFinished``).
-        3. How each call that control made for the recipe ended (``CallFinished``, ``RecipeCalls.take``).
-        4. The time (``TimePassed``): the stage forms the sets that are due, and the pipeline stores what it made.
-        5. The pipeline queues the sets that the recipe asked for in this step together (``QueuedSampleSets.flush``).
+        3. The time (``TimePassed``): the stage forms the sets that are due, and the pipeline stores what it made.
+        4. The pipeline queues the sets that the recipe asked for in this step together (``QueuedSampleSets.flush``).
 
         Return whether the trainer received new input since the last call: a sample stored here or by ``push``, or a
-        training request that the pipeline read. The trainer's record selection calls it
-        (``Trainer.produce_samples``); ``advance`` only reads the sample store.
+        training request that the pipeline read. ``advance`` only reads the sample store.
         """
         self.decisions.retry_task_writes()
         self.deliver_pending_calls()
@@ -585,9 +563,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
             else:
                 self.pending_calls.append(CallFinished(outcome.receipt, result=outcome_to_json(outcome)))
         self.deliver_pending_calls()
-        if self.recipe_calls is not None:
-            self.pending_calls.extend(self.recipe_calls.take(self.scenario, self.store.trainer))
-            self.deliver_pending_calls()
         self.give(TimePassed(time.time()))
         if self.sample_sets is not None:
             self.sample_sets.flush()

@@ -64,17 +64,15 @@ class ScenarioRequestError(ReefError, ValueError):
 def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str | None, str | None, bool, str | None]:
     """Validate the creation body and return name, owner, artifact, component, serving flag and model.
 
-    The service separately checks authorization, the mounted ``recipe``, the ``activation`` rule and the
-    ``recipe_run`` to start.
+    The service separately checks authorization, the ``activation`` rule and the ``recipe_run`` to start.
     """
     unknown = sorted(
-        set(payload)
-        - {"name", "owner", "artifact_id", "component", "serves", "activation", "recipe", "recipe_run", "model"}
+        set(payload) - {"name", "owner", "artifact_id", "component", "serves", "activation", "recipe_run", "model"}
     )
     if unknown:
         raise ScenarioRequestError(
             f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component, "
-            "serves, activation, recipe, recipe_run and model; artifact_id names the artifact item of the owner that a new "
+            "serves, activation, recipe_run and model; artifact_id names the artifact item of the owner that a new "
             "scenario starts from, and model the model that it serves"
         )
     name = payload.get("name")
@@ -101,15 +99,12 @@ def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str
     return name, owner, cast(str | None, artifact_id), cast(str | None, component), serves, model
 
 
-def scenario_response(
-    name: str, owner: str | None, components: dict[str, str], mounted: Mapping[str, object]
-) -> dict[str, object]:
+def scenario_response(name: str, owner: str | None, components: dict[str, str]) -> dict[str, object]:
     """Include the legacy artifact ID only for a single component."""
     answer: dict[str, object] = {
         "scenario": name,
         "owner": owner,
         "components": components,
-        **mounted,
     }
     if len(components) == 1:
         answer["artifact_id"] = next(iter(components.values()))
@@ -117,26 +112,10 @@ def scenario_response(
 
 
 def check_update(payload: Mapping[str, object]) -> None:
-    """Reject unknown keys before the service checks permission to update a recipe."""
-    if "training_mode" in payload:
-        # The recipe is the one source of the mode (RFC #2117).
-        raise ValueError(
-            "a scenario runs the training_mode of its recipe: mount a recipe with config.training_mode "
-            "(POST /reef/scenarios/{scenario}/update with recipe)"
-        )
-    settings = {
-        "artifact_evaluation",
-        "activation",
-        "serving_config",
-        "served",
-        "component",
-        "samples_config",
-        "recipe",
-    }
+    """Reject an empty body and unknown keys."""
+    settings = {"artifact_evaluation", "activation", "serving_config", "served", "component"}
     if not payload or set(payload) - settings:
-        raise ValueError(
-            "expected artifact_evaluation, activation, serving_config, served, samples_config or recipe settings"
-        )
+        raise ValueError("expected artifact_evaluation, activation, serving_config or served settings")
 
 
 def update_component(payload: Mapping[str, object]) -> str | None:

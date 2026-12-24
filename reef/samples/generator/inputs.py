@@ -6,15 +6,9 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from reef.protocol.records import AgentRecord
 from reef.protocol.samples.generator import MAX_ASSET_BYTES, MAX_ASSET_FILES
 
-__all__ = ["read_asset_files", "record_document"]
-
-
-def record_document(record: AgentRecord) -> dict[str, object]:
-    """Keep all source record fields, including the artifact and referenced receipts."""
-    return record.to_json()
+__all__ = ["read_asset_files"]
 
 
 def read_asset_files(paths: Sequence[Path]) -> dict[str, str]:

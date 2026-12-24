@@ -138,7 +138,7 @@ def requires_table(items: list[Mapping[str, Any]]) -> str:
     """The ``requires`` items as setup reads them: name, kind, the check as written and the prompt setup shows."""
     rows = "".join(
         f"<tr><td>{escape(item.get('name'))}</td><td>{escape(item.get('kind'))}</td>"
-        f"<td class=\"id\">{escape(item.get('check') or '')}</td><td>{escape(item.get('prompt') or '')}</td></tr>"
+        f'<td class="id">{escape(item.get("check") or "")}</td><td>{escape(item.get("prompt") or "")}</td></tr>'
         for item in items
     )
     return (

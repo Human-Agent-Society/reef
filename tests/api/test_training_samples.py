@@ -1,65 +1,19 @@
-"""The sample listing, the next automatic job, and requests that name the samples that they train."""
+"""The sample listing, and requests that name the samples that they train."""
 
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
 from tests.support.runtime_stubs import RecordedJob
-from tests.support.samples_service import without_samples_worker
-from tests.support.trajectory_uploads import (
-    DATA,
-    HEADERS,
-    TOKEN,
-    dispatcher_for,
-    served,
-    upload_live,
-    upload_trajectories,
-)
+from tests.support.trajectory_uploads import DATA, HEADERS, dispatcher_for, served, upload_live, upload_trajectories
 
-from reef.control.api.app import create_app
 from reef.control.trainers import pipeline_job_data
-from reef.core.work.queue import WorkItem
-from reef.core.work.samples import (
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-    RecordSelection,
-)
-from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.jobs.base import Jobs
 from reef.train.jobs.sft import SFTJobData
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
-#: The seconds until the test's own selections are due: no samples worker takes them while the test runs.
-IDLE_SECONDS = 3600.0
-
-
-def add_idle_selection(queue: WorkQueue, name: str, component: str, scenario: str = "s") -> WorkItem:
-    """Add the record selection ``name`` of ``component`` that no samples worker takes: it is due in
-    ``IDLE_SECONDS``. Wait first until the selections that control asked for are final, so that ``take_idle``
-    takes this one."""
-    deadline = time.monotonic() + 20
-    while any(not item.final and item.available_at < time.time() + 60 for item in queue.items(SAMPLES_QUEUE)):
-        assert time.monotonic() < deadline, "control's selections did not end"
-        time.sleep(0.01)
-    work = RECORD_SELECTION_KIND_CONTRACT.new_work(
-        SAMPLES_QUEUE,
-        name,
-        scenario,
-        RECORD_SELECTION_KIND,
-        RecordSelection(scenario, component),
-        available_at=time.time() + IDLE_SECONDS,
-    )
-    return queue.append(work)
-
-
-def take_idle(queue: WorkQueue) -> WorkItem | None:
-    """Take the oldest selection of ``add_idle_selection`` as the worker ``w``, as if its time had come."""
-    return queue.take(SAMPLES_QUEUE, "w", [RECORD_SELECTION_KIND], now=time.time() + 2 * IDLE_SECONDS)
 
 
 def ids(listing: dict) -> list[str]:
@@ -85,8 +39,8 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
             ("t1", "trajectory", None)
         ]
         assert listing["next"] is None
-        next_job = await (await client.get("/reef/scenarios/s/next-job", headers=AUTH)).json()
-        assert (next_job["training_mode"], ids(next_job)) == ("manual", [])
+        for path in ("next-job", "sample-processing"):
+            assert (await client.get(f"/reef/scenarios/s/{path}", headers=AUTH)).status == 404
 
         await upload_trajectories(client, HEADERS, "t2", "t3")
         for body in (
@@ -277,152 +231,5 @@ def test_a_listing_pages_through_the_store(tmp_path):
         assert ids(rest) == ["t3"] and rest["next"] is None
         bad = await client.get("/reef/scenarios/s/samples?limit=0", headers=AUTH)
         assert bad.status == 400
-
-    served(dispatcher, check)
-
-
-def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_details(dispatcher_stack, tmp_path):
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=upload_live()))
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-            scenario = dispatcher.lifecycle.registry.get("s")
-            [trainer] = scenario.trainers
-            # The tasks remain in the queue, without a worker racing these reads.
-            queue = dispatcher.coordination.work_queue
-            first = add_idle_selection(queue, "first", trainer.component)
-            add_idle_selection(queue, "last", trainer.component)
-            add_idle_selection(queue, "foreign", "weights", scenario="other")
-            queue.cancel("samples", first.id, "test failure")
-            path = "/reef/scenarios/s/sample-processing"
-            response = await client.get(path + "?limit=1", headers=AUTH)
-            assert response.status == 200, await response.text()
-            listing = await response.json()
-            assert listing["tasks"][0]["id"] == "last"
-            assert listing["counts"]["failed"] == 1
-            assert listing["records_waiting"] is None, "no task says what a trainer read"
-            assert listing["retention_seconds"] == 604800
-            next_page = await (await client.get(path + f"?before={listing['next']}&limit=1", headers=AUTH)).json()
-            assert next_page["tasks"][0]["id"] == "first"
-            assert next_page["tasks"][0]["samples_created"] is None
-            assert (await client.get(path + "/foreign", headers=AUTH)).status == 404
-            assert (await client.get(path + "/missing", headers=AUTH)).status == 404
-            assert (await client.get(path + "/first", headers=AUTH)).status == 200
-            for query in ("limit=0", "before=0", "state=bad", "limit=x"):
-                assert (await client.get(path + "?" + query, headers=AUTH)).status == 400
-            assert (await client.get(path)).status == 401
-
-            # The backlog is the records after the last one that the trainer read.
-            inferences = [
-                AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={}) for _ in range(4)
-            ]
-            records = scenario.store.records
-            # The samples worker would read these records too, and so move the backlog.
-            without_samples_worker(dispatcher)
-            records.append_many(inferences[:2])
-            first_read, last_read = (sequence for sequence, _ in records.replay_page("s"))
-            assert take_idle(queue).id == "last"
-            result = {"changed": True, "background": False, "record_sequences": [first_read, last_read]}
-            queue.finish(SAMPLES_QUEUE, "last", "w", result)
-            assert (await (await client.get(path, headers=AUTH)).json())["records_waiting"] == 0
-            records.append_many(inferences[2:])
-            assert (await (await client.get(path, headers=AUTH)).json())["records_waiting"] == 2
-
-    asyncio.run(run())
-
-
-def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_and_progress(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    queue = dispatcher.coordination.work_queue
-
-    def task(name: str, changed: bool | None) -> None:
-        add_idle_selection(queue, name, "probe")
-        queue.write_metadata(SAMPLES_QUEUE, name, "trigger:background" if changed is False else "trigger:records", 1.0)
-        if changed is None:
-            return
-        assert take_idle(queue).id == name
-        queue.finish(SAMPLES_QUEUE, name, "w", {"changed": changed, "background": False})
-
-    async def check(client: TestClient) -> None:
-        await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-        add_idle_selection(queue, "oldest", "probe")
-        assert take_idle(queue).id == "oldest"
-        # A result of a release before the counts.
-        queue.finish(SAMPLES_QUEUE, "oldest", "w", {"changed": True, "background": False})
-        for name, changed in [("a", True), ("b", False), ("c", False), ("d", True), ("e", False)]:
-            task(name, changed)
-        task("running", None)
-        assert take_idle(queue).id == "running"
-        queue.write_metadata(
-            SAMPLES_QUEUE,
-            "running",
-            "progress",
-            {"attempt": 1, "records_read": 7, "samples_created": 2, "at": 1.0},
-        )
-        path = "/reef/scenarios/s/sample-processing"
-
-        everything = await (await client.get(path + "?state=finished", headers=AUTH)).json()
-        assert [task["id"] for task in everything["tasks"]][:5] == ["e", "d", "c", "b", "a"]
-        assert everything["hidden"] == []
-        assert everything["tasks"][0]["progress"] is None
-        running = await (await client.get(path + "/running", headers=AUTH)).json()
-        assert running["progress"]["records_read"] == 7
-        assert [trigger["name"] for trigger in running["triggers"]] == ["records"]
-        assert (await (await client.get(path + "/oldest", headers=AUTH)).json())["triggers"] == []
-
-        listing = await (await client.get(path + "?state=finished&changed=true&limit=1", headers=AUTH)).json()
-        assert [task["id"] for task in listing["tasks"]] == ["d"]
-        assert [(run["after"], run["count"]) for run in listing["hidden"]] == [(None, 1)]
-        query = f"?state=finished&changed=true&before={listing['next']}&limit=1"
-        rest = await (await client.get(path + query, headers=AUTH)).json()
-        assert [task["id"] for task in rest["tasks"]] == ["a"]
-        assert [(run["after"], run["count"]) for run in rest["hidden"]] == [(None, 2)]
-        assert (await client.get(path + "?changed=yes", headers=AUTH)).status == 400
-
-    served(dispatcher, check)
-
-
-def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
-    from reef.core.work.queue import WorkLogLine
-
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    queue = dispatcher.coordination.work_queue
-
-    async def check(client: TestClient) -> None:
-        await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
-        add_idle_selection(queue, "task", "probe")
-        path = "/reef/scenarios/s/sample-processing/task/logs"
-        waiting = await (await client.get(path, headers=AUTH)).json()
-        assert (waiting["attempt"], waiting["lines"], waiting["running"]) == (None, [], False)
-
-        take_idle(queue)
-        lines = [WorkLogLine(n, 1.0, "INFO", "reef.test", f"line {n}") for n in range(3)]
-        queue.logs.append(SAMPLES_QUEUE, "task", 1, lines)
-        page = await (await client.get(path + "?limit=2", headers=AUTH)).json()
-        assert [line["message"] for line in page["lines"]] == ["line 0", "line 1"]
-        assert (page["attempt"], page["attempt_count"], page["running"], page["next"]) == (1, 1, True, 1)
-        rest = await (await client.get(path + f"?after={page['next']}", headers=AUTH)).json()
-        assert [line["number"] for line in rest["lines"]] == [2] and rest["next"] is None
-
-        assert (await client.get(path + "?attempt=2", headers=AUTH)).status == 400
-
-        # A retry has its own log, and the log of the first attempt stays readable.
-        queue.fail(SAMPLES_QUEUE, "task", "w", "selection stopped", retryable=False)
-        queue.retry(SAMPLES_QUEUE, "task", now=time.time() + IDLE_SECONDS)
-        assert take_idle(queue).attempt_count == 2
-        queue.logs.append(SAMPLES_QUEUE, "task", 2, [WorkLogLine(0, 2.0, "INFO", "reef.test", "retry began")])
-        for query, attempt, running, messages in (
-            ("", 2, True, ["retry began"]),
-            ("?attempt=1", 1, False, ["line 0", "line 1", "line 2"]),
-        ):
-            page = await (await client.get(path + query, headers=AUTH)).json()
-            assert (page["attempt"], page["attempt_count"], page["running"]) == (attempt, 2, running)
-            assert [line["message"] for line in page["lines"]] == messages
-
-        for query in ("attempt=3", "attempt=x", "limit=0", "after=-2"):
-            assert (await client.get(path + "?" + query, headers=AUTH)).status == 400
-        assert (await client.get("/reef/scenarios/s/sample-processing/missing/logs", headers=AUTH)).status == 404
-        assert (await client.get(path)).status == 401
 
     served(dispatcher, check)

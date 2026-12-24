@@ -132,8 +132,7 @@ def job_summary(notes: Mapping[str, Any]) -> str:
         parts.append("\n".join(lines))
     elif notes.get("review_failure"):
         parts.append(
-            f"Review: did not run, so nothing checked that the change delivers the request: "
-            f"{notes['review_failure']}"
+            f"Review: did not run, so nothing checked that the change delivers the request: {notes['review_failure']}"
         )
     return "\n\n".join(parts)
 

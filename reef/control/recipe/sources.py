@@ -1,13 +1,11 @@
-"""The uploaded code of a recipe (RFC #1861 step 2, Part D): a recipe source.
+"""The uploaded code of a recipe: a recipe source.
 
-A **recipe source** is a ``tar.gz`` of a Python package, at most ``MAX_SOURCE_BYTES``, named by the SHA-256 of its
-bytes. A recipe's ``pipeline`` section names one (``pipeline.source.sha256``, ``reef.control.recipe.stages``), and
-the stage classes that name a module come from it. Control never unpacks or imports a source: it keeps the bytes,
-and the recipe process unpacks them into a directory of its own and imports from there (``unpack_source``).
+A **recipe source** is a ``tar.gz`` of a recipe directory, at most ``MAX_SOURCE_BYTES``, named by the SHA-256 of its
+bytes. Control never imports a source: it keeps the bytes, and reads the manifest of an unpacked copy when a run
+starts (``reef.control.recipe.directory``).
 
-``RecipeSources`` keeps the sources of a deployment by digest; the recipe host holds it
-(``reef.control.recipe.host.ProcessHost.sources``), so control's trainers and the samples service's workers read
-the same bytes. ``DirectorySources`` keeps them as files in a directory.
+``RecipeSources`` keeps the sources of a deployment by digest (the setting ``reef.recipe-sources``).
+``DirectorySources`` keeps them as files in a directory.
 """
 
 from __future__ import annotations
@@ -94,15 +92,14 @@ class RecipeSources(Plugin, ABC):
 
     Operations: ``put(digest, data)`` keeps a source, after ``check_source``; keeping one that is kept already does
     nothing. ``get(digest)`` gives its bytes, or raises ``RecipeSourceNotFoundError``. ``contains(digest)`` says
-    whether it is kept. A source never changes. Purpose: the recipe host holds one
-    (``reef.control.recipe.host.ProcessHost.sources``); the platform puts each source of a mounted recipe through
-    control (``PUT /reef/recipe-sources/{sha256}``).
+    whether it is kept. A source never changes. Purpose: control holds one (``LiveObjects.recipe_sources``); a client
+    puts a source through control (``PUT /reef/recipe-sources/{sha256}``), and a recipe run names it.
     """
 
     @classmethod
     @abstractmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        """The store of ``config``, the ``sources`` of the recipe host's config."""
+        """The store of ``config``, the setting ``reef.recipe-sources``."""
 
     @abstractmethod
     def put(self, digest: str, data: bytes) -> None: ...
@@ -117,7 +114,7 @@ class RecipeSources(Plugin, ABC):
 class DirectorySources(RecipeSources):
     """Keeps each source as the file ``<digest>.tar.gz`` of ``directory``, which it makes. A file is written whole
     (a temporary file, then a rename), so a reader sees a source whole or not at all. Several processes can share
-    the directory, such as control and the samples service on one volume."""
+    the directory, such as control and the evaluation service on one volume."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
@@ -161,11 +158,11 @@ class DirectorySources(RecipeSources):
         return self.file(digest).is_file()
 
 
-#: The stores that a recipe host's ``sources`` names by a short name.
+#: The stores that ``reef.recipe-sources`` names by a short name.
 RECIPE_SOURCES: dict[str, type[RecipeSources]] = {"directory": DirectorySources}
 
 
-def recipe_sources(setting: object, name: str = "reef.recipe-host.config.sources") -> RecipeSources | None:
+def recipe_sources(setting: object, name: str = "reef.recipe-sources") -> RecipeSources | None:
     """The store that the setting ``name`` names: None for none, or ``{module, config}`` where ``module`` is a key of
     ``RECIPE_SOURCES`` or a ``package.module:ClassName`` of a ``RecipeSources``. ``PluginConfigError`` for another
     value."""

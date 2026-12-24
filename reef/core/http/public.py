@@ -185,14 +185,6 @@ ROUTES = MappingProxyType(
         ),
         "records.post_train": PublicRoute("POST", "/reef/train", access="use", scenario_header=True),
         "samples.get_samples": PublicRoute("GET", "/reef/scenarios/{scenario}/samples", access="read"),
-        "samples.get_processing": PublicRoute("GET", "/reef/scenarios/{scenario}/sample-processing", access="read"),
-        "samples.get_processing_detail": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/sample-processing/{task_id}", access="read"
-        ),
-        "samples.get_processing_log": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs", access="read"
-        ),
-        "samples.get_next_job": PublicRoute("GET", "/reef/scenarios/{scenario}/next-job", access="read"),
         "scenario_files.get_files": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files", access="read", credentials=DOWNLOAD_LINK
         ),

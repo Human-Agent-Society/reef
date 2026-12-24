@@ -1,4 +1,4 @@
-"""The generated-task recipe: rounds of generated tasks saved, stored as samples, trained as task jobs, and sent back."""
+"""The generated-task stages: rounds of generated tasks saved, stored as samples, trained as task jobs, and sent back."""
 
 from __future__ import annotations
 
@@ -30,26 +30,21 @@ from tests.control.recipe.support import (
     train_job,
 )
 from tests.support.conversations import conversation
+from tests.support.generated_task_jobs import GeneratedTaskJobData
 from tests.support.harbor_tasks import task_for
-from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, generated_task_recipe
+from tests.support.recipe_stages import StageClasses
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
+from tests.support.samples_service import produce_samples
 from tests.support.task_service_stubs import StandInGenerator
 
-from reef.control.recipe.base import WeightTrainingRecipe
-from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import load_recipe
-from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
-from reef.core.values import deep_merge
-from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleResult, TaskSample
 from reef.protocol.samples.generator import TaskGenerationRequest
@@ -82,7 +77,6 @@ from reef.storage.scenario.record_items import ItemRecordStore, used_records_nam
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 MODULE = "tests.control.recipe.test_generated_tasks"
 #: The module of the scripted generator that a pipeline section names.
@@ -901,7 +895,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
         scenario_store.records.append_many([*session_calls[name], reports[name]])
     # The report of session c comes later.
     scenario_store.records.append_many(session_calls["c"])
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     stage = task_stage(trainer.pipeline)
     assert set(stage.inferences) == {call.agent_record_id for calls in session_calls.values() for call in calls}
     assert not any(call.payload for call in stage.inferences.values()), "the stage keeps no body of a stored call"
@@ -914,12 +908,12 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     # The late report makes its session wait; a retry of a stored report adds no record.
     scenario_store.records.append(reports["c"])
     assert not scenario_store.records.append_result(reports["a"]).inserted
-    assert trainer.data.produce_samples().records_read == 1
+    assert produce_samples(trainer).records_read == 1
     assert [source.report.agent_record_id for source in stage.waiting_sources] == ["rep-c"]
 
     # The generation fails, so the next round takes the same sessions and reads their calls again.
     worker.finish()
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     (retried,) = worker.waiting
     assert isinstance(retried, GenerationJob) and retried.source_records == first.source_records
     assert generation_numbers(worker) == [0, 0]
@@ -928,7 +922,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
     # A restart replays the records: the sessions wait again, and the first round resumes generation 0.
     restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, **config)
-    restarted.data.produce_samples()
+    produce_samples(restarted)
     restarted_stage = task_stage(restarted.pipeline)
     (resumed,) = restarted_worker.waiting
     assert isinstance(resumed, GenerationJob)
@@ -938,7 +932,7 @@ def test_sessions_that_wait_keep_their_call_ids_and_a_restart_resumes_the_same_r
 
     # Generation 0 completes: its reports are releasable, and the next round takes the late session.
     restarted_worker.finish()
-    restarted.data.produce_samples()
+    produce_samples(restarted)
     (late,) = restarted_worker.waiting
     assert isinstance(late, GenerationJob) and late.generation == 1
     late_ids = [*(call.agent_record_id for call in session_calls["c"]), "rep-c"]
@@ -1008,12 +1002,12 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
             data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
     a_calls = source_calls("a", 3)
     scenario_store.records.append_many([*a_calls, source_report("a", a_calls)])
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     # Three sessions wait for a fourth. Meanwhile scenario tasks stops using a call of x.
     data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
     b_calls = source_calls("b", 2)
     scenario_store.records.append_many([*b_calls, source_report("b", b_calls)])
-    trainer.data.produce_samples()
+    produce_samples(trainer)
 
     # The round reads the stored calls of each session in one read, in session order and call order. The trainer
     # reads only each report's reference alone, to check that it is stored.
@@ -1041,17 +1035,17 @@ def test_a_replay_reads_no_call_to_tell_a_source_session_or_to_replay_a_complete
     for name, call_count in (("a", 3), ("b", 2)):
         calls = source_calls(name, call_count)
         scenario_store.records.append_many([*calls, source_report(name, calls)])
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     # Generation 0 takes both sessions and completes.
     worker.finish()
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     trainer.close()
 
     _, samples = scenario_session(tmp_path)
     counted = CountedRecords(samples.data, samples.owner, "tasks")
     restarted_worker = DeferredGenerations()
     restarted, _ = replaying_trainer(tmp_path, ScriptedGenerator(), restarted_worker, records=counted, **SOURCES)
-    restarted.data.produce_samples()
+    produce_samples(restarted)
     # The trainer reads only the reference of each report, to check that it is stored. Telling the source sessions
     # reads no call, and the first round, of sessions that generation 0 used, reads none and submits nothing.
     assert counted.reads == ["a-3", "b-2"] and counted.batches == []
@@ -1089,7 +1083,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
-        produced = trainer.data.produce_samples()
+        produced = produce_samples(trainer)
         retained, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -1102,31 +1096,13 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
     trainer.close()
 
 
-# ------------------------------------------------------------------------------------------------- the recipe
+# ------------------------------------------------------------------------------------------ the stages' config
+
+TASK_STAGES = StageClasses(GeneratedTaskSamples, GeneratedTaskJobData)
 
 
-def training_recipe(**fields: Any) -> WeightTrainingRecipe:
-    return generated_task_recipe({"data": {"job_parameters": {"rollout": ROLLOUT}, **fields}})
-
-
-def training_live() -> LiveObjects:
-    """The live objects that ``training_recipe`` runs on: a proxy runtime and the facts of a stub component."""
-    runtime = InferenceProxyRuntime(model_path="Qwen/Qwen3-8B", base_url="http://127.0.0.1:8000")
-    return LiveObjects(runtime=runtime, training=StubTrainingComponent().facts)
-
-
-def test_the_recipe_binds_the_objective_and_its_stages() -> None:
-    recipe = training_recipe()
-    assert recipe.stages().jobs.plugin_class is GeneratedTaskJobData and recipe.trains_task_jobs
-    assert generated_task_recipe().parameters_by_kind("slime") == {
-        "trajectory": {},
-        "task": {},
-    }, "the recipe file names the objective"
-    assert recipe.report_type is ScoredRolloutReport
-    check_recipe_objects(recipe, training_live())
-    assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
-    stages = dataclasses.replace(recipe.stages(), max_artifact_lag=0)
-    built = TrainingPipeline.of(stages, PipelineContext("one"))
+def test_task_only_jobs_ignore_the_staleness_bound() -> None:
+    built = TrainingPipeline.of(TASK_STAGES.settings(max_artifact_lag=0), PipelineContext("one"))
     classic = built.classic_recipe
     assert classic.max_artifact_lag is None, "tasks roll out with the weights that train them"
     assert isinstance(classic.samples, GeneratedTaskSamples) and task_stage(built).generations is None, "no round runs"
@@ -1135,49 +1111,26 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     built.close()
 
 
-def generated_pipeline_recipe(environ: Mapping[str, str], pipeline: Mapping[str, Any]) -> WeightTrainingRecipe:
-    return load_recipe(
-        WeightTrainingRecipe,
-        deep_merge(
-            flat_config(GENERATED_TASKS_MOUNT),
-            {
-                "data": {"job_parameters": {"rollout": ROLLOUT}},
-                "model": {"path": "Qwen/Qwen3-8B"},
-                "pipeline": pipeline,
-            },
-        ),
-        environ,
-    )
-
-
-def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_generator_once(
+def test_the_config_reaches_the_stages_and_the_runner_builds_the_generator_once(
     tmp_path: Path,
 ) -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator", "config": {"count": 3}}
     environ = {"TASKS_KEY": "secret"}
-    recipe = generated_pipeline_recipe(
-        environ,
+    stages = TASK_STAGES.settings(
         {
-            "samples": {
-                "module": "reef.plugins.samples:GeneratedTaskSamples",
-                "config": {
-                    "rounds": 1,
-                    "generator_url": "http://g:8910",
-                    "description": "shell tasks",
-                    "generator": generator,
-                },
-            },
-            "jobs": {
-                "module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData",
-                "config": {"buffer_size": 2},
-            },
+            "rounds": 1,
+            "generator_url": "http://g:8910",
+            "description": "shell tasks",
+            "generator": generator,
         },
+        {"buffer_size": 2},
+        environ=environ,
     )
     ScriptedGenerator.built.clear()
     session, samples = scenario_session(tmp_path, "one")
     trainer_samples = samples.for_trainer("")
     built = TrainingPipeline.of(
-        recipe.stages(),
+        stages,
         PipelineContext("one", task_reads=session.tasks, sample_listing=trainer_samples.store),
         stores=PipelineStores(session.tasks, trainer_samples),
     )
@@ -1215,60 +1168,32 @@ def test_the_pipeline_section_configures_the_stages_and_the_runner_builds_the_ge
 
 def test_a_generator_without_the_task_storage_of_a_scenario_session_is_refused() -> None:
     generator = {"module": f"{SUPPORT_MODULE}:ScriptedGenerator"}
-    samples = {"module": "reef.plugins.samples:GeneratedTaskSamples", "config": {"generator": generator}}
-    recipe = generated_pipeline_recipe({}, {"samples": samples})
+    stages = TASK_STAGES.settings({"generator": generator})
     ScriptedGenerator.built.clear()
     with pytest.raises(PluginConfigError, match="generator needs the task storage of a scenario session"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
+        TrainingPipeline.of(stages, PipelineContext("one"))
     assert ScriptedGenerator.built == []
-
-
-@pytest.mark.parametrize(
-    ("pipeline", "message"),
-    [
-        (
-            {"samples": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"}},
-            "inherits Samples",
-        ),
-        ({"record2samples": {"module": "reef.plugins.samples:GeneratedTaskSamples"}}, "unknown key"),
-    ],
-)
-def test_a_pipeline_section_that_names_no_usable_stage_is_refused(pipeline: Mapping[str, Any], message: str) -> None:
-    with pytest.raises(RecipeConfigError, match=message):
-        generated_pipeline_recipe({}, pipeline)
 
 
 @pytest.mark.parametrize(
     ("generator", "message"),
     [
         (f"{SUPPORT_MODULE}:ScriptedGenerator.missing", "cannot import recipe.samples.generator"),
-        ("reef.plugins.samples:WeightTrainingRecipe", "must name a class that inherits TaskGenerator"),
-        ("reef.plugins.task_generator:TaskGenerator", "names an abstract class"),
+        ("reef.samples.base:Samples", "must name a class that inherits TaskGenerator"),
+        ("reef.samples.generated_tasks.generator:TaskGenerator", "names an abstract class"),
     ],
 )
 def test_a_generator_setting_that_names_no_usable_generator_is_refused(generator: str, message: str) -> None:
     # The round settings check the generator setting when the scenario's pipeline builds.
-    recipe = generated_pipeline_recipe(
-        {},
-        {
-            "samples": {
-                "module": "reef.plugins.samples:GeneratedTaskSamples",
-                "config": {"generator": {"module": generator}},
-            }
-        },
-    )
+    stages = TASK_STAGES.settings({"generator": {"module": generator}})
     with pytest.raises(PluginConfigError, match=message):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
+        TrainingPipeline.of(stages, PipelineContext("one"))
 
 
 def test_the_rollout_settings_of_a_task_job_are_no_jobs_config() -> None:
-    jobs = {
-        "module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData",
-        "config": {"rollouts_per_task": 4},
-    }
-    recipe = generated_pipeline_recipe({}, {"jobs": jobs})
+    stages = TASK_STAGES.settings(jobs={"rollouts_per_task": 4})
     with pytest.raises(PluginConfigError, match="unknown config fields: rollouts_per_task"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
+        TrainingPipeline.of(stages, PipelineContext("one"))
 
 
 class ConfiglessSamples(Samples):
@@ -1281,10 +1206,10 @@ class ConfiglessSamples(Samples):
         raise TypeError("ConfiglessSamples forms no record set")
 
 
-def test_a_stage_without_from_config_cannot_be_named_in_the_pipeline_section() -> None:
-    recipe = generated_pipeline_recipe({}, {"samples": {"module": f"{MODULE}:ConfiglessSamples"}})
+def test_a_stage_without_from_config_cannot_be_built_from_a_config() -> None:
+    stages = StageClasses(ConfiglessSamples).settings()
     with pytest.raises(PluginConfigError, match="ConfiglessSamples cannot be built from a deployment file"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
+        TrainingPipeline.of(stages, PipelineContext("one"))
 
 
 def fail_first_result_saves(
@@ -1707,12 +1632,12 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
         other.append_many(records)
         for record in records:
             data.update(owner, [f"other/{record.agent_record_id}"], {"scenarios": {"tasks": "train"}})
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     worker.finish()
     # Before the retry, scenario tasks stops using a call of session x, as retention deletes it.
     data.update(owner, ["other/x-1"], {"scenarios": {"tasks": None}})
     task_generator.failing = None
-    trainer.data.produce_samples()
+    produce_samples(trainer)
     first, retried = worker.submitted
     assert isinstance(first, GenerationJob) and isinstance(retried, GenerationJob)
     assert (first.generation, retried.generation) == (0, 0)
@@ -1722,7 +1647,7 @@ def test_a_generation_keeps_its_number_when_retention_deleted_one_of_its_session
     if candidates_saved:
         assert retried.source_records == (), "the saved candidates need no session"
         worker.finish()
-        trainer.data.produce_samples()
+        produce_samples(trainer)
         assert store.generation(0).is_complete
     else:
         retried_ids = [record.agent_record_id for record in retried.source_records]

@@ -18,13 +18,9 @@ reads the request, calls one operation, and writes the response.
   reads the tasks that a script reaches. ``recipe_artifacts`` gives the scripts the files of an artifact, imports
   edited files as a new one, and adds an artifact to the candidates of a round. ``recipe_evaluations`` starts the
   evaluations of a round's scripts, and reads them.
-- ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
-  and a training request.
-- ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a
-  trajectory set.
 - ``artifact_imports`` imports an artifact into a scenario.
 - ``scenario_files`` reads a scenario's artifact files.
-- ``samples`` and ``sample_processing`` read a scenario's training samples and the work that makes them.
+- ``samples`` reads a scenario's training samples.
 - ``harness`` holds the harness operations: the tree that a client pulls, the sync of a person's files, and the
   steps of a scenario. ``harness_imports`` commits a sync in control, for control's app and for the harness service.
 

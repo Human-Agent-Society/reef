@@ -110,7 +110,7 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert (await client.get(f"{RUNS}/{'f' * 32}", headers=AUTH)).status == 404
             # The scenario's settings hold no recipe: the run is its own object.
             settings = await (await client.get("/reef/scenarios/a/settings", headers=AUTH)).json()
-            assert settings["recipe"] is None
+            assert "recipe" not in settings
 
     asyncio.run(run())
 

@@ -20,9 +20,8 @@ class ScenarioUses(ABC):
     """What a data write asks of the scenarios that its items name.
 
     ``scenario_owner(scenario)`` is the owner of ``scenario`` in the data store, or None when the scenario does not
-    exist. ``check_use(scenario, trajectories, train_tasks)`` raises ``ValueError`` unless ``scenario`` can train
-    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``. A scenario that mounts no recipe
-    takes any train task.
+    exist. ``check_use(scenario, trajectories)`` raises ``ValueError`` unless ``scenario`` can train on new
+    trajectories when ``trajectories``.
 
     Purpose: DispatcherSettings implements it; the data writes (``reef.control.operations.data``) call it before they store.
     """
@@ -31,7 +30,7 @@ class ScenarioUses(ABC):
     def scenario_owner(self, scenario: str) -> str | None: ...
 
     @abstractmethod
-    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None: ...
+    def check_use(self, scenario: str, trajectories: bool) -> None: ...
 
 
 def request_data_sync(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:

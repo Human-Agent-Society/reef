@@ -49,7 +49,6 @@ from reef.control.scenario.registration import ItemStart
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES, QueueWorker
@@ -169,12 +168,11 @@ def split(
     inference_apart: bool = False,
     data_apart: bool = False,
     harness_apart: bool = False,
-    samples_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
+    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its
     own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -186,7 +184,6 @@ def split(
             ("inference", inference_apart),
             ("data", data_apart),
             ("harness", harness_apart),
-            ("samples", samples_apart),
         )
         if apart
     }
@@ -464,7 +461,6 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         data_apart=True,
         inference_apart=True,
         harness_apart=True,
-        samples_apart=True,
         services=services,
     ) as control:
         scenario = create_harness_scenario(control, "demo")
@@ -495,8 +491,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         # The mark alone: the scenario is gone for every caller before any cleanup.
         assert not control.scenarios.has("demo")
         control.lifecycle.sweeper.sweep()
-        # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
-        queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
+        # Each service ends the items of its cleanup: such as the training service's archive.
+        queues = (JOBS_QUEUE, CHECKS_QUEUE, DELETES_QUEUE)
         # The training service queues its archive only when it reads the cleanup item, so wait for the archive too:
         # before it exists, every item that does exist can already be final.
         wait_until(
@@ -515,10 +511,6 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
             timeout_seconds=WAIT_SECONDS,
             interval_seconds=POLL_SECONDS,
             message="the services did not end the items of the deleted scenario",
-        )
-        assert any(
-            "trigger:delete" in item.metadata
-            for item in control.coordination.work_queue.items(SAMPLES_QUEUE, scenario="demo")
         )
         ((cleanup_state, cleanup_result),) = [
             (item.state, item.result) for item in control.coordination.work_queue.items(DELETES_QUEUE, scenario="demo")

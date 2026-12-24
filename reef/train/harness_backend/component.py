@@ -272,9 +272,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             except PluginConfigError as exc:
                 if evaluation.policy != "none":
                     raise
-                raise PluginConfigError(
-                    f"{exc}. This job runs no evaluation (policy none), as every job without a harness recipe does"
-                ) from exc
+                raise PluginConfigError(f"{exc}. This job runs no evaluation (policy none)") from exc
             method = build_method(settings.method, setting="evolution.method")
             scorer = (
                 None
