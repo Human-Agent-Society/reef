@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.http.generator import BINARY_FILE_KEY
+from reef.core.tasks.document import BINARY_FILE_KEY
 from reef.core.tasks.harbor import (
     TASK_CONFIG_VERSION,
     HarborTask,
