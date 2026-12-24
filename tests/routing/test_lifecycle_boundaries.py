@@ -9,7 +9,6 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn
 
 import pytest
 import yaml
@@ -47,46 +46,6 @@ def deployment_config(directory: Path, *, managed: bool = False) -> Path:
         )
     )
     return path
-
-
-def test_unrouted_deployment_does_not_construct_controller_or_touch_docker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    actions = []
-
-    def forbidden(*args: object, **kwargs: object) -> NoReturn:
-        pytest.fail("a deployment without routing reached a managed Docker/controller boundary")
-
-    class NativeStack:
-        """An ordinary stack: checks no service gets a routing control file and logs start, block and shutdown."""
-
-        def __init__(
-            self,
-            config: dict[str, object],
-            services: Sequence[dict[str, object]],
-            run_dir: Path,
-            timeout: int,
-            path: str | Path,
-            *,
-            source_root: Path | None,
-        ) -> None:
-            assert all("REEF_ROUTING_CONTROL_FILE" not in service.get("env", {}) for service in services)
-            self.exit_code = 0
-
-        def start(self) -> None:
-            actions.append("start")
-
-        def block(self) -> None:
-            actions.append("block")
-
-        def shutdown(self) -> None:
-            actions.append("shutdown")
-
-    monkeypatch.setattr(orchestrator, "DockerComposeRuntime", forbidden)
-    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
-    monkeypatch.setattr(orchestrator, "_Stack", NativeStack)
-    assert orchestrator._run_orchestrator(deployment_config(tmp_path)) == 0
-    assert actions == ["start", "block", "shutdown"]
 
 
 def test_unrouted_app_does_not_register_private_lifecycle(tmp_path: Path) -> None:

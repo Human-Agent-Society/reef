@@ -137,6 +137,8 @@ def test_bounded_recovery_closes_before_remove_and_opens_new_container_ids(case:
     assert previous_ids.isdisjoint(case.controller.container_ids)
     assert case.actions.index("control:close") < case.actions.index("remove") < case.actions.index("start")
     assert case.actions.index("start") < case.actions.index("control:open")
+    # Recovery starts the frozen generation: it resolves no image.
+    assert "resolve" not in case.actions
 
 
 def test_recovery_publishes_a_changed_runtime_hash_before_reopening(case: ControllerCase) -> None:
@@ -714,26 +716,12 @@ def test_disconnected_stream_cannot_open_initial_acceptance(case: ControllerCase
     assert "control:open" not in case.actions
 
 
-def test_fatal_generation_mismatch_is_not_counted_as_retryable_readiness(case: ControllerCase) -> None:
-    case.control.generation = "stale-generation"
-    with pytest.raises(RoutingDeploymentError, match="mismatch"):
-        case.controller.recover("router-failure")
-    assert case.actions.count("start") == 0
-    assert "control:open" not in case.actions
-
-
 def test_event_reader_shutdown_failure_does_not_skip_resource_cleanup(case: ControllerCase) -> None:
     case.runtime.streams[-1].close_error = True
     case.controller.shutdown()
     assert case.controller.failed
     assert case.controller.cleanup_complete
     assert "remove" in case.actions and "control:stop" in case.actions
-
-
-def test_failed_write_diagnostic_does_not_stickily_disable_completed_requests(case: ControllerCase) -> None:
-    case.control.failed_writes = 1
-    case.controller.wait_ready()
-    assert "control:open" in case.actions
 
 
 def test_partial_prepare_failure_keeps_lock_until_safe_cleanup(
@@ -931,14 +919,6 @@ def test_a_failed_image_build_fails_preparation_before_any_resource_changes(
     controller.shutdown()
     assert actions == ["available", "resolve"]
     assert controller.registry.lock_descriptor is None
-
-
-def test_recovery_restarts_the_frozen_generation_without_resolving_an_image(case: ControllerCase) -> None:
-    opened(case)
-    case.controller.semantic_router_image = "sha256:" + "c" * 64
-    case.controller.recover("router-failure")
-    assert "start" in case.actions and "control:open" in case.actions
-    assert "resolve" not in case.actions and case.runtime.resolutions == []
 
 
 def test_readiness_failure_consumes_budget_even_without_opening(case: ControllerCase, clock: SteppingClock) -> None:

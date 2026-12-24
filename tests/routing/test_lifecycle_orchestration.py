@@ -179,9 +179,14 @@ def test_sighup_anywhere_in_a_managed_lifecycle_only_records_a_reload(
     assert owner["previous_calls"] == previous_calls
 
 
-def test_an_ordinary_deployment_never_installs_a_sighup_handler(
+def test_an_ordinary_deployment_installs_no_sighup_handler_and_makes_no_routing_controller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("a deployment without routing reached Docker or the routing controller")
+
+    monkeypatch.setattr(orchestrator, "DockerComposeRuntime", forbidden)
+    monkeypatch.setattr(orchestrator, "RoutingDeploymentController", forbidden)
     installed = []
     monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: installed.append(signum))
 
