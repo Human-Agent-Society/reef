@@ -122,6 +122,29 @@ Use a new check ID and new keys for a new run.
      -H "Authorization: Bearer $CONTROL_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
      | jq '{check_id,status,result}'
 
+Read the backlog of a queue
+---------------------------
+
+An autoscaler can choose its number of workers from the open work of a collection. Send ``POST`` to the collection's
+``/backlog`` with ``{}``, or with ``{"operations": [...]}`` to count these operations only (``backends`` have the same
+names here). The credential's role must be one that can read the collection.
+
+.. code-block:: bash
+
+   curl --fail-with-body -sS "$REEF_QUEUE_URL/internal/v1/evaluations/backlog" \
+     -H "Authorization: Bearer $EVALUATION_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
+     -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' --data-binary '{}'
+
+The answer counts every scenario, for example
+``{"ready": 3, "waiting": 1, "held": 2, "oldest_ready_age_seconds": 12.5}``:
+
+- ``ready``: a worker can take each of these items now.
+- ``waiting``: queued items whose ``available_at`` is later, or that follow an open item with their ordering key.
+- ``held``: items that a worker has.
+- ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
+
+``ready + held`` is the number of worker slots that have work now. The data service's clock decides what is ready.
+
 How work completes
 ------------------
 

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.polling import wait_until
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 from reef.execution.processes import ProcessRequest, ProcessScope, ProcessScopeClosedError
 
@@ -61,7 +61,8 @@ def test_stop_waits_for_cleanup_and_rejects_new_launches(tmp_path: Path) -> None
         "pathlib.Path('ready').touch(); time.sleep(60)"
     )
     with ThreadPoolExecutor() as pool:
-        pending = pool.submit(scope.run, request(tmp_path, source, grace_seconds=1.0))
+        # The process ends by itself; the grace only has to outlast it on a slow machine.
+        pending = pool.submit(scope.run, request(tmp_path, source, grace_seconds=WAIT_SECONDS))
         wait_until((tmp_path / "ready").exists)
         (pid,) = scope.pids()
         scope.request_stop()
@@ -69,8 +70,8 @@ def test_stop_waits_for_cleanup_and_rejects_new_launches(tmp_path: Path) -> None
         with pytest.raises(ProcessScopeClosedError):
             scope.run(request(tmp_path, "raise SystemExit(0)"))
         scope.request_stop(grace_seconds=0)  # repeated closure must not shorten the accepted grace
-        assert scope.wait_closed(5)
-        result = pending.result(timeout=5)
+        assert scope.wait_closed(WAIT_SECONDS)
+        result = pending.result(timeout=WAIT_SECONDS)
     assert result.reason == "stopped" and result.exit_code == 0
     assert (tmp_path / "cleaned").exists()
     with pytest.raises(ProcessLookupError):

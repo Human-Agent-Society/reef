@@ -82,10 +82,6 @@ class StubTrainingComponent(TrainingComponent):
         self.closed = False
         super().__init__(StubFacts(self, spec))
 
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        if not isinstance(parameters.get("rollout"), Mapping):
-            raise ValueError("a task job needs the rollout parameter as an object")
-
     def stub_default_start(self) -> DefaultStart:
         """The default start that the stub's facts write (``StubFacts``): an empty root, since a stub checkpoint is
         any directory. A subclass overrides it to start its scenarios from other files."""

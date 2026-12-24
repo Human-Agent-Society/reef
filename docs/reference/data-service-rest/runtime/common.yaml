@@ -262,6 +262,25 @@ components:
           additionalProperties: false
       required: [counts]
       additionalProperties: false
+    BacklogRequest:
+      type: object
+      properties:
+        operations: {type: array, items: {$ref: '#/components/schemas/Identifier'}}
+      additionalProperties: false
+      description: Without operations, count the items of every operation. An empty list counts nothing.
+    Backlog:
+      type: object
+      properties:
+        ready: {type: integer, minimum: 0}
+        waiting: {type: integer, minimum: 0}
+        held: {type: integer, minimum: 0}
+        oldest_ready_age_seconds: {type: [number, 'null'], minimum: 0}
+      required: [ready, waiting, held, oldest_ready_age_seconds]
+      additionalProperties: false
+      description: The open items of the queue in every scenario, at the time of the data service. A worker can
+        take each ready item now. A waiting item has a later available_at, or follows an open item with its
+        ordering key. A held item is assigned or running. ready plus held is the number of worker slots that have
+        work. oldest_ready_age_seconds is null exactly when ready is 0.
     PrefixCountsRequest:
       type: object
       properties:

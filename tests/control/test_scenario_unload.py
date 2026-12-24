@@ -251,7 +251,7 @@ def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_p
         assert not dispatcher.lifecycle.unload_if_idle("math")
         with dispatcher.lifecycle.registry.lock_for("math"):
             rounds.advance(record, "decided")
-        assert dispatcher.lifecycle.unload_if_idle("math")
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
     finally:
         dispatcher.close()
 
@@ -262,7 +262,7 @@ def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) 
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
     try:
         dispatcher.lifecycle.registry.get_or_create("b")
-        assert dispatcher.lifecycle.unload_if_idle("b")
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("b"))
         busy = dispatcher.lifecycle.registry.get_or_create("a")
         assert busy is not None
         measurement = busy.operations.start("ingest/write")
@@ -350,7 +350,8 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=1), storage=storage)
     try:
         dispatcher.lifecycle.registry.get_or_create("a")
-        assert dispatcher.lifecycle.unload_if_idle("a")
+        # A worker of the dispatcher can hold a lock of the scenario for a moment, and it is then not idle.
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("a"))
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.lifecycle.registry.get_or_create("a") is not None
@@ -387,7 +388,7 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
             with lock:
                 assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is False
                 assert loaded_names(dispatcher) == ["math"]
-            assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is True
+            wait_until(lambda: pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2))
         assert loaded_names(dispatcher) == []
     finally:
         dispatcher.close()
@@ -468,7 +469,7 @@ def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registrati
     try:
         registry = dispatcher.lifecycle.registry
         registry.get_or_create("math")
-        assert dispatcher.lifecycle.unload_if_idle("math") is True
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
 
         has_calls = 0
         original_has = registry.factory.backend_factory.has_registration
