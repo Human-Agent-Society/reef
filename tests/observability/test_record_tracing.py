@@ -508,10 +508,11 @@ def test_large_commit_emits_spans_off_lock_without_drops() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "text",
-    ["x" * 1000, "é" * 500, ("x" * 100,) * 10],
-    ids=["ASCII", "two bytes for each character", "a list of texts"],
+    ["x" * 984, "é" * 492, ("x" * 84,) * 10, ("",) * 62],
+    ids=["ASCII", "two bytes for each character", "a list of texts", "a list of empty texts"],
 )
-def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[str, ...]) -> None:
+@pytest.mark.parametrize("raises", [False, True], ids=["a request fails", "a request raises"])
+def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[str, ...], raises: bool) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
@@ -524,6 +525,8 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
 
         def export(self, spans):
             self.requests.append([span.name for span in spans])
+            if len(self.requests) == 2 and raises:
+                raise ConnectionError("the backend closed the connection")
             return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
 
     exporter = SecondRequestFails()

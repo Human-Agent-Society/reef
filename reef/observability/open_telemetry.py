@@ -55,6 +55,8 @@ MAX_EXPORT_REQUEST_BYTES = 8 * 1024 * 1024
 #: The bytes that ``span_bytes`` counts for the names, ids, times and short values of a span, and for each link.
 SPAN_OVERHEAD_BYTES = 1024
 LINK_OVERHEAD_BYTES = 256
+#: The bytes that ``span_bytes`` counts for each text in an attribute, besides the text: its tags and lengths.
+TEXT_OVERHEAD_BYTES = 16
 #: The seconds of failed requests after which the rest of a batch is dropped. A request to a backend that is down
 #: fails after 6 to 10 seconds, so a batch waits for one such request and not for each of its requests.
 MAX_FAILED_EXPORT_SECONDS = 5.0
@@ -125,6 +127,7 @@ def span_bytes(span: ReadableSpan) -> int:
         texts = value if isinstance(value, Sequence) and not isinstance(value, str) else (value,)
         for text in texts:
             if isinstance(text, str):
+                text_bytes += TEXT_OVERHEAD_BYTES
                 text_bytes += len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
     return SPAN_OVERHEAD_BYTES + LINK_OVERHEAD_BYTES * len(span.links) + text_bytes
 
@@ -159,7 +162,13 @@ class SizeLimitedSpanExporter(SpanExporter):
                 )
                 break
             started_at = time.monotonic()
-            if self.exporter.export(request) is not SpanExportResult.SUCCESS:
+            try:
+                request_result = self.exporter.export(request)
+            except Exception:
+                # Some versions of the OTLP exporter raise the error of a lost connection.
+                logger.exception("could not export %d OpenTelemetry spans", len(request))
+                request_result = SpanExportResult.FAILURE
+            if request_result is not SpanExportResult.SUCCESS:
                 result = SpanExportResult.FAILURE
                 failed_seconds += time.monotonic() - started_at
             sent_count += len(request)
