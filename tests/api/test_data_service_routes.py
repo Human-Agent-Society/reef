@@ -500,6 +500,10 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
             assert signed_until - 1 <= signed_listing["files"][0]["url_expires_at"] <= signed_until
             stretched = await (await client.get(f"{signed_url}&expires_in=86400")).json()
             assert signed_until - 1 <= stretched["files"][0]["url_expires_at"] <= signed_until
+            # A backend whose clock passes one second boundary before it signs still gives the URL.
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 1)
+            crossed = await (await client.get(signed_url)).json()
+            assert crossed["files"][0]["url"] == "https://store.example/model.txt"
             # A URL that the backend signs too late to end with the signed link is withheld.
             monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 5)
             late = await (await client.get(signed_url)).json()

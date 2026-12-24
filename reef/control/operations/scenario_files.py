@@ -48,8 +48,8 @@ def artifact_files(
     opens the file in its storage until ``url_expires_at``, ``expires_in_seconds`` from now, and the snapshot is not
     materialized. When ``sign_urls`` is False, ``url`` and ``url_expires_at`` are null even when
     ``RepositoryBackend.file_downloads`` returns signed URLs, and the snapshot is still not materialized. With
-    ``signed_until``, a Unix time in seconds, the life of the URLs is at most the seconds left until then when the
-    backend signs them, and ``url`` and ``url_expires_at`` are null for a URL that expires after ``signed_until``.
+    ``signed_until``, a Unix time in seconds, the life of the URLs is at most the seconds left until then, less one,
+    when the backend signs them, and ``url`` and ``url_expires_at`` are null for a URL that expires after ``signed_until``.
     Otherwise both are null, and the files are those of the materialized snapshot. Raise ``ValueError`` for an
     ``expires_in_seconds`` outside 1 to ``MAX_DOWNLOAD_URL_SECONDS``, and as ``Scenario.resolve_artifact`` does.
     """
@@ -58,7 +58,8 @@ def artifact_files(
     with dispatcher.lifecycle.access.locked(scenario) as current:
         selected, ref = current.artifact_snapshot(artifact_id, component)
         if signed_until is not None:
-            expires_in_seconds = max(1, min(expires_in_seconds, signed_until - int(time.time())))
+            # Keep one second for a backend whose clock passes a second boundary before it signs.
+            expires_in_seconds = max(1, min(expires_in_seconds, signed_until - int(time.time()) - 1))
         downloads = current.repository.file_downloads(ref, expires_in_seconds)
         # A snapshot of several components keeps each one in a directory named after it.
         prefix = "" if current.components.single else f"{selected}/"
