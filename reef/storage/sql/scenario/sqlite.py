@@ -19,7 +19,7 @@ from weakref import WeakValueDictionary
 
 from sqlalchemy import URL, Column, MetaData, Table, Text, create_engine, inspect, select
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.pool import NullPool
 
 from reef.core.errors import ScenarioDeletedError
@@ -31,7 +31,7 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings, StoredRecipeError
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -97,13 +97,31 @@ ADDED_INDEX_NAMES = tuple(
 )
 
 
-def stores_recipe(connection: Connection) -> bool:
-    """Whether the scenario of the SQLite database of ``connection`` stores a recipe (``RECIPE_SETTING``). The database
-    can be new, or of an earlier version. It writes nothing."""
-    if not inspect(connection).has_table(_SCENARIO_SETTING.name):
-        return False
+def sqlite_recipe_keys(directory: Path) -> frozenset[str]:
+    """The key (the SHA-256 of the name) of each scenario with a database file in ``directory``, not archived, that
+    stores a recipe (``RECIPE_SETTING``). It writes nothing: the directory can be missing, and a database can be of an
+    earlier version. A file that goes during the read was archived, and one that is no database holds no scenario."""
+    keys = set()
     row = select(_SCENARIO_SETTING.c.name).where(_SCENARIO_SETTING.c.name == RECIPE_SETTING)
-    return connection.execute(row).first() is not None
+    for database in sorted(directory.glob("*.sqlite3")):
+        # Not a ``SQLiteScenarioDatabase``: its open upgrades the tables.
+        engine = create_engine(
+            URL.create("sqlite+pysqlite", database=database.resolve().as_uri(), query={"mode": "ro", "uri": "true"}),
+            connect_args={"timeout": 30},
+            poolclass=NullPool,
+        )
+        try:
+            with engine.connect() as connection:
+                if inspect(connection).has_table(_SCENARIO_SETTING.name) and connection.execute(row).first():
+                    keys.add(database.stem)
+        except OperationalError:
+            if database.exists():
+                raise
+        except DatabaseError:
+            continue
+        finally:
+            engine.dispose()
+    return frozenset(keys)
 
 
 class SQLiteScenarioDatabase(SQLScenarioDatabase):
@@ -214,13 +232,9 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         """Ensure every table exists at the current schema version.
 
         Takes no write lock when ``is_current()`` is true. Otherwise starts ``BEGIN IMMEDIATE`` and runs
-        ``upgrade_schema``. Raises ``ReefError`` when a later Reef wrote the tables, and ``StoredRecipeError``, before
-        any write, when the scenario stores a recipe.
+        ``upgrade_schema``. Raises ``ReefError`` when a later Reef wrote the tables.
         """
         with self.transaction_lock:
-            with self._transaction(write=False) as connection:
-                if stores_recipe(connection):
-                    raise StoredRecipeError((self._database,))
             if self.is_current():
                 return
             with self._connection.begin():
@@ -402,35 +416,6 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 self._memory_settings[scenario] = settings
                 return
             self._write_database_settings(key, self._directory / f"{key}.sqlite3", settings)
-
-    def refuse_stored_recipes(self, scenarios: Sequence[str]) -> None:
-        with self._lock:
-            self._ensure_open()
-            if self._directory is None:
-                return
-            named = []
-            for scenario in scenarios:
-                database = self._directory / f"{self._scenario_key(scenario)}.sqlite3"
-                if not database.exists():
-                    continue
-                # Not a ``SQLiteScenarioDatabase``: its open upgrades the tables of a scenario that has no recipe.
-                engine = create_engine(
-                    URL.create(
-                        "sqlite+pysqlite",
-                        database=database.resolve().as_uri(),
-                        query={"mode": "ro", "uri": "true"},
-                    ),
-                    connect_args={"timeout": 30},
-                    poolclass=NullPool,
-                )
-                try:
-                    with engine.connect() as connection:
-                        if stores_recipe(connection):
-                            named.append(scenario)
-                finally:
-                    engine.dispose()
-            if named:
-                raise StoredRecipeError(named)
 
     def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
         with self._lock:

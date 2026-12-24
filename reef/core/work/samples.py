@@ -432,8 +432,8 @@ BACKGROUND_POLL_METADATA_KEY = "background_poll_seconds"
 class RecordSelection(DeclarativeMessage):
     """The payload of a ``record_selection`` item: the trainer whose new records to make samples of.
 
-    Purpose: control and the samples service store it in ``request_selection``; the samples service's
-    ``SamplesWorker`` and control's sample processing pages (``reef.control.operations.sample_processing``) read it.
+    Purpose: an earlier Reef stored it for its samples service. No service of this one makes or takes such an item;
+    control's sweep ends the ones that are left (``EndedWorkSweeper``).
     """
 
     scenario: str = message_field(

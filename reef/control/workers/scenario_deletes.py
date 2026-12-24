@@ -56,8 +56,8 @@ class DeletedScenarioFollower(IntervalWorker):
     ``dropped_local_scenarios`` says that the first round since ``start`` dropped the deleted scenarios that this
     process keeps something of.
 
-    Purpose: the dispatcher of a process that does not run control runs one: the samples, evaluation, data or
-    harness service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
+    Purpose: the dispatcher of a process that does not run control runs one: the evaluation, data or harness
+    service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
     the scenario's loaded instance and drops its backend, its clone and its cached snapshots
     (``ScenarioRegistry.drop_deleted``), which does nothing for a scenario that is not marked. When it starts, it
     first drops every deleted scenario that this process keeps something of
@@ -136,12 +136,12 @@ class DeletedScenarioCleanup:
         self.answer_seconds = answer_seconds
         #: Held for one whole ``clean_up``, so two calls at once run one after the other.
         self.lock = threading.Lock()
-        #: Set by ``stop``: the wait of the running ``clean_up`` for the samples service ends at once.
+        #: Set by ``stop``: the wait of the running ``clean_up`` for the training services ends at once.
         self.stopping = threading.Event()
 
     def stop(self) -> None:
-        """End the wait of the running ``clean_up`` for the samples service; its item waits for the next call. The
-        sweep calls it when its process stops. The next ``clean_up`` waits again."""
+        """End the wait of the running ``clean_up`` for the training services; its item waits for the next call.
+        The sweep calls it when its process stops. The next ``clean_up`` waits again."""
         self.stopping.set()
 
     def clean_up(self) -> int:

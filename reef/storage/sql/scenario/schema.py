@@ -26,7 +26,7 @@ SCENARIO_FIRST_VERSION = 23
 #: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
 OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
 #: The name of the settings row in which an earlier Reef stored the recipe of a scenario. No scenario runs one any
-#: more, so a database whose active scenario has the row does not open (``StoredRecipeError``).
+#: more, so a deployment with a registered scenario that has the row does not start (``StoredRecipeError``).
 RECIPE_SETTING = "recipe"
 
 
@@ -68,8 +68,8 @@ class SamplesConfigName(SchemaStep):
 
 
 class RecipeReferences(SchemaStep):
-    """Version 24 to 25 of the scenario tables: it changes nothing. The step rewrote stored recipes, and a database
-    with one is refused before the steps run (``RECIPE_SETTING``)."""
+    """Version 24 to 25 of the scenario tables: it changes nothing. The step rewrote stored recipes, and a
+    deployment refuses to start with one before the steps run (``RECIPE_SETTING``)."""
 
     def apply(self, connection: Connection, schema: str | None) -> None:
         return

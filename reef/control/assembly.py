@@ -250,8 +250,6 @@ def assemble_dispatcher(
     """
     if backend_factory is None:
         backend_factory = InMemoryRepositoryBackend.factory()
-    # Before anything opens a scenario, so that one error names every scenario that needs a change.
-    scenario_storage.refuse_stored_recipes(backend_factory.list_registrations())
     services = ServiceSet.of(components)
     queue = coordination.work_queue
     workers = ServiceWorkers()

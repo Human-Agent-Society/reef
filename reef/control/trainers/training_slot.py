@@ -31,9 +31,9 @@ class TrainingSlot:
 
     Purpose: the scenario factory makes one for each process. Each trainer's job loop binds its scenario when it
     submits a job (``JobLoop.submit``), and the scenario registry binds a scenario that loads with a job in its
-    committed state or that trains on its own. A new training request is checked against it (``check``), so that a request that the binding refuses
-    fails before it queues. A scenario binds only when it trains: a process can hold
-    any number of scenarios that train nothing.
+    committed state. A new training request is checked against it (``check``), so that a request that the binding
+    refuses fails before it queues. A scenario binds only when it trains: a process can hold any number of scenarios
+    that train nothing.
     """
 
     def __init__(self, runtime: InferenceRuntime | None, backend: str | None) -> None:

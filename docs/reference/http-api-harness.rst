@@ -269,7 +269,6 @@ scenario with ``{"served": {"<artifact_id>": 100}}``.
       {"scenario": "code-repair", "artifacts": [
         {"commit_number": 0, "checkpoint": true, "restorable": true, "recorded_at": null, "operation": "creation",
          "active": true, "activated": true,
-         "record_progress": {"high_water_sequence": 0, "high_water_offset": 0},
          "source": {"kind": "default", "inputs": {"seed": "bdb09ff5"}},
          "artifact_id": "artifact:a1", "parent_artifact_id": null, "component": "harness",
          "page_path": "/reef/harness/artifacts/0/page?scenario=code-repair&key=4f0a"}]}

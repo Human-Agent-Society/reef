@@ -882,7 +882,7 @@ The cleanups of deleted scenarios, one queued item for each scenario; every serv
 ``scenario_delete`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples services to remove what they keep.
+Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training services to remove what they keep.
 
 **Payload**: an empty object, ``{}``.
 

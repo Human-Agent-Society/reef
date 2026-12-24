@@ -18,7 +18,7 @@ from threading import Condition, RLock
 
 from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.errors import ScenarioDeletedError
@@ -31,7 +31,7 @@ from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings, StoredRecipeError
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -60,6 +60,39 @@ from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable
+
+
+def record_engine(database_url: str) -> Engine:
+    """A connection pool of the record database at ``database_url``; the caller disposes it. ``ReefError`` without the
+    PostgreSQL driver."""
+    try:
+        return create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
+    except ModuleNotFoundError:
+        raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
+
+
+def postgres_recipe_keys(database_url: str, schema: str) -> frozenset[str]:
+    """The key (the SHA-256 of the name) of each scenario of the record ``schema`` that is not archived and stores a
+    recipe (``RECIPE_SETTING``). It reads columns that every version of the tables has, and it writes nothing: the
+    schema can be new, or of an earlier version."""
+    validate_postgres_schema(schema)
+    tables = MetaData(schema=schema)
+    stores = Table("record_store", tables, Column("storage_id", String(32)), Column("active_key", String(64)))
+    settings = Table("scenario_setting", tables, Column("storage_id", String(32)), Column("name", Text))
+    engine = record_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            inspector = inspect(connection)
+            if not all(inspector.has_table(table.name, schema=schema) for table in (stores, settings)):
+                return frozenset()
+            keys = connection.scalars(
+                select(stores.c.active_key)
+                .join(settings, settings.c.storage_id == stores.c.storage_id)
+                .where(stores.c.active_key.is_not(None), settings.c.name == RECIPE_SETTING)
+            )
+            return frozenset(map(str, keys))
+    finally:
+        engine.dispose()
 
 
 class PostgresRecordDatabase:
@@ -103,10 +136,7 @@ class PostgresRecordDatabase:
         self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.evaluation_pending_activation_table = evaluation_pending_activation_table(metadata)
         self.commit_table = commit_table(metadata, foreign_key="record_store.storage_id")
-        try:
-            self._engine = create_engine(postgres_url(database_url), pool_pre_ping=True, hide_parameters=True)
-        except ModuleNotFoundError:
-            raise ReefError("PostgreSQL records require the reef-infra[postgres] extra") from None
+        self._engine = record_engine(database_url)
         try:
             with self._engine.begin() as connection:
                 # DDL check-then-create also needs serialization across service starts.
@@ -114,7 +144,6 @@ class PostgresRecordDatabase:
                     hashlib.sha256(f"reef-record-schema:{schema}".encode()).digest()[:8], "big", signed=True
                 )
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
-                self.refuse_stored_recipes(connection)
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 upgrade_schema(
                     connection,
@@ -132,23 +161,6 @@ class PostgresRecordDatabase:
     @property
     def schema(self) -> str:
         return self._schema
-
-    def refuse_stored_recipes(self, connection: Connection) -> None:
-        """Raise ``StoredRecipeError`` with the name of each scenario that is not archived and stores a recipe. It reads
-        columns that every version of the tables has, so it runs before the upgrade of the tables."""
-        inspector = inspect(connection)
-        if not all(
-            inspector.has_table(table.name, schema=self._schema) for table in (self._stores, self.settings_table)
-        ):
-            return
-        names = connection.scalars(
-            select(self._stores.c.name)
-            .join(self.settings_table, self.settings_table.c.storage_id == self._stores.c.storage_id)
-            .where(self._stores.c.active_key.is_not(None), self.settings_table.c.name == RECIPE_SETTING)
-            .order_by(self._stores.c.name)
-        ).all()
-        if names:
-            raise StoredRecipeError(names)
 
     def read_settings(self, name: str) -> ScenarioSettings:
         """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""

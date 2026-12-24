@@ -384,8 +384,9 @@ Upgrade from a Reef that wrote older formats
 Back up first. The data store and each scenario database upgrade in one transaction when Reef first opens them.
 The upgrade rewrites old names in stored settings and evaluations to the current names. An older Reef then refuses
 the data store and a PostgreSQL record schema, so upgrade all services of the deployment together. A data store,
-record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. To roll
-back, restore the backup.
+record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. Reef also
+refuses to start, and changes nothing, when a scenario stores a recipe: remove the recipe with the older Reef first.
+To roll back, restore the backup.
 
 This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
 older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.

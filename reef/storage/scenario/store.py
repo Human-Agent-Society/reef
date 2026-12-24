@@ -32,8 +32,8 @@ class ScenarioStoreConflictError(ReefError):
 class StoredRecipeError(ReefError):
     """Scenarios of the database store a recipe that an earlier Reef ran for them, and this Reef runs none.
 
-    ``names`` are the names of the scenarios, or of their database files, in order. The database has not changed, so
-    the earlier Reef still opens it.
+    ``names`` are the names of the scenarios, in order. No database of the deployment has changed, so the earlier Reef
+    still opens them.
     """
 
     def __init__(self, names: Sequence[str]) -> None:
@@ -220,11 +220,6 @@ class ScenarioStorage(ABC):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         """Replace the scenario's settings durably; the caller serializes writers of one scenario. Raise
         ``ScenarioDeletedError`` for a scenario that ``archive`` archived."""
-
-    def refuse_stored_recipes(self, scenarios: Sequence[str]) -> None:
-        """Raise ``StoredRecipeError`` with the names among ``scenarios`` that store a recipe, before the first of them
-        opens. It writes nothing. A storage that checks every scenario when it opens has nothing to do here."""
-        return
 
     def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
         """The ``TrainerStores`` that ``keep_trainer_stores`` stored for ``scenario``, or None. A storage that does

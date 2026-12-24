@@ -10,6 +10,7 @@ orchestrates processes around the result. ``reef.deploy.server.startup_recipes``
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import os
 import signal
@@ -62,12 +63,12 @@ from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
 from reef.storage.scenario.observer import CommitObserver, close_observers
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.scenario.store import ScenarioStorage
+from reef.storage.scenario.store import ScenarioStorage, StoredRecipeError
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
-from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage, postgres_recipe_keys
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage, sqlite_recipe_keys
 
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
@@ -110,14 +111,41 @@ def build_segment_store(settings: ServiceSettings) -> SegmentStore | None:
     return SegmentStore.referenced_class(reference).from_config(reference.config, directory=directory)
 
 
+def refuse_stored_recipes(settings: ServiceSettings) -> None:
+    """Raise ``StoredRecipeError`` with the name of each registered scenario that stores a recipe. It writes to no
+    database.
+
+    Every service opens the coordination store or the data store first (``open_service_coordination``,
+    ``build_data_store``), and an open upgrades the tables. So both call this before they open anything: a refused
+    start leaves the data, coordination and scenario tables as the earlier Reef wrote them. A deleted scenario whose
+    storage is not archived yet has no registration, and does not count: control's sweep archives it.
+    """
+    if settings.record_backend == "postgres":
+        url = require_non_empty(settings.record_database_url, setting_name("record_database_url"))
+        keys = postgres_recipe_keys(url, settings.record_database_schema)
+    else:
+        keys = sqlite_recipe_keys(Path(settings.agent_record_dir))
+    # Only a stored recipe needs the artifact store, which a service can otherwise start without.
+    if not keys:
+        return
+    names = [
+        name
+        for name in build_artifact_backend(settings).list_registrations()
+        if hashlib.sha256(name.encode("utf-8")).hexdigest() in keys
+    ]
+    if names:
+        raise StoredRecipeError(sorted(names))
+
+
 def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> DataStore:
     """The data store that ``storage.data_store`` names, sharing ``task_files`` without owning it, and owning the
     segment store of ``storage.segment_backend``.
 
     Unset follows ``storage.record_backend``. ``postgres`` uses ``storage.data_database_url``, or
     ``storage.record_database_url`` when that is unset, with ``storage.data_database_schema``. ``sqlite`` keeps the
-    items in ``<agent_record_dir>/data``.
+    items in ``<agent_record_dir>/data``. ``StoredRecipeError`` as ``refuse_stored_recipes`` raises it.
     """
+    refuse_stored_recipes(settings)
     directory = Path(settings.agent_record_dir)
     choice = settings.data_store
     if choice is None:
@@ -154,7 +182,9 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
 
 def open_service_coordination(settings: ServiceSettings) -> Coordination:
     """The deployment's coordination store: on ``storage.coordination_backend``, which defaults to the built-in
-    record backend, with the record database and schema of ``settings``."""
+    record backend, with the record database and schema of ``settings``. ``StoredRecipeError`` as
+    ``refuse_stored_recipes`` raises it."""
+    refuse_stored_recipes(settings)
     return open_coordination(
         settings.coordination_backend or settings.record_backend,
         agent_record_dir=settings.agent_record_dir,
@@ -316,7 +346,7 @@ def build_dispatcher(
 
     The steps run in this order:
 
-    1. Open the coordination store, and build the deployment's runtime and training objects
+    1. Refuse stored recipes (``refuse_stored_recipes``), open the coordination store, and build the deployment's runtime and training objects
        (``deployment_objects``).
     2. Add the connections to other services (``with_service_connections``) and the harness objects
        (``harness_components``).
