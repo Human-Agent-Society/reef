@@ -106,11 +106,20 @@ def always_raises(statements: list[ast.stmt]) -> bool:
     )
 
 
+def leaves_early(node: ast.AST) -> bool:
+    """Whether a statement below ``node`` leaves it without a raise. The body of a nested function does not count."""
+    return any(
+        isinstance(child, (ast.Return, ast.Break, ast.Continue))
+        or (not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and leaves_early(child))
+        for child in ast.iter_child_nodes(node)
+    )
+
+
 def is_broad(handler: ast.ExceptHandler) -> bool:
     caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     names = {node.id for node in caught if isinstance(node, ast.Name)}
     is_wide = handler.type is None or bool(names & {"Exception", "BaseException"})
-    return is_wide and not always_raises(handler.body)
+    return is_wide and (leaves_early(handler) or not always_raises(handler.body))
 
 
 def assigned_names(target: ast.expr) -> Iterator[str]:

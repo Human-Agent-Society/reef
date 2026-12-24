@@ -32,6 +32,10 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
         ("try:\n    run()\nexcept (OSError, BaseException):\n    pass", "broad-except"),
         ("try:\n    run()\nexcept:\n    pass", "broad-except"),
         ("try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n", "broad-except"),
+        (
+            "def f():\n    try:\n        run()\n    except Exception:\n        if x:\n            return\n        raise",
+            "broad-except",
+        ),
         ("class Store: ...", "class-docstring"),
         ("import missing  # type: ignore[import]", "suppression"),
         ("import unused  # noqa: F401", "suppression"),

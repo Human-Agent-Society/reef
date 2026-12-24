@@ -176,7 +176,7 @@ broad-except|recipes/tttd/examples/tttd/harness/search.py|1
 broad-except|reef/control/api/app.py|2
 broad-except|reef/control/dispatcher.py|3
 broad-except|reef/control/dispatcher_lifecycle.py|4
-broad-except|reef/control/evaluations/activations.py|2
+broad-except|reef/control/evaluations/activations.py|3
 broad-except|reef/control/evaluations/artifact_evaluations.py|1
 broad-except|reef/control/evaluations/automatic.py|7
 broad-except|reef/control/evaluations/results.py|6
