@@ -10,14 +10,26 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
+    BearerTokenAuthorizer,
+    Caller,
+    RequestAuthorizer,
     RoundCredential,
+    add_signed_download,
+    authorized_caller,
+    create_authentication_middleware,
+    download_signature,
     holds_service_token,
     page_key_for_digest,
     page_query,
     round_credential,
     round_token_for,
 )
+from reef.core.http.errors import MODEL_ROUTES
+from reef.core.http.public import ROUTES
+from reef.core.http.routes import PublicRoute, RouteTarget
+from reef.core.http.web import add_public_route, service_application
 
 
 def _make_client(tokens, evaluation_tokens=None) -> TestClient:
@@ -370,3 +382,243 @@ def test_an_expired_or_altered_round_token_or_one_of_another_service_is_refused(
 
 def test_a_service_without_tokens_makes_no_round_token() -> None:
     assert round_token_for(None, RoundCredential("mine", "run-1", 0, 1, "tests", int(time.time()) + 600)) is None
+
+
+@pytest.mark.parametrize(
+    ("principal", "admin"),
+    [
+        ("", False),
+        ("   ", False),
+        (123, False),
+        ("alice", 1),
+        ("alice", "yes"),
+    ],
+)
+def test_caller_validates_principal_and_admin(principal: object, admin: object) -> None:
+    with pytest.raises(ValueError):
+        Caller(principal=principal, admin=admin)  # type: ignore[arg-type]
+
+
+def test_bearer_token_authorizer_sets_callers_and_translates_refusals() -> None:
+    digest = hashlib.sha256(b"secret").digest()
+    expires_at = int(time.time()) + 600
+    page_key = page_key_for_digest(digest, "mine")
+    signature = download_signature(digest, "/reef/namespaces/team/data/item/archive", {}, expires_at)
+
+    def build_app(authorizer: RequestAuthorizer | None, tokens=None) -> web.Application:
+        app = web.Application(middlewares=[create_authentication_middleware(tokens, authorizer=authorizer)])
+
+        async def inspect_caller(request: web.Request) -> web.Response:
+            caller = authorized_caller(request)
+            assert caller is not None
+            return web.json_response(
+                {
+                    "principal": caller.principal,
+                    "admin": caller.admin,
+                    "holds_service_token": holds_service_token(request),
+                }
+            )
+
+        app.router.add_get("/healthz", inspect_caller)
+        app.router.add_get("/protected", inspect_caller)
+        app.router.add_get("/reef/harness/requests/req1/page", inspect_caller)
+        add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", inspect_caller)
+        app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", inspect_caller)
+        app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", inspect_caller)
+        app.setdefault(MODEL_ROUTES, set()).add(app.router.add_post("/v1/chat/completions", inspect_caller))
+        return app
+
+    async def run() -> None:
+        authorizer = BearerTokenAuthorizer("secret", evaluation_tokens="eval")
+        async with TestClient(TestServer(build_app(authorizer))) as client:
+            cases = [
+                ("GET", "/protected", {"headers": {"Authorization": "Bearer secret"}}, "service", True),
+                (
+                    "POST",
+                    "/reef/scenarios/mine/evaluation/v1/chat/completions",
+                    {"headers": {"Authorization": "Bearer eval"}},
+                    "evaluation",
+                    False,
+                ),
+                (
+                    "GET",
+                    "/reef/scenarios/mine/rounds/v1/round",
+                    {"headers": {"Authorization": f"Bearer {round_token('mine', expires_at=expires_at)}"}},
+                    "round:mine:run-1",
+                    False,
+                ),
+                (
+                    "GET",
+                    "/reef/harness/requests/req1/page",
+                    {"params": {"scenario": "mine", "key": page_key}},
+                    "page",
+                    False,
+                ),
+                (
+                    "GET",
+                    "/reef/namespaces/team/data/item/archive",
+                    {"params": {"expires": str(expires_at), "signature": signature}},
+                    "download",
+                    False,
+                ),
+                # Explicit authorizer keeps /healthz anonymous non-admin.
+                ("GET", "/healthz", {}, "anonymous", False),
+            ]
+            for method, path, options, principal, admin in cases:
+                response = await client.request(method, path, **options)
+                assert response.status == 200, (method, path)
+                assert await response.json() == {
+                    "principal": principal,
+                    "admin": admin,
+                    "holds_service_token": admin,
+                }
+
+            denied = await client.get("/protected")
+            assert denied.status == 401
+            assert (await denied.json())["error"] == {
+                "code": "unauthenticated",
+                "message": "invalid service token",
+                "retryable": False,
+                "details": {},
+            }
+            model_denied = await client.post("/v1/chat/completions")
+            assert model_denied.status == 401
+            assert await model_denied.text() == "unauthenticated: invalid service token"
+
+        async with TestClient(TestServer(build_app(BearerTokenAuthorizer(None)))) as client:
+            assert await (await client.get("/protected")).json() == {
+                "principal": "service",
+                "admin": True,
+                "holds_service_token": True,
+            }
+            assert await (await client.get("/healthz")).json() == {
+                "principal": "anonymous",
+                "admin": False,
+                "holds_service_token": False,
+            }
+
+        async with TestClient(TestServer(build_app(None, tokens=None))) as client:
+            assert await (await client.get("/healthz")).json() == {
+                "principal": "anonymous",
+                "admin": True,
+                "holds_service_token": True,
+            }
+
+        async with TestClient(TestServer(build_app(None, tokens="secret"))) as client:
+            assert await (await client.get("/healthz")).json() == {
+                "principal": "anonymous",
+                "admin": False,
+                "holds_service_token": False,
+            }
+
+    asyncio.run(run())
+
+
+def test_custom_authorizer_receives_route_target_and_enforces_caller_and_errors() -> None:
+    seen: list[tuple[str, PublicRoute | None, RouteTarget]] = []
+
+    class PolicyAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            seen.append((request.method, route, target))
+            mode = request.headers.get("x-mode", "reader")
+            if mode == "admin":
+                return Caller(principal="ops", admin=True)
+            if mode == "deny-401":
+                raise RequestStatusError("login required", code="unauthenticated", status=401)
+            if mode == "deny-403":
+                raise RequestStatusError("not allowed", code="forbidden", status=403)
+            if mode == "deny-503":
+                raise RequestStatusError("auth down", code="auth_unavailable", status=503)
+            return Caller(principal="reader", admin=False)
+
+    app = service_application(authorizer=PolicyAuthorizer())
+
+    async def inspect_caller(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response(
+            {
+                "principal": caller.principal,
+                "admin": caller.admin,
+                "holds_service_token": holds_service_token(request),
+            }
+        )
+
+    async def admin_only(request: web.Request) -> web.Response:
+        if not holds_service_token(request):
+            raise RequestStatusError("admin required", code="forbidden", status=403)
+        return web.json_response({"ok": True})
+
+    add_public_route(app, "scenarios.post_update_scenario", inspect_caller)
+    add_public_route(app, "scenarios.get_scenarios", inspect_caller, head=True)
+    add_public_route(app, "data.get_query", inspect_caller)
+    add_public_route(app, "records.post_train", inspect_caller)
+    add_public_route(app, "system.get_status", inspect_caller)
+    app.router.add_get("/custom", inspect_caller)
+    app.router.add_post("/admin-only", admin_only)
+    app.setdefault(MODEL_ROUTES, set()).add(add_public_route(app, "inference.post_chat_completions", inspect_caller))
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/healthz", headers={"x-mode": "deny-403"})).status == 200
+            assert seen == []
+
+            assert (await client.post("/reef/scenarios/math/update")).status == 200
+            assert (await client.head("/reef/scenarios")).status == 200
+            assert (await client.get("/reef/namespaces/team/data")).status == 200
+            assert (await client.post("/reef/train", headers={"x-reef-scenario": "code"})).status == 200
+            assert (await client.get("/reef/status")).status == 200
+            assert (await client.get("/custom")).status == 200
+            assert seen == [
+                ("POST", ROUTES["scenarios.post_update_scenario"], RouteTarget("math", None)),
+                ("HEAD", ROUTES["scenarios.get_scenarios"], RouteTarget(None, None)),
+                ("GET", ROUTES["data.get_query"], RouteTarget(None, "team")),
+                ("POST", ROUTES["records.post_train"], RouteTarget("code", None)),
+                ("GET", ROUTES["system.get_status"], RouteTarget(None, None)),
+                ("GET", None, RouteTarget(None, None)),
+            ]
+
+            non_admin = await client.get("/custom", headers={"x-mode": "reader"})
+            assert await non_admin.json() == {"principal": "reader", "admin": False, "holds_service_token": False}
+            assert (await client.post("/admin-only", headers={"x-mode": "reader"})).status == 403
+            assert (await client.post("/admin-only", headers={"x-mode": "admin"})).status == 200
+
+            for mode, status, code, message, retryable in (
+                ("deny-401", 401, "unauthenticated", "login required", False),
+                ("deny-403", 403, "forbidden", "not allowed", False),
+                ("deny-503", 503, "auth_unavailable", "auth down", True),
+            ):
+                refused = await client.get("/custom", headers={"x-mode": mode})
+                assert refused.status == status
+                assert (await refused.json())["error"] == {
+                    "code": code,
+                    "message": message,
+                    "retryable": retryable,
+                    "details": {},
+                }
+
+            model_refused = await client.post("/v1/chat/completions", headers={"x-mode": "deny-403"})
+            assert model_refused.status == 403
+            assert await model_refused.text() == "forbidden: not allowed"
+
+    asyncio.run(run())
+
+
+def test_add_signed_download_controls_head_route() -> None:
+    app = web.Application()
+
+    async def download(request: web.Request) -> web.Response:
+        del request
+        return web.Response(text="bytes")
+
+    add_signed_download(app, "/default", download)
+    add_signed_download(app, "/no-head", download, head=False)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/default")).status == 200
+            assert (await client.head("/default")).status == 200
+            assert (await client.get("/no-head")).status == 200
+            assert (await client.head("/no-head")).status == 405
+
+    asyncio.run(run())

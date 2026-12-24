@@ -28,6 +28,7 @@ from collections.abc import Mapping
 from aiohttp import web
 
 from reef.config.settings import ServiceSettings
+from reef.core.http.auth import RequestAuthorizer
 from reef.execution.workers import ServiceSet
 from reef.inference.contracts import InferenceHandler
 from reef.routing.lifecycle import LifecycleSettings
@@ -41,11 +42,13 @@ def build_app(
     inference_handler: InferenceHandler | None = None,
     lifecycle: LifecycleSettings | None = None,
     components: frozenset[str] | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """Build the combined Reef app or the app for one named service.
 
     Pass the same service name as in ``reef serve --service``. Only a combined app
     accepts a component selection, a borrowed inference handler or managed routing.
+    ``authorizer`` replaces the default bearer-token authorizer when given.
     Add routes and middleware before startup. The app closes the resources it
     opens when its runner cleans up, including after a failed startup.
     """
@@ -54,7 +57,7 @@ def build_app(
             raise ValueError("components, inference_handler and lifecycle require the combined app")
         from reef.deploy.server.services import build_service_app
 
-        return build_service_app(service, settings, environ=environ)
+        return build_service_app(service, settings, environ=environ, authorizer=authorizer)
 
     from reef.deploy.server.startup import build_app as build_combined_app
 
@@ -64,4 +67,5 @@ def build_app(
         inference_handler=inference_handler,
         lifecycle=lifecycle,
         components=ServiceSet.every().names if components is None else components,
+        authorizer=authorizer,
     )

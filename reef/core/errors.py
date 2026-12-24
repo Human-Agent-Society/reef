@@ -55,7 +55,7 @@ class ServiceUnavailableError(ReefError):
 
 
 #: Explicit request statuses that shared HTTP handling translates with a machine-readable code.
-REQUEST_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+REQUEST_ERROR_STATUSES = frozenset({400, 401, 403, 409, 413, 429, 502, 503, 504})
 #: The request statuses whose refusal is retryable unless the error says otherwise: a wait can end each of them.
 RETRYABLE_REQUEST_STATUSES = frozenset({429, 502, 503, 504})
 

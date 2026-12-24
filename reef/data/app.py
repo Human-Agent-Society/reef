@@ -21,6 +21,7 @@ from reef.control.api.routes.tasks import register_task_routes
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.core.http.auth import RequestAuthorizer
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
 from reef.data.routes import register_internal_routes
@@ -33,6 +34,7 @@ def create_data_app(
     internal_api: tuple[str, Mapping[str, str]] | None = None,
     console_origins: Iterable[str] = (),
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """The HTTP app of the data service: the data routes and the reads of what each scenario stores.
 
@@ -41,11 +43,12 @@ def create_data_app(
     With ``internal_api``, a deployment name and a map of roles to tokens, the app also hosts the
     authenticated REST protocol that Control and the split workers call.
     ``max_task_archive_bytes`` is ``data.max_task_archive_bytes``: the most bytes of the body of a task archive.
+    ``authorizer`` replaces the default bearer-token authorizer when given.
     """
     if not dispatcher.services.runs_data:
         raise ValueError("the data app runs the data service: build its dispatcher with the data service")
     request_handling = RequestHandling(dispatcher)
-    app = service_application(tokens)
+    app = service_application(tokens, authorizer=authorizer)
     configure_browser_access(app, console_origins)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_data_service_routes(
