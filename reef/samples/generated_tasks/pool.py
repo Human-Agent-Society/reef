@@ -277,19 +277,24 @@ class TrainingPool(TaskTraining):
         #: The published train tasks; empty until ``refresh``, which the stage calls when it starts.
         self.tasks: tuple[tuple[int, StoredTask], ...] = ()
 
-    def refresh(self) -> None:
-        """Read the documents and the published train tasks from the store. The pool reads nothing when it is
-        built, so a store that cannot answer does not fail the stage's construction."""
-        self.read_documents()
-        self.tasks = published_train_tasks(self.store)
+    def refresh(
+        self,
+        *,
+        documents: Mapping[str, str] | None = None,
+        published_tasks: Sequence[tuple[int, StoredTask]] | None = None,
+    ) -> None:
+        """Read the documents and the published train tasks from the store (or reuse pre-read snapshots). The pool
+        reads nothing when it is built, so a store that cannot answer does not fail the stage's construction."""
+        self.read_documents(documents=documents)
+        self.tasks = published_train_tasks(self.store) if published_tasks is None else tuple(published_tasks)
 
-    def read_documents(self) -> None:
+    def read_documents(self, *, documents: Mapping[str, str] | None = None) -> None:
         """Include documents queued by earlier job ends that control has yet to write."""
-        documents = dict(self.store.documents())
-        documents.update(self.documents)
-        self.uses = {name: list(found) for name, found in task_uses(documents).items()}
-        self.retired = retired_tasks(documents)
-        self.reviews = list(pool_reviews(documents))
+        merged = dict(self.store.documents() if documents is None else documents)
+        merged.update(self.documents)
+        self.uses = {name: list(found) for name, found in task_uses(merged).items()}
+        self.retired = retired_tasks(merged)
+        self.reviews = list(pool_reviews(merged))
 
     def keep_document(self, key: str, document: str) -> None:
         """Keep ``document`` under ``key`` for control to write."""
@@ -314,12 +319,23 @@ class TrainingPool(TaskTraining):
         """Whether no task is active: an active task trains again, so job ends come while one is."""
         return self.active_task_count() == 0
 
+    def needs_items_for_room(self, unfinished: AbstractSet[str]) -> bool:
+        """``TrainingPool.has_room`` depends only on ``active_task_count()`` and ignores ``items``."""
+        return False
+
     def has_room(self, unfinished: AbstractSet[str], items: TaskItems, trainer: str) -> bool:
         """Whether fewer train tasks than ``capacity`` are active."""
         return self.active_task_count() < self.capacity
 
     def ended_uses(
-        self, job_id: str, rewards: Mapping[str, Sequence[float]], items: TaskItems, trainer: str
+        self,
+        job_id: str,
+        rewards: Mapping[str, Sequence[float]],
+        items: TaskItems,
+        trainer: str,
+        *,
+        documents: Mapping[str, str] | None = None,
+        published_tasks: Sequence[tuple[int, StoredTask]] | None = None,
     ) -> tuple[TaskUse, ...]:
         """The uses that the end of the task job ``job_id`` ends.
 
@@ -335,8 +351,8 @@ class TrainingPool(TaskTraining):
         the stage cannot tell the samples of that job from those of a job that started before it read the end.
         """
         # Each end reads the store again: a document whose write failed at an earlier end is kept again.
-        self.read_documents()
-        self.tasks = published_train_tasks(self.store)
+        self.read_documents(documents=documents)
+        self.tasks = published_train_tasks(self.store) if published_tasks is None else tuple(published_tasks)
         candidates: dict[str, TaskItem] = {}
         for _, stored in self.tasks:
             found = self.uses.get(stored.name, [])

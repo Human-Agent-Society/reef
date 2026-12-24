@@ -227,23 +227,19 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
     assert len(prepared.metrics["adaptive_betas"]) == 2
 
 
-def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # The process imports the recipe class that the config names, and nothing that registers an objective. A recipe
-    # names its algorithm classes or a built-in name, and the backend imports the class. No torch, Ray or Slime loads.
+def test_a_built_in_objective_resolves_in_a_process_without_torch_ray_and_slime():
+    # The process imports nothing that registers an objective: a job names a built-in algorithm, and the backend
+    # imports its class. No torch, Ray or Slime loads.
     subprocess.run(
         [
             sys.executable,
             "-c",
             (
                 "import sys\n"
-                "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipes = [recipe_class_for(reference) for reference in (\n"
-                "    'tests.support.step_recipe:StepRecipe', 'tests.support.slime_builtin_recipe:SlimeBuiltinRecipe')]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "names = [recipe.default_parameters('slime')['trajectory']['objective'] for recipe in recipes]\n"
-                "for name in [*names, 'sao']:\n"
+                "for name in ('tttd', 'openclawrl', 'sao'):\n"
                 "    objective = resolve_objective(name)\n"
                 "    objective.validate_scheduling(StepScheduling())\n"
                 "    family = resolve_loss_family(loss_family_reference(objective))\n"

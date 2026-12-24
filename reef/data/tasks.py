@@ -340,6 +340,16 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
     if action == "counts":
         check_fields(body, "scenario", "operation")
         return {"counts": dict(queue.counts(name, scenario=read_text(body, "scenario"), kind=kind))}
+    if action == "backlog":
+        check_fields(body, "operations")
+        kinds = [RESOURCES[name].kind(entry) for entry in read_texts(body, "operations")] if body else None
+        backlog = queue.backlog(name, kinds=kinds)
+        return {
+            "ready": backlog.ready,
+            "waiting": backlog.waiting,
+            "held": backlog.held,
+            "oldest_ready_age_seconds": backlog.oldest_ready_age_seconds,
+        }
     if action == "prefix-state-counts":
         check_fields(body, "scenario", "operation", "id_prefix", "marker")
         counts = queue.prefix_state_counts(
@@ -351,11 +361,11 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
         )
         return {"counts": {state: list(count) for state, count in counts.items()}}
     if action == "changes":
-        check_fields(body, "after_sequence", "limit")
+        check_fields(body, "after_sequence", "limit", "payload")
         limit = read_int(body, "limit", minimum=1, default=1000)
         if limit > 1000:
             raise ValueError("at most 1000 changes per page")
-        items = queue.read_changes(name, read_int(body, "after_sequence"), limit=limit + 1)
+        items = queue.read_changes(name, read_int(body, "after_sequence"), limit=limit + 1, payload=payload)
         return {**task_list(queue, items[:limit]), "has_more": len(items) > limit}
     if action == "read-batch":
         check_fields(body, "ids", "payload")

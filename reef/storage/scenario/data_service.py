@@ -141,6 +141,14 @@ class ServiceTaskStoreReads(TaskStoreReads):
         path = f"/reef/scenarios/{quote(self.scenario, safe='')}/task-store{route}"
         return read_json(self.url, self.credentials.credential(self.scenario), path, {"name": self.name, **query})
 
+    def generations_and_tasks(
+        self, *, split: SplitName | None = None
+    ) -> tuple[tuple[GenerationState, ...], tuple[StoredTask, ...]]:
+        answer = self.read("")
+        generations = tuple(GenerationState.from_json(state) for state in answer["generations"])
+        tasks = (StoredTask.from_json(task) for task in answer["tasks"])
+        return generations, tuple(task for task in tasks if split in (None, task.split))
+
     def generations(self) -> tuple[GenerationState, ...]:
         return tuple(GenerationState.from_json(state) for state in self.read("")["generations"])
 

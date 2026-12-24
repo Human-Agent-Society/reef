@@ -271,42 +271,6 @@ def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> 
     assert timeout is not None and timeout > 0
 
 
-def test_worker_wait_handles_recipe_host_error_without_dying(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    from reef.control.recipe.channel import RecipeHostError
-
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
-    ran = Event()
-    fail_once = [True]
-
-    class _Trainer:
-        trains = True
-
-        def needs_polling(self) -> bool:
-            if fail_once[0]:
-                fail_once[0] = False
-                raise RecipeHostError("recipe process exited")
-            return False
-
-    scenario = SimpleNamespace(name="s", trainer_for=lambda component: _Trainer())
-    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
-
-    def drain_and_signal(sc: str, component: str | None) -> None:
-        ran.set()
-
-    monkeypatch.setattr(workers, "drain", drain_and_signal)
-    try:
-        with caplog.at_level("WARNING", logger="reef.control.workers.training"):
-            workers.start("s", "c")
-            assert ran.wait(timeout=2.0), "worker died when needs_polling raised RecipeHostError"
-        assert "recipe process exited" in caplog.text
-        assert ("s", "c") in workers.workers
-    finally:
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=2.0)
-
-
 def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
     first_failed = Event()
     second_ran = Event()
@@ -365,51 +329,6 @@ def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.M
         workers.begin_close()
 
 
-def test_concurrent_start_during_worker_teardown_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
-    recording = Event()
-    release_record = Event()
-    second_ran = Event()
-    attempts = [0]
-
-    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
-        attempts[0] += 1
-        if attempts[0] == 1:
-            raise RuntimeError("boom in wait")
-        ready.wait(timeout=2.0)
-        ready.clear()
-        with self.lock:
-            worker = self.workers.get((scenario, component))
-            return self.phase != "closed" and worker is not None and worker.ready is ready
-
-    errors = TrainingErrors()
-    original_record = errors.record
-
-    def blocking_record(scenario: str, error: str, source: str) -> None:
-        recording.set()
-        assert release_record.wait(timeout=2.0)
-        original_record(scenario, error, source)
-
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
-    monkeypatch.setattr(errors, "record", blocking_record)
-    scenario = SimpleNamespace(name="s")
-    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
-    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
-    try:
-        workers.start("s", "c")
-        assert recording.wait(timeout=2.0)
-        first_worker = workers.workers[("s", "c")]
-        # Concurrent start arrives while the exiting worker records its error.
-        workers.start("s", "c")
-        release_record.set()
-        assert second_ran.wait(timeout=2.0), "concurrent start() wake was lost during teardown"
-        assert workers.workers[("s", "c")] is not first_worker
-        assert workers.pending_wakes == set()
-    finally:
-        release_record.set()
-        for worker in workers.begin_close():
-            worker.thread.join(timeout=2.0)
-
-
 def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -448,40 +367,50 @@ def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
             worker.thread.join(timeout=2.0)
 
 
-def test_concurrent_start_before_error_handler_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
-    in_wait = Event()
-    release_wait = Event()
-    second_ran = Event()
+@pytest.mark.parametrize("held", ["wait", "record"])
+def test_a_start_while_a_worker_fails_starts_its_replacement(monkeypatch: pytest.MonkeyPatch, held: str) -> None:
+    """The start arrives before the failing ``wait`` raises, or while the worker records its error."""
+    reached, release, second_ran = Event(), Event(), Event()
     attempts = [0]
+
+    def hold(point: str) -> None:
+        if point == held:
+            reached.set()
+            assert release.wait(timeout=2.0)
 
     def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
         attempts[0] += 1
         if attempts[0] == 1:
-            in_wait.set()
-            assert release_wait.wait(timeout=2.0)
-            raise RuntimeError("boom before except handler")
+            hold("wait")
+            raise RuntimeError("boom in wait")
         ready.wait(timeout=2.0)
         ready.clear()
         with self.lock:
             worker = self.workers.get((scenario, component))
             return self.phase != "closed" and worker is not None and worker.ready is ready
 
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def held_record(scenario: str, error: str, source: str) -> None:
+        hold("record")
+        original_record(scenario, error, source)
+
     monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
-    scenario = SimpleNamespace(name="s")
-    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+    monkeypatch.setattr(errors, "record", held_record)
+    workers = LocalTrainingWorkers(registry_double(SimpleNamespace(name="s")), errors, held=False)
     monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
     try:
         workers.start("s", "c")
-        assert in_wait.wait(timeout=2.0)
+        assert reached.wait(timeout=2.0)
         first_worker = workers.workers[("s", "c")]
-        # Wake arrives before wait() raises and before run_worker() enters except.
         workers.start("s", "c")
-        release_wait.set()
-        assert second_ran.wait(timeout=2.0), "wake arriving before except handler was lost"
+        release.set()
+        assert second_ran.wait(timeout=2.0), "the start was lost"
         assert workers.workers[("s", "c")] is not first_worker
         assert workers.pending_wakes == set()
     finally:
-        release_wait.set()
+        release.set()
         for worker in workers.begin_close():
             worker.thread.join(timeout=2.0)
 

@@ -331,7 +331,27 @@ things:
      - A shared disk under ``storage.agent-record-dir``. Put the path of ``reef.recipe-sources`` on it too
 
 For PostgreSQL, install ``reef-infra[postgres]`` and give the database role the right to create schemas. At the
-start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``.
+start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``. The role must also
+own the tables in them, because a start can add a column or an index to a table that an earlier Reef made.
+
+With PostgreSQL, an autoscaler can read the open work of each queue from the view
+``reef_records_coordination.reef_queue_backlog_v1``. Give its database role the ``USAGE`` right on the schema and the
+``SELECT`` right on the view only. For example, the number of evaluation slots that have work now:
+
+.. code:: sql
+
+   SELECT coalesce(sum(ready + held), 0)
+   FROM reef_records_coordination.reef_queue_backlog_v1 WHERE queue = 'evaluations';
+
+A queue without open work has no row. The view counts all scenarios, at the database's time:
+
+- ``ready``: items that a worker can take now.
+- ``waiting``: queued items that must wait for a later time or for an earlier item.
+- ``held``: items that a worker has.
+- ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
+
+`Services <../reference/services.rst>`__ lists the queues. The services write these times with their own clocks, so
+keep the clocks of the hosts in step.
 
 The versions can live on a shared disk or on Hugging Face. A shared disk must support file locks, as NFS does; a FUSE
 mount of an object store does not. A repository on Hugging Face:

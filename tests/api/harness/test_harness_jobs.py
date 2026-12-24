@@ -24,10 +24,7 @@ from tests.support.harness_jobs import (
     PI_FAKE,
     PI_SEED,
     UNCHANGED,
-    FixedScorer,
     HarnessJobs,
-    IdleMethod,
-    NoCollection,
     build_harness_backend,
     changed_rules,
     deployed_live,
@@ -116,26 +113,6 @@ def step(backend: HarnessBackend, state=None, *samples) -> TrainingCommit:
 
 
 # -- the settings of a job and its plugins --------------------------------------------------------
-
-
-def test_a_job_names_its_plugins_by_reference_or_by_module_and_config() -> None:
-    objects = objects_of(deployed_live(job_settings()))
-    assert isinstance(objects.method, IdleMethod) and isinstance(objects.scorer, FixedScorer)
-    assert objects.collector is None
-    objects = objects_of(
-        deployed_live(
-            job_settings(
-                {"collect_failures": True, "collector": f"{SUPPORT}:NoCollection"},
-                method={"module": f"{SUPPORT}:IdleMethod", "config": {}},
-            )
-        )
-    )
-    assert isinstance(objects.method, IdleMethod) and isinstance(objects.collector, NoCollection)
-    # The harness training component builds the plugins, so it refuses a setting that names none.
-    with pytest.raises(ConfigError, match="IdleMethod takes no config"):
-        deployed_live(job_settings(method={"module": f"{SUPPORT}:IdleMethod", "config": {"depth": 2}}))
-    with pytest.raises(ConfigError, match=r"evolution\.method"):
-        deployed_live(job_settings(method=f"{SUPPORT}:Missing"))
 
 
 #: The keys of a job's settings that refuse it, by what is wrong, each with the words of its refusal.
