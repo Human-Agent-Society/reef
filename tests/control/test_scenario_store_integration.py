@@ -12,7 +12,7 @@ from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.control.trainers.trainer_data import TrainerData
@@ -309,7 +309,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(Trainer, "close", track_close)
             if failure_point == "binding":
-                patch.setattr(Recipe, "activation_rule", fail_restore)
+                patch.setattr(ScenarioFactory, "scenario_binding", fail_restore)
             else:
                 patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):

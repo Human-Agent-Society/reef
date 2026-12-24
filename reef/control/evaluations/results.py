@@ -33,12 +33,11 @@ from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.activations import EvaluationActivations, StorageEvaluationSource
 from reef.control.evaluations.scheduling import queue_waiting_rollouts
 from reef.control.evaluations.settlement import EvaluationFailure, PendingRollouts, plan_prefix, plan_settlement
-from reef.control.recipe.interface.decisions import Activate
-from reef.control.recipe.interface.events import ArtifactEvaluated
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
+from reef.core.activation import Activate, ArtifactEvaluated
 from reef.core.errors import InternalError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item

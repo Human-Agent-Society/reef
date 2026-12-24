@@ -53,6 +53,9 @@ requests`_ shows it, and `List jobs`_ shows its job.
    ``parameters`` : object : {}
        Job parameters over the defaults of the training backend, at most 16 KiB (`Set the job parameters`_).
 
+   ``component`` : string : what the request tells
+       The component that the job trains, ``weights`` or ``harness`` (`Choose the component`_).
+
    ``requires`` : list : []
        At most 8 things that the change needs where the harness runs (the table below).
 
@@ -111,6 +114,9 @@ Each entry of ``requires`` has:
 
        The start: an unknown ``train_from``, or no ``train_from`` in a scenario without a training start. Or the
        scenario has no training backend.
+
+       The component: a ``component`` that the scenario does not train, a ``train_from`` of another component, or an
+       ``objective`` that does not tell the component.
    404
        An unknown scenario. A request never creates one.
    409
@@ -214,6 +220,24 @@ Choose the start
 If the scenario has no training start, give ``train_from`` or set the training start first. A request that waits blocks
 the later ones.
 
+Choose the component
+~~~~~~~~~~~~~~~~~~~~
+
+A job trains one component. On a deployment with one training backend, leave ``component`` out. On a deployment that
+trains both the weights and the harness, a scenario without an older recipe has a trainer for each, and the first of
+these that applies chooses the component:
+
+1. ``component``.
+2. The component of the artifact in ``train_from``.
+3. ``weights``, when ``parameters`` has no ``objective``.
+4. The component whose backend has the ``objective`` as a built-in name: ``sft`` trains the weights, ``reefine`` the
+   harness.
+
+Reef refuses a request that none of them decides, such as one with a ``package.module:Name`` objective: give
+``component``. The ``train`` action of a recipe round always trains the ``target`` of its recipe.
+
+The jobs of one component wait for each other. They do not wait for those of the other component.
+
 Set the job parameters
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -235,7 +259,8 @@ checks the keys. `SlimeJobParameters <../../reef/train/slime_backend/parameters.
    ``algorithm_options`` : object
        The config of the method.
 
-The job runs no evaluation of its own, so ``evaluation`` is refused, and so is a method that needs one. The `activation
+The job runs no evaluation of its own, so ``evaluation`` is refused, and so is a method that needs one. On a
+deployment that trains both the weights and the harness, a scenario without an older recipe also refuses ``harness``. The `activation
 rule <http-api-scenarios.rst#activation-rules>`__ of the scenario decides whether the new tree serves.
 
 List jobs

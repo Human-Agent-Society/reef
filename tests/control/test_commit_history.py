@@ -1262,10 +1262,12 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     create_harness_scenario(first, "skills")
     first.records.accept_record(trace_inference("i1"))
     first.records.accept_record(trace_report("r1", "i1"))
+    scenario = first.lifecycle.registry.get_or_create("skills")
+    # A request does not wait for the records, so its submission names the ones that the trainer read by then.
+    wait_until(lambda: scenario.trainer.operational_metrics().get("records/unread_count") == 0)
     train(first, jobs, "t1")
     # The step's job commits its submission, which consumes the request, and its end.
     wait_for_commit(first, 2, scenario="skills")
-    scenario = first.lifecycle.registry.get_or_create("skills")
     assert scenario.commit_number == 2
     committed = first.training_status.build()["scenarios"]["skills"]["last_training_commit"]
     assert committed["commit_number"] == 2

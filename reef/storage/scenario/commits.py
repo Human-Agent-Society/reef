@@ -118,7 +118,8 @@ class CommitRecord:
       high-water values, ``consumed_ids``, ``metrics`` and
       ``training_job_id`` are the
       trainer's state and the step's outcome. ``component`` names the
-      trainer in a scenario of several components. ``train_from`` is
+      trainer in a scenario of several components; ``None`` is the trainer of
+      the scenario's ``TrainerStores.owner``. ``train_from`` is
       ``None``, or the ID of the artifact that the step's job named as its
       start, on a step that made an artifact: that artifact then does not
       become the trainer's training start (RFC #1324). ``isolated`` is true only for candidate checkpoints.
@@ -133,8 +134,7 @@ class CommitRecord:
       lists its artifact ids. The operation creates no artifact.
     - ``"train_from"``: ``snapshot`` is the snapshot that holds the new
       training start, as the row that made it records it. ``component``
-      names the trainer as its training rows do (``None`` for a lone
-      trainer), and ``components`` is ``None``.
+      names the trainer as its training rows do, and ``components`` is ``None``.
     - ``"import"``: ``snapshot`` is a snapshot that the import published
       beside the chain: it binds the imported artifact and the active
       selection's other components. ``checkpoint`` is true. ``component`` and
@@ -202,7 +202,8 @@ class CommitRecord:
     train_from: str | None = None
     isolated: bool = False
     #: The component of the trainer that committed this step or takes this training start, or the activated
-    #: component; ``None`` in a scenario of one component.
+    #: component; ``None`` in a scenario of one component, and for the trainer whose stores have no component name
+    #: (``TrainerStores``).
     component: str | None = None
     #: The artifact id of every component the published snapshot or local view binds, by
     #: name; ``None`` for a flat snapshot and for a step that published none.

@@ -50,7 +50,7 @@ from reef.harness.runners.native.artifact_client import ArtifactClient, Artifact
 from reef.harness.runners.native.serve import Server
 from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
 from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
-from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.harness.tree.validate import validate_tree
 
 RULES = {"rules.md": "Be brief."}
@@ -1049,23 +1049,32 @@ def test_a_mount_that_landed_answers_so_when_a_later_write_fails(
     tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
-    reef.publish("r2", {**RULES, **tool_files("shout")})
-    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+    reef.publish("r2", {**RULES, **tool_files("whisper")})
+    dest = pulled_tree(tmp_path, reef, "r1")
+    with running(dest, follow="pinned") as server:
         events: list[tuple[str, Any]] = []
 
-        def full_disk(*args: Any) -> None:
+        def full_disk(type_: str, data: Any) -> None:
             raise OSError("No space left on device")
 
         if failing == "install":
-            monkeypatch.setattr(server, "_install", full_disk)
+            source = HarnessTree.read(dest / "source")
+            # The record of the next start cannot be written over a directory.
+            (dest / f"{HARNESS_SNAPSHOT_FILE}.part").mkdir()
             monkeypatch.setattr(server._log, "write", lambda type_, data: events.append((type_, data)))
         else:
             monkeypatch.setattr(server._log, "write", full_disk)
-        assert server.mount("r2") == {"mounted": True, "artifact_id": "r2", "error": None}
-        assert server.artifact_id == "r2"
+        answer = server.mount("r2")
+        assert answer["mounted"] is True and server.artifact_id == "r2"
         if failing == "install":
+            assert "is not stored for the next start" in answer["error"]
             [mounted] = [data for type_, data in events if type_ == "harness/mount"]
-            assert mounted["install_error"] == "No space left on device"
+            assert mounted["install_error"] in answer["error"]
+            # The next start gets the earlier artifact whole, not the new source under the earlier name.
+            assert HarnessTree.read(dest / "source") == source
+            assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r1"
+        else:
+            assert answer["error"] is None
 
 
 def test_a_turn_ends_when_the_trial_cleanup_cannot_write(
@@ -1075,14 +1084,26 @@ def test_a_turn_ends_when_the_trial_cleanup_cannot_write(
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, follow="pinned") as server:
 
-        def full_disk() -> None:
-            raise OSError("No space left on device")
+        write, run_graph = server._log.write, serve.run_graph
+        patch = TreePatch(tool_files("whisper"))
 
+        def full_disk(type_: str, data: Any) -> None:
+            if data.get("source") == "rollback":
+                raise OSError("No space left on device")
+            write(type_, data)
+
+        def graph_with_a_trial(*args: Any) -> int:
+            assert server.try_patch(patch, "t1")["mounted"] is True
+            return run_graph(*args)
+
+        served = server.host
         with monkeypatch.context() as failing:
-            failing.setattr(server, "_unmount_trial", full_disk)
+            failing.setattr(server._log, "write", full_disk)
+            failing.setattr(serve, "run_graph", graph_with_a_trial)
             with pytest.raises(OSError, match="No space left"):
                 server.turn("one", None, dest)
-        assert server._current is None
+        assert server._current is None and server._trial is None and "trial" not in server._proxy.tags
+        assert server.host is served
         assert server.turn("two", None, dest)["exit"] == 0
 
 

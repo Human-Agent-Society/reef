@@ -524,15 +524,8 @@ class Server(ServeState, ArtifactUpdateListener):
                                 manifest=manifest,
                                 generation=pending.generation,
                             )
-                            if failure is None:
-                                self._settle(
-                                    pending, {"mounted": True, "artifact_id": pending.artifact_id, "error": None}
-                                )
-                            else:
-                                self._settle(
-                                    pending,
-                                    {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]},
-                                )
+                            outcome = {"mounted": True, "error": None} if failure is None else failure
+                            self._settle(pending, {"artifact_id": pending.artifact_id, **outcome})
                         self._drain_pending()
                         # Another preparation can requeue its request between this drain and the release of the turn
                         # lock. Look at the queue again after the release, so that request does not wait for a turn.
@@ -599,9 +592,8 @@ class Server(ServeState, ArtifactUpdateListener):
             manifest=manifest,
             generation=pending.generation,
         )
-        if failure is not None:
-            return {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]}
-        return {"mounted": True, "artifact_id": pending.artifact_id, "error": None}
+        outcome = {"mounted": True, "error": None} if failure is None else failure
+        return {"artifact_id": pending.artifact_id, **outcome}
 
     # -- mounts ------------------------------------------------------------------------------------------------
 
@@ -616,7 +608,10 @@ class Server(ServeState, ArtifactUpdateListener):
         extra: Mapping[str, Any] | None = None,
         generation: int | None = None,
     ) -> dict[str, Any] | None:
-        """Make ``tree`` the current host's tree; None on success, else the failure, with the current host kept.
+        """Make ``tree`` the current host's tree; None on success, else the failure.
+
+        The failure has the message ``error`` and the bool ``mounted``. ``mounted`` is False when the current host
+        stays, and True when ``tree`` runs but could not be stored for the next start.
 
         ``source`` is ``boot`` or ``release`` for a served artifact, ``try`` for
         a trial and ``rollback`` for the served tree back after one. A served
@@ -627,8 +622,8 @@ class Server(ServeState, ArtifactUpdateListener):
         except (RenderError, LoadError, GraphError, OSError) as exc:
             # OSError: the rendered files could not be written, for example on a full disk.
             self._log_mount_failure(artifact_id, source, exc)
-            return {"error": str(exc)}
-        self.activate_host(
+            return {"mounted": False, "error": str(exc)}
+        install_error = self.activate_host(
             host,
             directory,
             tree,
@@ -639,7 +634,9 @@ class Server(ServeState, ArtifactUpdateListener):
             extra=extra,
             generation=generation,
         )
-        return None
+        if install_error is None:
+            return None
+        return {"mounted": True, "error": f"the artifact runs, but is not stored for the next start: {install_error}"}
 
     def activate_host(
         self,
@@ -653,12 +650,13 @@ class Server(ServeState, ArtifactUpdateListener):
         manifest: Mapping[str, Any] | None = None,
         extra: Mapping[str, Any] | None = None,
         generation: int | None = None,
-    ) -> None:
+    ) -> str | None:
         """Make ``host`` the current host, with ``tree`` built into ``directory``; the other values are those of
         ``_mount``.
 
         The mount holds as soon as the host is replaced, so an ``OSError`` of the later writes does not fail it.
-        When the tree is not stored for the next start, the mount event has the error as ``install_error``.
+        When the tree is not stored for the next start, the result is that error, which the mount event also has as
+        ``install_error``. Else the result is None.
         """
         install_error: str | None = None
         if source == "try":
@@ -694,6 +692,7 @@ class Server(ServeState, ArtifactUpdateListener):
                     **(extra or {}),
                 },
             )
+        return install_error
 
     def build_host(self, tree: HarnessTree) -> tuple[NativeHost, Path]:
         """Build a candidate host without replacing the current mount."""
@@ -705,14 +704,17 @@ class Server(ServeState, ArtifactUpdateListener):
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         tree.write(staging)
-        shutil.rmtree(self.dest / SOURCE_DIR, ignore_errors=True)
-        staging.rename(self.dest / SOURCE_DIR)
         record = {
             "artifact_id": manifest.get("artifact_id"),
             "parent_artifact_id": manifest.get("parent_artifact_id"),
             "installed_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
-        (self.dest / HARNESS_SNAPSHOT_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        # Both are written in full first, so a full disk does not leave a new source under the name of the old artifact.
+        staged_record = self.dest / f"{HARNESS_SNAPSHOT_FILE}.part"
+        staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        shutil.rmtree(self.dest / SOURCE_DIR, ignore_errors=True)
+        staging.rename(self.dest / SOURCE_DIR)
+        staged_record.replace(self.dest / HARNESS_SNAPSHOT_FILE)
 
     def try_patch(self, patch: TreePatch, try_id: str) -> dict[str, Any]:
         """Mount the served tree with ``patch`` applied for the rest of the open turn; the snapshot file stays."""
@@ -732,7 +734,7 @@ class Server(ServeState, ArtifactUpdateListener):
             extra={"try_id": try_id, "paths": sorted(patch.changes)},
         )
         if failure is not None:
-            return failure
+            return {"error": failure["error"]}
         self._trial = try_id
         self._proxy.tags["trial"] = try_id
         return {"try_id": try_id, "mounted": True}
@@ -741,6 +743,8 @@ class Server(ServeState, ArtifactUpdateListener):
         if self._trial is None:
             return
         try_id, self._trial = self._trial, None
+        # Before the writes, which a full disk can fail: a later turn's calls must not carry the trial's tag.
+        self._proxy.tags.pop("trial", None)
         if not self.mounts.exit_trial():
             self._mount(self.served_tree(), self._artifact_id, self._parent_artifact_id, source="rollback")
         else:
@@ -753,7 +757,6 @@ class Server(ServeState, ArtifactUpdateListener):
                     "files": len(self.mounts.live_tree.files),
                 },
             )
-        self._proxy.tags.pop("trial", None)
         self._log.write("harness/unmount", {"try_id": try_id, "artifact_id": self._artifact_id})
 
     # -- turns -------------------------------------------------------------------------------------------------

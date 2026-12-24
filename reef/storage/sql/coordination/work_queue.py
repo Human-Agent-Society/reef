@@ -455,6 +455,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         run_scope: str | None = None,
         exclude_item_ids: Collection[str] = (),
         fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
         """Claim an eligible item, keeping earlier serial predecessors in the blocking query."""
         require_text(worker_id, "worker_id")
@@ -472,6 +473,10 @@ class SQLWorkQueue(SQLWorkQueueBase):
             not_excluded = item.c.item_id.not_in(sorted(exclude_item_ids))
             conditions.append(not_excluded)
             any_takeable = any_takeable.where(not_excluded)
+        if item_ids is not None:
+            named = item.c.item_id.in_(sorted(item_ids))
+            conditions.append(named)
+            any_takeable = any_takeable.where(named)
         look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": moment}
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
