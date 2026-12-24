@@ -9,45 +9,52 @@ import json
 import tarfile
 import threading
 import time
+import tracemalloc
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 from aiohttp import ClientSession, web
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
+from tests.support.polling import wait_until
 
-from reef.artifact import BASE_FILE, Artifact, BaseRoot
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.core.errors import RuntimeConfigError
+from reef.core.http.remote import DEFAULT_ENGINE_GROUP, ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
 from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engine_contracts import FixedEngineClients, InferenceBackend
 from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import ProviderRequestHeaders
-from reef.inference.interfaces import (
-    FixedEngineClients,
-    InferenceArtifact,
-    InferenceBackend,
-    RuntimeContractError,
-    full_weight_name,
+from reef.inference.registry import RuntimeRegistry
+from reef.inference.remote import engine_group as engine_group_module
+from reef.inference.remote import server_weights
+from reef.inference.remote import service as service_module
+from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
+from reef.inference.remote.engine_group import EngineGroup
+from reef.inference.remote.pins import RequestPins, StreamCompletionVerifier, generation_stopped
+from reef.inference.remote.runtime import ComponentEngines
+from reef.inference.remote.server import RemoteInferenceServer
+from reef.inference.remote.server_control import control_call
+from reef.inference.remote.service import (
+    ComponentUnreachableError,
+    RemoteControl,
+    RemoteInferenceBackend,
+    RemoteInferenceService,
 )
-from reef.inference.registry import RuntimeRegistry, runtime_factory_for
-from reef.inference.remote import server as server_module
-from reef.inference.remote.config import (
-    DEFAULT_ENGINE_GROUP,
-    RemoteComponent,
-    RemoteInferenceSettings,
-    engine_group_url,
-)
-from reef.inference.remote.runtime import ComponentEngines, RemoteServingRuntimeFactory
-from reef.inference.remote.server import EngineGroup, RemoteInferenceServer
-from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
+from reef.inference.types import InferenceArtifact, RuntimeContractError, full_weight_name
+from reef.protocol.base import ReefError
 
 CONTROL_TOKEN = "control-secret"
 ADAPTER = ArtifactFormat("adapter", 16, ("all",))
@@ -288,7 +295,7 @@ def server(tmp_path, engine_name):
 
 def restart(server: RemoteInferenceServer) -> None:
     """Make ``server`` act as a new component process at the same URL: another instance, which runs no engines."""
-    for group in server.groups.values():
+    for group in server.control.groups.values():
         group.stop_stack()
         group.settle_reserved_gpus()
     server.instance_id = "restarted-process"
@@ -311,7 +318,7 @@ def full(number: int, model: str = "Qwen/Qwen3-8B") -> str:
 
 def default_group(server: RemoteInferenceServer) -> EngineGroup:
     """The default engine group of ``server``; the first control route that names it makes it."""
-    return server.groups.setdefault(DEFAULT_ENGINE_GROUP, EngineGroup(DEFAULT_ENGINE_GROUP))
+    return server.control.groups.setdefault(DEFAULT_ENGINE_GROUP, EngineGroup(DEFAULT_ENGINE_GROUP))
 
 
 @pytest.fixture
@@ -325,7 +332,7 @@ def component(server, tmp_path, monkeypatch):
             services.append(FakeService({"backend": name, **config}, events, engine_url))
             return services[-1]
 
-        monkeypatch.setattr(server_module, "inference_service_for", create_service)
+        monkeypatch.setattr(engine_group_module, "inference_service_for", create_service)
         monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
         with serving(server.application()) as url:
             yield url, events, tmp_path / "work", services
@@ -505,7 +512,7 @@ def test_an_unpinned_start_cannot_disable_pinning_that_began_while_it_waited_for
     engine = component[3][-1].engines
     engine.release_load.clear()
     queued = threading.Semaphore(0)
-    control_lock = server.control_lock
+    control_lock = server.control.lock
 
     def announced(request, group):
         # The handler takes its place in the lock's queue in the event-loop step that makes this call.
@@ -519,7 +526,7 @@ def test_an_unpinned_start_cannot_disable_pinning_that_began_while_it_waited_for
         load = pool.submit(load_marker, backend, tmp_path, "A", "base:1")
         try:
             assert engine.entered_load.wait(5)
-            monkeypatch.setattr(server, "control_lock", announced)
+            monkeypatch.setattr(server.control, "lock", announced)
             pinned = pool.submit(pinned_service, component, server)
             assert queued.acquire(timeout=5)
             # Pinning is still off, so this start passes the check that precedes the lock.
@@ -535,37 +542,28 @@ def test_an_unpinned_start_cannot_disable_pinning_that_began_while_it_waited_for
 
 
 @pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
-def test_pinned_components_require_a_pin_and_forward_only_generation(component, server, tmp_path):
+def test_pinned_components_require_a_consistent_pin_and_forward_only_generation(component, server, tmp_path):
     backend = pinned_service(component, server)[1]
     load_marker(backend, tmp_path, "A", "owner:6")
     backend.resume()
-    with pytest.raises(urllib.error.HTTPError) as refused:
-        pinned_request(group_url(component[0]), server.engine, "")
-    assert refused.value.code == 421
-    request = urllib.request.Request(
-        group_url(component[0]) + "/unsupported", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"}
-    )
+    url, name = group_url(component[0]), full_weight_name("toy", "owner:6")
+    refusals = [
+        ("", {}),
+        (name, {"model": "another-model"}),
+        (name, {"lora_path": "adapter"}),
+        (name, {"lora_id": 7}),
+        (name, {"lora_name": "adapter"}),
+    ]
+    for pin, selection in refusals:
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            pinned_request(url, server.engine, pin, **selection)
+        assert refused.value.code == 421, (pin, selection)
+    request = urllib.request.Request(url + "/unsupported", headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"})
     with pytest.raises(urllib.error.HTTPError) as refused:
         urllib.request.urlopen(request, timeout=5)
     assert refused.value.code == 404
-
-
-@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
-@pytest.mark.parametrize(
-    "selection", [{"model": "another-model"}, {"lora_path": "adapter"}, {"lora_id": 7}, {"lora_name": "adapter"}]
-)
-def test_a_full_weight_pin_refuses_conflicting_native_selections(component, server, tmp_path, selection):
-    backend = pinned_service(component, server)[1]
-    load_marker(backend, tmp_path, "A", "owner:6")
-    backend.resume()
-    with pytest.raises(urllib.error.HTTPError) as refused:
-        pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"), **selection)
-    assert refused.value.code == 421
     assert not component[3][-1].engines.generation_started.is_set()
-    assert (
-        pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"), model="toy")["text"]
-        == "AAA"
-    )
+    assert pinned_request(url, server.engine, name, model="toy")["text"] == "AAA"
 
 
 def test_disconnected_client_keeps_its_pin_until_native_generation_finishes(component, server, tmp_path):
@@ -728,6 +726,28 @@ def test_adapter_restore_retries_every_scenario_after_a_partial_failure(
         runtime.shutdown()
 
 
+@pytest.mark.parametrize("control_token", ["", 42])
+def test_remote_server_rejects_invalid_control_credentials(tmp_path, control_token):
+    with pytest.raises(ValueError, match="control token"):
+        RemoteInferenceServer(
+            engine="toy", control_token=control_token, inference_token=INFERENCE_TOKEN, work_dir=tmp_path
+        )
+
+
+def test_owner_change_during_recovery_url_lookup_rejects_old_owner(component, server, monkeypatch):
+    backend = pinned_service(component, server)[1]
+    new_owner = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
+    new_owner.owner_sequence = 2
+
+    def take_ownership(engines):
+        new_owner.call("GET", "health")
+        return engines.engine_url
+
+    monkeypatch.setattr(FakeEngines, "inference_url", take_ownership)
+    with pytest.raises(RuntimeError, match="superseded"):
+        backend.control.call("POST", "recover")
+
+
 def test_owner_change_during_drain_prevents_the_old_adapter_unload(component, server, tmp_path):
     backend = pinned_service(component, server, layout="adapter")[1]
     name = adapter_name("math", "owner:6")
@@ -785,7 +805,7 @@ def test_pinned_runtime_recovers_without_repeating_a_broken_pause(
         # Full weights serve in the checkpoint's own engine group, adapters in the group of the scenario's model.
         serving = runtime.groups[runtime.active["math"]] if layout == "full" else runtime.group_of("math")
         assert serving is not None
-        group = server.groups[serving.base_url.rsplit("/", 1)[1]]
+        group = server.control.groups[serving.base_url.rsplit("/", 1)[1]]
         previous = len(component[3])
 
         def broken():
@@ -846,7 +866,7 @@ def test_a_pinned_runtime_retries_a_partial_engine_start(
             artifact = Artifact.local(tmp_path / "weights")
         with pytest.raises(RuntimeError, match="temporary startup failure"):
             runtime.activate_checkpoint(artifact, scenario="math")
-        assert runtime.groups == {} and not server.groups[engine_group_name(layout, 1, "toy")].reserved_gpus
+        assert runtime.groups == {} and not server.control.groups[engine_group_name(layout, 1, "toy")].reserved_gpus
         runtime.activate_checkpoint(artifact, scenario="math")
         served = runtime.served_artifact(artifact.artifact_id, "math")
         assert served is not None and served.url == engine_group_url(component[0], engine_group_name(layout, 2, "toy"))
@@ -866,7 +886,7 @@ def test_cancelled_control_call_holds_the_lock_until_its_thread_finishes(server)
         async def mutation(function):
             group = default_group(server)
             async with group.lock:
-                await server.control_call(group, function)
+                await control_call(group, function)
 
         first = asyncio.create_task(mutation(blocked))
         assert await asyncio.to_thread(entered.wait, 5)
@@ -889,12 +909,7 @@ def test_cancelled_control_call_holds_the_lock_until_its_thread_finishes(server)
 
 def test_upload_from_a_superseded_owner_cannot_mutate_the_new_stack(component, server, tmp_path):
     pinned_service(component, server)
-    archive = io.BytesIO()
-    with tarfile.open(fileobj=archive, mode="w") as tar:
-        entry = tarfile.TarInfo("marker.txt")
-        entry.size = 1
-        tar.addfile(entry, io.BytesIO(b"A"))
-    data = archive.getvalue()
+    data = marker_archive()
 
     async def run():
         began, finish = asyncio.Event(), asyncio.Event()
@@ -990,8 +1005,11 @@ def test_a_component_service_refuses_an_invalid_pinning_configuration(values, ma
         )
 
 
-@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
-@pytest.mark.parametrize("ignore_load", [False, True], ids=["protected", "false-load-ack"])
+@pytest.mark.parametrize(
+    ("engine_name", "ignore_load"),
+    [("sglang", False), ("vllm", False), ("sglang", True)],
+    ids=["sglang", "vllm", "false-load-ack"],
+)
 def test_shared_qualification_checks_real_output_headers_and_records(
     component, server, tmp_path, monkeypatch, ignore_load
 ):
@@ -1169,18 +1187,17 @@ def test_health_reports_busy_engines_as_healthy_while_they_load_weights(componen
     weights = tmp_path / "hf"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
-    loading = threading.Thread(
-        target=backend.load_weight_files,
-        args=(WeightFiles(weights, "full"),),
-        kwargs={"adapter_name": None, "runtime_load_id": "inc:5"},
-    )
-    loading.start()
-    try:
-        service.check_health()  # answers while the load holds the control lock
-        assert events[-1] == "poll" and not [event for event in events if event[0] == "load"]
-    finally:
-        engines.release_load.set()
-        loading.join(timeout=30)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        loading = executor.submit(
+            backend.load_weight_files, WeightFiles(weights, "full"), adapter_name=None, runtime_load_id="inc:5"
+        )
+        try:
+            assert engines.entered_load.wait(5), "the weight load did not enter the engine"
+            executor.submit(service.check_health).result(timeout=5)
+            assert events[-1] == "poll" and not [event for event in events if event[0] == "load"]
+        finally:
+            engines.release_load.set()
+        loading.result(timeout=10)
     assert events[-1][:4] == ("load", "full", None, "inc:5")
 
 
@@ -1297,9 +1314,15 @@ def test_component_forwards_requests_to_the_engines_without_its_token(component)
         assert response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
 
 
-def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(component, server, tmp_path):
+def test_component_sets_no_limit_on_its_connections_to_the_engines(component, server):
+    # With aiohttp's default of 100 connections, the next generation would wait in the component.
+    for session in (server.session, server.pinned_session):
+        assert session is not None and session.connector is not None and session.connector.limit == 0
+
+
+def test_a_shared_filesystem_loads_full_weights_and_adapters_in_place(component, server, tmp_path):
     url, events, work_dir, _ = component
-    server.shared_filesystem = True
+    server.weights.shared_filesystem = True
     service = RemoteInferenceService(
         remote_settings(url, startup_timeout_s=30, shared_filesystem=True),
         engine="sglang",
@@ -1316,15 +1339,25 @@ def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(co
     _, layout, _, version, contents, served = events[-1]
     assert (layout, version, contents, served) == ("full", "inc:2", {"config.json": "{}"}, weights)
     assert weights.is_dir() and list(work_dir.iterdir()) == []
-    # An adapter is small, and the component keeps its files while it is loaded: it is still uploaded.
+    # Adapters also load in place without a tar upload, and the component never deletes shared directories.
     adapter = tmp_path / "adapter"
     adapter.mkdir()
     (adapter / "adapter_config.json").write_text('{"r": 16}')
     backend.load_weight_files(WeightFiles(adapter, "adapter"), adapter_name="math@inc:3", runtime_load_id="inc:3")
-    assert events[-1][-1].parent == work_dir
+    assert events[-1][-1] == adapter and list(work_dir.iterdir()) == []
+    replacement = tmp_path / "adapter-v2"
+    replacement.mkdir()
+    (replacement / "adapter_config.json").write_text('{"r": 32}')
+    backend.load_weight_files(WeightFiles(replacement, "adapter"), adapter_name="math@inc:3", runtime_load_id="inc:4")
+    assert adapter.is_dir() and (adapter / "adapter_config.json").read_text() == '{"r": 16}'
+    backend.unload_adapter("math@inc:3")
+    assert replacement.is_dir() and (replacement / "adapter_config.json").read_text() == '{"r": 32}'
+    backend.load_weight_files(WeightFiles(adapter, "adapter"), adapter_name="math@inc:5", runtime_load_id="inc:5")
+    service.close()
+    assert adapter.is_dir() and list(work_dir.iterdir()) == []
 
 
-def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_weights(component, server, tmp_path):
+def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_absolute_dir(component, server, tmp_path):
     url, events, _, _ = component
     started_service(url)
     control = RemoteControl(group_url(url), CONTROL_TOKEN)
@@ -1332,14 +1365,15 @@ def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_wei
     weights.mkdir()
     with pytest.raises(RuntimeError, match=r"400.*--shared-filesystem"):
         control.call("PUT", "weights", query={"layout": "full", "path": str(weights)})
-    server.shared_filesystem = True
+    server.weights.shared_filesystem = True
     refused = [
         {"layout": "full", "path": "hf"},
         {"layout": "full", "path": str(tmp_path / "missing")},
-        {"layout": "adapter", "adapter_name": "math@inc:2", "path": str(weights)},
+        {"layout": "adapter", "adapter_name": "math@inc:2", "path": "adapter"},
+        {"layout": "adapter", "adapter_name": "math@inc:2", "path": str(tmp_path / "missing")},
     ]
     for query in refused:
-        with pytest.raises(RuntimeError, match=r"400.*absolute directory of full weights"):
+        with pytest.raises(RuntimeError, match=r"400.*absolute weight directory"):
             control.call("PUT", "weights", query=query)
     assert not [event for event in events if isinstance(event, tuple) and event[0] == "load"]
 
@@ -1520,7 +1554,7 @@ class CustomHandler(SGLangInferenceHandler):
         # Only the built-in engines with their own handlers keep each request on its weights; nothing turns that off.
         ({"engine": "my.engines:create"}, TOKENS, "cannot serve published weights"),
         ({"inference_handler_factory": CustomHandler}, TOKENS, "built-in request handlers"),
-        ({"prefix_sharing": "sometimes"}, TOKENS, "runtime.prefix_sharing must be a valid bool"),
+        ({"prefix_sharing": "sometimes"}, TOKENS, "runtime.prefix-sharing must be a valid bool"),
         ({"request_pinning": False}, TOKENS, "unknown config fields: request_pinning"),
         ({}, {"REEF_REMOTE_CONTROL_TOKEN": CONTROL_TOKEN}, "REEF_REMOTE_INFERENCE_TOKEN"),
         ({}, {"REEF_REMOTE_INFERENCE_TOKEN": INFERENCE_TOKEN}, "REEF_REMOTE_CONTROL_TOKEN"),
@@ -1559,10 +1593,6 @@ def test_runtime_refuses_invalid_settings_before_it_starts_engines(component, va
     assert events == []
 
 
-def test_factory_is_registered_for_the_remote_serving_kind():
-    assert isinstance(runtime_factory_for("remote_serving"), RemoteServingRuntimeFactory)
-
-
 def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_through_the_component(
     component, server, tmp_path, monkeypatch
 ):
@@ -1583,17 +1613,19 @@ def test_adapter_runtime_starts_the_engines_and_loads_each_published_adapter_thr
     version = runtime.activate_checkpoint(Artifact.local(saved_adapter(tmp_path / "job-1")), scenario="math")
     group_name = engine_group_name("adapter", 1, "Qwen/Qwen3-8B")
     # No setting asked for it: the factory always has the component keep each request on its weights.
-    assert server.groups[group_name].pins.enabled
+    assert server.control.groups[group_name].pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, 2, "placement-2")
     assert events[1:4] == ["health", "pause", "resume"]
-    _, layout, name, loaded, contents, served = events[-2]
+    # The load needs no pause: a slot is free, and no request names the adapter yet.
+    assert events.count("pause") == 1
+    _, layout, name, loaded, contents, served = events[-1]
     assert (layout, name, loaded, contents) == (
         "adapter",
         adapter_name("math", version),
         version,
         {"adapter_config.json": '{"r": 16}'},
     )
-    assert served.parent == work_dir and events[-1] == "resume"
+    assert served.parent == work_dir
     assert runtime.serving_adapter_runtime_load_id("math") == version
     handler = runtime.handler_for(engine_group_url(url, group_name))
     assert isinstance(handler, SGLangInferenceHandler)
@@ -1627,18 +1659,187 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     (weights / "config.json").write_text("{}")
     artifact = Artifact.local(weights)
     version = runtime.activate_checkpoint(artifact, scenario="math")
-    assert server.groups[full(1)].pins.enabled
+    assert server.control.groups[full(1)].pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, None, "placement-2")
-    # Without prefix sharing the engines pause in place, which keeps no prefix cache.
-    assert events[0][1]["pause_mode"] == "in_place"
+    # By default prefix sharing is enabled so the engines pause with retract and clear the cache before each load.
+    assert events[0][1]["pause_mode"] == "retract"
     _, layout, name, loaded, contents, _ = events[-2]
     assert (layout, name, loaded, contents) == ("full", None, version, {"config.json": "{}"})
     # The route names this load, and the component admits requests under that name only.
     served = runtime.served_artifact(artifact.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name("Qwen/Qwen3-8B", version)
-    assert served.url == engine_group_url(url, full(1)) and server.groups[full(1)].pins.full_load_id == version
+    assert served.url == engine_group_url(url, full(1)) and server.control.groups[full(1)].pins.full_load_id == version
     runtime.shutdown()
     assert "close" not in events
+
+
+def marker_files(tmp_path: Path, marker: str) -> WeightFiles:
+    """Full weights whose ``marker.txt`` is ``marker``."""
+    directory = tmp_path / marker
+    directory.mkdir()
+    (directory / "marker.txt").write_text(marker)
+    return WeightFiles(directory, "full")
+
+
+def test_full_weights_reach_the_component_before_the_engines_pause(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url, events, work, _ = component
+    runtime = RuntimeRegistry().build(
+        serving_config(url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    runtime.set_owner_sequence(1)
+    runtime.open()
+    runtime.activate_checkpoint(Artifact.local(marker_files(tmp_path, "first").path), scenario="math")
+    arrived = []
+    pause = FakeEngines.pause
+
+    def recording_pause(engines):
+        # Every byte was sent. The component can still write the last ones, so wait for its files.
+        wait_until(lambda: [path.read_text() for path in work.glob("*/marker.txt")] == ["second"])
+        # The previous weights still serve.
+        arrived.append((engines.marker, [path.read_text() for path in work.glob("*/marker.txt")]))
+        pause(engines)
+
+    monkeypatch.setattr(FakeEngines, "pause", recording_pause)
+    version = runtime.activate_checkpoint(Artifact.local(marker_files(tmp_path, "second").path), scenario="math")
+    assert arrived == [("first", ["second"])]
+    assert events[-1] == "resume" and events[-2][3:5] == (version, {"marker.txt": "second"})
+    assert list(work.iterdir()) == []
+    runtime.shutdown()
+
+
+def test_a_pause_whose_answer_is_lost_waits_for_the_drain_and_not_for_an_upload(component, server, monkeypatch):
+    _, backend = pinned_service(component, server)
+    call, timeouts = RemoteControl.call, []
+
+    def recorded(control, method, route, **values):
+        if (method, route) == service_module.remote.PAUSE:
+            timeouts.append(values["timeout_s"])
+        return call(control, method, route, **values)
+
+    monkeypatch.setattr(RemoteControl, "call", recorded)
+    backend.pause()
+    assert timeouts == [backend.service.drain_timeout_s + service_module.PAUSE_MARGIN_S]
+
+
+def test_discarded_staged_weights_change_no_engine_and_leave_no_files(component, server, tmp_path):
+    _, events, work, services = component
+    _, backend = pinned_service(component, server)
+    before = list(events)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "unused"), runtime_load_id="base:1")
+    assert staged.thread.is_alive()
+    staged.discard()
+    staged.discard()
+    assert not staged.thread.is_alive()
+    wait_until(lambda: list(work.iterdir()) == [], message="the component kept the files of a discarded upload")
+    assert events == before and services[0].engines.marker == "base"
+    # The group stays usable: the next load needs no recovery.
+    staged = backend.stage_weight_files(marker_files(tmp_path, "used"), runtime_load_id="base:2")
+    staged.load()
+    staged.discard()
+    assert services[0].engines.marker == "used" and backend.runtime_load_ids() == ["base:2"]
+
+
+def test_a_lost_staged_upload_is_sent_again_by_the_load(component, server, tmp_path, monkeypatch):
+    services = component[3]
+    service, backend = pinned_service(component, server)
+    call = service.control.call
+    uploads = []
+
+    def lose_first_upload(method, route, **options):
+        if "upload_stream" in options:
+            uploads.append(route)
+            if len(uploads) == 1:
+                raise ComponentUnreachableError("the connection closed")
+        return call(method, route, **options)
+
+    monkeypatch.setattr(service.control, "call", lose_first_upload)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
+    staged.load()
+    assert uploads == ["weights", "weights"] and services[0].engines.marker == "retried"
+
+
+def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
+    component, server, tmp_path, monkeypatch
+):
+    services = component[3]
+    service, backend = pinned_service(component, server)
+    call = service.control.call
+    uploads = []
+
+    def lose_first_answer(method, route, **options):
+        answer = call(method, route, **options)
+        if "upload_stream" in options:
+            uploads.append(route)
+            if len(uploads) == 1:
+                # A connection that closes during a load leaves the component without proof of what its engines hold.
+                default_group(server).pins.quarantine()
+                raise ComponentUnreachableError("the connection closed")
+        return answer
+
+    monkeypatch.setattr(service.control, "call", lose_first_answer)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
+    staged.load()
+    assert uploads == ["weights", "weights"]
+    assert len(services) == 2 and services[1].engines.marker == "retried"
+    assert not default_group(server).pins.uncertain
+
+
+@pytest.mark.parametrize("abandoned", ["base:0", "base:2"])
+def test_a_load_that_control_gave_up_never_starts_to_serve(component, server, tmp_path, abandoned):
+    service, backend = pinned_service(component, server)
+    served = marker_files(tmp_path, "served")
+    # Another client object stands for a request whose answer control lost, and which arrives late.
+    lost = service.backend(InferenceConnection(None))
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    lost.load_weight_files(marker_files(tmp_path, "abandoned"), adapter_name=None, runtime_load_id=abandoned)
+    with pytest.raises(RuntimeError, match=f"the engines hold load {abandoned}, not the expected base:1"):
+        backend.resume()
+    assert not default_group(server).pins.accepting and not default_group(server).pins.uncertain
+    # The restoration that follows a failed resume loads the served weights again.
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    backend.resume()
+    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
+        lost.load_weight_files(marker_files(tmp_path, "late"), adapter_name=None, runtime_load_id=abandoned)
+    assert component[3][0].engines.marker == "served" and default_group(server).pins.accepting
+
+
+def test_a_staged_load_becomes_the_load_that_resume_expects(component, server, tmp_path):
+    _, backend = pinned_service(component, server)
+    backend.load_weight_files(marker_files(tmp_path, "served"), adapter_name=None, runtime_load_id="base:1")
+    backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2").load()
+    backend.resume()
+    assert component[3][0].engines.marker == "newer" and default_group(server).pins.accepting
+
+
+@pytest.mark.parametrize(
+    ("status", "unreachable"), [(408, True), (502, True), (504, True), (500, False), (503, False)]
+)
+def test_a_proxy_failure_is_no_answer_from_the_component(status, unreachable):
+    async def fail(request):
+        return web.Response(status=status, text="failed")
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", fail)
+    with serving(app) as url:
+        control = RemoteControl(url, CONTROL_TOKEN)
+        with pytest.raises(RuntimeError, match=str(status)) as raised:
+            control.call("GET", "health")
+        control.close()
+    assert isinstance(raised.value, ComponentUnreachableError) is unreachable
+
+
+def test_a_staged_load_that_the_component_refuses_raises_without_a_second_upload(component, server, tmp_path):
+    events, services = component[1], component[3]
+    _, backend = pinned_service(component, server)
+    services[0].engines.fail_load = True
+    staged = backend.stage_weight_files(marker_files(tmp_path, "partial"), runtime_load_id="base:1")
+    with pytest.raises(RuntimeError, match="partial toy load"):
+        staged.load()
+    staged.discard()
+    assert len([event for event in events if event[0] == "load"]) == 1
 
 
 def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_load(
@@ -1666,7 +1867,7 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
     # The base root binds the load of the base model's files, which the component admits.
     served = full.served_artifact(base.artifact_id, "math")
     assert served is not None and served.model_name == full_weight_name(str(model), version)
-    assert server.groups[engine_group_name("full", 1, str(model))].pins.full_load_id == version
+    assert server.control.groups[engine_group_name("full", 1, str(model))].pins.full_load_id == version
     full.shutdown()
 
     adapters = RuntimeRegistry().build(serving_config(url, adapter_capacity=2), model_path=str(model), environ=TOKENS)
@@ -1688,6 +1889,80 @@ def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_loa
         pinned_request(served.url, server.engine, full_weight_name(str(model), version))
     assert refused.value.code == 421
     adapters.shutdown()
+
+
+def test_a_runtime_gives_one_handler_for_a_group_url_and_drops_the_least_recently_used():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    # One group runs at once, so the runtime keeps the handlers of two group URLs.
+    assert isinstance(runtime, EngineGroupsRuntime) and runtime.served_artifact_capacity == 1
+    first_url, second_url, third_url = (engine_group_url(component_url, full(number)) for number in (1, 2, 3))
+    first = runtime.handler_for(first_url)
+    # An inference service asks for each request: the same handler answers, so its tokenizer loads once.
+    assert first is not None and runtime.handler_for(first_url) is first
+    second = runtime.handler_for(second_url)
+    assert second is not None and second is not first
+    # A later request for the first URL makes it the most recently used one.
+    assert runtime.handler_for(first_url) is first
+    # A group name is not used again, so a third URL replaces the least recently used one.
+    assert runtime.handler_for(third_url) is not None
+    assert runtime.handler_for(first_url) is first
+    assert runtime.handler_for(second_url) is not second
+
+
+def test_a_shared_handler_serializes_concurrent_prompt_renders():
+    component_url = "https://component.example"
+    runtime = RuntimeRegistry().build(
+        serving_config(component_url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    handler = runtime.handler_for(engine_group_url(component_url, full(1)))
+    assert handler is not None
+    entered = threading.Event()
+    release = threading.Event()
+    in_use = threading.Lock()
+    overlapped = False
+
+    class SingleThreadTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
+            nonlocal overlapped
+            if not in_use.acquire(blocking=False):
+                overlapped = True
+                raise RuntimeError("Already borrowed")
+            try:
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=5.0)
+                return [1, 2, 3]
+            finally:
+                in_use.release()
+
+    handler._tokenizer = handler.decoding_tokenizer = SingleThreadTokenizer()
+    request = {"messages": [{"role": "user", "content": "hi"}]}
+    results: list[list[int]] = []
+    errors: list[BaseException] = []
+
+    def render() -> None:
+        try:
+            results.append(handler._render_prompt(request))
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=render)
+    second = threading.Thread(target=render)
+    first.start()
+    assert entered.wait(timeout=5.0)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(timeout=5.0)
+    second.join(timeout=5.0)
+    assert not overlapped and not errors and results == [[1, 2, 3], [1, 2, 3]]
 
 
 def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(component, server, tmp_path, monkeypatch):
@@ -1750,16 +2025,28 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
             engine_group_url(other_url, full(3)),
         ]
         # Each group keeps each request on its own weights, and the components hold all their GPUs now.
-        assert server.groups[full(1)].pins.enabled and other.groups[full(2)].pins.enabled
-        assert (server.groups[full(1)].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
+        assert server.control.groups[full(1)].pins.enabled and other.control.groups[full(2)].pins.enabled
+        assert (server.control.groups[full(1)].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
         with pytest.raises(ReefError, match="has no group"):
             runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        # A stopped group frees its GPUs, and the next group starts there.
+        # A released group keeps its GPUs, admits no request, and takes the next checkpoint of its model.
         assert beside is not None
         runtime.stop_serving(beside)
-        assert not other.groups[full(3)].reserved_gpus
-        moved = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        assert moved is not None and moved.url == engine_group_url(other_url, full(4))
+        released = other.control.groups[full(3)]
+        assert released.reserved_gpus == 1 and not released.pins.accepting
+        starts = [event for event in events if event[0] == "start"]
+        reused = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
+        assert reused is not None and reused.url == beside.url and reused.model_name != beside.model_name
+        assert [event for event in events if event[0] == "start"] == starts
+        assert released.pins.accepting
+        # A group of another model needs its GPUs: the idle group stops, and the new one starts there.
+        runtime.stop_serving(reused)
+        coder = engine_group_name("full", 4, "org/coder")
+        runtime.set_scenario_model("chat", "org/coder")
+        runtime.activate_checkpoint(artifacts[3], scenario="chat")
+        moved = runtime.served_artifact(artifacts[3].artifact_id, "chat")
+        assert moved is not None and moved.url == engine_group_url(other_url, coder)
+        assert not released.reserved_gpus and other.control.groups[coder].reserved_gpus == 1
         runtime.shutdown()
         assert "close" not in events[-3:]
         # A new owner stops every group of the components before its scenarios load again.
@@ -1774,7 +2061,7 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         )
         successor.set_owner_sequence(2)
         successor.open()
-        assert not any(group.backend for group in (*server.groups.values(), *other.groups.values()))
+        assert not any(group.backend for group in (*server.control.groups.values(), *other.control.groups.values()))
         successor.shutdown()
 
 
@@ -1940,6 +2227,118 @@ def test_prefix_sharing_keeps_the_cache_to_one_set_of_weights(component, server,
         runtime.shutdown()
 
 
+def test_a_group_whose_start_and_stop_fail_keeps_its_gpus_until_a_later_stop(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url = component[0]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+        runtime = RuntimeRegistry().build(
+            serving_config(
+                remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                num_gpus=1,
+                artifact_format=ArtifactFormat("full").to_dict(),
+            ),
+            model_path="Qwen/Qwen3-8B",
+            environ=TOKENS,
+        )
+        runtime.set_owner_sequence(1)
+        runtime.open()
+        weights = tmp_path / "hf"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        artifact = Artifact.local(weights)
+        call, open_group = RemoteControl.call, FullWeightServingRuntime.open
+        stops = []
+
+        def failed_open(group):
+            open_group(group)
+            raise RuntimeError("the engines did not become ready")
+
+        def unanswered_stop(control, method, route, **values):
+            if (method, route) == service_module.remote.STOP:
+                stops.append(control.url)
+                raise OSError("the component does not answer")
+            return call(control, method, route, **values)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(FullWeightServingRuntime, "open", failed_open)
+            failing.setattr(RemoteControl, "call", unanswered_stop)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="did not become ready"):
+                    runtime.activate_checkpoint(artifact, scenario="math")
+            # The second start stops only its own engines, not also the ones of the first component.
+            assert stops == [engine_group_url(url, full(1)), engine_group_url(other_url, full(2))]
+            # The engines still hold the GPUs, so no other group starts on them.
+            with pytest.raises(ReefError, match="hold all run"):
+                runtime.activate_checkpoint(artifact, scenario="math")
+        assert server.control.groups[full(1)].backend is not None
+        assert runtime.launcher.unstarted_group_count == 2
+        runtime.activate_checkpoint(artifact, scenario="math")
+        assert server.control.groups[full(1)].backend is None
+        # One stop frees the GPUs that the load needs, so the other group waits for a load that needs its GPUs.
+        assert runtime.launcher.unstarted_group_count == 1 and len(runtime.groups) == 1
+        runtime.shutdown()
+
+
+def test_a_new_owner_reaches_every_component_when_a_stop_fails(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url = component[0]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+
+        def owner(sequence):
+            runtime = RuntimeRegistry().build(
+                serving_config(
+                    remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                    num_gpus=1,
+                    artifact_format=ArtifactFormat("full").to_dict(),
+                ),
+                model_path="Qwen/Qwen3-8B",
+                environ=TOKENS,
+            )
+            runtime.set_owner_sequence(sequence)
+            return runtime
+
+        weights = tmp_path / "hf"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        earlier, later = owner(1), owner(2)
+        earlier.open()
+        for scenario in ("math", "code"):
+            earlier.activate_checkpoint(Artifact.local(weights), scenario=scenario)
+        call = RemoteControl.call
+
+        def unanswered_stop(control, method, route, **values):
+            if (method, route) == service_module.remote.STOP and control.url.startswith(f"{url}/"):
+                # The other component already refuses the requests of the earlier owner's groups.
+                assert other.control.owner_sequence == 2
+                raise OSError("the component does not answer")
+            return call(control, method, route, **values)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(RemoteControl, "call", unanswered_stop)
+            with pytest.raises(OSError, match="does not answer"):
+                later.open()
+        assert server.control.groups[full(1)].backend is not None
+        assert other.control.groups[full(2)].backend is None
+        later.open()
+        assert server.control.groups[full(1)].backend is None
+        earlier.shutdown()
+        later.shutdown()
+
+
 def test_a_runtime_whose_handler_fails_starts_no_engine(component, monkeypatch):
     url, events, _, _ = component
 
@@ -2003,3 +2402,995 @@ def test_a_runtime_without_an_owner_sequence_starts_no_engine(component):
     with pytest.raises(RuntimeError, match="serving-owner sequence"):
         runtime.open()
     assert component[1] == []
+
+
+def test_remote_control_routes_and_wire_shapes():
+    from reef.core.http import remote
+
+    assert remote.unload_adapter("adapter/one") == ("DELETE", "adapters/adapter%2Fone")
+    assert len({path for endpoint in remote.GROUP_ROUTES.values() for path in endpoint.paths()}) == 10
+    for pinned in (False, True):
+        request = remote.EngineStart("sglang", {"port": 8080}, 2, pinned)
+        assert ("request_pinning" in request.to_json()) is pinned
+        assert remote.EngineStart.from_json(request.to_json(), engine="sglang", pinned=pinned) == request
+        assert (
+            "binding_uncertain" in remote.health_report("i", engines=True, pinned=pinned, uncertain=False)
+        ) is pinned
+    with pytest.raises(ValueError, match="positive num_gpus"):
+        remote.EngineStart.from_json(
+            {"backend": "sglang", "config": {}, "num_gpus": True}, engine="sglang", pinned=False
+        )
+    assert remote.weight_fields(remote.weight_query("adapter", "a", "v")) == ("adapter", "a", "v", None)
+
+    assert remote.started_instance({"instance": "r"}, pinned=False) == "r"
+    with pytest.raises(RuntimeError, match="confirm request pinning"):
+        remote.started_instance({"instance": "r"}, pinned=True)
+    assert remote.engines_lost({"instance": "r", "engines": True}, "older")
+    with pytest.raises(RuntimeError, match="replaced-engine count"):
+        remote.replaced_engines({"replaced": False})
+
+
+def test_cancelled_readonly_control_call_does_not_quarantine_pinned_group(server):
+    entered, release = threading.Event(), threading.Event()
+
+    def read_ids():
+        entered.set()
+        assert release.wait(5)
+        return ["v1"]
+
+    async def run():
+        group = default_group(server)
+        group.pins.enabled = True
+        group.pins.layout = "full"
+        task = asyncio.create_task(control_call(group, read_ids, mutates=False))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not group.pins.uncertain
+
+    asyncio.run(run())
+
+
+def marker_archive() -> bytes:
+    """A tar archive of weight files whose ``marker.txt`` holds "A"."""
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        entry = tarfile.TarInfo("marker.txt")
+        entry.size = 1
+        tar.addfile(entry, io.BytesIO(b"A"))
+    return archive.getvalue()
+
+
+def upload_request(group: EngineGroup, data: bytes, **query: str) -> SimpleNamespace:
+    """An upload of the archive ``data`` to ``group``, for a direct call of the route that a test cancels."""
+
+    async def iter_chunked(size):
+        yield data
+
+    return SimpleNamespace(
+        headers={"Authorization": f"Bearer {CONTROL_TOKEN}"},
+        match_info={"group": group.name},
+        query=query,
+        content=SimpleNamespace(iter_chunked=iter_chunked),
+    )
+
+
+def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(component, server):
+    group = default_group(server)
+    entered, release = threading.Event(), threading.Event()
+
+    class BlockingBackend:
+        def load_weight_files(self, files, *, adapter_name=None, runtime_load_id=None):
+            entered.set()
+            assert release.wait(5)
+
+    group.backend = BlockingBackend()  # type: ignore[assignment]
+
+    async def run():
+        request = upload_request(group, marker_archive(), layout="adapter", adapter_name="ad1")
+        task = asyncio.create_task(server.weights.load_weights(request))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert "ad1" in group.adapters
+        assert group.adapters["ad1"].uploaded is True
+        assert group.adapters["ad1"].path.is_dir()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tar_mode", ["w", "w:gz"])
+def test_streaming_unpack_archive_accepts_plain_and_gzip_tar(tmp_path: Path, tar_mode: str) -> None:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    payload = b"weights-data"
+    with tarfile.open(fileobj=buffer, mode=tar_mode) as tar:
+        info = tarfile.TarInfo("model.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+
+    async def run() -> None:
+        reader = server_weights.StreamQueueReader(asyncio.get_running_loop(), asyncio.Event())
+        data = buffer.getvalue()
+        reader.chunks.put(data[: len(data) // 2])
+        reader.chunks.put(data[len(data) // 2 :])
+        reader.chunks.put(None)
+        target = tmp_path / f"unpacked-{tar_mode.replace(':', '-')}"
+        await asyncio.to_thread(server_weights.unpack_archive, reader, target)
+        assert (target / "model.bin").read_bytes() == payload
+
+    asyncio.run(run())
+
+
+def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    created_dirs: list[Path] = []
+
+    def slow_unpack(archive_path: Path, directory: Path) -> None:
+        created_dirs.append(directory)
+        directory.mkdir(parents=True)
+        entered.set()
+        assert release.wait(5)
+        (directory / "late.txt").write_text("late")
+        finished.set()
+
+    monkeypatch.setattr(server_weights, "unpack_archive", slow_unpack)
+    server.weights.work_dir.mkdir(parents=True, exist_ok=True)
+
+    async def run():
+        request = upload_request(default_group(server), b"tar", layout="full")
+        task = asyncio.create_task(server.weights.load_weights(request))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # Cleanup must wait until slow_unpack finishes so late.txt is not orphaned.
+        assert not finished.is_set() and not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+        assert created_dirs and not created_dirs[0].exists()
+
+    asyncio.run(run())
+
+
+def test_cancelled_unload_adapter_drain_restores_admission(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    name = adapter_name("math", "owner:6")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=name)
+    backend.resume()
+    group = default_group(server)
+    assert group.pins.accepting
+
+    async def run():
+        pin = group.pins.admit(name, {"lora_path": name})
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
+            match_info={"group": group.name, "name": name},
+        )
+        task = asyncio.create_task(server.weights.unload_adapter(request))
+        await asyncio.sleep(0.05)
+        # Only the adapter that unloads is refused.
+        assert group.pins.accepting and name not in group.pins.adapters
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        group.pins.release(pin)
+        assert not group.pins.uncertain
+        assert group.pins.accepting and name in group.pins.adapters
+
+    asyncio.run(run())
+
+
+def adapter_runtime(url, capacity):
+    """An open runtime that serves up to ``capacity`` adapters on the component at ``url``."""
+    runtime = RuntimeRegistry().build(serving_config(url, adapter_capacity=capacity), model_path="toy", environ=TOKENS)
+    runtime.set_owner_sequence(1)
+    runtime.open()
+    return runtime
+
+
+def marked_adapter(path: Path, marker: str) -> Artifact:
+    """A snapshot with an adapter that the toy engines answer for with ``marker``."""
+    saved_adapter(path)
+    (path / ADAPTER_DIR / "marker.txt").write_text(marker)
+    return Artifact.local(path)
+
+
+def test_an_adapter_loads_and_unloads_while_another_scenario_generates(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    runtime = adapter_runtime(component[0], capacity=3)
+    code = marked_adapter(tmp_path / "code", "C")
+    first, second = marked_adapter(tmp_path / "m1", "A"), marked_adapter(tmp_path / "m2", "B")
+    try:
+        runtime.activate_checkpoint(code, scenario="code")
+        runtime.activate_checkpoint(first, scenario="math")
+        served = runtime.served_artifact(code.artifact_id, "code")
+        old = runtime.served_artifact(first.artifact_id, "math")
+        engine, calls = component[3][-1].engines, len(component[1])
+        engine.generation_started.clear()
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(
+                pinned_request, served.url, server.engine, served.model_name, adapter=served.model_name, hold=True
+            )
+            try:
+                assert engine.generation_started.wait(5)
+                # The publish and the unload both end while the generation of the other scenario still runs.
+                runtime.activate_checkpoint(second, scenario="math")
+                runtime.stop_serving(old)
+                assert not running.done()
+                new = runtime.served_artifact(second.artifact_id, "math")
+                for route, text in ((served, "CCC"), (new, "BBB")):
+                    answer = pinned_request(route.url, server.engine, route.model_name, adapter=route.model_name)
+                    assert answer["text"] == text
+                with pytest.raises(urllib.error.HTTPError) as refused:
+                    pinned_request(old.url, server.engine, old.model_name, adapter=old.model_name)
+                assert refused.value.code == 421
+            finally:
+                engine.release_generation.set()
+            assert running.result(timeout=5)["text"] == "CCC"
+        operations = [event if isinstance(event, str) else event[0] for event in component[1][calls:]]
+        assert [name for name in operations if name in ("pause", "resume", "load", "unload")] == ["load", "unload"]
+    finally:
+        runtime.shutdown()
+
+
+def test_an_adapter_is_refused_until_every_engine_holds_it(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    backend.resume()
+    name = adapter_name("math", "owner:6")
+    engine = component[3][-1].engines
+    engine.release_load.clear()
+    with ThreadPoolExecutor(1) as pool:
+        load = pool.submit(load_marker, backend, tmp_path, "A", "owner:6", adapter=name)
+        try:
+            assert engine.entered_load.wait(5)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                pinned_request(group_url(component[0]), server.engine, name, adapter=name)
+            assert refused.value.code == 421
+        finally:
+            engine.release_load.set()
+        load.result(timeout=5)
+    assert pinned_request(group_url(component[0]), server.engine, name, adapter=name)["text"] == "AAA"
+
+
+def test_an_unload_waits_for_the_requests_of_its_own_adapter(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter", timeout=5)[1]
+    math, code = adapter_name("math", "owner:6"), adapter_name("code", "owner:7")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=math)
+    load_marker(backend, tmp_path, "B", "owner:7", adapter=code)
+    backend.resume()
+    engine = component[3][-1].engines
+    with ThreadPoolExecutor(2) as pool:
+        running = pool.submit(pinned_request, group_url(component[0]), server.engine, math, adapter=math, hold=True)
+        try:
+            assert engine.generation_started.wait(5)
+            unload = pool.submit(backend.unload_adapter, math)
+            wait_until(lambda: math not in default_group(server).pins.adapters)
+            assert pinned_request(group_url(component[0]), server.engine, code, adapter=code)["text"] == "BBB"
+            assert ("unload", math) not in component[1]
+        finally:
+            engine.release_generation.set()
+        # The whole reply came from the adapter, so the unload waited for it.
+        assert running.result(timeout=5)["text"] == "AAA"
+        unload.result(timeout=5)
+    assert ("unload", math) in component[1]
+
+
+def test_a_cancelled_drain_admits_only_a_name_that_was_admitted():
+    async def run(admitted: bool) -> bool:
+        pins = RequestPins()
+        pins.layout, pins.accepting = "adapter", True
+        pins.adapters.add("a")
+        pin = pins.admit("a", {"lora_path": "a"})
+        if not admitted:
+            pins.adapters.discard("a")
+        drain = asyncio.create_task(pins.drain_adapter("a"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
+        pins.release(pin)
+        return "a" in pins.adapters
+
+    assert asyncio.run(run(True)) is True
+    assert asyncio.run(run(False)) is False
+
+
+def test_a_load_of_a_superseded_owner_does_not_delay_the_new_owner(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter", timeout=20)[1]
+    code = adapter_name("code", "owner:6")
+    load_marker(backend, tmp_path, "B", "owner:6", adapter=code)
+    backend.resume()
+    engine = component[3][-1].engines
+    engine.entered_load.clear()
+    engine.release_load.clear()
+    with ThreadPoolExecutor(2) as pool:
+        running = pool.submit(pinned_request, group_url(component[0]), server.engine, code, adapter=code, hold=True)
+        try:
+            assert engine.generation_started.wait(5)
+            load = pool.submit(load_marker, backend, tmp_path, "A", "owner:7", adapter=adapter_name("math", "owner:7"))
+            assert engine.entered_load.wait(5)
+            new_owner = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
+            new_owner.owner_sequence = 2
+            new_owner.call("GET", "health")
+            engine.release_load.set()
+            # The generation still runs, and the load of the old owner ends at once.
+            with pytest.raises(RuntimeError, match="superseded"):
+                load.result(timeout=5)
+            assert not running.done()
+        finally:
+            engine.release_load.set()
+            engine.release_generation.set()
+        running.result(timeout=5)
+
+
+def test_a_failed_load_lets_the_requests_of_other_adapters_end_before_it_reports(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter", timeout=5)[1]
+    code = adapter_name("code", "owner:6")
+    load_marker(backend, tmp_path, "B", "owner:6", adapter=code)
+    backend.resume()
+    engine = component[3][-1].engines
+    engine.fail_load = True
+    with ThreadPoolExecutor(2) as pool:
+        running = pool.submit(pinned_request, group_url(component[0]), server.engine, code, adapter=code, hold=True)
+        try:
+            assert engine.generation_started.wait(5)
+            load = pool.submit(load_marker, backend, tmp_path, "A", "owner:7", adapter=adapter_name("math", "owner:7"))
+            wait_until(lambda: default_group(server).pins.uncertain)
+            assert not load.done()
+        finally:
+            engine.release_generation.set()
+        assert running.result(timeout=5)["text"] == "BBB"
+        with pytest.raises(RuntimeError, match="partial toy load"):
+            load.result(timeout=5)
+
+
+def test_a_load_fails_when_another_request_leaves_the_engines_uncertain_meanwhile(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    backend.resume()
+    name = adapter_name("math", "owner:6")
+    engine = component[3][-1].engines
+    engine.release_load.clear()
+    with ThreadPoolExecutor(1) as pool:
+        load = pool.submit(load_marker, backend, tmp_path, "A", "owner:6", adapter=name)
+        try:
+            assert engine.entered_load.wait(5)
+            default_group(server).pins.quarantine()
+        finally:
+            engine.release_load.set()
+        with pytest.raises(RuntimeError, match="the engines became uncertain during the load"):
+            load.result(timeout=5)
+    assert name not in default_group(server).pins.adapters
+
+
+def test_a_refused_load_on_uncertain_engines_cancels_no_running_request(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter", timeout=5)[1]
+    code, math = adapter_name("code", "owner:6"), adapter_name("math", "owner:7")
+    load_marker(backend, tmp_path, "B", "owner:6", adapter=code)
+    backend.resume()
+    engine = component[3][-1].engines
+    with ThreadPoolExecutor(2) as pool:
+        running = pool.submit(pinned_request, group_url(component[0]), server.engine, code, adapter=code, hold=True)
+        try:
+            assert engine.generation_started.wait(5)
+            default_group(server).pins.quarantine()
+            load = pool.submit(load_marker, backend, tmp_path, "A", "owner:7", adapter=math)
+            with pytest.raises(RuntimeError, match="recover uncertain engines before unloading"):
+                backend.unload_adapter(math)
+            with pytest.raises(TimeoutError):
+                load.result(timeout=0.3)
+            assert not running.done()
+        finally:
+            engine.release_generation.set()
+        assert running.result(timeout=5)["text"] == "BBB"
+        with pytest.raises(RuntimeError, match="recover uncertain engines"):
+            load.result(timeout=5)
+
+
+@pytest.mark.parametrize("engine_name", ["vllm"])
+def test_an_engine_without_live_adapter_changes_pauses_for_them(component, server, tmp_path):
+    service, backend = pinned_service(component, server, layout="adapter")
+    assert not service.adapter_loads_while_serving
+    name = adapter_name("math", "owner:6")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=name)
+    backend.resume()
+    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
+        load_marker(backend, tmp_path, "B", "owner:7", adapter=adapter_name("code", "owner:7"))
+    calls = len(component[1])
+    backend.unload_adapter(name)
+    operations = [event if isinstance(event, str) else event[0] for event in component[1][calls:]]
+    assert operations == ["pause", "unload", "resume"] and default_group(server).pins.accepting
+
+
+@pytest.mark.parametrize("cause", ["a refused unload", "a failed request"])
+def test_a_publish_recovers_uncertain_engines_first(component, server, tmp_path, monkeypatch, cause):
+    runtime = adapter_runtime(component[0], capacity=3)
+    first, second = marked_adapter(tmp_path / "m1", "A"), marked_adapter(tmp_path / "m2", "B")
+    third = marked_adapter(tmp_path / "m3", "C")
+    try:
+        runtime.activate_checkpoint(first, scenario="math")
+        old = runtime.served_artifact(first.artifact_id, "math")
+        runtime.activate_checkpoint(second, scenario="math")
+
+        def refuse(engines, name):
+            raise RuntimeError("the toy engine refuses")
+
+        if cause == "a refused unload":
+            with monkeypatch.context() as patch:
+                patch.setattr(FakeEngines, "unload_adapter", refuse)
+                runtime.stop_serving(old)
+        else:
+            for group in server.control.groups.values():
+                group.pins.quarantine()
+        assert any(group.pins.uncertain for group in server.control.groups.values())
+        runtime.activate_checkpoint(third, scenario="math")
+        served = runtime.served_artifact(third.artifact_id, "math")
+        answer = pinned_request(served.url, server.engine, served.model_name, adapter=served.model_name)
+        assert answer["text"] == "CCC"
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["the drain times out", "the engine refuses", "another request fails"])
+def test_a_failed_unload_lets_the_requests_of_other_adapters_end_before_it_reports(
+    component, server, tmp_path, monkeypatch, failure
+):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    math, code = adapter_name("math", "owner:6"), adapter_name("code", "owner:7")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=math)
+    load_marker(backend, tmp_path, "B", "owner:7", adapter=code)
+    backend.resume()
+    group = default_group(server)
+
+    def refuse(engines, name):
+        if failure == "another request fails":
+            group.pins.quarantine()
+        else:
+            raise RuntimeError("the toy engine refuses")
+
+    monkeypatch.setattr(FakeEngines, "unload_adapter", refuse)
+
+    async def generation(name, ended):
+        pin = group.pins.admit(name, {"lora_path": name})
+        try:
+            await ended.wait()
+        finally:
+            group.pins.release(pin)
+
+    async def run():
+        stuck, other = asyncio.Event(), asyncio.Event()
+        generations = [asyncio.create_task(generation(code, other))]
+        if failure == "the drain times out":
+            group.pins.drain_timeout_s = 0.2
+            generations.append(asyncio.create_task(generation(math, stuck)))
+        await asyncio.sleep(0)
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
+            match_info={"group": group.name, "name": math},
+        )
+        unload = asyncio.create_task(server.weights.unload_adapter(request))
+        while not group.pins.uncertain:
+            await asyncio.sleep(0.01)
+        group.pins.drain_timeout_s = 5
+        await asyncio.sleep(0.05)
+        # The failure waits for the other adapter's request only, and a new owner could take the lock meanwhile.
+        assert not unload.done() and not group.lock.locked()
+        other.set()
+        with pytest.raises((web.HTTPServiceUnavailable, RuntimeError)):
+            await asyncio.wait_for(unload, 2)
+        assert not generations[0].cancelled() and generations[0].done()
+        assert all(not running.done() for running in generations[1:])
+        stuck.set()
+        await asyncio.gather(*generations)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["no free slot", "an earlier component"])
+def test_an_adapter_load_pauses_the_engines_without_a_free_slot_or_the_components_support(
+    component, server, tmp_path, monkeypatch, reason
+):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    if reason == "an earlier component":
+        monkeypatch.setattr(service_module.remote, "adapter_loads_while_serving", lambda answer: False)
+    runtime = adapter_runtime(component[0], capacity=1 if reason == "no free slot" else 3)
+    try:
+        runtime.activate_checkpoint(marked_adapter(tmp_path / "m1", "A"), scenario="math")
+        calls = len(component[1])
+        second = marked_adapter(tmp_path / "m2", "B")
+        runtime.activate_checkpoint(second, scenario="math")
+        assert "pause" in component[1][calls:] and "resume" in component[1][calls:]
+        served = runtime.served_artifact(second.artifact_id, "math")
+        answer = pinned_request(served.url, server.engine, served.model_name, adapter=served.model_name)
+        assert answer["text"] == "BBB"
+    finally:
+        runtime.shutdown()
+
+
+@asynccontextmanager
+async def forwarded(server: RemoteInferenceServer, *, hold: bool):
+    """The task of a generation on "owner:6" that ``server`` forwards in this event loop, so a test can cancel it."""
+    await server.open_session(None)
+
+    async def read():
+        return json.dumps({"contract": True, "hold": hold}).encode()
+
+    request = SimpleNamespace(
+        headers={
+            "Authorization": f"Bearer {INFERENCE_TOKEN}",
+            "Content-Type": "application/json",
+            "x-reef-served-model": full_weight_name("toy", "owner:6"),
+        },
+        match_info={"group": DEFAULT_ENGINE_GROUP, "path": "generate"},
+        method="POST",
+        rel_url=SimpleNamespace(raw_path_qs=f"{ENGINE_GROUPS_PATH}/{DEFAULT_ENGINE_GROUP}/generate"),
+        read=read,
+        transport=None,
+    )
+    try:
+        yield asyncio.create_task(server.forward(request))
+    finally:
+        for session in (server.session, server.pinned_session):
+            if session is not None:
+                await session.close()
+
+
+def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component, server, tmp_path):
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    pins = default_group(server).pins
+    engine = component[3][-1].engines
+
+    async def run():
+        async with forwarded(server, hold=True) as task:
+            assert await asyncio.to_thread(engine.generation_started.wait, 5)
+            assert len(pins.active) == 1
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert len(pins.active) == 1 and not pins.uncertain
+            engine.release_generation.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(pins.active) == 0 and not pins.uncertain
+
+    asyncio.run(run())
+
+
+def test_explicit_interrupt_cancels_pinned_relay_without_waiting_for_upstream(component, server, tmp_path):
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    pins = default_group(server).pins
+    engine = component[3][-1].engines
+
+    async def run():
+        async with forwarded(server, hold=True) as task:
+            try:
+                assert await asyncio.to_thread(engine.generation_started.wait, 5)
+                assert len(pins.active) == 1
+                # Explicit interrupt must cancel the relay even while upstream stays held open.
+                await asyncio.wait_for(pins.interrupt(), timeout=2.0)
+                assert len(pins.active) == 0
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=2.0)
+                assert pins.uncertain
+            finally:
+                engine.release_generation.set()
+
+    asyncio.run(run())
+
+
+def test_transferred_pin_is_released_when_relay_is_cancelled_before_start(component, server, tmp_path):
+    backend = pinned_service(component, server)[1]
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    pins = default_group(server).pins
+
+    async def run():
+        async with forwarded(server, hold=False) as task:
+            # Yield once so forward reads the body, transfers the pin, and creates relay_task without starting it.
+            await asyncio.sleep(0)
+            assert len(pins.active) == 1
+            await pins.interrupt()
+            assert len(pins.active) == 0 and pins.idle.is_set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(run())
+
+
+def final_frame_bytes(engine: str, *, text: str = "ok", finish_reason: str | None = "stop") -> bytes:
+    """One native JSON frame for ``engine`` with an optional ``finish_reason``."""
+    if engine == "sglang":
+        payload = {"text": text, "meta_info": {"finish_reason": finish_reason}}
+    else:
+        payload = {"choices": [{"text": text, "finish_reason": finish_reason}]}
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_matches_generation_stopped(engine):
+    done = b"data: [DONE]\n\n"
+    final = b"data: " + final_frame_bytes(engine, text="café 中文 🚀") + b"\n\n"
+    partial = (
+        b'data: {"text": "hi"}\n\n'
+        if engine == "sglang"
+        else b'data: {"choices": [{"text": "hi", "finish_reason": null}]}\n\n'
+    )
+    bad_last = (
+        b'data: {"meta_info": "stop"}\n\n'
+        if engine == "sglang"
+        else b'data: {"choices": [{"finish_reason": "stop"}, {"finish_reason": null}]}\n\n'
+    )
+    empty_last = b'data: {"meta_info": {}}\n\n' if engine == "sglang" else b'data: {"choices": []}\n\n'
+    cases = [
+        ("single_valid", final + done, True),
+        ("single_valid_no_done", final, True),
+        ("multi_valid", partial + partial + final + done, True),
+        ("valid_with_trailing_whitespace", final + done + b"   \n", True),
+        ("valid_with_trailing_comment_event", final + done + b": keepalive\n\n", True),
+        ("valid_with_empty_data_event", b"data:\n\n" + b"data: \n\n" + final + done, True),
+        (
+            "valid_with_leading_spaces_and_tab",
+            b"data:  " + final_frame_bytes(engine) + b"\n\ndata:\t" + final_frame_bytes(engine) + b"\n\n",
+            True,
+        ),
+        ("valid_without_space_after_colon", b"data:" + final_frame_bytes(engine) + b"\n\n", True),
+        ("valid_multiline_json_event", b'data: {"text": "a",\ndata: ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_leading_empty_data_line", b"data:\ndata: " + final_frame_bytes(engine) + b"\n\n", True),
+        ("valid_crlf", (partial + final + done).replace(b"\n", b"\r\n"), True),
+        ("valid_cr_only", (partial + final + done).replace(b"\n", b"\r"), True),
+        ("valid_mixed_crlf_cr_cr", b"data: " + final_frame_bytes(engine) + b"\r\n\r\rdata: [DONE]\r\n\r\n", True),
+        ("valid_trailing_crlf_cr", b"data: " + final_frame_bytes(engine) + b"\r\n\r", True),
+        ("valid_form_feed_event_ignored", final + b"\x0c\n\n" + done, True),
+        ("valid_form_feed_remainder", final + done + b"\x0c\r\n", True),
+        ("valid_invalid_utf8_replaced", b'data: {"text": "\xff", ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_falsy_error_with_finish", b'data: {"error": "", ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_null_error_with_finish", b'data: {"error": null, ' + final_frame_bytes(engine)[1:] + b"\n\n", True),
+        ("valid_falsy_error_then_finish", b'data: {"error": ""}\n\n' + final + done, True),
+        ("refusal_string", b'data: {"error": "bad"}\n\n', True),
+        ("refusal_string_with_done", b'data: {"error": "bad"}\n\n' + done, True),
+        ("refusal_dict", b'data: {"error": {"message": "bad"}}\n\n' + done, True),
+        ("refusal_empty_string", b'data: {"error": ""}\n\n' + done, True),
+        ("refusal_false", b'data: {"error": false}\n\n', True),
+        ("refusal_zero", b'data: {"error": 0}\n\n', True),
+        ("refusal_with_none_meta_info", b'data: {"error": "bad", "meta_info": null}\n\n', False),
+        ("refusal_with_none_text", b'data: {"error": "bad", "text": null}\n\n', False),
+        ("refusal_with_none_choices", b'data: {"error": "bad", "choices": null}\n\n', False),
+        ("refusal_with_none_output_ids", b'data: {"error": "bad", "output_ids": null}\n\n', False),
+        ("truthy_error_with_finish", b'data: {"error": "boom", ' + final_frame_bytes(engine)[1:] + b"\n\n", False),
+        ("truthy_error_first_frame", b'data: {"error": "boom"}\n\n' + final + done, False),
+        ("truthy_error_last_frame", final + b'data: {"error": "boom"}\n\n' + done, False),
+        ("refusal_then_valid", b'data: {"error": "bad"}\n\n' + final + done, False),
+        ("trailing_json_after_done", final + done + final, False),
+        ("duplicate_done", final + done + done, False),
+        ("trailing_unfinished_after_done", final + done + b"data: {}", False),
+        ("done_only", done, False),
+        ("double_space_done", final + b"data:  [DONE]\n\n", False),
+        ("invalid_json", b"data: {not json}\n\n" + done, False),
+        ("invalid_json_before_valid", b"data: {bad}\n\n" + final + done, False),
+        ("double_empty_data_lines", b"data:\ndata:\n\n" + done, False),
+        ("non_object_list", b"data: []\n\n" + done, False),
+        ("non_object_number", b"data: 123\n\n" + done, False),
+        ("non_object_string", b'data: "text"\n\n' + done, False),
+        ("non_object_null", b"data: null\n\n" + done, False),
+        ("non_object_bool", b"data: true\n\n" + done, False),
+        ("truncated_no_blank_line", b"data: " + final_frame_bytes(engine) + b"\n", False),
+        ("truncated_lone_cr", b"data: " + final_frame_bytes(engine) + b"\r", False),
+        ("truncated_comment_at_eof", final + done + b": keepalive\n", False),
+        ("truncated_incomplete_utf8", final + done + b"\xc3", False),
+        ("nbsp_remainder", final + done + b"\xc2\xa0\n", False),
+        ("missing_finish_reason_last", final + partial + done, False),
+        ("bad_last_frame", bad_last + done, False),
+        ("empty_last_frame", empty_last + done, False),
+        ("empty_body", b"", False),
+        ("whitespace_only", b"   \n\n", False),
+        ("comment_only", b": ping\n\n", False),
+    ]
+    for name, body, expected in cases:
+        assert generation_stopped(body, "text/event-stream", engine) is expected, name
+        for chunk_size in (len(body) or 1, 1, 2, 3, 7):
+            verifier = StreamCompletionVerifier(engine)
+            for offset in range(0, len(body), chunk_size):
+                verifier.feed(body[offset : offset + chunk_size])
+            result = verifier.finish()
+            assert result is expected, f"{name} chunk_size={chunk_size}"
+            assert verifier.finish() is expected, f"{name} repeat finish"
+            with pytest.raises(RuntimeError, match="finished"):
+                verifier.feed(b"")
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_splits_utf8_and_crlf_across_chunks(engine):
+    frame = final_frame_bytes(engine, text="é中🚀")
+    raw = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\n"
+    # Split every byte boundary to cut mid-UTF-8 (2-, 3-, and 4-byte), mid-"data:", and between \r and \n.
+    for split in range(1, len(raw)):
+        verifier = StreamCompletionVerifier(engine)
+        verifier.feed(raw[:split])
+        verifier.feed(raw[split:])
+        assert verifier.finish() is True, f"split={split}"
+    crlf_first = raw.index(b"\r\n")
+    verifier = StreamCompletionVerifier(engine)
+    verifier.feed(raw[: crlf_first + 1])
+    verifier.feed(raw[crlf_first + 1 : crlf_first + 3])
+    verifier.feed(raw[crlf_first + 3 :])
+    assert verifier.finish() is True
+    # Also ensure a multi-byte character split immediately after a bare CR preserves the CR state.
+    cr_utf8 = b"data: " + final_frame_bytes(engine, text="x") + b"\r\n\r\xc3\xa9\r\n\r\n"
+    pos = cr_utf8.index(b"\xc3")
+    verifier = StreamCompletionVerifier(engine)
+    verifier.feed(cr_utf8[:pos])
+    verifier.feed(cr_utf8[pos : pos + 1])
+    verifier.feed(cr_utf8[pos + 1 :])
+    assert verifier.finish() is True
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_generation_stopped_handles_non_sse_objects(engine):
+    valid = final_frame_bytes(engine)
+    cases = [
+        ("valid", valid, True),
+        ("refusal", b'{"error": {"message": "bad"}}', True),
+        ("refusal_empty_error", b'{"error": ""}', True),
+        ("refusal_with_generation_key", b'{"error": "bad", "text": ""}', False),
+        ("refusal_with_none_generation_key", b'{"error": "bad", "meta_info": null}', False),
+        ("error_with_finish", b'{"error": "boom", ' + valid[1:], False),
+        ("missing_finish", final_frame_bytes(engine, finish_reason=None), False),
+        ("invalid_json", b"{", False),
+        ("non_object", b"[1, 2]", False),
+    ]
+    for name, body, expected in cases:
+        assert generation_stopped(body, "application/json", engine) is expected, name
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_stream_completion_verifier_constant_memory_on_large_stream(engine):
+    chunk_frame = b"data: " + final_frame_bytes(engine, text="x" * 100, finish_reason=None) + b"\n\n"
+    final_frame = b"data: " + final_frame_bytes(engine, text="done", finish_reason="stop") + b"\n\n"
+    done_frame = b"data: [DONE]\n\n"
+    frame_count = 10_000
+    verifier = StreamCompletionVerifier(engine)
+    tracemalloc.start()
+    try:
+        for _ in range(frame_count - 1):
+            verifier.feed(chunk_frame)
+            assert not verifier.line_parts
+            assert not verifier.data_lines
+        # Mid-frame split keeps at most one frame buffered.
+        half = len(final_frame) // 2
+        verifier.feed(final_frame[:half])
+        assert sum(len(part) for part in verifier.line_parts) == half
+        verifier.feed(final_frame[half:])
+        verifier.feed(done_frame)
+        assert verifier.finish() is True
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    total_bytes = len(chunk_frame) * (frame_count - 1) + len(final_frame) + len(done_frame)
+    assert total_bytes > 1_000_000
+    assert verifier.frame_count == frame_count
+    assert peak_bytes < 64 * 1024
+
+
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
+@pytest.mark.parametrize("mode", ["valid", "trailing_after_done", "truncated"])
+def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
+    server, tmp_path, monkeypatch, engine_name, mode
+):
+    frame = final_frame_bytes(engine_name, text="café")
+    if mode == "valid":
+        payload_bytes = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\n"
+    elif mode == "trailing_after_done":
+        payload_bytes = b"data: " + frame + b"\r\n\r\ndata: [DONE]\r\n\r\ndata: " + frame + b"\r\n\r\n"
+    else:
+        payload_bytes = b"data: " + frame + b"\r\n"
+
+    async def sse_generate(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8"})
+        await response.prepare(request)
+        split = payload_bytes.index(b"\xc3") + 1
+        crlf = payload_bytes.index(b"\r\n") + 1
+        for chunk in (payload_bytes[:split], payload_bytes[split:crlf], payload_bytes[crlf:]):
+            await response.write(chunk)
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/generate", sse_generate)
+    app.router.add_post("/inference/v1/generate", sse_generate)
+    events: list = []
+    services = []
+    with serving(app) as engine_url:
+        monkeypatch.setattr(
+            engine_group_module,
+            "inference_service_for",
+            lambda name, config: (
+                services.append(FakeService({"backend": name, **config}, events, engine_url)) or services[-1]
+            ),
+        )
+        monkeypatch.setattr(deployment_module, "reserve_model_gpus", lambda layout: FakeReservation(layout, events))
+        with serving(server.application()) as url:
+            service, backend = pinned_service((url, events, tmp_path / "work", services), server)
+            load_marker(backend, tmp_path, "A", "owner:6")
+            backend.resume()
+            route = "/generate" if engine_name == "sglang" else "/inference/v1/generate"
+            request = urllib.request.Request(
+                group_url(url) + route,
+                data=json.dumps({"stream": True}).encode(),
+                headers={
+                    "Authorization": f"Bearer {INFERENCE_TOKEN}",
+                    "Content-Type": "application/json",
+                    "x-reef-served-model": full_weight_name("toy", "owner:6"),
+                },
+            )
+            if mode == "valid":
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    assert response.read() == payload_bytes
+                service.check_health()
+                assert default_group(server).pins.uncertain is False
+            else:
+                with (
+                    urllib.request.urlopen(request, timeout=5) as response,
+                    pytest.raises(http.client.IncompleteRead),
+                ):
+                    response.read()
+                assert default_group(server).pins.uncertain is True
+                with pytest.raises(RuntimeError, match="binding recovery"):
+                    service.check_health()
+
+
+def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
+    from reef.inference.remote import service as service_module
+
+    registered: list[object] = []
+    unregistered: list[object] = []
+    monkeypatch.setattr(service_module.atexit, "register", registered.append)
+    monkeypatch.setattr(service_module.atexit, "unregister", unregistered.append)
+    control = RemoteControl("http://127.0.0.1:9", CONTROL_TOKEN)
+    pool = control.client()
+    control.close()
+    # The process can turn over many temporary controls: a closed one leaves nothing behind until the exit.
+    assert registered == unregistered == [pool.close]
+
+
+def test_check_health_calls_health_once_when_request_pinning_enabled(monkeypatch):
+    from reef.core.http import remote
+    from reef.inference.remote import service as service_module
+
+    service = service_module.RemoteInferenceService(
+        remote_settings("http://127.0.0.1:9"),
+        engine="vllm",
+        engine_config={},
+        num_gpus=1,
+        control_token=CONTROL_TOKEN,
+        request_pinning=True,
+    )
+    service.started = True
+    service.instance = "inst-1"
+    calls: list[tuple[str, str]] = []
+
+    def fake_call(method, route, **kwargs):
+        calls.append((method, route))
+        return {
+            "instance": "inst-1",
+            "engines": True,
+            "request_pinning": True,
+            "binding_uncertain": False,
+        }
+
+    monkeypatch.setattr(service.control, "call", fake_call)
+    service.check_health()
+    assert calls == [remote.HEALTH]
+
+
+def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path, monkeypatch):
+    from reef.inference.remote.service import TarUploadStream
+
+    url, events, work_dir, _ = component
+    service = started_service(url)
+    backend = service.backend(InferenceConnection(None))
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    (weights / "config.json").write_text('{"ok": true}')
+    (weights / "model.bin").write_bytes(b"weights" * 3 * 1024 * 1024)
+    unpacked_from: list[object] = []
+    unpack = server_weights.unpack_archive
+
+    def recording_unpack(archive, directory):
+        unpacked_from.append(archive)
+        unpack(archive, directory)
+
+    monkeypatch.setattr(server_weights, "unpack_archive", recording_unpack)
+
+    backend.load_weight_files(WeightFiles(weights, "full"), adapter_name=None, runtime_load_id=None)
+    # The component unpacks the incoming stream itself, not a staged file.
+    assert [type(archive) for archive in unpacked_from] == [server_weights.StreamQueueReader]
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1
+
+    # The archive (about 21 MiB) outgrows the bounded queue, so the producer is still writing when it is closed.
+    stream = TarUploadStream(weights)
+    chunks = stream.iter_chunks()
+    assert next(chunks)
+    producer = stream.producer
+    assert producer is not None and producer.is_alive()
+    stream.close()
+    assert not producer.is_alive()
+    assert stream.producer is None
+
+
+def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        info = tarfile.TarInfo("config.json")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"{}"))
+    body = archive.getvalue()
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        for chunk in (body[:1], body[1:2], body[2:], None):
+            reader.chunks.put_nowait(chunk)
+        unpack_archive(reader, tmp_path / "out")
+    finally:
+        loop.close()
+    assert (tmp_path / "out" / "config.json").read_bytes() == b"{}"
+
+
+def test_an_empty_weight_stream_is_refused_without_waiting(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        reader.chunks.put_nowait(None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unpacking = pool.submit(unpack_archive, reader, tmp_path / "out")
+            try:
+                with pytest.raises(tarfile.ReadError):
+                    unpacking.result(timeout=10)
+            finally:
+                reader.abort()
+    finally:
+        loop.close()
+
+
+def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):
+    url, events, work_dir, _ = component
+    started_service(url)
+    archive = io.BytesIO()
+    payload = b"p" * 9216
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        info = tarfile.TarInfo("weights.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    raw = archive.getvalue()
+    # Add extra trailing zero blocks so extraction finishes before the final HTTP chunks arrive.
+    padded = raw + (b"\x00" * 10240)
+
+    def chunked_body():
+        for offset in range(0, len(padded), 2048):
+            yield padded[offset : offset + 2048]
+
+    answer = RemoteControl(group_url(url), CONTROL_TOKEN).call(
+        "PUT", "weights", upload_stream=chunked_body(), query={"layout": "full"}
+    )
+    assert answer == {"ok": True}
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1

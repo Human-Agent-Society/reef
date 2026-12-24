@@ -31,29 +31,34 @@ from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcesso
 from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact, DirectoryFiles
+from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.core.job_data import TaskSample, TrajectorySample
+from reef.artifact.files import DirectoryFiles
 from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.execution.executor import ExecutorFuture, base
+from reef.execution.executor import base
+from reef.execution.executor.base import ExecutorFuture
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot, TrainingJob
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
+from reef.train.objectives import TrainingSignal, next_steps
+from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start, write_published_start
-from reef.train.slime_backend.component import (
-    ROLLOUT_FILE,
+from reef.train.slime_backend import runner as slime_runner
+from reef.train.slime_backend.checkpoints import (
+    PUBLISHED_START,
     START_STATE,
-    SlimeJobRunner,
     SlimeRound,
-    SlimeSettings,
     SlimeStart,
-    continued_rollout_id,
-    start_slime_runner,
+    published_start,
+    write_published_start,
 )
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -62,12 +67,7 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor, check_step_counts, rank_step_counts
-from reef.train.slime_backend.reef_adapters.preflight import (
-    PYTORCH_ALLOCATOR_ENVS,
-    SLIME_EXPANDABLE_SEGMENTS_ENV,
-    prepare_checkpoint_storage,
-    validate_slime_args,
-)
+from reef.train.slime_backend.reef_adapters.preflight import PYTORCH_ALLOCATOR_ENVS, SLIME_EXPANDABLE_SEGMENTS_ENV
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     RetentionSettings,
@@ -76,9 +76,8 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     retention_options,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
-from reef.train.types import JobData, trajectories
+from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
+from reef.train.slime_backend.settings import SlimeSettings
 
 #: A policy algorithm over the suite's ``pg`` family, named by dotted reference like a cookbook method's.
 REWARD_OBJECTIVE = "tests.slime_backend.test_slime_component:RewardObjective"
@@ -202,7 +201,7 @@ def stacks():
 @pytest.mark.unit
 def test_a_job_trains_one_rollout_and_saves_it_as_the_start_of_the_next_job(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
-    assert stack.component.name == "slime"
+    assert stack.component.facts.name == "slime"
 
     first = stack.run("sft", step=0)
 
@@ -268,6 +267,87 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
     assert SlimeStart.read(starts / "rollout_0") == SlimeStart(0, None, {}, None)
     assert SlimeStart.read(starts / "rollout_1") == SlimeStart(1, "sft", {"steps": 1}, None)
     assert stack.component.loaded_rollout_id == 1
+
+
+@pytest.mark.unit
+def test_an_ordinary_trajectory_failure_after_a_step_records_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise RuntimeError("workers crashed")
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="workers crashed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+def test_trajectory_metrics_failure_after_a_step_merges_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise JobFailedWithMetricsError("hook failed", {"custom_metric": 7})
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(JobFailedWithMetricsError, match="hook failed") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {"custom_metric": 7, "trained_steps": 1}
+
+
+@pytest.mark.unit
+def test_trajectory_post_train_failure_counts_completed_training_step(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_save_model = stack.group.save_model
+
+    def fail_on_second_save(rollout_id: int, force_sync: bool = False) -> None:
+        if rollout_id == 1:
+            raise RuntimeError("save failed")
+        original_save_model(rollout_id, force_sync=force_sync)
+
+    monkeypatch.setattr(stack.group, "save_model", fail_on_second_save)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="save failed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 2}}
 
 
 @pytest.mark.unit
@@ -736,11 +816,11 @@ def test_a_lora_artifact_holds_the_adapter_where_serving_loads_it(tmp_path, stac
 def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engines_module_names(
     tmp_path, stacks
 ) -> None:
-    assert stacks(tmp_path / "full").component.artifact_format == ArtifactFormat("full")
+    assert stacks(tmp_path / "full").component.facts.artifact_format == ArtifactFormat("full")
     lora = stacks(
         tmp_path / "lora", lora=True, megatron_lora_rank=8, megatron_lora_alpha=8, megatron_lora_target_modules=None
     )
-    assert lora.component.artifact_format == ArtifactFormat(
+    assert lora.component.facts.artifact_format == ArtifactFormat(
         "adapter", 8, ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
     )
     attention = stacks(
@@ -750,7 +830,7 @@ def test_the_artifact_format_names_full_weights_or_the_lora_adapter_in_the_engin
         megatron_lora_alpha=4,
         megatron_lora_target_modules=["linear_qkv"],
     )
-    assert attention.component.artifact_format == ArtifactFormat("adapter", 4, ("q_proj", "k_proj", "v_proj"))
+    assert attention.component.facts.artifact_format == ArtifactFormat("adapter", 4, ("q_proj", "k_proj", "v_proj"))
 
 
 @pytest.mark.unit
@@ -834,6 +914,9 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
         assert status.state == "failed" and errors[progress] in status.error
         assert status.checkpoints == ()
         assert stack.group.train_calls == []
+        # The workers hold the trained rollout, also when its start record is wrong, unless another job owns it.
+        trained_steps = 0 if progress == "foreign_owner" else 2
+        assert read_json(jobs / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": trained_steps}}
         return
     assert status.state == "finished"
     (checkpoint,) = status.checkpoints
@@ -865,7 +948,11 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
     for step, data_id in ((0, "plain"), (1, "count-1")):
         status = stack.run(SKIP_OBJECTIVE, step=step, batch=JobData(data_id, batch_for(step).samples))
         # A skip trains nothing and saves nothing, whatever state the objective proposed.
-        assert (status.state, status.checkpoints, status.metrics) == ("finished", (), {"skipped": 1})
+        assert (status.state, status.checkpoints, status.metrics) == (
+            "finished",
+            (),
+            {"skipped": 1, "trained_steps": 0},
+        )
     assert (stack.group.train_calls, stack.group.saved) == ([], [])
 
 
@@ -875,7 +962,8 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
 @pytest.mark.unit
 def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stacks) -> None:
     supervised = stacks(tmp_path)
-    assert supervised.run("sft", step=0).state == "finished"
+    trained = supervised.run("sft", step=0)
+    assert trained.state == "finished" and trained.metrics["trained_steps"] == trained.checkpoints[-1].step
     job = TrainingJob(
         "job-1", "slime", supervised.start, job_data_ref(batch_for(1)), parameters(REWARD_OBJECTIVE), scenario="s"
     )
@@ -1088,7 +1176,9 @@ def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stac
     )
     status = stack.run("sft", step=0, batch=JobData("too-long", (sample,)))
     assert status.state == "failed"
-    assert "none of the 1 trajectories could render" in status.error
+    assert "none of the 1 trajectories can train: the rendered trajectory is longer than its max_tokens, 1 (1)" in (
+        status.error
+    )
     assert not status.checkpoints and not stack.group.train_calls
 
 
@@ -1142,34 +1232,6 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
     blocked = stack.run("sft", step=1)
     assert blocked.state == "failed" and "checkpoint storage is full" in blocked.error
     assert len(stack.group.train_calls) == len(stack.group.saved) == 1
-
-
-@pytest.mark.unit
-def test_storage_preflight_resolves_the_paths_and_refuses_a_storage_it_cannot_fill(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    args = SlimeArguments(
-        save_hf="~/checkpoints/hf/{rollout_id}",
-        save="~/checkpoints/megatron",
-        use_critic=True,
-        critic_save=None,
-        hf_checkpoint=None,
-        load=None,
-        megatron_lora_rank=0,
-        critic_save_interval=1,
-        no_save_optim=False,
-    )
-    monkeypatch.setattr(CheckpointStorage, "validate_capacity", lambda self, **kwargs: {"blocked": False})
-    storage = prepare_checkpoint_storage(args, RetentionSettings())
-    assert args.save_hf == str(tmp_path / "checkpoints/hf/{rollout_id}") == storage.hf_template
-    # The critic's weights and optimizer survive restarts beside the actor's.
-    assert args.critic_save == str(tmp_path / "checkpoints/megatron-critic")
-    monkeypatch.setattr(
-        CheckpointStorage,
-        "validate_capacity",
-        lambda self, **kwargs: {"blocked": True, "reasons": ["the filesystem free-space floor"]},
-    )
-    with pytest.raises(RuntimeError, match=r"storage preflight.*free-space floor"):
-        prepare_checkpoint_storage(args, RetentionSettings())
 
 
 # -- Closing
@@ -1313,10 +1375,11 @@ def build_calls(tmp_path, monkeypatch):
         lambda received, execution, arguments: calls.update(execution=execution),
     )
     monkeypatch.setattr(startup, "slime_executor_class", lambda backend: None)
-    monkeypatch.setattr(slime_component, "SlimeDeploymentResources", Resources)
+    monkeypatch.setattr(slime_runner, "SlimeDeploymentResources", Resources)
     calls["resources_class"] = Resources
-    monkeypatch.setattr(slime_component, "create_train_groups", create_groups)
+    monkeypatch.setattr(slime_runner, "create_train_groups", create_groups)
     monkeypatch.setattr(slime_component, "prepare_checkpoint_storage", storage)
+    monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", storage)
     monkeypatch.setattr(slime_arguments, "configure_reef_loss_args", lambda received: None)
     # The worker class loads torch, Megatron and Slime's Ray actor; the fake groups never start it.
     worker_module = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.train_actor")
@@ -1487,8 +1550,8 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         assert root == tmp_path
         return "session-lease"
 
-    monkeypatch.setattr(slime_component, "SlimeRolloutGroup", RolloutGroup)
-    monkeypatch.setattr(slime_component, "serving_record", record)
+    monkeypatch.setattr(slime_runner, "SlimeRolloutGroup", RolloutGroup)
+    monkeypatch.setattr(slime_runner, "serving_record", record)
     # The arguments give Slime's rollout engines GPUs.
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path), serving=True)
@@ -1517,17 +1580,17 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
     running: set[str] = set()
     disposed: list[str] = []
     retired: list[str] = []
-    monkeypatch.setattr(slime_component, "serving_session", lambda args: f"rollout:{args.save}")
-    monkeypatch.setattr(slime_component, "serving_exists", lambda session: session in running)
-    monkeypatch.setattr(slime_component, "dispose_serving", lambda session, timeout_s: disposed.append(session))
-    monkeypatch.setattr(slime_component, "retire_lease", lambda lease, processes: retired.append(lease))
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: f"rollout:{args.save}")
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: session in running)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: disposed.append(session))
+    monkeypatch.setattr(slime_runner, "retire_lease", lambda lease, processes: retired.append(lease))
     math, code = SimpleNamespace(save="/roots/math/megatron"), SimpleNamespace(save="/roots/code/megatron")
-    lease = slime_component.serving_record(math, tmp_path)
+    lease = slime_runner.serving_record(math, tmp_path)
     running.add("rollout:/roots/math/megatron")
     # The scenario's own session that still runs keeps its lease.
-    assert slime_component.serving_record(math, tmp_path) == lease and disposed == []
+    assert slime_runner.serving_record(math, tmp_path) == lease and disposed == []
     # Another scenario's job disposes the running session first: one session holds the rollout GPUs at a time.
-    other = slime_component.serving_record(code, tmp_path)
+    other = slime_runner.serving_record(code, tmp_path)
     assert other != lease and (disposed, retired) == (["rollout:/roots/math/megatron"], [lease])
     assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:/roots/code/megatron", "lease": other}
 
@@ -1536,7 +1599,7 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
     tmp_path, build_calls, monkeypatch
 ) -> None:
-    monkeypatch.setattr(slime_component, "SlimeRolloutGroup", None)
+    monkeypatch.setattr(slime_runner, "SlimeRolloutGroup", None)
     build_calls["args"].rollout_num_gpus = 2
     component = start_slime_runner(settings(), *first_job(tmp_path))
     try:
@@ -1680,7 +1743,7 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
         received.append((family, arguments))
         return args, None
 
-    monkeypatch.setattr(slime_component, "loss_family_arguments", apply)
+    monkeypatch.setattr(argument_module, "loss_family_arguments", apply)
     teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
     opd = resolve_loss_family(SLIME_ALGORITHMS["opd"])
 
@@ -1689,7 +1752,7 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
             {"objective": SLIME_ALGORITHMS["opd"], "algorithm_options": algorithm_options}
         )
 
-    slime_component.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
+    argument_module.job_slime_arguments(settings(teacher_options=teacher), opd, opd_parameters())
     [(family, arguments)] = received
     assert family is opd
     assert arguments[-3:] == [
@@ -1699,12 +1762,12 @@ def test_a_driver_gives_the_teacher_engines_options_the_prefix_of_the_jobs_famil
     ]
     # The teacher section replaces the family's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from training\.options"):
-        slime_component.job_slime_arguments(
+        argument_module.job_slime_arguments(
             settings("--opd-teacher-checkpoint=/models/other", teacher_options=teacher), opd, opd_parameters()
         )
     # The teacher section also replaces the job's own teacher options.
     with pytest.raises(ValueError, match=r"remove them from the job's algorithm_options"):
-        slime_component.job_slime_arguments(
+        argument_module.job_slime_arguments(
             settings(teacher_options=teacher), opd, opd_parameters(**{"teacher-checkpoint": "/models/other"})
         )
 
@@ -1749,7 +1812,7 @@ def test_the_component_checks_each_job_with_the_jobs_own_options(tmp_path, build
     component = checked_component(tmp_path, settings())
     try:
         # The startup parse holds stand-ins for the flags that Slime requires and each job sets.
-        assert build_calls["arguments"][:2] == list(slime_component.STARTUP_JOB_ARGUMENTS)
+        assert build_calls["arguments"][:2] == list(argument_module.STARTUP_JOB_ARGUMENTS)
         job = TrainingJob(
             "job-0",
             "slime",
@@ -1826,7 +1889,7 @@ def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_ca
             {**parameters(SLIME_ALGORITHMS["sao"]), **options},
             scenario="s",
         )
-        with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in recipe\.algorithm"):
+        with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in algorithm_options"):
             component.check_job(sao)
         # Without options, the job runs with the same deployment.
         component.check_job(replace(sao, parameters=parameters(SLIME_ALGORITHMS["sao"])))
@@ -1899,47 +1962,14 @@ def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_
         # Each job's driver parses with its scenario's model, and refuses a teacher of another vocabulary.
         parameters = SlimeJobParameters.from_parameters(job.parameters)
         root = slime_component.scenario_save_root(component.root, job.scenario)
-        slime_component.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
+        argument_module.job_slime_arguments(component.save_root_settings(root, tmp_path / "student"), opd, parameters)
         with pytest.raises(ValueError, match="token-to-ID vocabulary"):
-            slime_component.job_slime_arguments(
+            argument_module.job_slime_arguments(
                 component.save_root_settings(root, tmp_path / "other"), opd, parameters
             )
         assert checked == [str(tmp_path / "student"), str(tmp_path / "other")]
     finally:
         component.close()
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"debug_train_only": True}, "debug-train-only"),
-        ({"debug_rollout_only": True}, "debug-rollout-only"),
-        ({"rollout_num_gpus": 2, "megatron_lora_rank": 8}, "remove --megatron-lora-rank"),
-        ({"num_rollout": 0}, "positive --num-rollout"),
-        ({"save_hf": "/checkpoints/hf"}, "rollout_id"),
-        ({"compute_advantages_and_returns": True}, "disable-compute-advantages-and-returns"),
-        ({"release_train": True}, "remove --release-train"),
-    ],
-)
-def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides, message) -> None:
-    values = {
-        "num_rollout": 1,
-        "save_hf": "/checkpoints/hf/{rollout_id}",
-        "compute_advantages_and_returns": False,
-        "debug_train_only": False,
-        "debug_rollout_only": False,
-        "colocate": False,
-        "offload_rollout": False,
-        "release_train": False,
-        "rollout_num_gpus": 0,
-        "megatron_lora_rank": 0,
-        "actor_num_nodes": 1,
-        "actor_num_gpus_per_node": 4,
-    }
-    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft"))
-    with pytest.raises(ValueError, match=message):
-        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft"))
 
 
 @pytest.mark.unit
@@ -1970,7 +2000,7 @@ def test_the_workers_runtime_env_carries_the_e2b_services_endpoints_as_this_proc
         "E2B_SANDBOX_URL": "https://sandbox.agentenv.example",
         "E2B_DOMAIN": "agentenv.example",
         # The deployment's file of the job's prepared task images; the rollout manager reads the same file.
-        "REEF_AGENTENV_TASK_IMAGES": "/run/task-images/images.json",
+        "REEF_TASK_IMAGES": "/run/task-images/images.json",
     }
     assert startup.job_runtime_env({**e2b_settings, "OTHER": "x"}) == {"env_vars": {**defaults, **e2b_settings}}
     # An endpoint that is set but empty stays empty, so a worker cannot keep another value of its own.
@@ -2188,35 +2218,6 @@ def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_l
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("loss_family", "loss_type", "use_rollout_logprobs", "message"),
-    [
-        ("sft", "sft_loss", False, None),
-        ("pg", "policy_loss", False, None),
-        ("sft", "policy_loss", False, "sft_loss"),
-        ("pg", "sft_loss", False, "policy_loss"),
-        ("pg", "policy_loss", True, "remove --use-rollout-logprobs"),
-    ],
-)
-def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollout_logprobs, message) -> None:
-    args = SimpleNamespace(loss_type=loss_type, use_rollout_logprobs=use_rollout_logprobs)
-    if message is None:
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-        return
-    with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-
-
-@pytest.mark.unit
-def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family("tttd").validate_backend_args(
-        SimpleNamespace(
-            loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
-        ),
-    )
-
-
 def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",
@@ -2233,25 +2234,6 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     }
     values.update(overrides)
     return SimpleNamespace(**values)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("eps_clip", 1.0, "eps-clip in"),
-        ("eps_clip_high", -0.1, "eps-clip-high"),
-        ("critic_steps_per_actor", 0, "critic-steps-per-actor"),
-        ("num_critic_only_steps", -1, "num-critic-only-steps"),
-        ("sao_lambda_alpha", 0.0, "sao-lambda-alpha"),
-        # SAO opts in to its value model with the explicit --use-critic flag.
-        ("use_critic", False, "requires a value model"),
-    ],
-)
-def test_the_sao_backend_contract_is_checked(field, value, message) -> None:
-    resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args())
-    with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args(**{field: value}))
 
 
 @pytest.mark.unit

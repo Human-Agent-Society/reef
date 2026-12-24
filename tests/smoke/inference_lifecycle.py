@@ -10,7 +10,8 @@ from pathlib import Path
 
 from tests.support.runtime_stubs import StubTrainingComponent
 
-from reef.artifact import BASE_FILE, BaseRoot, DefaultStart
+from reef.artifact.backend import DefaultStart
+from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 
 

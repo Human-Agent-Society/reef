@@ -1,35 +1,19 @@
 from __future__ import annotations
 
+import threading
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 
-from reef.artifact import (
-    Artifact,
-    ArtifactConflictError,
-    ArtifactSnapshotChain,
-    CachedRepositoryBackendFactory,
-    HuggingFaceSource,
-    InMemoryRepositoryBackend,
-    Repository,
-    RepositoryBackend,
-    SnapshotRef,
-    download_huggingface_snapshot,
-    parse_huggingface_source,
-)
-
-
-@pytest.mark.unit
-def test_artifact_ref_can_carry_ephemeral_local_path_without_changing_identity(tmp_path: Path) -> None:
-    durable = SnapshotRef("version-1", None)
-    local = Artifact(
-        durable,
-        InMemoryRepositoryBackend("math"),
-        local_path=tmp_path,
-    )
-
-    assert local.local_path == tmp_path
-    assert local.ref == durable
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError, ArtifactSourceError
+from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
+from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
 
 
 def root_tree(directory: Path, text: str = "base") -> Artifact:
@@ -37,40 +21,6 @@ def root_tree(directory: Path, text: str = "base") -> Artifact:
     directory.mkdir()
     (directory / "model.txt").write_text(text)
     return Artifact.local(directory)
-
-
-@pytest.mark.unit
-def test_artifact_is_the_process_local_artifact_coordinator(tmp_path: Path) -> None:
-    backend = InMemoryRepositoryBackend("math")
-    root = backend.register(root_tree(tmp_path / "root"), metadata={})
-    artifact = Repository(backend, root).materialize(root)
-
-    assert not hasattr(artifact.ref, "scenario")
-
-
-@pytest.mark.unit
-def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> None:
-    backend = InMemoryRepositoryBackend("math")
-    root = backend.register(root_tree(tmp_path / "root"), metadata={})
-    repository = Repository(
-        backend,
-        root,
-        current_artifact=root,
-        checkpoint_artifact=root,
-        local_dir=tmp_path / "local",
-    )
-    chain = ArtifactSnapshotChain(repository)
-    assert chain.current == chain.checkpoint == chain.start == root
-
-    candidate = tmp_path / "candidate"
-    candidate.mkdir()
-    (candidate / "model.txt").write_text("trained")
-    staged = chain.stage(2, Artifact.local(candidate))
-    published = chain.publish(staged)
-
-    assert chain.current == published
-    assert chain.checkpoint == published
-    assert published.parent_revision == root.revision
 
 
 @pytest.mark.unit
@@ -117,20 +67,17 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
 
 @pytest.mark.unit
 def test_repository_factory_caches_registration_misses() -> None:
-    class RegistrationProbeFactory(CachedRepositoryBackendFactory):
+    class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
             super().__init__()
             self.probes = 0
 
-        def _build_backend(self, scenario: str) -> RepositoryBackend:
+        def build_backend(self, scenario: str) -> RepositoryBackend:
             raise AssertionError(f"unexpected backend construction for {scenario}")
 
-        def _has_persisted_registration(self, scenario: str) -> bool:
+        def has_persisted_registration(self, scenario: str) -> bool:
             del scenario
             self.probes += 1
-            return False
-
-        def has_archived_registration(self, scenario: str) -> bool:
             return False
 
     factory = RegistrationProbeFactory()
@@ -146,6 +93,225 @@ def test_repository_factory_caches_registration_misses() -> None:
     assert uncached.probes == 2
 
 
+class HeldBuilds(TestArtifactBackend):
+    """Builds in-memory backends. A build of ``held`` waits for ``release``, as a clone waits for an upload that runs
+    in the scenario's work directory; ``started`` is set once it waits. ``builds`` counts the builds by scenario."""
+
+    def __init__(self, held: str) -> None:
+        super().__init__()
+        self.held = held
+        self.started, self.release = threading.Event(), threading.Event()
+        self.builds: Counter[str] = Counter()
+        self.failures = 0
+        self.archived: set[str] = set()
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        self.builds[scenario] += 1
+        if scenario == self.held:
+            self.started.set()
+            assert self.release.wait(60)
+        if self.failures:
+            self.failures -= 1
+            raise ArtifactSourceError("the repository does not answer")
+        return InMemoryRepositoryBackend(scenario)
+
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+        self.archived.add(scenario)
+        return ()
+
+    def has_archived_registration(self, scenario: str) -> bool:
+        return scenario in self.archived
+
+
+@pytest.fixture
+def pool() -> Iterator[ThreadPoolExecutor]:
+    with ThreadPoolExecutor(8) as threads:
+        yield threads
+
+
+@pytest.mark.unit
+def test_a_build_of_one_scenario_holds_up_no_call_for_another(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    waiting = pool.submit(factory, "held")
+    try:
+        assert factory.started.wait(60)
+        other = pool.submit(factory, "other").result(60)
+        assert pool.submit(factory, "other").result(60) is other
+        assert pool.submit(factory.has_registration, "other").result(60) is False
+        assert pool.submit(factory.list_registrations).result(60) == ()
+        assert set(pool.submit(factory.local_scenarios).result(60)) == {"held", "other"}
+        # A delete, of the scenario itself too, does not wait for the build.
+        assert pool.submit(factory.archive_registration, "held").result(60) == ()
+        pool.submit(factory.forget_scenario, "held").result(60)
+        assert not waiting.done()
+    finally:
+        factory.release.set()
+    # The call that waited gets its backend, and the factory keeps none of the deleted scenario.
+    assert waiting.result(60) is not other
+    assert factory.local_scenarios() == ("other",)
+
+
+@pytest.mark.unit
+def test_calls_at_once_for_one_scenario_share_one_build(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    calls = [pool.submit(factory, "held")]
+    assert factory.started.wait(60)
+    calls += [pool.submit(factory, "held") for _ in range(3)]
+    factory.release.set()
+    assert len({id(call.result(60)) for call in calls}) == 1
+    assert factory("held") is calls[0].result() and factory.builds["held"] == 1
+
+
+@pytest.mark.unit
+def test_a_build_that_fails_leaves_the_next_call_to_build_again(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    factory.failures = 1
+    first = pool.submit(factory, "held")
+    assert factory.started.wait(60)
+    second = pool.submit(factory, "held")
+    factory.release.set()
+    with pytest.raises(ArtifactSourceError):
+        first.result(60)
+    assert second.result(60) is factory("held") and factory.builds["held"] == 2
+
+
+class LocalState(HeldBuilds):
+    """As ``HeldBuilds`` for the scenario ``demo``, with local state beside the store: each build makes it once its own
+    event of ``releases`` is set, and a build whose number is in ``failing`` raises after that. ``state`` holds the
+    numbers of the builds whose state is there. A removal waits for ``remove``."""
+
+    def __init__(self) -> None:
+        super().__init__("demo")
+        self.starts = [threading.Event() for _ in range(3)]
+        self.releases = [threading.Event() for _ in range(3)]
+        self.failing: set[int] = set()
+        self.state: set[int] = set()
+        self.removing, self.remove = threading.Event(), threading.Event()
+        self.remove.set()
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        number = self.builds[scenario]
+        self.builds[scenario] += 1
+        self.starts[number].set()
+        assert self.releases[number].wait(60)
+        self.state.add(number)
+        if number in self.failing:
+            raise ArtifactSourceError("the repository does not answer")
+        return InMemoryRepositoryBackend(scenario)
+
+    def forget_local_state(self, scenario: str) -> None:
+        self.removing.set()
+        assert self.remove.wait(60)
+        self.state.clear()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_build_that_a_delete_did_not_wait_for_removes_its_local_state(pool: ThreadPoolExecutor, fails: bool) -> None:
+    factory = LocalState()
+    if fails:
+        factory.failing.add(0)
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    factory.forget_scenario("demo")
+    factory.removing.clear()
+    factory.remove.clear()
+    factory.releases[0].set()
+    # The build made its state after the delete, and removes it. A call that comes now waits for the removal.
+    assert factory.removing.wait(60) and factory.state == {0}
+    later = pool.submit(factory, "demo")
+    factory.releases[1].set()
+    assert not factory.starts[1].wait(0.1)
+    factory.remove.set()
+    if fails:
+        with pytest.raises(ArtifactSourceError):
+            build.result(60)
+    else:
+        assert build.result(60) is not later.result(60)
+    assert later.result(60) is factory("demo") and factory.state == {1}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first", ["the build", "the cleanup"])
+def test_a_build_leaves_the_local_state_of_the_cleanup_that_opened_the_deleted_scenario(
+    pool: ThreadPoolExecutor, first: str
+) -> None:
+    factory = LocalState()
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    cleanup = pool.submit(factory.open_deleted, "demo")
+    assert factory.starts[1].wait(60)
+    # Another service of the process learns of the delete while the cleanup opens the scenario.
+    factory.forget_scenario("demo")
+    ends = [(0, build), (1, cleanup)]
+    for number, call in ends if first == "the build" else reversed(ends):
+        factory.releases[number].set()
+        call.result(60)
+    assert factory.state == {0, 1} and factory("demo") is cleanup.result() is not build.result()
+    factory.forget_scenario("demo")
+    assert factory.state == set() and factory.local_scenarios() == ()
+
+
+@pytest.mark.unit
+def test_a_build_that_fails_for_the_cleanup_leaves_no_local_state(pool: ThreadPoolExecutor) -> None:
+    factory = LocalState()
+    factory.failing.add(1)
+    build = pool.submit(factory, "demo")
+    assert factory.starts[0].wait(60)
+    factory.archive_registration("demo")
+    cleanup = pool.submit(factory.open_deleted, "demo")
+    assert factory.starts[1].wait(60)
+    factory.releases[0].set()
+    build.result(60)
+    assert factory.state == {0}
+    factory.releases[1].set()
+    with pytest.raises(ArtifactSourceError):
+        cleanup.result(60)
+    assert factory.state == set() and factory.local_scenarios() == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: ThreadPoolExecutor, fails: bool) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    class SlowMetadata(InMemoryRepositoryBackend):
+        """Reads its metadata only once an operation in its work directory ended."""
+
+        def metadata(self) -> Mapping[str, object] | None:
+            started.set()
+            assert release.wait(60)
+            if fails:
+                raise ArtifactPublicationError("the clone is gone")
+            return {}
+
+    class Backends(TestArtifactBackend):
+        def build_backend(self, scenario: str) -> RepositoryBackend:
+            return SlowMetadata(scenario) if scenario == "slow" else InMemoryRepositoryBackend(scenario)
+
+    factory = Backends()
+    factory("slow")
+    listed = pool.submit(factory.list_registrations)
+    try:
+        assert started.wait(60)
+        assert pool.submit(factory, "other").result(60) is factory("other")
+        # The scenario is deleted during its read, so its work directory goes under the read.
+        assert pool.submit(factory.archive_registration, "slow").result(60) == ()
+        assert not listed.done()
+    finally:
+        release.set()
+    assert listed.result(60) == ()
+    # The answer of a scenario that exists counts, and its error is raised.
+    factory("slow")
+    if fails:
+        with pytest.raises(ArtifactPublicationError, match="the clone is gone"):
+            factory.list_registrations()
+    else:
+        assert factory.list_registrations() == ("slow",)
+
+
 @pytest.mark.unit
 def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("math", directory=tmp_path / "repository")
@@ -157,6 +323,8 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
         checkpoint_artifact=checkpoint,
         local_dir=tmp_path / "serving",
     )
+
+    assert repository.start_artifact == checkpoint
 
     candidate_dir = tmp_path / "candidate"
     candidate_dir.mkdir()
@@ -178,7 +346,8 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
         metadata={"loss": "sft"},
     )
 
-    assert repository.current_artifact == published
+    assert repository.current_artifact == repository.checkpoint_artifact == published
+    assert published.parent_revision == checkpoint.revision
     assert repository.materialize(published).local_path.joinpath("model.txt").read_text() == "trained"
     assert not any(repository.local_root.iterdir())
 
@@ -204,9 +373,9 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
     second = repository.stage(2, Artifact.local(candidate), parent=checkpoint)
     repository.activate(second.ref, expected=first.ref)
 
-    first_path = repository.resolve(first.ref).local_path
+    first_path = repository.materialize(first.ref).local_path
     assert first_path.joinpath("SKILL.md").read_text() == "v1"
-    assert repository.resolve(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
+    assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
 @pytest.mark.unit
@@ -230,7 +399,14 @@ def test_parse_huggingface_source_refuses_another_form(value, message) -> None:
 
 
 @pytest.mark.unit
-def test_download_huggingface_snapshot_returns_locked_version(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source", "request_fields"),
+    [
+        (HuggingFaceSource("org/model", "main"), {"repo_id": "org/model", "revision": "main"}),
+        (HuggingFaceSource("org/model"), {"repo_id": "org/model"}),
+    ],
+)
+def test_download_huggingface_snapshot_returns_the_locked_version(tmp_path: Path, source, request_fields) -> None:
     snapshot = tmp_path / "models--org--model" / "snapshots" / "locked-sha"
     snapshot.mkdir(parents=True)
     calls = []
@@ -239,30 +415,14 @@ def test_download_huggingface_snapshot_returns_locked_version(tmp_path: Path) ->
         calls.append(kwargs)
         return str(snapshot)
 
-    result = download_huggingface_snapshot(
-        HuggingFaceSource("org/model", "main"),
-        snapshot_download=download,
-    )
-
-    assert result.local_path == snapshot
-    assert result.version == "locked-sha"
-    assert calls == [{"repo_id": "org/model", "re" + "vision": "main"}]
+    result = download_huggingface_snapshot(source, snapshot_download=download)
+    assert (result.local_path, result.version) == (snapshot, "locked-sha")
+    assert calls == [request_fields]
 
 
 @pytest.mark.unit
-def test_download_huggingface_snapshot_omits_missing_version(tmp_path: Path) -> None:
-    snapshot = tmp_path / "models--org--model" / "snapshots" / "locked-sha"
-    snapshot.mkdir(parents=True)
-    calls = []
-
-    def download(**kwargs):
-        calls.append(kwargs)
-        return str(snapshot)
-
-    result = download_huggingface_snapshot(
-        HuggingFaceSource("org/model"),
-        snapshot_download=download,
-    )
-
-    assert result.version == "locked-sha"
-    assert calls == [{"repo_id": "org/model"}]
+def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None:
+    """A restart loses the registrations of the in-memory store, so ``storage.artifact_backend`` cannot name it."""
+    backend_class = type(InMemoryRepositoryBackend.factory())
+    with pytest.raises(ValueError, match="keeps nothing across a restart"):
+        backend_class.from_config({}, context=RepositoryBackendContext(work_dir=tmp_path, cache_dir=tmp_path))

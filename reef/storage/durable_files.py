@@ -1,4 +1,4 @@
-"""Durable files: JSON objects written atomically, and directories created durably.
+"""Durable files: text and JSON objects written atomically, and directories created durably.
 
 A writer replaces a file in one step and fsyncs it and its directory, so a reader or a restart sees the old file or
 the new one, never a torn one. Training components keep their job records with these helpers.
@@ -26,8 +26,20 @@ def read_json(path: Path) -> dict[str, Any] | None:
 
 
 def write_json(path: Path, value: Mapping[str, Any]) -> None:
-    """Write ``value`` atomically: a reader sees the old file or the new one, never a torn one."""
+    """Write ``value`` atomically: a reader sees the old file or the new one, never a torn one.
+
+    Create the directory of ``path`` durably when it is missing.
+    """
     mkdir_durable(path.parent)
+    write_text(path, json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True))
+
+
+def write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Replace ``path`` with ``text`` in UTF-8 atomically: a reader sees the old file or the new one, never a torn one.
+
+    The directory of ``path`` must exist. ``mode`` is the permission bits of the new file, or None to keep the bits
+    of a new temporary file (owner read and write). The new file and its directory entry are synced before return.
+    """
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -39,7 +51,9 @@ def write_json(path: Path, value: Mapping[str, Any]) -> None:
             delete=False,
         ) as file:
             temporary = Path(file.name)
-            json.dump(value, file, allow_nan=False, separators=(",", ":"), sort_keys=True)
+            if mode is not None:
+                os.fchmod(file.fileno(), mode)
+            file.write(text)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)

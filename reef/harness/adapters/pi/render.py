@@ -18,6 +18,9 @@ provider on a person's machine.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
 from reef.harness.adapters.descriptor import AdapterRenderer
 
@@ -94,7 +97,11 @@ PACKAGE_MANIFEST = """\
 class PiAdapterRenderer(AdapterRenderer):
     @staticmethod
     def finalize_render(files: dict[str, str]) -> dict[str, str]:
-        # A directory, not a file, so no extension part of the tree takes its path.
+        # Only the task's agent directory loads this extension. The package stays usable with pi install.
+        if json.loads(files["pi-agent/mcp.json"]):
+            files["pi-agent/extensions/reef-mcp/index.ts"] = Path(__file__).with_name("mcp.ts").read_text("utf-8")
+        else:
+            files.pop("pi-agent/mcp.json")
         return {
             **files,
             "plugin/extensions/reef/index.ts": REEF_EXTENSION,

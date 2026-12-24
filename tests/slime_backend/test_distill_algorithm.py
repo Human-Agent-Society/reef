@@ -18,10 +18,14 @@ import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import source_record_id
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
+from reef.protocol.samples import TrajectorySample
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.types import TrajectorySample
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
 STUDENT_LOSS_MASK = [1, 1, 1]
@@ -294,8 +298,10 @@ def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_respo
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
-    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "distill"
-    for path in sorted(package.rglob("*.py")):
+    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "objectives" / "distill"
+    paths = sorted(package.rglob("*.py"))
+    assert paths
+    for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:

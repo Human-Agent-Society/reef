@@ -18,18 +18,28 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for, parameters
 
-from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import LocalJobData
-from reef.storage.durable_files import read_json
-from reef.train.component import TrainingJob
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.durable_files import read_json, write_json
+from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
+from reef.train.slime_backend import runner as runner_module
 from reef.train.slime_backend.dataset import DATASET_FILE
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
+    TaskJobSource,
+    read_task_rollout_results,
+    read_task_rollout_results_since,
+)
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
@@ -138,9 +148,17 @@ def task_stack(tmp_path, monkeypatch):
     stack.component.close()
 
 
-def task_job(stack: Stack, root: Path, *, count: int = 3, save_interval: int | None = None) -> TrainingJob:
+def task_job(
+    stack: Stack,
+    root: Path,
+    *,
+    count: int = 3,
+    save_interval: int | None = None,
+    harbor_overrides: dict[str, Any] | None = None,
+) -> TrainingJob:
     tasks = tuple(task(root / "tasks", f"task-{index}") for index in range(count))
-    job_parameters: dict[str, Any] = {"objective": OBJECTIVE, "harbor": HARBOR}
+    harbor = {**HARBOR, **(harbor_overrides or {})}
+    job_parameters: dict[str, Any] = {"objective": OBJECTIVE, "harbor": harbor}
     if save_interval is not None:
         job_parameters["save_interval"] = save_interval
     return TrainingJob(
@@ -179,6 +197,8 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (record["skip_rollouts"], record["harbor"]["sandbox"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
+    assert status.metrics["failed_by_cause"] == {}
+    assert status.metrics["trained_steps"] == 2
 
 
 @pytest.mark.unit
@@ -258,6 +278,220 @@ def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train
 
 
 @pytest.mark.unit
+def test_a_rollout_over_max_failed_fraction_fails_before_training_with_metrics(tmp_path, task_stack) -> None:
+    stack, events, group = task_stack
+    # Group 0 still has 2 assembled samples, so check_rollout_can_train would allow it.
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None)])
+    job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.25})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(TooManyRolloutsFailedError, match="1 of 3") as caught:
+        stack.component.run(job, directory)
+    assert stack.group.train_calls == []
+    assert events == ["sync", "generate:0", "release"]
+    metrics = caught.value.metrics
+    assert metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0], "task-1": []},
+        "removed_rollouts": 1,
+        "failed_rollouts": 1,
+        "failed_by_cause": {"harness_error": 1},
+        "scored_share": 2 / 3,
+        "trained_steps": 0,
+    }
+    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_uses_cumulative_rollouts_across_batches(tmp_path, task_stack) -> None:
+    stack, _, group = task_stack
+    # Batch 1: 4 scored. Batch 2: 2 scored + 2 failed (50% of batch 2, 25% of all 8 rollouts <= 0.30).
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, 1.0), (1, 1.0)], [(0, 1.0), (0, 1.0), (1, None), (1, None)])
+    job = task_job(stack, tmp_path, count=4, harbor_overrides={"max_failed_fraction": 0.3})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    metrics = stack.component.run(job, directory)
+    assert len(stack.group.train_calls) == 2
+    assert metrics["trained_steps"] == 2
+    assert metrics["failed_rollouts"] == 2
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_refuses_later_batch_with_trained_steps_and_cumulative_metrics(
+    tmp_path, task_stack
+) -> None:
+    stack, _, group = task_stack
+    # Batch 1: 2 scored (saves step 1). Batch 2: 2 scored + 3 failed (3/7 > 0.40).
+    group.queue_outcomes([(0, 1.0), (0, 1.0)], [(0, 1.0), (0, 1.0), (1, None), (1, None), (1, None)])
+    job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(TooManyRolloutsFailedError, match="3 of 7") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0, 1.0, 1.0], "task-1": [], "task-2": [], "task-3": []},
+        "removed_rollouts": 3,
+        "failed_rollouts": 3,
+        "failed_by_cause": {"harness_error": 3},
+        "scored_share": 4 / 7,
+        "trained_steps": 1,
+    }
+
+
+@pytest.mark.unit
+def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before(tmp_path, task_stack) -> None:
+    stack, _, group = task_stack
+    # Batch 1 trains and saves step 1. No rollout of batch 2 gives a sample.
+    group.queue_outcomes([(0, 1.0), (0, 1.0)], [(0, None), (0, None)])
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(JobFailedWithMetricsError, match="no prompt group has 2 samples") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0], "task-1": [], "task-2": [], "task-3": []},
+        "removed_rollouts": 2,
+        "failed_rollouts": 2,
+        "failed_by_cause": {"harness_error": 2},
+        "scored_share": 0.5,
+        "trained_steps": 1,
+    }
+
+
+@pytest.mark.unit
+def test_an_ordinary_loop_failure_after_a_step_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    original_generate = group.generate
+
+    def fail_on_second(rollout_id: int) -> str:
+        if rollout_id == 1:
+            raise RuntimeError("generate exploded")
+        return original_generate(rollout_id)
+
+    monkeypatch.setattr(group, "generate", fail_on_second)
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="generate exploded"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, _ = task_stack
+
+    def fail_pop_metrics():
+        raise RuntimeError("metrics pop failed")
+
+    monkeypatch.setattr(stack.group, "async_pop_metrics", fail_pop_metrics)
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="metrics pop failed"):
+        stack.component.run(job, directory)
+    assert stack.component.saved(directory) == ()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_generated", [True, False])
+def test_a_resumed_job_is_refused_first_only_for_a_rollout_that_was_generated(
+    tmp_path, task_stack, monkeypatch, is_generated
+) -> None:
+    """The first driver dies after a rollout with failures: after it records the rollout's result count, or before.
+
+    Before that record, a resumed driver cannot tell the rows from those of a rollout that did not finish."""
+    stack, events, group = task_stack
+    job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    group.queue_outcomes([(0, 1.0), (0, None)])
+
+    class DriverDied(BaseException):
+        """The end of the driver, which records nothing."""
+
+    def die(*arguments, **options):
+        raise DriverDied
+
+    with monkeypatch.context() as patch:
+        if is_generated:
+            patch.setattr(runner_module, "check_rollout_failure_rate", die)
+        else:
+            patch.setattr(runner_module, "read_task_rollout_results_since", die_after_first_read(die))
+        with pytest.raises(DriverDied):
+            stack.component.run(job, directory)
+    events.clear()
+    if is_generated:
+        with pytest.raises(TooManyRolloutsFailedError, match="1 of 2") as caught:
+            stack.component.run(job, directory)
+        assert caught.value.metrics["trained_steps"] == 0 and events == []
+    else:
+        group.queue_outcomes([(0, 1.0), (0, 1.0)])
+        # The two rollouts with rewards bring the fraction to 1 of 4, within the limit.
+        assert stack.component.run(job, directory)["trained_steps"] == 1
+
+
+def die_after_first_read(die):
+    """The reader of the results, which calls ``die`` on its second call: the read after the rollout generated."""
+    reads: list[int] = []
+
+    def read(directory: Path, offset: int):
+        reads.append(offset)
+        return die() if len(reads) == 2 else read_task_rollout_results_since(directory, offset)
+
+    return read
+
+
+@pytest.mark.unit
+def test_a_resumed_job_trains_after_a_driver_that_died_during_a_row(tmp_path, task_stack) -> None:
+    stack, _, _ = task_stack
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    (directory / TASK_ROLLOUTS_FILE).write_text('{"token": "t", "ta')
+    assert stack.component.run(job, directory)["trained_steps"] == 1
+    assert len(read_task_rollout_results(directory)) == 2
+
+
+@pytest.mark.unit
+def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    # First driver: 2 scored, 1 failed (1/3 <= 0.40).
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None)])
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: len(stack.group.saved) == 1)
+    stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    # Second driver: 2 scored, 2 failed (cumulative 3/7 > 0.40).
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: False)
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None), (1, None)])
+    with pytest.raises(TooManyRolloutsFailedError, match="3 of 7") as caught:
+        stack.component.run(job, directory)
+    assert caught.value.metrics["trained_steps"] == 1
+    assert caught.value.metrics["failed_rollouts"] == 3
+    assert caught.value.metrics["failed_by_cause"] == {"harness_error": 3}
+
+
+@pytest.mark.unit
+def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
+    tmp_path, task_stack, monkeypatch
+) -> None:
+    stack, events, _ = task_stack
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: True)
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 0
+    assert events == [] and stack.group.train_calls == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
 def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
     stack, events, group = task_stack
@@ -280,9 +514,32 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
 
 
 @pytest.mark.unit
+def test_a_failed_recovery_reports_the_step_that_the_workers_hold(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, _ = task_stack
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    # A restart stopped the job after Megatron saved its first rollout and before the job recorded the checkpoint.
+    write_json(directory / ROLLOUT_FILE, {"rollout_id": 0, "step": 1})
+    stack.component.loaded_rollout_id = 0
+
+    def fail_to_complete(job_id: str, rollout_id: int, *, reward: float | None) -> None:
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(stack.component.storage, "complete", fail_to_complete)
+    with pytest.raises(OSError, match="the disk is full"):
+        stack.component.run(job, directory)
+    assert stack.component.saved(directory) == ()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
 def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
+    # An earlier Reef accepted this key of Tinker's rollouts for a Slime job; the job goes on without it.
+    harbor = {**HARBOR, "step_deadline_seconds": 30}
+    job = replace(job, parameters={**job.parameters, "harbor": harbor})
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
     # The first driver stops after its first checkpoint, one of the job's two rollouts.
@@ -300,6 +557,7 @@ def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, mo
     assert [rollout for rollout, _ in stack.group.train_calls] == [1]
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1, 2]
     assert metrics["rollout_samples"] == 4, "both drivers' rollouts report"
+    assert metrics["trained_steps"] == 2
 
 
 @pytest.mark.unit

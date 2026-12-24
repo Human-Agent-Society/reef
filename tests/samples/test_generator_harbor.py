@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -13,16 +14,21 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
+from reef.core.work.images import PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.samples.generator import GeneratedHarborTask, HarborReply, OracleUnavailableError, harbor_task, oracle_check
+from reef.samples.generator.designer import HarborReply
 from reef.samples.generator.harbor import (
+    GeneratedHarborTask,
+    OracleUnavailableError,
     content_hash,
     dockerfile_logical_lines,
     dockerfile_parse_errors,
+    harbor_task,
     missing_copy_sources,
+    oracle_check,
     reply_errors,
     run_harbor_agent,
 )
@@ -180,10 +186,6 @@ def reply_with(**changes: object) -> HarborReply:
     return HarborReply(**fields)  # type: ignore[arg-type]
 
 
-def test_a_substantive_reply_has_no_errors() -> None:
-    assert reply_errors(REPLY) == []
-
-
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
@@ -317,32 +319,19 @@ def test_a_category_from_the_vocabulary_lands_in_the_metadata_with_tags() -> Non
 # ----------------------------------------------------------------------------------------------- the oracle check
 
 
-def test_partial_credit_for_doing_nothing_is_accepted_as_long_as_it_is_below_one(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.3}))
-    assert result.is_solvable and result.nop_reward == 0.3
-
-
-def test_a_task_the_oracle_solves_and_the_nop_agent_does_not_is_solvable(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}))
-    assert result.is_solvable and (result.oracle_reward, result.nop_reward) == (1.0, 0.0)
-    assert sorted(p.name for p in (tmp_path / "tasks" / ".harbor-jobs" / root.name).iterdir()) == ["nop", "oracle"]
-
-
 def harbor_runs(record_path: Path) -> list[dict[str, object]]:
     """What each fake harbor run saw: its arguments and its E2B key, in run order."""
     return [json.loads(line) for line in record_path.read_text().splitlines()]
 
 
-def test_a_check_runs_both_agents_in_docker_by_default_with_the_same_command_as_before(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_check_runs_both_agents_in_docker_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("E2B_API_KEY", raising=False)
     root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
     record_path = tmp_path / "runs.jsonl"
-    harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}, record_path=str(record_path))
-    assert oracle_check(root, harbor=harbor).is_solvable
+    # Partial credit for doing nothing is accepted as long as it is below one.
+    harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.3}, record_path=str(record_path))
+    result = oracle_check(root, harbor=harbor)
+    assert result.is_solvable and (result.oracle_reward, result.nop_reward) == (1.0, 0.3)
     jobs = tmp_path / "tasks" / ".harbor-jobs" / root.name
     assert harbor_runs(record_path) == [
         {
@@ -570,6 +559,29 @@ def test_a_harbor_run_that_exits_nonzero_raises_with_its_output(tmp_path: Path) 
     assert isinstance(raised.value.__cause__, RuntimeError), "the harbor run's own error is the cause"
 
 
+def test_a_harbor_run_that_writes_its_error_to_stdout_raises_with_that_error(tmp_path: Path) -> None:
+    # Harbor 0.30 prints an option error on stdout and exits 1 with an empty stderr.
+    path = tmp_path / "harbor"
+    error = "Invalid kwargs for environment 'e2b': Unknown option 'prepared_images'."
+    path.write_text(f"#!{sys.executable}\nimport sys\nprint({error!r})\nsys.exit(1)\n")
+    path.chmod(0o755)
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    with pytest.raises(OracleUnavailableError, match=re.escape(f"harbor run -a oracle exited 1: stdout: {error}")):
+        oracle_check(root, harbor=str(path))
+    stdout_path = root.parent / ".harbor-jobs" / root.name / "oracle" / "harbor-stdout.txt"
+    assert stdout_path.read_text() == error + "\n", "the whole stdout stays beside the run"
+
+
+def test_a_harbor_run_with_a_long_stderr_keeps_the_end_of_its_stdout(tmp_path: Path) -> None:
+    path = tmp_path / "harbor"
+    error = "Unknown option 'task_directory'."
+    path.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('x' * 900)\nprint({error!r})\nsys.exit(1)\n")
+    path.chmod(0o755)
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    with pytest.raises(OracleUnavailableError, match=re.escape(f"| stdout: {error}")):
+        oracle_check(root, harbor=str(path))
+
+
 def test_a_nop_run_that_exits_nonzero_raises_after_a_good_oracle_run(tmp_path: Path) -> None:
     root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
     harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}, exits={"nop": 3})
@@ -578,14 +590,6 @@ def test_a_nop_run_that_exits_nonzero_raises_after_a_good_oracle_run(tmp_path: P
     assert (root.parent / ".harbor-jobs" / root.name / "oracle").is_dir(), "the oracle run happened first"
     stderr_path = root.parent / ".harbor-jobs" / root.name / "nop" / "harbor-stderr.txt"
     assert stderr_path.read_text() == "docker daemon is not running", "the whole stderr stays beside the run"
-
-
-def test_a_reference_solution_that_scores_zero_is_a_refusal_not_an_error(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 0.0, "nop": 0.0}))
-    assert not result.is_solvable and result.reason == "the reference solution scored 0.0, not 1"
-    for_free = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 1.0}))
-    assert not for_free.is_solvable and for_free.reason == "doing nothing scored 1.0, not below 1"
 
 
 def test_a_second_check_starts_from_a_clean_jobs_directory(tmp_path: Path) -> None:

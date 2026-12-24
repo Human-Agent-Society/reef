@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 import functools
+import gc
 import socketserver
+import sys
+from collections.abc import Iterator
+from contextlib import ExitStack
 
 import pytest
 
-from reef.control.dispatcher import Dispatcher
+#: The poll intervals that in-process tests shorten to ``QUICK_SECONDS``: the module and the constant.
+#:
+#: - A trainer's worker looks at its running job every 2 s by default.
+#: - An evaluation rollout looks every 1 s for the answer of inference to its serve request.
+#: - Control looks every 0.2 s for the results of rollouts.
+QUICK_POLLS = (
+    ("reef.control.workers.training", "POLL_SECONDS"),
+    ("reef.evaluation.service.worker", "SERVE_POLL_S"),
+    ("reef.control.evaluations.results", "RESULT_POLL_SECONDS"),
+)
+#: The queue workers that look for an item every ``QUICK_SECONDS`` where a test gives no ``poll_seconds``: the module and
+#: the class. The default is 0.2 s, and 0.5 s for rollouts and training jobs.
+QUICK_WORKERS = (
+    ("reef.execution.workers", "QueueWorker"),
+    ("reef.evaluation.service.worker", "EvaluationRolloutWorker"),
+    ("reef.train.service.worker", "TrainingJobWorker"),
+)
+#: A shorter time makes a test slower: the polls of a dispatcher's ten workers then take more time than the test.
+QUICK_SECONDS = 0.05
+
+
+def pytest_collection_finish() -> None:
+    """Free what the collection no longer uses, and take the rest out of every later garbage collection.
+
+    A worker of the full suite holds the 12,000 collected tests and the modules that they import until it ends. A full
+    collection of that heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than
+    a lease or a timeout of one or two seconds. A collection in a test now looks only at what the tests made."""
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -23,49 +55,36 @@ def quick_server_shutdown():
         yield
 
 
-@pytest.fixture(scope="session", autouse=True)
-def quick_service_polls():
-    """Make in-process workers look for the answers that they wait for every 50 ms instead of every 1 or 2 s.
-
-    - A trainer's worker looks at its running job every 2 s by default.
-    - An evaluation rollout looks every 1 s for the answer of inference to its serve request.
-
-    A test that trains or evaluates in process waits for these answers, so with the defaults each job or rollout
-    costs it up to 2 s. Child processes keep the defaults."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("reef.control.workers.training.POLL_SECONDS", 0.05)
-        patch.setattr("reef.evaluation.service.worker.SERVE_POLL_S", 0.05)
-        yield
-
-
-#: The dispatchers that the running test built, in the order it built them.
-BUILT_DISPATCHERS: list[Dispatcher] = []
-
-
-@pytest.fixture(scope="session", autouse=True)
-def record_built_dispatchers():
-    """Record each ``Dispatcher`` that a test builds, so ``close_open_dispatchers`` can close it."""
-    original = Dispatcher.__init__
-
-    @functools.wraps(original)
-    def record(self: Dispatcher, *args, **kwargs) -> None:
-        original(self, *args, **kwargs)
-        BUILT_DISPATCHERS.append(self)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Dispatcher, "__init__", record)
-        yield
-
-
 @pytest.fixture(autouse=True)
-def close_open_dispatchers():
-    """Close each dispatcher that the test built and left open.
+def quick_worker_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten waits for loaded workers without importing control in unrelated tests."""
+    for name, constant in QUICK_POLLS:
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], constant, QUICK_SECONDS)
+    for name, worker in QUICK_WORKERS:
+        if name in sys.modules:
+            defaults = vars(sys.modules[name])[worker].__init__.__kwdefaults__
+            monkeypatch.setitem(defaults, "poll_seconds", QUICK_SECONDS)
 
-    An open dispatcher keeps its service threads, which poll until the process ends. One xdist worker runs
-    hundreds of tests, so the threads of unclosed dispatchers pile up and starve the timed waits of later tests.
-    ``Dispatcher.close`` does nothing for a dispatcher that is closed already.
-    """
-    BUILT_DISPATCHERS.clear()
-    yield
-    while BUILT_DISPATCHERS:
-        BUILT_DISPATCHERS.pop().close()
+
+@pytest.fixture
+def dispatcher_stack() -> Iterator[ExitStack]:
+    """Close the dispatchers that a test explicitly acquires, in reverse order, even on setup failure."""
+    with ExitStack() as stack:
+        yield stack
+
+
+@pytest.fixture
+def idle_dispatcher(tmp_path):
+    """Give service tests real dependencies without starting workers or opening a network listener."""
+    from tests.support.coordination import memory_coordination
+
+    from reef.control.assembly import assemble_dispatcher
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+    with assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        local_artifact_dir=tmp_path / "artifacts",
+    ) as dispatcher:
+        yield dispatcher

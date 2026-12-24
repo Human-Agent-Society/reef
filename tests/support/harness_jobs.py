@@ -1,21 +1,21 @@
-"""Shared pieces of the harness evolution tests.
+"""Shared pieces of the harness tests: what a training request gives each harness job, and the objects that run it.
 
 A fake pi binary that writes its rendered rules into its session, the
 deployment's model binding, a pi seed tree, an in-memory artifacts reader of
-one component, and a recipe, its harness training component and a backend
-built over them. Tasks run the
+one component, and a harness training component and a backend. Tasks run the
 fake binary through the real adapter path, so render, launch and the
-trajectory read are the production code. ``evolution_config`` is a
-deployment config for the tests that build a recipe from its config, over
-the plugins below; ``traced`` makes trace samples of prompts; ``job_services``
-gives a method that runs on a workspace of its own the backend's services.
+trajectory read are the production code. ``harness_jobs`` gives the settings
+that a training request names in ``parameters.harness`` (``HarnessJobs``) and
+the live objects of a deployment with a harness section. No recipe takes part.
+``traced`` makes trace samples of prompts; ``job_services`` gives a method
+that runs on a workspace of its own the backend's services.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Self
 from weakref import WeakKeyDictionary
@@ -23,35 +23,40 @@ from weakref import WeakKeyDictionary
 from tests.support.strategies import resolve_method, resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.api.assembly.server import with_harness_components
 from reef.artifact.artifact import ArtifactNotFoundError
-from reef.control.recipe import Recipe
-from reef.control.recipe.composite import component_recipes
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
-from reef.core.evaluation import CandidateEvaluationPlugin
-from reef.core.job_data import TrajectorySample
-from reef.core.plugins import PluginReference
-from reef.evaluation.harness import POLICY_CLASSES, EvaluationSettings, History, TaskCollector, TaskScorer
+from reef.core.evaluation.selection import CandidateEvaluationPlugin
+from reef.deploy.server.startup_recipes import with_harness_components
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.policy import POLICY_CLASSES
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.evaluation.harness.settings import EvaluationSettings
+from reef.evaluation.harness.tasks import TaskCollector
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.train.backend import ArtifactTextFiles, CommittedArtifacts
-from reef.train.harness_backend import AgentExecution, HarnessAlgorithm, HarnessJob, Workspace
+from reef.protocol.evaluation.selection import Evaluation
+from reef.protocol.samples import TrajectorySample
 from reef.train.harness_backend.agent.settings import AgentSettings
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.component import HarnessTrainingComponent, JobObjects
+from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend.services import JobServices
-from reef.train.harness_backend.settings import DEPLOYMENT_KEYS, EvolutionSettings, HarnessDeploymentSettings
+from reef.train.harness_backend.settings import (
+    DEPLOYMENT_KEYS,
+    HarnessDeploymentSettings,
+    HarnessJobSettings,
+    JobLimits,
+)
+from reef.train.harness_backend.workspace import Workspace
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
 #: rules hold the marker.
@@ -126,62 +131,66 @@ class TreeArtifacts(CommittedArtifacts):
         return ArtifactTextFiles(artifact_id, dict(self.trees[artifact_id].files))
 
 
-#: The method setting of a test recipe whose method is a Python object: the test's component holds that object for
-#: the recipe's job settings (``HarnessTrainingComponent.add_job_objects``), so the setting is never built.
+#: The method setting of jobs whose method is a Python object: the test's component holds that object for the jobs'
+#: settings (``HarnessTrainingComponent.add_job_objects``), so the setting is never built.
 TEST_METHOD = "tests.support.harness_jobs:IdleMethod"
+#: The tasks that the jobs of ``harness_jobs`` evaluate a candidate on, unless a test gives others.
+TASKS = ("task one",)
 
 
-def harness_recipe(
+@dataclass(frozen=True)
+class HarnessJobs:
+    """What the training requests of a test give each harness job, and the tree that the test's scenario starts from.
+
+    Values: ``settings`` are the settings of each job, which a request names in ``parameters.harness``. ``seed`` is
+    the tree of the scenario's root snapshot.
+    Purpose: ``harness_jobs`` makes one beside the live objects that run its jobs. ``HarnessJobs()`` is the one that it
+    makes when a test gives it no evaluation, limits or seed.
+    """
+
+    settings: HarnessJobSettings = field(
+        default_factory=lambda: HarnessJobSettings(TEST_METHOD, EvaluationSettings(tasks=TASKS))
+    )
+    seed: HarnessTree = PI_SEED
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        """The ``parameters`` of a training request of these jobs."""
+        return {"harness": self.settings.to_json()}
+
+
+def harness_jobs(
     tmp_path: Path,
     method: Any,
     *,
     seed: HarnessTree = PI_SEED,
     score: Any = marker_score,
-    tasks: tuple[str, ...] = ("task one",),
+    tasks: tuple[str, ...] = TASKS,
     evaluation: Mapping[str, Any] | None = None,
     worker_executor: ExecutorSettings | None = None,
     agent: AgentSettings | None = None,
     models: Mapping[str, ModelBinding] | None = None,
-    activation: PluginReference | None = None,
-    job_samples: int | None = None,
-    **evolution: Any,
-) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-    """A pi recipe over the fake binary, its state under ``tmp_path``, and the live objects that run it: the
-    runtime ``runtime()`` and its harness training component.
+    **fields: Any,
+) -> tuple[HarnessJobs, LiveObjects]:
+    """The jobs of ``method`` on the fake pi binary, and the live objects of a deployment that runs them: the runtime
+    ``runtime()`` and a harness training component whose state is under ``tmp_path``.
 
-    ``evaluation`` sets ``EvaluationSettings`` fields beside ``tasks``. ``evolution`` sets ``EvolutionSettings``
-    fields, and the fields of the deployment's ``harness`` section (``HarnessDeploymentSettings``) by their names.
-    ``worker_executor`` places the run workers (``execution.evolution``), ``models`` are the deployment's named
-    models, and ``activation`` is the scenario's activation rule (the ``activation`` section; none is ``always``).
-    ``job_samples`` is the traces of one job (``pipeline.jobs.config.job_samples``); None keeps the stage's
-    default of 1. ``method``, ``score`` and ``agent`` are the method, the scorer and the coding agent of the
-    component (``with_harness_component``).
+    ``evaluation`` sets ``EvaluationSettings`` fields beside ``tasks``. ``fields`` sets ``JobLimits`` fields, and
+    fields of the deployment's ``harness`` section (``HarnessDeploymentSettings``), by their names.
+    ``worker_executor`` places the run workers (``execution.evolution``), and ``models`` are the deployment's named
+    models. ``method``, ``score`` and ``agent`` are as ``harness_live`` takes them.
     """
-    deployment = HarnessDeploymentSettings(
-        **{
-            "binary": str(make_pi_binary(tmp_path)),
-            "state_dir": str(tmp_path / "harness"),
-            **{key: evolution.pop(key) for key in list(evolution) if key in DEPLOYMENT_KEYS},
-        }
-    )
-    recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(**{"method": TEST_METHOD, **evolution}),
-        evaluation_settings=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
-        seed=seed,
-        adapter=deployment.adapter,
-        activation=activation,
-        pipeline_stages=(
-            None
-            if job_samples is None
-            else PipelineSettings.from_setting(
-                {"jobs": {"config": {"job_samples": job_samples}}},
-                spec=HarnessEvolutionRecipe.pipeline_spec(),
-                environ={},
-            )
+    deployment = harness_deployment(tmp_path, fields)
+    jobs = HarnessJobs(
+        HarnessJobSettings(
+            method=TEST_METHOD,
+            evaluation=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
+            limits=JobLimits(**fields),
         ),
+        seed,
     )
-    live = with_harness_component(
-        recipe,
+    live = harness_live(
+        jobs.settings,
         method,
         score=score,
         agent=agent,
@@ -189,96 +198,104 @@ def harness_recipe(
         models=models,
         worker_executor=worker_executor,
     )
-    return recipe, live
+    return jobs, live
 
 
-def test_models(
-    deployment: HarnessDeploymentSettings, live: LiveObjects, named: Mapping[str, ModelBinding] | None = None
-) -> HarnessModels:
-    """The models of the harness runs on the runtime of ``live``, with ``named`` as the named models: objects, not
-    config entries, so a test can give a fake model."""
-    return replace(harness_models(deployment, live, {}, model_name=None), named=dict(named or {}))
+def harness_deployment(tmp_path: Path, fields: dict[str, Any]) -> HarnessDeploymentSettings:
+    """The ``harness`` section of a test deployment on the fake pi binary, with its state under ``tmp_path``. Take the
+    section's own keys (``DEPLOYMENT_KEYS``) out of ``fields``."""
+    return HarnessDeploymentSettings(
+        **{
+            "binary": str(make_pi_binary(tmp_path)),
+            "state_dir": str(tmp_path / "harness"),
+            **{key: fields.pop(key) for key in list(fields) if key in DEPLOYMENT_KEYS},
+        }
+    )
 
 
-def with_harness_component(
-    recipe: HarnessEvolutionRecipe,
+def harness_live(
+    settings: HarnessJobSettings,
     method: Any,
     *,
     score: Any = marker_score,
     collector: TaskCollector | None = None,
+    policy_class: type[Evaluation] | None = None,
     agent: AgentSettings | None = None,
     live: LiveObjects | None = None,
     deployment: HarnessDeploymentSettings | None = None,
     models: Mapping[str, ModelBinding] | None = None,
     worker_executor: ExecutorSettings | None = None,
 ) -> LiveObjects:
-    """``live`` with a new harness training component on the deployment ``deployment`` (the defaults for the
-    recipe's adapter when None) and the models of ``live`` with ``models`` named, whose jobs with ``recipe``'s job
-    settings run with objects: ``method`` (a ``Method``, or a function), the scorer ``score`` (a ``TaskScorer``, a
-    function, or None for none) and the ``collector``. ``agent`` is the deployment's coding agent. Its runs use the
-    local executor. ``live`` defaults to the runtime ``runtime()`` alone."""
+    """``live`` with a new harness training component on the deployment ``deployment`` (the defaults when None) and
+    the models of ``live`` with ``models`` named: objects, not config entries, so a test can give a fake model. The
+    component's jobs with ``settings`` run with objects: ``method`` (a ``Method``, or a function), the scorer
+    ``score`` (a ``TaskScorer``, a function, or None for none), the ``collector`` and ``policy_class`` (the class of
+    the settings' policy when None). ``agent`` is the deployment's coding agent. The runs use the local executor.
+    ``live`` defaults to the runtime ``runtime()`` alone."""
     live = LiveObjects(runtime=runtime()) if live is None else live
-    deployment = HarnessDeploymentSettings(adapter=recipe.adapter) if deployment is None else deployment
-    harness_models_of_live = test_models(deployment, live, models)
+    deployment = HarnessDeploymentSettings() if deployment is None else deployment
+    models_of_live = replace(harness_models(deployment, live, {}, model_name=None), named=dict(models or {}))
     component = HarnessTrainingComponent(
         deployment,
-        harness_models_of_live,
+        models_of_live,
         executor=build_executor(None),
         agent=agent,
         worker_executor=worker_executor,
     )
     component.add_job_objects(
         JobObjects(
-            recipe.job_settings(),
+            settings,
             resolve_method(method),
             None if score is None else resolve_task_scorer(score),
             collector,
-            recipe.publication_policy() or POLICY_CLASSES[recipe.evaluation_settings.policy],
+            policy_class or POLICY_CLASSES[settings.evaluation.policy],
         )
     )
-    return replace(
-        live, harness_component=component, harness_facts=component.facts, harness_models=harness_models_of_live
-    )
+    return replace(live, harness=component, harness_models=models_of_live)
 
 
-def rebuilt_recipe(
-    recipe: HarnessEvolutionRecipe, live: LiveObjects, *, executor: ProgramExecutor | None = None, **changes: Any
-) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-    """A copy of ``recipe`` with ``changes`` to its fields, and ``live`` with a new harness training component on
-    the same deployment, as another process builds its own. The new component's jobs run with the method and the
-    collector of ``live``'s component for ``recipe``, and its scorer unless ``changes`` holds ``scorer`` (a
-    ``TaskScorer``, or None for none). It has the agent of ``live``'s component, and its run executor unless
-    ``executor`` names another. ``models`` in ``changes`` replaces the named models, ``worker_executor`` the
-    placement of the run workers, and ``runtime`` the runtime of ``live``."""
+def rebuilt_live(
+    live: LiveObjects,
+    old: HarnessJobSettings,
+    new: HarnessJobSettings | None = None,
+    *,
+    executor: ProgramExecutor | None = None,
+    policy_class: type[Evaluation] | None = None,
+    **changes: Any,
+) -> LiveObjects:
+    """``live`` with a new harness training component on the same deployment, as another process builds its own. Its
+    jobs with the settings ``new`` (``old`` when None) run with the objects of ``live``'s component for ``old``, on
+    the policy class ``policy_class`` (that of the new settings' policy when None). The component has the agent and
+    the run executor of ``live``'s, unless ``executor`` names another. ``changes`` can replace ``scorer`` (a
+    ``TaskScorer``, or None for none), ``models`` (the named models), ``worker_executor`` (the placement of the run
+    workers) and ``runtime``."""
     component = harness_component(live)
-    objects = component.job_objects(recipe.job_settings())
-    scorer = changes.pop("scorer", objects.scorer)
-    named = changes.pop("models", component.models.named)
-    worker_executor = changes.pop("worker_executor", component.worker_executor)
-    if "runtime" in changes:
-        live = replace(live, runtime=changes.pop("runtime"))
-    changed = replace(recipe, **changes)
-    models = replace(component.models, runtime=live.runtime, named=dict(named))
+    objects = component.job_objects(old)
+    settings = old if new is None else new
+    live = replace(live, runtime=changes.pop("runtime", live.runtime))
+    models = replace(component.models, runtime=live.runtime, named=dict(changes.pop("models", component.models.named)))
     rebuilt = HarnessTrainingComponent(
         component.settings,
         models,
         executor=component.executor if executor is None else executor,
         agent=component.agent,
-        worker_executor=worker_executor,
+        worker_executor=changes.pop("worker_executor", component.worker_executor),
     )
     rebuilt.add_job_objects(
         replace(
             objects,
-            settings=changed.job_settings(),
-            scorer=scorer,
-            policy_class=changed.publication_policy() or POLICY_CLASSES[changed.evaluation_settings.policy],
+            settings=settings,
+            scorer=changes.pop("scorer", objects.scorer),
+            policy_class=policy_class or POLICY_CLASSES[settings.evaluation.policy],
         )
     )
-    return changed, replace(live, harness_component=rebuilt, harness_facts=rebuilt.facts, harness_models=models)
+    if changes:
+        raise TypeError(f"unknown changes: {sorted(changes)}")
+    return replace(live, harness=rebuilt, harness_models=models)
 
 
-def configured_live(
-    recipe: Recipe,
+def deployed_live(
+    settings: HarnessJobSettings | None = None,
     live: LiveObjects | None = None,
     environ: Mapping[str, str] | None = None,
     harness: Mapping[str, Any] | None = None,
@@ -286,16 +303,16 @@ def configured_live(
     sandbox: Mapping[str, Any] | None = None,
 ) -> LiveObjects:
     """``live`` with the harness objects that the training service builds for a deployment whose ``harness``
-    section is ``harness`` (the defaults when None) (``with_harness_components``), and the job objects of the harness
-    recipe of ``recipe``, as the service builds them for a job of that recipe. ``live`` defaults to the runtime
-    ``runtime()`` alone; ``environ`` holds the variables that the component's sandbox and agent read, none by
+    section is ``harness`` (the defaults when None) (``with_harness_components``), and the objects of the jobs with
+    ``settings``, as the service builds them for such a job; none when ``settings`` is None. ``live`` defaults to the
+    runtime ``runtime()`` alone; ``environ`` holds the variables that the component's sandbox and agent read, none by
     default. ``execution`` is a config whose ``execution.evolution`` places the run workers. ``sandbox`` is the
     deployment's ``sandbox`` section: its ``harness_runs`` and ``harness_agent``. Raise ``ConfigError`` for a setting
     that builds nothing usable."""
     live = LiveObjects(runtime=runtime()) if live is None else live
     sandbox = sandbox or {}
     try:
-        settings = replace(
+        deployment = replace(
             HarnessDeploymentSettings.from_config(harness or {}, setting="harness"),
             run_sandbox=sandbox.get("harness_runs", {}),
             agent_sandbox=sandbox.get("harness_agent"),
@@ -304,43 +321,30 @@ def configured_live(
         raise ConfigError(str(exc)) from exc
     built = with_harness_components(
         live,
-        settings,
+        deployment,
         {} if environ is None else environ,
         runs_training=True,
         worker_executor=role_executor_settings(execution or {}, "evolution"),
     )
-    component = built.harness_component
-    for _, child in component_recipes(recipe):
-        if isinstance(child, HarnessEvolutionRecipe) and isinstance(component, HarnessTrainingComponent):
-            try:
-                component.job_objects(child.job_settings())
-            except ValueError as exc:
-                component.close()
-                raise ConfigError(str(exc)) from exc
+    if settings is not None:
+        component = harness_component(built)
+        try:
+            component.job_objects(settings)
+        except ValueError as exc:
+            component.close()
+            raise ConfigError(str(exc)) from exc
     return built
 
 
-def configured_component(
-    recipe: Recipe,
-    live: LiveObjects | None = None,
-    environ: Mapping[str, str] | None = None,
-    harness: Mapping[str, Any] | None = None,
-    execution: Mapping[str, Any] | None = None,
-    sandbox: Mapping[str, Any] | None = None,
-) -> HarnessTrainingComponent:
-    """The harness training component of ``configured_live(recipe, live, environ, harness, execution, sandbox)``."""
-    return harness_component(configured_live(recipe, live, environ, harness, execution, sandbox))
-
-
-def configured_objects(
-    recipe: HarnessEvolutionRecipe,
-    live: LiveObjects | None = None,
-    environ: Mapping[str, str] | None = None,
-    harness: Mapping[str, Any] | None = None,
-) -> JobObjects:
-    """The objects that the component of ``configured_component(recipe, live, environ, harness)`` builds for the
-    jobs of ``recipe`` (``HarnessTrainingComponent.job_objects``)."""
-    return configured_component(recipe, live, environ, harness).job_objects(recipe.job_settings())
+def job_settings(evaluation: Mapping[str, Any] | None = None, **fields: Any) -> HarnessJobSettings:
+    """The settings of a job, read from their JSON as a training request gives them: ``IdleMethod`` on one task that
+    ``FixedScorer`` scores. ``evaluation`` sets further keys of the evaluation, and ``fields`` replaces keys of the
+    settings' JSON."""
+    plain = HarnessJobSettings(TEST_METHOD, EvaluationSettings(tasks=("t",), scorer=f"{__name__}:FixedScorer"))
+    value = plain.to_json()
+    return HarnessJobSettings.from_json(
+        {**value, "evaluation": {**value["evaluation"], **dict(evaluation or {})}, **fields}
+    )
 
 
 def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
@@ -353,7 +357,7 @@ def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
 
 def objects_of(holder: LiveObjects | HarnessTrainingComponent) -> JobObjects:
     """The one set of job objects that the harness training component ``holder`` (or that ``holder`` holds) has
-    built or been given: the objects of its recipe's jobs."""
+    built or been given."""
     component = harness_component(holder) if isinstance(holder, LiveObjects) else holder
     (objects,) = component.built_objects.values()
     return objects
@@ -365,36 +369,37 @@ def job_policy(holder: LiveObjects | HarnessTrainingComponent, backend: HarnessB
     return component.build_policy(backend, objects_of(component))
 
 
-#: The snapshots whose head each test backend runs its jobs on, as a job names its start.
-BACKEND_ARTIFACTS: WeakKeyDictionary[HarnessBackend, TreeArtifacts] = WeakKeyDictionary()
-
-
 def build_harness_backend(
-    recipe: HarnessEvolutionRecipe,
+    jobs: HarnessJobs,
     live: LiveObjects,
     scenario: str = "demo",
     artifacts: TreeArtifacts | None = None,
 ) -> HarnessBackend:
-    """The backend of ``COMPONENT`` in ``scenario`` that the harness component of ``live`` builds, whose jobs run
-    on the head of ``artifacts`` (an in-memory history whose base is ``recipe``'s seed by default)."""
+    """The backend of ``COMPONENT`` in ``scenario`` that the harness component of ``live`` builds for ``jobs``, whose
+    jobs run on the head of ``artifacts`` (an in-memory history whose base is the seed of ``jobs`` by default)."""
     component = harness_component(live)
-    backend = component.build_backend(scenario, COMPONENT, component.job_objects(recipe.job_settings()))
-    BACKEND_ARTIFACTS[backend] = TreeArtifacts(recipe.seed) if artifacts is None else artifacts
+    backend = component.build_backend(scenario, COMPONENT, component.job_objects(jobs.settings))
+    BACKEND_ARTIFACTS[backend] = TreeArtifacts(jobs.seed) if artifacts is None else artifacts
     return backend
+
+
+def harness_backend(
+    tmp_path: Path, method: Any, *, scenario: str = "demo", **fields: Any
+) -> tuple[HarnessBackend, TreeArtifacts]:
+    """The backend of the jobs that ``harness_jobs`` makes, for ``scenario``, over an in-memory history whose base is
+    the seed."""
+    jobs, live = harness_jobs(tmp_path, method, **fields)
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, scenario, artifacts), artifacts
+
+
+#: The snapshots whose head each test backend runs its jobs on, as a job names its start.
+BACKEND_ARTIFACTS: WeakKeyDictionary[HarnessBackend, TreeArtifacts] = WeakKeyDictionary()
 
 
 def head_of(backend: HarnessBackend) -> ArtifactTextFiles:
     """The head that ``backend``'s next job runs on: the latest snapshot of its ``build_harness_backend`` history."""
     return BACKEND_ARTIFACTS[backend].head(COMPONENT)
-
-
-def harness_backend(
-    tmp_path: Path, method: Any, *, scenario: str = "demo", **recipe_fields: Any
-) -> tuple[HarnessBackend, TreeArtifacts]:
-    """The backend ``harness_recipe`` builds for ``scenario``, over an in-memory history whose base is the seed."""
-    recipe, live = harness_recipe(tmp_path, method, **recipe_fields)
-    artifacts = TreeArtifacts(recipe.seed)
-    return build_harness_backend(recipe, live, scenario, artifacts), artifacts
 
 
 def changed_rules(text: str) -> Mapping[str, str]:
@@ -420,7 +425,7 @@ def traced(*prompts: str, clients: tuple[str | None, ...] = ()) -> tuple[Traject
 class IdleMethod(HarnessAlgorithm):
     """A method that leaves the tree unchanged, so each of its jobs skips.
 
-    Purpose: ``evolution_config`` names it, for a test that builds a recipe from its config and never runs a job.
+    Purpose: a test that runs no job, or that gives the job's method as an object (``TEST_METHOD``), names it.
     """
 
     def run(self, job: HarnessJob) -> None:
@@ -431,7 +436,7 @@ class FixedScorer(TaskScorer):
     """A scorer that gives every run one score.
 
     Values: ``fixed`` is that score, 0.0 unless the config's ``score`` sets it.
-    Purpose: ``evolution_config`` names it, for a test that builds a recipe from its config.
+    Purpose: a test names it in the settings of a job's evaluation.
     """
 
     def __init__(self, fixed: float = 0.0) -> None:
@@ -448,35 +453,11 @@ class FixedScorer(TaskScorer):
 class NoCollection(TaskCollector):
     """A collector that collects no prompt.
 
-    Purpose: a test names it in ``evolution.evaluation.collector``.
+    Purpose: a test names it in the settings of a job's evaluation.
     """
 
     def collect(self, samples: tuple[TrajectorySample, ...]) -> list[str]:
         return []
-
-
-def evolution_config(*, evaluation: Mapping[str, Any] | None = None, **evolution: Any) -> dict[str, Any]:
-    """A recipe config whose ``evolution`` section runs ``IdleMethod`` on one task that ``FixedScorer`` scores.
-
-    ``evaluation`` sets further keys of ``evolution.evaluation``, and ``evolution`` further keys of ``evolution``.
-    A key of the deployment's ``harness`` section (``DEPLOYMENT_KEYS``) goes under ``harness`` instead, as the
-    server gives it to the recipe's config.
-    """
-    harness = {key: evolution.pop(key) for key in list(evolution) if key.replace("-", "_") in DEPLOYMENT_KEYS}
-    config: dict[str, Any] = {
-        "evolution": {
-            "method": TEST_METHOD,
-            "evaluation": {
-                "tasks": ["t"],
-                "scorer": "tests.support.harness_jobs:FixedScorer",
-                **dict(evaluation or {}),
-            },
-            **evolution,
-        }
-    }
-    if harness:
-        config["harness"] = harness
-    return config
 
 
 def job_services(
@@ -504,23 +485,29 @@ __all__ = [
     "MODEL",
     "PI_FAKE",
     "PI_SEED",
+    "TEST_METHOD",
     "UNCHANGED",
     "FixedScorer",
+    "HarnessJobs",
     "IdleMethod",
     "NoCollection",
     "TreeArtifacts",
+    "build_harness_backend",
     "changed_rules",
-    "configured_component",
-    "configured_live",
-    "evolution_config",
+    "deployed_live",
     "harness_backend",
     "harness_component",
-    "harness_recipe",
+    "harness_deployment",
+    "harness_jobs",
+    "harness_live",
+    "head_of",
+    "job_policy",
     "job_services",
+    "job_settings",
     "make_pi_binary",
     "marker_score",
-    "rebuilt_recipe",
+    "objects_of",
+    "rebuilt_live",
     "runtime",
     "traced",
-    "with_harness_component",
 ]

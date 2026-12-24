@@ -8,7 +8,7 @@ is the CPU stand-in of ``tests.support.stub_engine``, which the deployment
 selects as its ``rollout`` executor. The test process is the control
 plane: it builds Tinker's training component and the serving runtime of its
 adapters as the Reef server does and drives one
-TTTD step through the Dispatcher, then restarts. It sends generations through
+TTTD step on a training request, then restarts. It sends generations through
 the runtime's request handler, as the inference service does, and checks which
 weights each published route reaches. The Tinker SDK and the
 cookbook converter are faked unless ``REEF_TEST_TINKER_REAL=1`` and
@@ -32,21 +32,24 @@ from pathlib import Path
 
 import pytest
 from tests.support.config_helpers import connect_training_objects
+from tests.support.request_training import request_body, scenario_samples
 from tests.support.stub_engine import adapter_weights_id
 
 from reef.config.parsing import service_config_from_mapping
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
-from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ScenarioModel
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.engine_groups import AdapterGroupsRuntime
-from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
+from reef.inference.types import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
+from reef.storage.data.items import NewItem
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"
@@ -91,7 +94,7 @@ FAKE_SDK = textwrap.dedent(
         def forward(self, data, loss_fn, loss_fn_config=None):
             # The log probabilities of the job's start, for the rendered rows that serving recorded none for.
             _log({"event": "forward", "rows": len(data), "loss_fn": loss_fn, "from": self.origin})
-            outputs = [{"logprobs": TensorData(data=[-0.5] * len(datum.loss_fn_inputs["target_tokens"].data))}
+            outputs = [{"logprobs": TensorData(data=[-0.5] * len(datum.loss_fn_inputs["target_tokens"]))}
                        for datum in data]
             return _Future(SimpleNamespace(loss_fn_outputs=outputs))
         def forward_backward(self, data, loss_fn, loss_fn_config=None):
@@ -106,7 +109,7 @@ FAKE_SDK = textwrap.dedent(
 
     class _Tokenizer:
         # A chat template: each message is its role ID and one token per character; the generation prompt is the
-        # assistant role, 9. The component renders the served trajectories, which carry no tokens.
+        # assistant role, 9. The component renders the rollouts, which carry no tokens.
         ROLES = {"system": 1, "user": 2, "assistant": 9, "tool": 4}
         def apply_chat_template(self, messages, tools=None, tokenize=True, add_generation_prompt=False, **kwargs):
             tokens = [token for message in messages
@@ -170,21 +173,25 @@ def write_fake_sdk(root: Path, model: str) -> Path:
     return site
 
 
-def served_call(version: str, index: int):
-    """Rollout ``index``: a served call without tokens, as the inference service records it with the artifact
-    ``version`` that answered."""
-    from reef.core import AgentRecord, RequestType
-
-    return AgentRecord.create(
-        scenario=SCENARIO,
-        request_type=RequestType.INFERENCE,
-        payload={
-            "messages": [{"role": "user", "content": f"bound {index}"}],
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"answer {index}"}}]},
-            "artifact_id": version,
-        },
-        agent_record_id=f"i{index}",
-    )
+def rollout(index: int) -> NewItem:
+    """Rollout ``index`` of the training step, with its reward: a trajectory without tokens, in the comparison set and
+    the trajectory set ``step``."""
+    trajectory = {
+        "schema_version": "ATIF-v1.6",
+        "agent": {"name": "search", "version": "1"},
+        "steps": [
+            {"step_id": 1, "source": "user", "message": f"bound {index}"},
+            {"step_id": 2, "source": "agent", "message": f"answer {index}"},
+        ],
+        "extra": {"reef": {"reward": float(index)}},
+    }
+    metadata = {
+        "kind": "trajectory",
+        "scenarios": {SCENARIO: "train"},
+        "trajectory_sets": ["step"],
+        "group_id": "step",
+    }
+    return NewItem(f"rollout-{index}", trajectory, metadata)
 
 
 def stop_process(process) -> None:
@@ -208,8 +215,8 @@ def inference_component(tmp_path):
 
     The client carries no serving-owner sequence. The receiver accepts its calls only until a control plane starts
     engines with request pinning; after that, the test gives the client the owner's sequence."""
+    from reef.core.http.remote import engine_group_url
     from reef.inference.engine_groups import engine_group_name
-    from reef.inference.remote.config import engine_group_url
     from reef.inference.remote.service import RemoteControl
 
     log_path = tmp_path / "component.log"
@@ -256,9 +263,6 @@ def control_plane(tmp_path, monkeypatch, url, repository):
 
     ``repository`` is the artifact backend factory; a restart passes the same one, which holds the snapshots.
     """
-    from recipes.tttd.recipe import TTTDRecipe
-    from reef.control.dispatcher import Dispatcher
-    from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.coordination.store import open_coordination
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -269,11 +273,6 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     api_key = os.environ["TINKER_API_KEY"] if REAL else "fake-key"
     for name, value in {**TOKENS, "TINKER_API_KEY": api_key}.items():
         monkeypatch.setenv(name, value)
-    # The recipe's pipeline: the Dispatcher runs TTTD with it.
-    pipeline = {
-        "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-        "jobs": {"config": {"job_samples": 4}},
-    }
     raw = {
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
@@ -298,23 +297,17 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     component, inference = connect_training_objects(service_config_from_mapping(config), model_path=MODEL)
     dispatcher = None
     try:
-        dispatcher = Dispatcher(
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        dispatcher = assemble_dispatcher(
             repository,
-            live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
+            live=LiveObjects(runtime=inference, training=component, data_store=storage.data),
             local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            scenario_storage=storage,
             # A file, as a deployment keeps it: a restarted control plane reads what the engines serve.
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
-            recipes=FixedRecipe(
-                TTTDRecipe(
-                    pipeline_stages=PipelineSettings.from_setting(
-                        pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}
-                    ),
-                )
-            ),
-        )
+        ).start()
         yield dispatcher, component, inference
     finally:
         if dispatcher is not None:
@@ -328,41 +321,18 @@ def loop_state(scenario) -> JobLoopState:
     return JobLoopState.from_dict(scenario.trainer.state)
 
 
-def train_one_step(dispatcher, inference) -> None:
-    """Feed one TTTD group through the Dispatcher and wait until the scenario commits the job's end."""
-    from reef.core import AgentRecord, RequestType
-
-    scenario = dispatcher.get_or_create_scenario(SCENARIO)
-    # The staleness check keeps only data of the artifact that the scenario serves.
-    version = scenario.serving_artifact_id()
-    for index in range(4):
-        dispatcher.accept_record(served_call(version, index))
-        dispatcher.accept_record(
-            AgentRecord.create(
-                scenario=SCENARIO,
-                request_type=RequestType.REPORT,
-                payload={
-                    "score": float(index),
-                    "references": [f"i{index}"],
-                    "metadata": {
-                        "algorithm": "tttd",
-                        "step": 0,
-                        "group": 0,
-                        "rollout": index,
-                        "groups_per_step": 1,
-                        "rollouts_per_group": 4,
-                        "comparison_set": "tttd-step-0-group-0",
-                    },
-                },
-                references=(f"i{index}",),
-                agent_record_id=f"r{index}",
-            )
-        )
+def train_one_step(dispatcher) -> None:
+    """Train four rollouts of one comparison set on a request and wait until the scenario commits the job's end."""
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
+    samples = scenario_samples(dispatcher, SCENARIO)
+    samples.data.create(samples.owner, [rollout(index) for index in range(4)])
+    request = request_body("step", parameters={"objective": "tttd"})
+    dispatcher.records.accept_request(SCENARIO, request, request_id="step")
     deadline = time.monotonic() + (1500 if REAL else 300)
     while loop_state(scenario).finished_jobs < 1 and time.monotonic() < deadline:
         time.sleep(0.05)
     state = loop_state(scenario)
-    assert state.finished_jobs == 1, json.dumps(dispatcher.build_training_status(), default=str)[:3000]
+    assert state.finished_jobs == 1, json.dumps(dispatcher.training_status.build(), default=str)[:3000]
     assert state.last_job.event == "finished", state.last_job
 
 
@@ -379,8 +349,8 @@ def wait_for_serving(
     routes = dispatcher.coordination.served_models
     deadline = time.monotonic() + (1500 if REAL else 120)
     while time.monotonic() < deadline:
-        item = routes.current_request(SCENARIO)
-        selected = dispatcher.get_or_create_scenario(SCENARIO).artifact_selection().to_dict()
+        item = dispatcher.coordination.serving_requests.current_request(SCENARIO)
+        selected = dispatcher.lifecycle.registry.get_or_create(SCENARIO).artifact_selection().to_dict()
         if item is not None and item.payload.get("selection") == selected:
             # A restart can read the prior worker's completed request before recovering its adapter.
             recovered = inference.serving_adapter_runtime_load_id(SCENARIO) is not None
@@ -430,9 +400,13 @@ def refusal_status(inference: AdapterGroupsRuntime, served: ServedArtifact) -> i
 
 @pytest.mark.integration
 def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component(tmp_path, monkeypatch):
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
 
     pytest.importorskip("ray")  # the component process starts its own Ray session
+    if (os.cpu_count() or 1) < 3:
+        # Each of the two engine bundles reserves one CPU, and the engines' control actor needs a third. Ray waits
+        # for the missing CPU without an error, until the start limit of four hours.
+        pytest.skip("the component needs three CPUs")
     # The default start is a base root, which control writes from the backend's facts: the engines serve the base
     # model for it and load no adapter.
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
@@ -441,7 +415,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             monkeypatch.delenv(key)
     with inference_component(tmp_path) as (url, control):
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.get_or_create_scenario(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             base_route = wait_for_serving(dispatcher, inference, adapter=False)
             assert inference.serving_adapter_runtime_load_id(SCENARIO) is None
             initial = model_group(inference).base_version
@@ -465,7 +439,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             answer = generate(inference, base_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (MODEL, initial)
             assert refusal_status(inference, ServedArtifact(base_route.artifact_id, control.url, MODEL)) == 421
-            train_one_step(dispatcher, inference)
+            train_one_step(dispatcher)
             adapter_route = wait_for_serving(dispatcher, inference)
             published = inference.serving_adapter_runtime_load_id(SCENARIO)
             assert published is not None and published != initial
@@ -482,7 +456,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             answer = generate(inference, adapter_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (weights, published)
             assert inference.inference_admission_status["open"]
-            start = Path(loop_state(dispatcher.get_or_create_scenario(SCENARIO)).start)
+            start = Path(loop_state(dispatcher.lifecycle.registry.get_or_create(SCENARIO)).start)
             assert start.parent.parent == tmp_path / "tinker" / "jobs"
             if not REAL:
                 events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
@@ -492,7 +466,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
                 ]
                 # Serving downloads the adapter after training, in a session of its own.
                 assert [event["rows"] for event in events if event["event"] == "forward_backward"][-1] == 4
-                # The served rollouts carry no log probabilities: the trainer computes them at the job's start.
+                # The rollouts carry no log probabilities: the trainer computes them at the job's start.
                 assert [event["rows"] for event in events if event["event"] == "forward"] == [4]
         # Closing the control plane leaves the engines serving what they served: the published route still reaches
         # the adapter. ``inference`` is here the runtime of the closed control plane, of which only the handler acts.
@@ -501,7 +475,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
         # A restarted control plane is a new serving owner. It takes over no engine: it starts a new stack on the
         # component and loads the committed adapter into it once, under the first load ID of its own incarnation.
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.get_or_create_scenario(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             restored_route = wait_for_serving(dispatcher, inference)
             # The receiver now refuses the control calls of the first owner.
             with pytest.raises(InferenceOwnerLostError):

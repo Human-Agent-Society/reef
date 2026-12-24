@@ -25,10 +25,8 @@ import torch
 from slime.utils.ppo_utils import compute_policy_loss
 
 from reef.train.slime_backend.objectives.openclawrl.selection import select_teacher_topk
-from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import (
-    gather_student_raw_logits_at_indices,
-    vocab_parallel_global_lse,
-)
+from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import gather_student_raw_logits_at_indices
+from reef.train.slime_backend.vocab_parallel import vocab_parallel_global_lse
 
 NEG_INF = float("-inf")
 # verl-style numerical guard on the log-ratio before exp(). Prevents
@@ -80,6 +78,8 @@ def opd_one_sample(
     eps_hi: float,
     diff_clip: float | None,
     tp_group,
+    student_new_raw: torch.Tensor | None = None,
+    global_lse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """verl-aligned top-K OPD surrogate for one sample.
 
@@ -122,7 +122,7 @@ def opd_one_sample(
         return z, z, z, z, b
 
     # 1) Build the S_t mask on the student-indices axis.
-    if torch.equal(student_indices, teacher_indices):
+    if student_indices is teacher_indices or torch.equal(student_indices, teacher_indices):
         # Fast path: student/teacher modes ship identical index sets.
         sub_mask = torch.ones_like(student_indices, dtype=torch.bool)
         eq = None  # not needed
@@ -144,8 +144,12 @@ def opd_one_sample(
 
     # 3) GLOBAL student-current log-probs at student_indices (autograd).
     #    raw_at_K - global_lse(raw)  =  log pi_theta(v).
-    student_new_raw = gather_student_raw_logits_at_indices(logits_chunk, student_indices, tp_group).float()  # [R, Kq]
-    global_lse = vocab_parallel_global_lse(logits_chunk, tp_group)  # [R, 1]
+    if student_new_raw is None:
+        student_new_raw = gather_student_raw_logits_at_indices(logits_chunk, student_indices, tp_group).float()
+    else:
+        student_new_raw = student_new_raw.float()
+    if global_lse is None:
+        global_lse = vocab_parallel_global_lse(logits_chunk, tp_group)  # [R, 1]
     ell_cur = student_new_raw - global_lse  # [R, Kq]
 
     #    ell_old comes from THIS forward, detached — never from the serving
@@ -243,6 +247,7 @@ def distillation_term(
     eps_hi: float,
     diff_clip: float | None,
     tp_group,
+    global_lse: torch.Tensor | None = None,
 ) -> DistillationTerm:
     """The distillation term of one micro-batch.
 
@@ -317,14 +322,10 @@ def distillation_term(
             "(shortest does not need it because k*=0 always.)"
         )
 
-    all_pg = []
-    all_clip = []
-    all_diff = []
-    all_drift = []
-    all_size = []
-    all_overlap_sel = []
-    all_k_star = []
-
+    prepared: list[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = []
+    lengths: list[int] = []
     for i, (logits_chunk, _tokens_chunk) in enumerate(responses):
         s_idx = student_topk_idx[i].to(device=logits_chunk.device, dtype=torch.long)
         s_lp = student_topk_lp[i].to(device=logits_chunk.device, dtype=torch.float32)
@@ -356,7 +357,36 @@ def distillation_term(
             native_teacher_indices=native_indices,
             step_token_spans=spans_i,
         )
+        prepared.append((logits_chunk, s_idx, s_lp, t_idx_sel, t_lp_sel, overlap_sel_per_token, k_star_per_token))
+        lengths.append(R)
 
+    batched_raw: list[torch.Tensor | None] = [None] * len(prepared)
+    batched_lse: list[torch.Tensor | None] = [None] * len(prepared)
+    if global_lse is not None and len(prepared) > 0:
+        batched_lse = list(global_lse.split(lengths, dim=0))
+    widths = {item[1].size(-1) for item in prepared}
+    if prepared and len(widths) == 1 and sum(lengths) > 0:
+        all_rows = torch.cat([item[0] for item in prepared], dim=0)
+        all_s_idx = torch.cat([item[1] for item in prepared], dim=0)
+        all_raw = gather_student_raw_logits_at_indices(all_rows, all_s_idx, tp_group)
+        batched_raw = list(all_raw.split(lengths, dim=0))
+        if global_lse is None:
+            all_lse = vocab_parallel_global_lse(all_rows, tp_group)
+            batched_lse = list(all_lse.split(lengths, dim=0))
+
+    all_pg = []
+    all_clip = []
+    all_diff = []
+    all_drift = []
+    all_size = []
+    all_overlap_sel = []
+    all_k_star = []
+
+    for (
+        (logits_chunk, s_idx, s_lp, t_idx_sel, t_lp_sel, overlap_sel_per_token, k_star_per_token),
+        raw_i,
+        lse_i,
+    ) in zip(prepared, batched_raw, batched_lse, strict=True):
         # 3. The surrogate at each token, between the student's log-probabilities of this forward pass and the
         #    selected teacher's, on the ids that both sets hold.
         pg_t, clip_t, diff_t, drift_t, valid_t = opd_one_sample(
@@ -369,12 +399,14 @@ def distillation_term(
             eps_hi=eps_hi,
             diff_clip=diff_clip,
             tp_group=tp_group,
+            student_new_raw=raw_i,
+            global_lse=lse_i,
         )
         all_pg.append(pg_t)
         all_clip.append(clip_t)
         all_diff.append(diff_t)
         all_drift.append(drift_t)
-        if torch.equal(s_idx, t_idx_sel):
+        if s_idx is t_idx_sel or torch.equal(s_idx, t_idx_sel):
             size_t = s_idx.new_full((s_idx.size(0),), s_idx.size(-1), dtype=torch.float32)
         else:
             eq = s_idx.unsqueeze(-1) == t_idx_sel.unsqueeze(-2)

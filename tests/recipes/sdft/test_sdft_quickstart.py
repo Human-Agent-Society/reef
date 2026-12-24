@@ -1,84 +1,83 @@
-"""The SDFT quickstart: what Reef makes of one report with a demonstration, without a GPU.
+"""The SDFT recipe directory and its quickstart: what Reef makes of the reports with a demonstration, without a GPU.
 
-The page "Evolve a model" (``docs/user-guide/evolve-your-model.rst``) shows these values.
+The recipe's script writes the teacher request of each report and trains the ``sdft`` objective. The page "Evolve a
+model" (``docs/user-guide/evolve-your-model.rst``) shows the values that these tests check.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import offline_pipeline
+from tests.support.config_helpers import load_deployment
+from tests.support.records import inference, report
+from tests.support.round_scripts import ServedReef, registered_trajectories, run_round
 
-from reef.core.reports import ReportValidationError
-from reef.testing import OfflinePipeline
+from reef.config.parsing import service_config_from_mapping
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-QUICKSTART = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
+SDFT = REPO_ROOT / "recipes" / "sdft"
+RECIPE = SDFT / "recipe"
+QUICKSTART = SDFT / "examples" / "quickstart"
 
 
-@pytest.fixture
-def pipeline(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    return offline_pipeline(QUICKSTART / "serve.yaml")
+@pytest.mark.integration
+def test_the_quickstart_s_config_trains_one_job_of_four_demonstrated_answers(reef: ServedReef, tmp_path: Path) -> None:
+    for index in range(4):
+        answer = {"role": "assistant", "content": f"It is {index + 30}."}
+        called = inference(
+            f"i{index}",
+            scenario="s",
+            messages=[{"role": "user", "content": f"What is {index} + 30?"}],
+            response={"choices": [{"message": answer, "finish_reason": "stop"}]},
+        )
+        reef.dispatcher.records.accept_record(called)
+        demonstration = {"teacher_context": f"Answer: {index + 30}"}
+        reef.dispatcher.records.accept_record(report(f"r{index}", f"i{index}", scenario="s", metadata=demonstration))
+    config = json.loads((QUICKSTART / "config.json").read_text())
+    run_id = run_round(tmp_path, reef, "sdft", config)
 
-
-def reported_call(pipeline: OfflinePipeline, question: str, answer: str, demonstration: str) -> None:
-    """One call of the served model, reported with its demonstration."""
-    receipt = pipeline.call([{"role": "user", "content": question}], answer)
-    pipeline.report([receipt], metadata={"teacher_context": demonstration})
-
-
-@pytest.mark.unit
-def test_a_report_with_a_demonstration_becomes_the_student_s_call_and_the_teacher_s_request(pipeline) -> None:
-    reported_call(pipeline, "What is 10 + 30?", "10 + 30 equals 40.", "Answer: 40")
-    (sample,) = pipeline.samples()
-
-    # The student: the call as the served model answered it, without the demonstration.
-    steps = [(step["source"], step["message"]) for step in sample.trajectory["steps"]]
-    assert steps == [("user", "What is 10 + 30?"), ("agent", "10 + 30 equals 40.")]
-    # The teacher: the same request with the demonstration block at the end of the user message.
-    assert sample.metadata["teacher"]["messages"] == [
-        {
-            "role": "user",
-            "content": (
-                "What is 10 + 30?\n\n"
-                "This is an example for a response to the question:\nAnswer: 40\n\n"
-                "Now answer with a response of your own, including the thinking process."
-            ),
-        }
-    ]
-    assert sample.metadata["teacher"]["max_tokens"] == 2048
-
-
-@pytest.mark.unit
-def test_four_reports_make_one_job_of_the_sdft_algorithm(pipeline) -> None:
-    for index in range(3):
-        reported_call(pipeline, f"What is {index} + 1?", f"It is {index + 1}.", f"Answer: {index + 1}")
-    assert pipeline.next_job() is None
-
-    reported_call(pipeline, "What is 3 + 1?", "It is 4.", "Answer: 4")
-    job = pipeline.next_job()
-    # The quickstart's backend is Slime: each job names Slime's built-in sdft algorithm, with the algorithm's
-    # options and the training hyperparameters of the recipe file's job-parameters.
-    assert job is not None
-    assert {key: value for key, value in job.parameters.items() if key != "options"} == {
-        "objective": "sdft",
-        "algorithm_options": {"divergence": "forward"},
+    made = {
+        trajectory["trajectory_id"]: trajectory
+        for trajectory in registered_trajectories(reef, run_id, "round-0-reports-0")
     }
-    assert job.parameters["options"]["global-batch-size"] == 4
-    signal = pipeline.prepare(job)
-    assert (signal.action, signal.metrics) == ("train", {"steps": 1, "samples": 4})
+    assert sorted(made) == ["i0", "i1", "i2", "i3"]
+    assert [(step["source"], step["message"]) for step in made["i0"]["steps"]] == [
+        ("user", "What is 0 + 30?"),
+        ("agent", "It is 30."),
+    ]
+    (teacher,) = made["i0"]["extra"]["reef"]["teacher"]["messages"]
+    assert teacher["content"].startswith("What is 0 + 30?\n\n") and "\nAnswer: 30\n" in teacher["content"]
+    # One job of the sdft objective trains them, with the algorithm options and the Slime options of the run's config.
+    assert len(reef.wait_for_job().samples) == 4
+    (job,) = reef.component.submitted
+    asked = config["job_parameters"]
+    assert {name: job.parameters[name] for name in ("objective", *asked)} == {"objective": "sdft", **asked}
 
 
 @pytest.mark.unit
-def test_a_report_with_a_demonstration_of_another_type_is_refused(pipeline) -> None:
-    receipt = pipeline.call([{"role": "user", "content": "What is 1 + 1?"}], "2")
-    with pytest.raises(ReportValidationError, match=r"metadata\.teacher_context must be a string"):
-        pipeline.report([receipt], metadata={"teacher_context": ["Answer: 2"]})
+def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
+    manifest = read_recipe_manifest(RECIPE)
+    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
+        "sdft",
+        "weights",
+        "src/run.py",
+        None,
+    )
+    assert manifest.permissions.actions == frozenset({"register_set", "train"})
+    assert manifest.permissions.objectives == ("sdft",)
+    assert manifest.config["job_parameters"] == {"algorithm_options": {"divergence": "forward"}}
+    assert 'reef-client>=0.16"' in (RECIPE / "environment" / "Dockerfile").read_text()
 
 
 @pytest.mark.unit
-def test_the_client_reports_as_many_calls_for_a_step_as_a_job_holds(pipeline) -> None:
-    client = (QUICKSTART / "client.py").read_text(encoding="utf-8")
-    assert f"REPORTS_PER_STEP = {pipeline.pipeline.jobs.job_samples}" in client
+def test_the_quickstart_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch) -> None:
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    settings = service_config_from_mapping(load_deployment(QUICKSTART / "serve.yaml"))
+    assert settings.recipe_sources is not None
+    assert settings.recipe_api_url == "http://host.docker.internal:8900"
+    options = json.loads((QUICKSTART / "config.json").read_text())["job_parameters"]["options"]
+    # One job is one optimizer step.
+    assert options["global-batch-size"] == options["rollout-batch-size"] == 4

@@ -5,6 +5,7 @@ from __future__ import annotations
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
@@ -29,22 +30,32 @@ def harness_stages(
 
 
 def reports_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
+    context: PipelineContext,
+    stores: PipelineStores | None = None,
+    *,
+    buffer_size: int | None = None,
+    job_samples: int | None = None,
 ) -> TrainingPipeline:
     """Harness traces from reported scores: the default stages, built directly."""
     return TrainingPipeline(
         context,
+        stores=stores,
         samples=ReportSamples(context),
         jobs=TraceJobData(context, buffer_size, job_samples),
     )
 
 
 def records_pipeline(
-    context: PipelineContext, buffer_size: int | None = None, job_samples: int | None = None
+    context: PipelineContext,
+    stores: PipelineStores | None = None,
+    *,
+    buffer_size: int | None = None,
+    job_samples: int | None = None,
 ) -> TrainingPipeline:
     """Harness traces from recorded inference traffic, unscored: the inference stages, built directly."""
     return TrainingPipeline(
         context,
+        stores=stores,
         samples=InferenceSamples(context),
         jobs=TraceJobData(context, buffer_size, job_samples),
     )

@@ -9,12 +9,11 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
-from tests.support.polling import reef_server_url
+from tests.support.polling import reef_server_url, wait_until
 
 import reef
 from reef.cli import main
@@ -23,11 +22,8 @@ from reef.deploy import orchestrator
 
 
 @pytest.fixture
-def isolated(tmp_path, monkeypatch):
+def isolated(tmp_path, monkeypatch, clean_environment):
     monkeypatch.chdir(tmp_path)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
 @pytest.mark.usefixtures("isolated")
@@ -139,19 +135,16 @@ def close_connections(listener: socket.socket) -> None:
         connection.close()
 
 
-def _wait_file(path, process, log):
-    deadline = time.monotonic() + 20
-    while not path.exists() or not path.read_text():
-        assert process.poll() is None, log.read_text()
-        assert time.monotonic() < deadline, log.read_text()
-        time.sleep(0.05)
+#: The limit of each wait for the Reef server. It only ends a run that hangs: on a busy host, the server needs many
+#: seconds to import what its first scenario needs.
+WAIT_SECONDS = 60.0
 
 
 def create_scenario(base_url: str, name: str, model: Path) -> None:
     """Create the scenario ``name`` of ``model`` on the Reef server at ``base_url``."""
     body = json.dumps({"name": name, "model": str(model)}).encode()
     request = Request(f"{base_url}/reef/scenarios", body, {"Content-Type": "application/json"})
-    with urlopen(request, timeout=10) as response:
+    with urlopen(request, timeout=WAIT_SECONDS) as response:
         assert response.status == 201
 
 
@@ -191,35 +184,41 @@ def test_managed_lifecycle_with_cpu_engine_standin(tmp_path, mode):
             )
             try:
                 if mode != "reef_failure":
-                    base_url = reef_server_url(process, log_path, timeout_seconds=20)
+                    base_url = reef_server_url(process, log_path, timeout_seconds=WAIT_SECONDS)
                     assert base_url.startswith("http://127.0.0.1:") and not base_url.endswith(":0")
                     # The engine starts with the model of the first scenario that serves.
                     create_scenario(base_url, "local", model)
-                    _wait_file(tmp_path / "engine.json", process, log_path)
-                    engine = json.loads((tmp_path / "engine.json").read_text())
+                    engine_file = tmp_path / "engine.json"
+
+                    def engine_started() -> bool:
+                        assert process.poll() is None, log_path.read_text()
+                        return engine_file.exists() and engine_file.read_text() != ""
+
+                    wait_until(engine_started, timeout_seconds=WAIT_SECONDS, interval_seconds=0.05)
+                    engine = json.loads(engine_file.read_text())
                     assert engine["model_path"] == engine["served_model_name"] == str(model)
                 if mode == "serve":
                     payload = {"model": str(model), "messages": [{"role": "user", "content": "hello"}]}
                     headers = {"Content-Type": "application/json", "x-reef-scenario": "local"}
-                    deadline = time.monotonic() + 20
-                    while True:
-                        with urlopen(f"{base_url}/reef/scenarios/local/inference/status", timeout=1) as response:
+
+                    def ready() -> bool:
+                        status_url = f"{base_url}/reef/scenarios/local/inference/status"
+                        with urlopen(status_url, timeout=WAIT_SECONDS) as response:
                             startup = json.load(response)
-                        if startup["state"] == "ready":
-                            break
                         assert startup["state"] != "failed", startup
-                        assert time.monotonic() < deadline, log_path.read_text()
-                        time.sleep(0.1)
+                        return startup["state"] == "ready"
+
+                    wait_until(ready, timeout_seconds=WAIT_SECONDS, interval_seconds=0.1)
                     with urlopen(
                         Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers),
-                        timeout=10,
+                        timeout=WAIT_SECONDS,
                     ) as response:
                         assert response.headers["x-reef-agent-record-id"]
                         assert json.load(response)["choices"][0]["message"]["content"] == "local reply"
                     assert json.loads((tmp_path / "request.json").read_text()) == payload
                 if mode != "reef_failure":
                     process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=40) == (1 if mode == "reef_failure" else 0), log_path.read_text()
+                assert process.wait(timeout=WAIT_SECONDS) == (1 if mode == "reef_failure" else 0), log_path.read_text()
             finally:
                 if process.poll() is None:
                     process.send_signal(signal.SIGTERM)

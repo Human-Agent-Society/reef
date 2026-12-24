@@ -10,12 +10,13 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TrajectorySample
 
 #: The built-in name of the OpenClaw-RL algorithm on Slime: each job's objective, and the workers' loss family.
 OPENCLAWRL = "openclawrl"
@@ -43,7 +44,7 @@ def test_openclawrl_is_a_built_in_algorithm_with_its_worker_functions() -> None:
 
 
 @pytest.fixture
-def topk_objective(monkeypatch):
+def topk_objective(monkeypatch, without_torch_compile):
     """Load the Megatron worker objective with only its device glue stubbed.
 
     The tensor kernel and runtime PPO helpers remain real.  Megatron is
@@ -139,7 +140,7 @@ class _FakeActor:
         self.weights_backuper.backup("actor")  # what init leaves behind
         self.calls: list = []
 
-    def load_other_checkpoint(self, tag, path):
+    def load_frozen_checkpoint(self, tag, path):
         torch = pytest.importorskip("torch")
         self.calls.append(("load", tag, path))
         self.live["w"].copy_(torch.tensor(self._base))

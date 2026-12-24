@@ -49,22 +49,14 @@ class TTTDRunIdentity:
 
 
 @dataclass(frozen=True)
-class ScenarioTrainingFailure:
-    step: int
-    reason: str
-    artifact_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class ScenarioTrainingStatus:
     """One scenario's training as ``GET /reef/status`` reports it.
 
     ``finished_jobs`` is the number of training jobs that ended, a
     non-negative int; one job trains one search step. ``running_job_id`` is
-    the running job's ID, or ``None`` while no job runs. ``served_artifact_id``
-    is the ID of the artifact that serves the scenario's requests, or ``None``. ``failed_steps`` are the TTTD steps
-    the samples class discarded. ``failed_job_error`` is the error of the last
-    commit's job when that job failed, or ``None``. ``ReefTrainingStatusClient``
+    the ID of a running job, the first when several run, or ``None`` while no job runs. ``served_artifact_id``
+    is the ID of the artifact that serves the scenario's requests, or ``None``.
+    ``failed_job_error`` is the error of the last commit's job when that job failed, or ``None``. ``ReefTrainingStatusClient``
     makes the value and ``TTTDRunController`` reads it.
     """
 
@@ -72,7 +64,6 @@ class ScenarioTrainingStatus:
     running_job_id: str | None
     served_artifact_id: str | None
     job_data_ready: bool
-    failed_steps: tuple[ScenarioTrainingFailure, ...] = ()
     failed_job_error: str | None = None
 
 
@@ -107,12 +98,16 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         self._opener = opener
 
     def scenario_status(self, scenario: str) -> ScenarioTrainingStatus | None:
+        """The scenario's status; ``None`` while Reef does not list the scenario, or does not answer in time: the
+        status of a LoRA scenario waits while its engine starts. The callers ask again until their own timeout."""
         request = urllib.request.Request(self._url)
         if self._token:
             request.add_header("Authorization", f"Bearer {self._token}")
         try:
             with self._opener(request, timeout=self._timeout_s) as response:
                 payload = json.loads(response.read())
+        except TimeoutError:
+            return None
         except Exception as exc:
             raise RuntimeError(f"cannot read Reef training status from {self._url}: {exc}") from exc
         if not isinstance(payload, Mapping):
@@ -131,42 +126,15 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         finished_jobs = value.get("finished_jobs")
         if not isinstance(finished_jobs, int) or isinstance(finished_jobs, bool) or finished_jobs < 0:
             raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid finished_jobs {finished_jobs!r}")
-        running_job = value.get("training_job")
-        running_job_id = running_job.get("job_id") if isinstance(running_job, Mapping) else None
-        if running_job is not None and (not isinstance(running_job_id, str) or not running_job_id):
-            raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid training_job {running_job!r}")
+        running_jobs = value.get("training_jobs")
+        if not isinstance(running_jobs, list) or not all(
+            isinstance(job, Mapping) and isinstance(job.get("job_id"), str) and job["job_id"] for job in running_jobs
+        ):
+            raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid training_jobs {running_jobs!r}")
         served_artifact_id = value.get("served_artifact_id")
         if served_artifact_id is not None and (not isinstance(served_artifact_id, str) or not served_artifact_id):
             raise RuntimeError(
                 f"Reef status for scenario {scenario!r} has invalid served artifact ID {served_artifact_id!r}"
-            )
-        pipeline = value.get("pipeline")
-        failed_values = pipeline.get("failed_steps", []) if isinstance(pipeline, Mapping) else []
-        if not isinstance(failed_values, list):
-            raise RuntimeError(f"Reef status for scenario {scenario!r} has invalid pipeline failures")
-        failed_steps: list[ScenarioTrainingFailure] = []
-        for failure in failed_values:
-            if not isinstance(failure, Mapping):
-                raise RuntimeError(f"Reef status for scenario {scenario!r} has an invalid pipeline failure")
-            failed_step = failure.get("step")
-            reason = failure.get("reason")
-            versions = failure.get("artifact_ids")
-            if (
-                not isinstance(failed_step, int)
-                or isinstance(failed_step, bool)
-                or failed_step < 0
-                or not isinstance(reason, str)
-                or not reason
-                or not isinstance(versions, list)
-                or not all(isinstance(version, str) and version for version in versions)
-            ):
-                raise RuntimeError(f"Reef status for scenario {scenario!r} has an invalid pipeline failure")
-            failed_steps.append(
-                ScenarioTrainingFailure(
-                    step=failed_step,
-                    reason=reason,
-                    artifact_ids=tuple(versions),
-                )
             )
         # The last commit's job outcome: a failed job ends with event "failed" and its error.
         last_commit = value.get("last_training_commit")
@@ -179,10 +147,9 @@ class ReefTrainingStatusClient(TrainingStatusReader):
         )
         return ScenarioTrainingStatus(
             finished_jobs=finished_jobs,
-            running_job_id=running_job_id,
+            running_job_id=running_jobs[0]["job_id"] if running_jobs else None,
             served_artifact_id=served_artifact_id,
             job_data_ready=value.get("job_data_ready") is True,
-            failed_steps=tuple(failed_steps),
             failed_job_error=failed_job_error,
         )
 
@@ -221,7 +188,7 @@ class TTTDRunStateStore:
         self,
         *,
         next_step: int,
-        previous_served_artifact_id: str | None,
+        previous_served_artifact_id: str,
         archive: Mapping[str, Any],
     ) -> None:
         self._write(
@@ -318,18 +285,12 @@ class TTTDRunController:
 
         all_results: list[Any] = []
         for step in range(next_step, total_steps):
-            before = self.status_reader.scenario_status(self.state_store.identity.scenario)
-            if before is None:
-                if step != 0:
-                    raise TTTDRunStateError(f"Reef has no status for resumed TTTD step {step}")
-                previous_served_artifact_id = None
-            else:
-                if before.running_job_id is not None or before.finished_jobs != step:
-                    raise TTTDRunStateError(
-                        f"Reef finished {before.finished_jobs} training jobs (running: {before.running_job_id}), "
-                        f"but the PUCT archive expects {step}"
-                    )
-                previous_served_artifact_id = before.served_artifact_id
+            before, previous_served_artifact_id = self._wait_until_served()
+            if before.running_job_id is not None or before.finished_jobs != step:
+                raise TTTDRunStateError(
+                    f"Reef finished {before.finished_jobs} training jobs (running: {before.running_job_id}), "
+                    f"but the PUCT archive expects {step}"
+                )
 
             self._emit({"event": "tttd_step_started", "step": step, "served_artifact_id": previous_served_artifact_id})
             results = tuple(self.harness.run_step(step))
@@ -386,7 +347,7 @@ class TTTDRunController:
         next_step = int(saved["next_step"])
         if saved["phase"] == "pending":
             previous = saved.get("previous_served_artifact_id")
-            if previous is not None and not isinstance(previous, str):
+            if not isinstance(previous, str) or not previous:
                 raise TTTDRunStateError("pending TTTD state has an invalid previous served artifact ID")
             committed = self._wait_for_step(next_step, previous)
             self.state_store.save_committed(
@@ -422,6 +383,17 @@ class TTTDRunController:
             )
         return next_step, current.served_artifact_id
 
+    def _wait_until_served(self) -> tuple[ScenarioTrainingStatus, str]:
+        """The scenario's status once an artifact serves, and that artifact: the end of a step is known by another
+        artifact that serves, so the step needs the one that serves before it."""
+        deadline = time.monotonic() + self.train_timeout_s
+        while time.monotonic() < deadline:
+            status = self.status_reader.scenario_status(self.state_store.identity.scenario)
+            if status is not None and status.served_artifact_id is not None:
+                return status, status.served_artifact_id
+            self._sleep(self.poll_interval_s)
+        raise TTTDTrainingTimeoutError(f"the scenario serves no artifact after {self.train_timeout_s:g}s")
+
     def _wait_for_current_step(
         self,
         expected_step: int,
@@ -433,12 +405,6 @@ class TTTDRunController:
         while time.monotonic() < deadline:
             last = self.status_reader.scenario_status(self.state_store.identity.scenario)
             if last is not None:
-                failed_rollout = expected_step - 1
-                failure = next((item for item in last.failed_steps if item.step == failed_rollout), None)
-                if failure is not None:
-                    raise TTTDRunStateError(
-                        f"TTTD step {failure.step} failed ({failure.reason}); artifacts={list(failure.artifact_ids)!r}"
-                    )
                 if last.finished_jobs > expected_step:
                     raise TTTDRunStateError(
                         f"Reef finished {last.finished_jobs} training jobs, beyond PUCT step {expected_step}"
@@ -449,9 +415,10 @@ class TTTDRunController:
                             f"the training job of TTTD step {expected_step - 1} failed: {last.failed_job_error}"
                         )
                     if previous_served_artifact_id is None or last.served_artifact_id != previous_served_artifact_id:
-                        # The job's checkpoint serves only once Reef activates
-                        # it. Keep polling until the served artifact changes,
-                        # so the next step samples from the new checkpoint.
+                        # The next round of the recipe serves the job's
+                        # checkpoint, after the job ended. Keep polling until
+                        # the served artifact changes, so the next step
+                        # samples from the new checkpoint.
                         return last
             self._sleep(self.poll_interval_s)
         raise TTTDTrainingTimeoutError(
@@ -461,7 +428,7 @@ class TTTDRunController:
     def _wait_for_step(
         self,
         expected_step: int,
-        previous_served_artifact_id: str | None,
+        previous_served_artifact_id: str,
     ) -> ScenarioTrainingStatus:
         current = self._wait_for_current_step(
             expected_step,
@@ -474,7 +441,6 @@ class TTTDRunController:
 
 __all__ = [
     "ReefTrainingStatusClient",
-    "ScenarioTrainingFailure",
     "ScenarioTrainingStatus",
     "TTTDRunController",
     "TTTDRunIdentity",

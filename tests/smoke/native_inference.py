@@ -68,52 +68,48 @@ from tests.smoke.inference_features import (
     replay_records,
     write_records,
 )
-from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
+from tests.smoke.inference_lifecycle import SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
-from reef.api.inference.service import (
-    ARTIFACT_HEADER,
-    RECORD_HEADER,
-    SESSION_KEY_HEADER,
-    build_inference_app,
-    conversation_bucket,
-)
-from reef.artifact import Artifact, InMemoryRepositoryBackend
-from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
-from reef.control.scenario.factory import FixedRecipe
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
-from reef.core.values import JsonValue
+from reef.core.components import WEIGHTS_COMPONENT
+from reef.core.http.remote import ENGINE_GROUPS_PATH, engine_group_url
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, SESSION_KEY_HEADER
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.inference import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop
+from reef.inference.api.served_models import conversation_bucket
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_groups import EngineGroupsRuntime
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
-from reef.inference.interfaces import (
-    InferenceHandler,
-    InferenceRuntime,
+from reef.inference.registry import RuntimeRegistry
+from reef.inference.remote.config import (
+    DEFAULT_CONTROL_TOKEN_ENV,
+    DEFAULT_INFERENCE_TOKEN_ENV,
+    RemoteComponent,
+    RemoteInferenceSettings,
+)
+from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
+from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
+from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.inference.types import (
     RuntimeLoadId,
     full_weight_name,
     new_runtime_load_id_incarnation,
     parse_full_weight_name,
 )
-from reef.inference.registry import RuntimeRegistry
-from reef.inference.remote.config import (
-    DEFAULT_CONTROL_TOKEN_ENV,
-    DEFAULT_INFERENCE_TOKEN_ENV,
-    ENGINE_GROUPS_PATH,
-    RemoteComponent,
-    RemoteInferenceSettings,
-    engine_group_url,
-)
-from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
-from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
-from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.manifest import (
     DEFAULT_RULE,
-    RoutingAdapter,
     RoutingSnapshot,
     is_router_config_hash,
     parse_scenario,
@@ -122,7 +118,6 @@ from reef.routing.manifest import (
 )
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 PROFILES = ("features", "routing", "recovery", "lifecycle")
@@ -755,6 +750,7 @@ def native_service(run: Run, component_url: str, *, artifact_serving: bool) -> R
         prefix_sharing=artifact_serving,
         executor="auto",
         executor_options={},
+        inference_timeout_s=INFERENCE_TIMEOUT_S,
         environ=os.environ,
     )
     config["startup_timeout"] = ENGINE_START_TIMEOUT_S
@@ -910,7 +906,7 @@ async def inference_app(run: Run, runtime: FullWeightServingRuntime) -> AsyncIte
     storage = SQLiteScenarioStorage(run.layout.records)
     try:
         app = build_inference_app(
-            coordination.served_models,
+            coordination,
             storage,
             DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=INFERENCE_TIMEOUT_S),
             tokens=run.credentials.service,
@@ -1827,7 +1823,7 @@ class NativeSlot:
         return self.load_id
 
     def release(self) -> None:
-        """Expect no group on the component from now on: its group stopped."""
+        """Expect no serving group on the component from now on: its group is idle, with its engines paused."""
         self.group = self.arm = self.load_id = None
 
 
@@ -1949,7 +1945,7 @@ class LifecycleChecks(RequestChecks):
         active_id = active_artifact(served)
         deadline = time.monotonic() + ENGINE_START_TIMEOUT_S
         while True:
-            request = self.coordination.served_models.current_request(SCENARIO)
+            request = self.coordination.serving_requests.current_request(SCENARIO)
             if request is not None and request.state == "failed":
                 raise AssertionError(f"{label}: the serving request {request.id} failed: {request.error}")
             routes = dict(self.coordination.served_models.read_scenario(SCENARIO))
@@ -1993,7 +1989,7 @@ class LifecycleChecks(RequestChecks):
         artifacts = await self.client.control(f"{label}: artifacts", "GET", f"{path}/artifacts")
         operations = await self.client.control(f"{label}: operations", "GET", f"{path}/operations")
         store = self.coordination.served_models
-        request = store.current_request(SCENARIO)
+        request = self.coordination.serving_requests.current_request(SCENARIO)
         return ScenarioState(
             settings,
             artifacts,
@@ -2189,7 +2185,7 @@ class LifecycleChecks(RequestChecks):
             await asyncio.sleep(0.5)
         released = time.time()
         group = leaving.group
-        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still runs"
+        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still serves"
         assert bound_until is not None, f"the wait never saw {retired.name} bound while its stop was pending"
         return {
             "stop_due_s": round(stop.stop_after - asked, 3),
@@ -2406,8 +2402,10 @@ class LifecycleChecks(RequestChecks):
         await self.selection("after the update without A", only, artifact_ids)
         # The first slot expects A until the wait has seen its release: A is off the routes, and still bound.
         await self.slots_hold("after the update without A", runtime, slots, only)
+        group = first.group
         release = await self.released_after_grace(runtime, first, second, asked, stop)
-        # A's group stopped, which freed the first component's GPU: no group runs there, and no stack started.
+        # A's group is idle: its engines stay on the first component's GPU, serve nothing, and no stack started.
+        assert group in runtime.idle, f"A's group {group} did not stay for the next checkpoint: {list(runtime.idle)}"
         first.release()
         await self.slots_hold("after the release of A", runtime, slots, only)
         unbound = runtime.served_artifact(root_id, SCENARIO)
@@ -2416,21 +2414,19 @@ class LifecycleChecks(RequestChecks):
         await self.answers("B alone", beside)
         cache = await self.still_cached("B alone", slots)
         self.run.report.passed(
-            "a public update without A ends its route at once, and the serving worker stops A's engine group after "
-            "the grace time, which frees its GPU, while B serves unchanged",
+            "a public update without A ends its route at once, and the serving worker releases A's engine group "
+            "after the grace time, which then serves no checkpoint and keeps its GPUs, while B serves unchanged",
             grace_s=grace,
             **release,
             cached_tokens=cache,
         )
 
-        # A serves again. The first component is the only one with room: a new group starts there and loads A under
-        # a new runtime load ID, with an empty prefix cache. The second slot expects no change.
+        # A serves again. Its idle group loads A under a new runtime load ID, with an empty prefix cache, and no
+        # engine stack starts (``slots_hold``). The second slot expects no change.
         again = {root_id: 0, successor_id: 100}
         routes = await self.serve("serve A again beside B", again)
         second_load = first.bind(root, routes[root_id])
-        restarted = engine_urls(first.log)
-        assert restarted[:-1] == first.stacks, f"A's component had started {first.stacks}, and now {restarted}"
-        first.stacks = restarted
+        assert first.group == group, f"A serves in the group {first.group}, not in its idle group {group}"
         assert second_load != successor_load, f"A's second load has B's runtime load ID, {second_load}"
         stops = self.pending_stops()
         assert not stops, f"the store holds stops after A serves again: {stops}"
@@ -2442,8 +2438,8 @@ class LifecycleChecks(RequestChecks):
         await self.named_routes("after A's second load", root)
         routes = await self.slots_hold("A again beside B, after their requests", runtime, slots, again)
         self.run.report.passed(
-            "a public update serves A again beside B: a new engine group on the freed component loads A under a new "
-            "runtime load ID, with an empty prefix cache, and B serves unchanged",
+            "a public update serves A again beside B: the idle engine group loads A under a new runtime load ID "
+            "without an engine start, with an empty prefix cache, and B serves unchanged",
             runtime_load_ids={"A": second_load, "A before its release": root_load, "B": successor_load},
             cached_tokens={root.name: reloaded, **warm},
         )
@@ -2613,29 +2609,26 @@ class LifecycleChecks(RequestChecks):
 
 
 @asynccontextmanager
-async def public_app(
-    run: Run, phase: Path, recipe: Recipe, live: LiveObjects, component: str
-) -> AsyncIterator[LifecycleChecks]:
-    """Serve Reef's public app for ``recipe`` and its ``live`` objects during the block; yield the checks against it.
+async def public_app(run: Run, phase: Path, live: LiveObjects, component: str) -> AsyncIterator[LifecycleChecks]:
+    """Serve Reef's public app for the ``live`` objects of a deployment during the block; yield the checks against it.
 
     A real dispatcher with its serving worker backs the app. Its coordination store is in memory; its records, its
     repository and its staged artifacts are under ``phase``, an existing directory. ``component`` is the component
-    of ``recipe`` whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
+    whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
     the runtime of ``live`` and closes the record store.
     """
     # The dispatcher and the public app load only for the lifecycle profile.
-    from reef.api.app import create_app
-    from reef.control.dispatcher import Dispatcher
+    from reef.control.api.app import create_app
+    from reef.control.assembly import assemble_dispatcher
 
     coordination = memory_coordination()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=phase / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
-        recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
         async with serving(run, app) as client:
@@ -2645,16 +2638,10 @@ async def public_app(
 
 
 async def qualify_lifecycle(run: Run) -> None:
-    # The recipes of the two scenarios load only for this profile.
-    from tests.support.harness_jobs import with_harness_component
-    from tests.support.policy_recipe import TestPolicyRecipe
-    from tests.support.runtime_stubs import StubFacts
+    # The harness component loads only for this profile.
+    from tests.support.harness_jobs import deployed_live
 
-    from reef.control.recipe.harness import HarnessEvolutionRecipe
-    from reef.evaluation.harness import EvaluationSettings
     from reef.harness.sync import HARNESS_COMPONENT
-    from reef.harness.tree import HarnessTree
-    from reef.train.harness_backend.settings import EvolutionSettings
 
     native, provider = run.native, run.provider
     assert revision_of(native) != revision_of(provider), "the checkpoints A and B have the same weights"
@@ -2667,8 +2654,8 @@ async def qualify_lifecycle(run: Run) -> None:
     weight_phase.mkdir()
     trainer = SeededWeights(native.directory)
     # The app runs every service, so its process holds the training component beside the facts of its backend.
-    weight_live = LiveObjects(runtime=runtime, training_component=trainer, training_facts=StubFacts(trainer))
-    async with public_app(run, weight_phase, TestPolicyRecipe(), weight_live, WEIGHTS_COMPONENT) as weight_checks:
+    weight_live = LiveObjects(runtime=runtime, training=trainer)
+    async with public_app(run, weight_phase, weight_live, WEIGHTS_COMPONENT) as weight_checks:
         weight_ids = await weight_checks.native_weights(runtime, slots, native, provider)
     assert not trainer.submitted, f"the weight scenario submitted {len(trainer.submitted)} training jobs"
     run.report.passed("the weight scenario submitted no training job")
@@ -2691,19 +2678,12 @@ async def qualify_lifecycle(run: Run) -> None:
     successor_tree = harness_phase / "successor"
     successor_tree.mkdir(parents=True)
     (successor_tree / "rules.md").write_text("Harness B.\n", encoding="utf-8")
-    harness_recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(state_dir=str(harness_phase / "harness"), binary="/bin/false"),
-        evaluation_settings=EvaluationSettings(policy="none"),
-        seed=HarnessTree({"rules.md": "Harness A.\n"}),
-    )
-    # The evaluation policy is none, so the harness training component takes no scorer.
-    harness_live = with_harness_component(
-        harness_recipe,
-        NoTraining(),
-        score=None,
+    # The harness training component gets no training request, so it runs no job.
+    harness_live = deployed_live(
         live=LiveObjects(runtime=InferenceProxyRuntime(base_url=provider_url, model_path=PROVIDER_MODEL)),
+        harness={"state_dir": str(harness_phase / "harness"), "binary": "/bin/false"},
     )
-    async with public_app(run, harness_phase, harness_recipe, harness_live, HARNESS_COMPONENT) as harness_checks:
+    async with public_app(run, harness_phase, harness_live, HARNESS_COMPONENT) as harness_checks:
         harness_ids = await harness_checks.harness_artifacts(provider_url, provider, successor_tree)
     harness_records = harness_checks.stored_records(harness_phase)
 
@@ -2910,8 +2890,8 @@ def routing_policy(run: Run, engines: Engines) -> tuple[dict[str, Any], str, str
 
 async def qualify_routing(run: Run) -> None:
     # The routed one-process app, its dispatcher and the router's deployment code load only for this profile.
-    from reef.api.app import create_app
-    from reef.control.dispatcher import build_default_dispatcher
+    from reef.control.api.app import create_app
+    from reef.control.assembly import assemble_dispatcher
     from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
     from reef.routing.managed.renderer import (
         MANAGEMENT_TOKEN_ENV,
@@ -3012,11 +2992,11 @@ async def qualify_routing(run: Run) -> None:
         credential_environment={COMPONENT_TOKEN_ENV: run.credentials.inference},
         timeout_s=INFERENCE_TIMEOUT_S,
     )
-    dispatcher = build_default_dispatcher(
+    dispatcher = assemble_dispatcher(
         local_artifact_dir=run.layout.dispatcher,
         scenario_storage=SQLiteScenarioStorage(run.layout.records),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
         app = create_app(
             dispatcher,
@@ -3076,55 +3056,85 @@ def base_facts(inputs: QualificationInputs) -> dict[str, Any]:
     )
     limitations = {
         "features": [
-            "the run writes served_models rows and traffic weights itself: control-plane publication is not "
-            "exercised, and two prepublished routes are not a public multi-artifact deployment",
+            (
+                "the run writes served_models rows and traffic weights itself: control-plane publication is not "
+                "exercised, and two prepublished routes are not a public multi-artifact deployment"
+            ),
             cache_counts,
         ],
         "routing": [
-            "the router runs as the run's own subprocess: no managed lifecycle, container, policy update or SIGHUP, "
-            "and no deployment-image validation",
-            "the native target is the component's engine with its base model and without request pinning: a "
-            "component that serves published weights forwards no OpenAI chat request",
+            (
+                "the router runs as the run's own subprocess: no managed lifecycle, container, policy update or SIGHUP, "
+                "and no deployment-image validation"
+            ),
+            (
+                "the native target is the component's engine with its base model and without request pinning: a "
+                "component that serves published weights forwards no OpenAI chat request"
+            ),
         ],
         "recovery": [
-            f"the runtime's watcher checks the engines every {WATCHER_INTERVAL_S:g} s; a deployment's runtime checks "
-            f"them every {HEALTH_INTERVAL_S:g} s",
+            (
+                f"the runtime's watcher checks the engines every {WATCHER_INTERVAL_S:g} s; a deployment's runtime checks "
+                f"them every {HEALTH_INTERVAL_S:g} s"
+            ),
             controlled_removal,
-            "the run writes served_models rows itself, also one for the startup load, which Reef never publishes: "
-            "control-plane publication and the public deployment lifecycle are not exercised",
+            (
+                "the run writes served_models rows itself, also one for the startup load, which Reef never publishes: "
+                "control-plane publication and the public deployment lifecycle are not exercised"
+            ),
             "no raw provider runs and no Reef service restarts: no split, and no claim about stored serving state",
             cache_counts,
         ],
         "lifecycle": [
-            "the two inference components of the weight scenario share the one GPU on purpose, each with its own "
-            "local Ray session and the engine's 0.2 memory fraction: no claim about GPU isolation, placement, "
-            "capacity or performance",
-            f"the serving worker may release A's component {CACHE_SECONDS + LIFECYCLE_INFERENCE_TIMEOUT_S:g} s after "
-            f"the update without A: {CACHE_SECONDS:g} s plus the runtime's request timeout, which the run sets to "
-            f"{LIFECYCLE_INFERENCE_TIMEOUT_S:g} s where a deployment's default is 300 s. No request of A is in "
-            "flight when its route ends, and the released component keeps its engines: the run shows no freed GPU "
-            "memory",
-            "the wait for A's release polls: A was bound at each poll before its stop was due, and the first poll "
-            "that found it released came after. The release is between two polls, and a poll reads the binding "
-            "before the clock: the run does not show that the release itself came after the stop was due",
-            "the third weight artifact of the capacity check is a copy of B's checkpoint with a marker file, which "
-            "no engine loads: a third artifact, not a third model, and no claim about a runtime with more components",
+            (
+                "the two inference components of the weight scenario share the one GPU on purpose, each with its own "
+                "local Ray session and the engine's 0.2 memory fraction: no claim about GPU isolation, placement, "
+                "capacity or performance"
+            ),
+            (
+                f"the serving worker may release A's component {CACHE_SECONDS + LIFECYCLE_INFERENCE_TIMEOUT_S:g} s after "
+                f"the update without A: {CACHE_SECONDS:g} s plus the runtime's request timeout, which the run sets to "
+                f"{LIFECYCLE_INFERENCE_TIMEOUT_S:g} s where a deployment's default is 300 s. No request of A is in "
+                "flight when its route ends, and the released component keeps its engines: the run shows no freed GPU "
+                "memory"
+            ),
+            (
+                "the wait for A's release polls: A was bound at each poll before its stop was due, and the first poll "
+                "that found it released came after. The release is between two polls, and a poll reads the binding "
+                "before the clock: the run does not show that the release itself came after the stop was due"
+            ),
+            (
+                "the third weight artifact of the capacity check is a copy of B's checkpoint with a marker file, which "
+                "no engine loads: a third artifact, not a third model, and no claim about a runtime with more components"
+            ),
             controlled_removal,
-            "the weight scenario has one such removal, of A's engines, while no request runs: not a fault of B's "
-            "component or of both. B's requests between A's refused requests show this run's outage only: no general "
-            "claim that a fault of one component leaves another alone, and no measure of how long a recovery takes "
-            "or how reliably it succeeds",
-            "A's weights are also the model that new engines start with: the runtime load ID that A's component "
-            "reports tells A's restored load from the startup load of the new engines, and A's words do not",
-            "the native components stop before the raw provider starts: the two scenarios never serve at the same "
-            "time",
-            "both harness artifacts answer from the raw provider's one model, B: the run shows the artifact IDs, "
-            "routes, traffic split and records of two artifacts, not two models, and nothing executes the harness "
-            "trees",
-            "each scenario has its own dispatcher and serving worker in the test process, with an in-memory "
-            "coordination store: no Reef service restarts, and no claim about stored serving state",
-            "the run starts no training: the weight scenario must submit no training job, and nothing asks the "
-            "harness scenario for an evolution step",
+            (
+                "the weight scenario has one such removal, of A's engines, while no request runs: not a fault of B's "
+                "component or of both. B's requests between A's refused requests show this run's outage only: no general "
+                "claim that a fault of one component leaves another alone, and no measure of how long a recovery takes "
+                "or how reliably it succeeds"
+            ),
+            (
+                "A's weights are also the model that new engines start with: the runtime load ID that A's component "
+                "reports tells A's restored load from the startup load of the new engines, and A's words do not"
+            ),
+            (
+                "the native components stop before the raw provider starts: the two scenarios never serve at the same "
+                "time"
+            ),
+            (
+                "both harness artifacts answer from the raw provider's one model, B: the run shows the artifact IDs, "
+                "routes, traffic split and records of two artifacts, not two models, and nothing executes the harness "
+                "trees"
+            ),
+            (
+                "each scenario has its own dispatcher and serving worker in the test process, with an in-memory "
+                "coordination store: no Reef service restarts, and no claim about stored serving state"
+            ),
+            (
+                "the run starts no training: the weight scenario must submit no training job, and nothing asks the "
+                "harness scenario for an evolution step"
+            ),
             cache_counts,
         ],
     }

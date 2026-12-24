@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
@@ -15,7 +17,24 @@ class GitClient:
 
     ``config`` maps Git config keys to values that every command reads, through Git's environment
     (``GIT_CONFIG_COUNT``), so a secret value, such as an authorization header, appears in no command line,
-    config file or error message.
+    config file or error message. ``config`` gives Git configuration only; it cannot set another variable
+    of a command's environment.
+
+    Each command runs with ``GIT_TERMINAL_PROMPT`` set to ``"0"`` by default, so git does not ask a terminal
+    for a credential: a service has no person to answer, and the command would wait without end. A missing
+    credential fails the command instead. The value of the process environment replaces the default, and
+    the environment of one call (``run``'s ``environment``) replaces both; a caller can restore prompting
+    only by naming ``GIT_TERMINAL_PROMPT`` in one of those two places.
+
+    A command in ``clone_dir`` uses the repository there or none: Git does not go on to a repository above it
+    (``GIT_CEILING_DIRECTORIES``), such as the checkout that holds Reef's state.
+
+    ``run`` returns the stripped standard output of a command that ends well. A command that ends with
+    another status, or that the system cannot start, raises ``ArtifactSourceError`` when the caller reads
+    a source (``source_error``) and ``ArtifactPublicationError`` otherwise. The message names the command
+    and the standard error of the command, or the system error when there is no standard error. With
+    ``timeout_s``, a command that takes longer is killed, with the transport processes that Git started, and
+    raises the same error.
     """
 
     def __init__(self, clone_dir: Path, config: Mapping[str, str] | None = None) -> None:
@@ -37,8 +56,20 @@ class GitClient:
         source_error: bool = False,
         input_text: str | None = None,
         environment: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
     ) -> str:
+        ceilings = [str(self.clone_dir.parent), *filter(None, [os.environ.get("GIT_CEILING_DIRECTORIES")])]
+        git_environment = {
+            "GIT_TERMINAL_PROMPT": "0",
+            **os.environ,
+            "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
+            **self.config_environment,
+            **(environment or {}),
+        }
+        error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
+            if timeout_s is not None:
+                return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment, input_text=input_text)
             return subprocess.run(
                 list(command),
                 cwd=cwd,
@@ -46,13 +77,44 @@ class GitClient:
                 capture_output=True,
                 text=True,
                 input=input_text,
-                env=(
-                    None
-                    if environment is None and not self.config_environment
-                    else {**os.environ, **self.config_environment, **(environment or {})}
-                ),
+                env=git_environment,
             ).stdout.strip()
-        except (OSError, subprocess.CalledProcessError) as exc:
-            stderr = getattr(exc, "stderr", "") or str(exc)
-            error = ArtifactSourceError if source_error else ArtifactPublicationError
-            raise error(f"command failed: {' '.join(command)}: {stderr.strip()}") from exc
+        except subprocess.CalledProcessError as exc:
+            raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise error(f"command failed: {' '.join(command)}: no answer in {timeout_s:g} seconds") from exc
+        except OSError as exc:
+            raise error(f"command failed: {' '.join(command)}: {exc}") from exc
+
+    @staticmethod
+    def run_within(
+        command: Sequence[str],
+        timeout_s: float,
+        *,
+        cwd: Path | None,
+        environment: Mapping[str, str],
+        input_text: str | None,
+    ) -> str:
+        """The stripped standard output of ``command``, which reads ``input_text``. Raise ``TimeoutExpired`` after
+        ``timeout_s`` seconds, and ``CalledProcessError`` for another status than 0. The command gets a process group of
+        its own, so a timeout also ends the process that Git started for the remote."""
+        with subprocess.Popen(
+            list(command),
+            cwd=cwd,
+            env=dict(environment),
+            stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as process:
+            try:
+                output, errors = process.communicate(input_text, timeout=timeout_s)
+            except BaseException:
+                # macOS answers PermissionError for a group whose leader ended just now.
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                raise
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, list(command), output, errors)
+        return output.strip()

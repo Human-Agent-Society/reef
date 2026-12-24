@@ -26,12 +26,18 @@ dependencies = [
     "huggingface_hub",
     # Harbor's environment contract backs reef.execution.sandbox; task directory rollouts, the task player and the
     # generator service play Harbor tasks with reef-eval.
-    "harbor>=0.25,<0.26",
+    "harbor==0.30.0",
+    "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
+    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Before 1.109.5 it loses text
+    # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832). From 1.115.0 it gives its logging worker an
+    # ``on_discard`` callback, which the Slime rollouts' thread logging worker passes on.
+    "litellm>=1.115.0",
     "pyyaml",
-    "reef-client>=0.5.0",
+    "reef-client>=0.19",
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
+    "tokenizers>=0.21",  # The prompt encoder of the token-native chat handlers (reef.inference.prompt_encoding).
     "tomli-w",
 ]
 
@@ -41,21 +47,20 @@ sglang = ["requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
 # Python-side vLLM adapter; install native vLLM in its GPU environment.
 vllm = ["requests", "ray[default]", "psutil>=5.9"]
 tinker = [
-    "tinker==0.39.2",
+    "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
-    "tinker-cookbook==0.7.0",
+    "tinker-cookbook==0.8.2",
     "jinja2>=3.1.0",
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
 # Reads s3:// sources of an artifact import (storage.artifact_sources).
-s3 = ["boto3"]
+# boto3 1.40.27 is the first that requires s3transfer 0.14, which has the errors that a failed download raises.
+s3 = ["boto3>=1.40.27"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
-# environment adds what its sandbox needs to build a task's image (dockerfile-parse). The e2b extra needs Harbor
-# 0.25 because Reef's E2B trial environment uses its sandbox timeout. Harbor 0.26 removes that attribute and the
-# template methods that the environment overrides (_create_template, _does_template_exist). e2b 2.61 adds the
-# idempotency key of a sandbox create call, which the environment sends.
-e2b = ["harbor[e2b]>=0.25,<0.26", "e2b>=2.61", "connectrpc>=0.11.1,<0.14"]
-modal = ["harbor[modal]", "modal>=1.6"]
+# environment adds what its sandbox needs to build a task's image (dockerfile-parse).
+# e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
+e2b = ["harbor[e2b]==0.30.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
+modal = ["harbor[modal]==0.30.0", "modal>=1.7"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [
@@ -97,8 +102,8 @@ dev = [
     # CI measures coverage against the [tool.coverage.report] floor below.
     "pytest-cov",
     # Runs the suite in parallel, as CI does (-n 8; addopts selects --dist worksteal).
-    "pytest-xdist==3.8.0",
-    "ruff==0.17.6",
+    "pytest-xdist==3.9.0",
+    "ruff==0.17.8",
 ]
 
 [dependency-groups]
@@ -129,7 +134,6 @@ fallback_version = "0.0.0.dev0"
 # declared dependency; the reef wheel must not ship its source.
 # `reef` is the shared machinery. The sibling `recipes` tree is a cookbook,
 # not package code, so neither its methods nor its runnable examples ship.
-# runtime/ intentionally contains only its five modules and executor/ (PEP 420).
 [tool.setuptools.packages.find]
 namespaces = true
 include = ["reef", "reef.*"]
@@ -137,6 +141,7 @@ include = ["reef", "reef.*"]
 [tool.setuptools.package-data]
 reef = [
     "harness/adapters/*/adapter.yaml",
+    "harness/adapters/pi/mcp.ts",
     "harness/adapters/codex/default_instructions.md",
     "harness/adapters/codex/bundled_models.json",
     "train/harness_backend/agent/protocol.md",
@@ -187,6 +192,12 @@ select = [
     "LOG",     # flake8-logging
     "N",       # pep8-naming
     "RUF",     # ruff
+    "ASYNC",   # flake8-async
+    "G",       # flake8-logging-format
+    "FURB",    # refurb
+    "PLW1509", # unsafe preexec_fn
+    "PLW1641", # __eq__ without __hash__
+    "PLW0603", # global statement
 ]
 ignore = [
     # E402: module-import-not-at-top-of-file
@@ -209,7 +220,7 @@ extend-immutable-calls = ["reef.control.recipe.config_fields.section_field", "re
 
 [tool.ruff.lint.per-file-ignores]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
-"tests/**/*.py" = ["N806", "PERF", "RUF012", "SIM108"]
+"tests/**/*.py" = ["ASYNC", "FURB", "G", "N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
 "reef/train/slime_backend/objectives/openclawrl/distillation.py" = ["N802", "N803", "N806"]
 "reef/train/slime_backend/objectives/openclawrl/vocab_parallel.py" = ["N802", "N803", "N806"]

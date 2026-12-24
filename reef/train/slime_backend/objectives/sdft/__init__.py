@@ -7,7 +7,3 @@ that runs a part.
 
 A job selects it with the ``objective`` parameter ``sdft``.
 """
-
-from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
-
-__all__ = ["SdftAlgorithm", "SdftSettings"]

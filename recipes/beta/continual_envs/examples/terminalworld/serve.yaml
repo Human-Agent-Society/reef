@@ -1,23 +1,28 @@
 # Continual environments on Slime: Qwen3.5-9B serves terminal traffic, the failed sessions of each window of the
 # traffic become Harbor tasks through the generation service, and the policy trains all its weights on them.
-# The traffic is a replay of TerminalWorld's tasks: their instructions are the requests of real terminal users, and a
-# judge scores each session with no verifier. The replay client tags each model call `x-reef-tag-source: traffic`
-# and reports the judge's score against the session's last call.
+# See recipes/beta/continual_envs/README.md, also for the tag and the report of each session of the traffic.
 # One Linux node with 8 GPUs of 80 GB (H100): 4 for the Megatron actor (TP2 with sequence parallelism, CP2), 3 for
 # Slime's rollout engines, and 1 for Reef's serving engine, which serves the traffic. Run it in the Reef image
-# (docker/README.md); the training rollouts and the oracle checks run in this host's Docker.
-# Supply REEF_TOKEN and REEF_ACCESS_TOKEN (a workspace access token of the Reef Platform with the scope
-# generators:write) through the shell. REEF_CONTINUAL_ENVS_STATE_DIR is where this deployment keeps its state, and
-# REEF_CONTINUAL_ENVS_MODEL_PATH a local copy of Qwen/Qwen3.5-9B. REEF_PLATFORM_URL is the Platform's URL, and
-# REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR name the generation spec and the generator of this run.
-# Start it, then mount the recipe file beside it on the scenario of the traffic:
+# (docker/README.md); the rounds, the checks and the training rollouts run in this host's Docker.
+# Supply REEF_TOKEN and GENERATION_ACCESS_TOKEN (a workspace access token of the Reef Platform with the scope
+# generators:write) through the shell. REEF_CONTINUAL_ENVS_STATE_DIR is where this deployment keeps its state.
+# Export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True too: without it, the trainer runs out of memory on a long
+# sample.
+# Start it, then run your copy of the recipe directory and of config.json, which name your Platform, on the scenario of
+# the traffic. REEF_CONTINUAL_ENVS_MODEL_PATH is a local copy of Qwen/Qwen3.5-9B:
 #   reef serve -c recipes/beta/continual_envs/examples/terminalworld/serve.yaml
-#   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
-# Export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True too: the trainer runs out of memory on a long sample without it.
+#   reef recipe run traffic my-continual-envs --model "$REEF_CONTINUAL_ENVS_MODEL_PATH" --config @config.json
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_CONTINUAL_ENVS_STATE_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: ${REEF_CONTINUAL_ENVS_STATE_DIR}/stack
   # The serving engine loads the model, and Slime starts its actor and rollout engines, before /healthz answers.
   ready-timeout: 3600
@@ -32,10 +37,6 @@ inference:
     # A 64K window: a session ends at a history of 65536 - 16384 tokens, since SGLang refuses a longer prompt.
     context-length: 65536
     attention-backend: flashinfer
-# The generator of the generated-task stage. The tasks come from the generation service of the Platform, and
-# the generator checks them itself on this host.
-generator:
-  tasks-root: ${REEF_CONTINUAL_ENVS_STATE_DIR}/tasks
 training:
   backend: slime
   ready-timeout: 3600

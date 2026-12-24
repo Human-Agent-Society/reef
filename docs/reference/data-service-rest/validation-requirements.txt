@@ -1,0 +1,4 @@
+jsonschema==4.26.0
+openapi-spec-validator==0.7.2
+PyYAML==6.0.4
+referencing==0.36.2

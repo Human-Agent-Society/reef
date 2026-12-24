@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.core.activation import ActivationRule
-from reef.core.reports import Report
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.protocol.reports import Report
 from reef.storage.coordination.served_models import ServedModels
 from reef.train.component import TrainingComponent
 
@@ -36,6 +37,11 @@ class ScenarioBinding:
     #: The model that the root of a scenario that names no model holds (``root_model`` of the deployment's default
     #: start), or None when that root names none, as a record-only root does.
     default_model: str | None = None
+    #: The components that the scenario trains on training requests alone, each with the names of the built-in
+    #: objectives of its backend, or None for a backend that states none (``TrainingBackendFacts.builtin_algorithms``).
+    #: Empty for a scenario that trains by a recipe, or trains nothing. With several, each request trains one of them
+    #: (``reef.control.ingest.routed_component``).
+    request_objectives: Mapping[str, frozenset[str] | None] = field(default_factory=dict)
 
 
 def activate_snapshot(

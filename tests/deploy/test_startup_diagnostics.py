@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
@@ -12,7 +9,6 @@ from typing import NoReturn
 import pytest
 import yaml
 
-import reef
 from reef.cli import main as cli_main
 from reef.core.config import config_option
 from reef.deploy import orchestrator
@@ -23,7 +19,7 @@ from reef.inference.registry import RuntimeFactory
 
 
 @pytest.fixture
-def idle_stack(monkeypatch):
+def idle_stack(monkeypatch, clean_environment):
     class Stack:
         exit_code = 0
 
@@ -41,9 +37,6 @@ def idle_stack(monkeypatch):
 
     monkeypatch.setattr(orchestrator, "_Stack", Stack)
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
 def _report(raw, overrides, path):
@@ -79,7 +72,7 @@ def test_command_line_startup_reports_environment_and_flag_sources(monkeypatch):
     lines = startup_report(base, resolved, overrides, environ=environ, from_file=False)
     assert "  inference.upstream-url = http://localhost:8000  (environment)" in lines
     assert "  reef.port = 9001  (command line)" in lines
-    assert "  reef.token = ****  (environment)" in lines
+    assert '  reef.tokens = ["****"]  (environment)' in lines
     assert "env-secret" not in "\n".join(lines)
 
 
@@ -157,7 +150,7 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     monkeypatch.setattr(orchestrator, "_Stack", must_not_run)
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "stack.yaml"
-    path.write_text(yaml.safe_dump({"reef": {"token": "file-secret"}, "inference": {"backend": "sglang"}}))
+    path.write_text(yaml.safe_dump({"reef": {"tokens": ["file-secret"]}, "inference": {"backend": "sglang"}}))
     with pytest.raises(SystemExit) as result:
         cli_main(["serve", "-c", str(path), "--print-config", "--reef.port", "9000"])
     assert result.value.code == 0
@@ -166,36 +159,67 @@ def test_print_config_lists_every_setting_and_starts_nothing(tmp_path, monkeypat
     assert lines[0] == f"config: {path}"
     assert "  reef.port = 9000  (command line)" in lines
     assert "  inference.backend = sglang  (file)" in lines
-    assert "  reef.token = ****  (file)" in lines
+    assert '  reef.tokens = ["****"]  (file)' in lines
     assert "  reef.ready-timeout = 30  (default)" in lines
     assert "  inference.timeout-s = 300.0  (default)" in lines
     assert "file-secret" not in output.out + output.err
+    # The report on stdout names the source; the log on stderr does not repeat it.
+    assert "config: " not in output.err
     assert not (tmp_path / ".reef").exists()
 
 
-def test_print_config_for_a_provider_needs_no_training_imports(tmp_path):
-    (tmp_path / "sitecustomize.py").write_text(
-        "import sys\n"
-        "class NoTrainingImports:\n"
-        "    def find_spec(self, fullname, path=None, target=None):\n"
-        "        if fullname.split('.')[0] in {'torch', 'slime', 'ray', 'sglang', 'megatron'}:\n"
-        "            raise RuntimeError('unexpected training import: ' + fullname)\n"
-        "sys.meta_path.insert(0, NoTrainingImports())\n"
-    )
-    env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(Path(reef.__file__).resolve().parents[1])))
-    completed = subprocess.run(
-        [sys.executable, "-m", "reef.cli", "serve", "--provider", "ollama", "--print-config"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.splitlines()[0] == "config: command line"
-    assert "  inference.upstream-url = http://127.0.0.1:11434  (command line)" in completed.stdout
-    assert "  inference.upstream-api-key = ****  (command line)" in completed.stdout
+@pytest.mark.parametrize(("apis", "api"), [(["responses"], "responses"), (["responses", "openai"], "openai")])
+def test_the_report_shows_the_values_that_derive_from_other_settings_with_the_rule(tmp_path, apis, api):
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-apis": apis, "timeout-s": 20}}
+    lines = _report(raw, None, tmp_path / "serve.yaml")
+    rule = "openai when inference.upstream-apis has it, else the first entry of that list"
+    assert f"  inference.upstream-api = {api}  (automatic: {rule})" in lines
+    assert "  inference.retry-timeout-s = 20.0  (automatic: the value of inference.timeout-s)" in lines
+
+
+@dataclass(frozen=True)
+class PortSettings:
+    port: int = config_option(7000)
+    upstream_api: str = config_option("none")
+
+
+class PortRuntime(RuntimeFactory):
+    """A runtime whose settings have the names of service settings; it builds no runtime."""
+
+    kind = "port"
+
+    def config_type(self):
+        return PortSettings
+
+    def __call__(self, config, model_path, recipe_config, environ):
+        raise NotImplementedError
+
+
+def test_a_runtime_setting_does_not_report_the_service_setting_of_the_same_name(tmp_path):
+    raw = {
+        "reef": {"port": 9000},
+        "inference": {
+            "runtime": {"type": "tests.deploy.test_startup_diagnostics:PortRuntime"},
+            "upstream-apis": ["responses"],
+        },
+    }
+    resolved, _ = resolve_deployment_config(raw, None, tmp_path / "stack.yaml")
+    lines = startup_report(raw, resolved, {}, environ={}, from_file=True, include_defaults=True)
+    assert "  inference.runtime.port = 7000  (default)" in lines
+    assert "  inference.runtime.upstream-api = none  (default)" in lines
+    assert "  reef.port = 9000  (file)" in lines
+
+
+@pytest.mark.usefixtures("idle_stack")
+def test_print_config_for_a_provider_reports_what_the_provider_stands_for(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as result:
+        cli_main(["serve", "--provider", "ollama", "--print-config"])
+    assert result.value.code == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "config: command line"
+    assert "  inference.upstream-url = http://127.0.0.1:11434  (command line)" in lines
+    assert "  inference.upstream-api-key = ****  (command line)" in lines
     assert not (tmp_path / ".reef").exists()
 
 

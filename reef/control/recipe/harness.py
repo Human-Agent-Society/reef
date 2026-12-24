@@ -11,14 +11,14 @@ and limits in the job's parameters (``HarnessJobSettings``), and the component
 builds the method, the scorer and the selection policy of each job.
 
 A recipe file uses this class and names the method in ``evolution.method``: a built-in method by its name
-(``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``gepa``), or any
-``reef.train.harness_backend.HarnessAlgorithm`` by its reference::
+(``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``reefine``), or any
+``reef.train.harness_backend.contract.HarnessAlgorithm`` by its reference::
 
     evolution:
       seed: seed/
       method:
-        module: gepa                      # or methods.add_tool:AddTool
-        config: {minibatch_size: 3}
+        module: methods.add_tool:AddTool  # or the name of a built-in method
+        config: {max_tools: 3}
       evaluation:
         tasks: [...]
         scorer: methods.scoring:ExactAnswer
@@ -30,7 +30,7 @@ A recipe whose control is its own is a subclass that names one class for each se
         report = ScoredRolloutReport     # control: what a report holds
         samples = ReportSamples          # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
-        algorithm = "gepa"               # training: the method's built-in name, or its HarnessAlgorithm class
+        algorithm = AddTool              # training: the HarnessAlgorithm class, or a built-in method's name
         evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
 
 The first three have these defaults. The method takes part in the recipe's checks: the recipe asks its
@@ -44,26 +44,27 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from reef.artifact.repository import DefaultStart
+from reef.artifact.backend import DefaultStart
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
-from reef.core.evaluation import Evaluation
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.plugins import PluginConfigError, PluginReference
-from reef.core.reports import Report, ScoredRolloutReport
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
-from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import EvaluationSettings, PublicationPolicy, policy_name_of
+from reef.evaluation.harness.policy import PublicationPolicy, policy_name_of
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, DescriptorError
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.sync import HARNESS_COMPONENT
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
+from reef.protocol.evaluation.selection import Evaluation
+from reef.protocol.reports import Report
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.samples.base import Samples
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.contract import HarnessAlgorithm
@@ -76,7 +77,6 @@ from reef.train.harness_backend.settings import (
 )
 from reef.train.jobs.base import Jobs
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings, TrainTaskJobData
-from reef.train.objectives import class_reference
 
 
 def evolution_section(sections: Mapping[str, Settings]) -> EvolutionSettings:
@@ -160,9 +160,10 @@ class HarnessEvolutionRecipe(Recipe):
     jobs: ClassVar[type[Jobs]] = TraceJobData
 
     algorithm: ClassVar[str | type[HarnessAlgorithm] | None] = None
-    """Training: the method whose ``run`` makes the tree of each step: a built-in method's name, such as ``gepa``,
-    or a ``HarnessAlgorithm`` class. None leaves the method to the config's ``evolution.method``. The method is the
-    default of ``evolution.method``; a config gives the method's own settings in ``evolution.method.config``."""
+    """Training: the method whose ``run`` makes the tree of each step: a built-in method's name, such as
+    ``reefine``, or a ``HarnessAlgorithm`` class. None leaves the method to the config's ``evolution.method``. The
+    method is the default of ``evolution.method``; a config gives the method's own settings in
+    ``evolution.method.config``."""
 
     evaluation: ClassVar[type[Evaluation] | None] = None
     """Evaluation, a step of each job in the training service, after the method: the ``Evaluation`` class that
@@ -214,8 +215,6 @@ class HarnessEvolutionRecipe(Recipe):
             HarnessAlgorithm.referenced_class(method).check_recipe(method.config, descriptor, self.evaluation_settings)
         except (PluginConfigError, ValueError) as exc:
             raise RecipeConfigError(str(exc)) from exc
-        # The activation section's review_kinds name parts of this tree; a name the tree lacks is refused here.
-        self.activation_rule()
         seed_problems = validate_tree(self.seed, descriptor).problems
         if seed_problems:
             raise RecipeConfigError(f"evolution.seed fails validation: {'; '.join(seed_problems)}")
@@ -277,7 +276,8 @@ class HarnessEvolutionRecipe(Recipe):
 
     def runs_offline(self) -> bool:
         """Whether the jobs roll out the imported train tasks (``TrainTaskJobData``)."""
-        return issubclass(self.stages().jobs.plugin_class, TrainTaskJobData)
+        jobs = self.stages().jobs
+        return isinstance(jobs, PluginReference) and issubclass(jobs.plugin_class, TrainTaskJobData)
 
     def job_settings(self) -> HarnessJobSettings:
         """What each job of the recipe runs with: the method, the evaluation section, the limits, the recipe's
@@ -324,7 +324,13 @@ class HarnessEvolutionRecipe(Recipe):
         ``buffer-size`` other than it; or ``evolution.method`` names no method.
         """
         stages = super().stages()
+        if stages.source is not None:
+            raise RecipeConfigError(
+                "a harness recipe names no recipe source: pipeline.source is for the stages of a weight recipe"
+            )
         jobs = stages.jobs
+        if not isinstance(jobs, PluginReference):
+            raise RecipeConfigError("a harness recipe's jobs class is an installed class")
         stage_class = jobs.plugin_class
         if not issubclass(stage_class, TraceJobData):
             return stages
@@ -353,26 +359,6 @@ class HarnessEvolutionRecipe(Recipe):
             }
             config["job_samples"] = job_samples
         return replace(stages, jobs=replace(jobs, config=config))
-
-    def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
-        """The rule ``Recipe.activation_rule`` names, with the adapter's parts checked. It reads the recipe's
-        configuration and the adapter's descriptor, and no live object.
-
-        Under ``always``, every name in ``review_kinds`` must be a part of the adapter's tree, and a change to a
-        part with ``review: true`` also waits for a person. ``RecipeConfigError`` for a name the tree does not have.
-        """
-        rule = super().activation_rule(reference)
-        if not isinstance(rule, AlwaysActivate):
-            return rule
-        layout = get_adapter(self.adapter).layout
-        unknown = sorted(rule.review_kinds - set(layout.parts))
-        if unknown:
-            raise RecipeConfigError(
-                f"activation.config.review_kinds names {', '.join(unknown)}, not a part of the "
-                f"{self.adapter} tree: {', '.join(layout.parts)}"
-            )
-        reviewed = frozenset(name for name, part in layout.parts.items() if part.review)
-        return AlwaysActivate(rule.review_kinds | reviewed)
 
     def default_start(self) -> DefaultStart:
         """The seed tree, which a new scenario's root snapshot holds unless an artifact item starts it.

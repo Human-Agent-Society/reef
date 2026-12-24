@@ -3,18 +3,18 @@
 An ``activation`` section has this shape::
 
     activation:
-      module: always            # or never, evaluated, or a package.module:ClassName
+      module: evaluated         # or always, never, or a package.module:ClassName
       config:
-        review_kinds: [skill]
+        min_mean_score: 0.8
 
-- ``always`` (``AlwaysActivate``) activates every new artifact, except a harness tree that changes a reviewed
-  kind: a kind in ``review_kinds``. A harness recipe adds the parts its adapter always reviews. It is the
-  default.
+The rule alone decides, for a harness as for weights: what an artifact changes plays no role.
+
+- ``always`` (``AlwaysActivate``) activates every new artifact. It is the default.
 - ``never`` (``NeverActivate``) activates none; a person sets what the scenario serves
   (``served`` of ``POST /reef/scenarios/{scenario}/update``).
 - ``evaluated`` (``EvaluatedActivation``) activates an artifact once an evaluation of it finishes with a
-  ``mean_score`` of at least ``min_mean_score``. The scenario's ``artifact_evaluation`` settings evaluate each
-  new artifact.
+  ``mean_score`` of at least ``min_mean_score``. With ``min_scored_share``, at least that share of the evaluation's
+  rollouts must also have a score. The scenario's ``artifact_evaluation`` settings evaluate each new artifact.
 
 A scenario can select one of the built-in rules above for itself, in the mapping form
 (``ScenarioSettings.activation``). This rule replaces the deployment's rule for that scenario. The setting comes
@@ -25,45 +25,26 @@ that the service imports.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from typing import Any, Self
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
-from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 class AlwaysActivate(ActivationRule):
-    """Activate every new artifact, except a harness tree that changes a reviewed kind.
+    """Activate every new artifact.
 
-    Values: ``review_kinds`` is a frozenset of non-empty node kind names. Operations: ``activates(made)`` is true
-    exactly when ``made.changed_kinds`` has no kind in ``review_kinds``;
-    ``activates_evaluated`` is false. Purpose: the ``always`` activation section, and the rule when there is no
-    section.
+    Operations: ``activates`` and ``accepts`` are true, and ``activates_evaluated`` is false. Purpose: the ``always``
+    activation section, which takes no config, and the rule when there is no section.
     """
 
-    def __init__(self, review_kinds: frozenset[str] = frozenset()) -> None:
-        if not isinstance(review_kinds, frozenset) or any(
-            not isinstance(kind, str) or not kind for kind in review_kinds
-        ):
-            raise ValueError("review_kinds is a set of non-empty node kind names")
-        self.review_kinds = review_kinds
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        unknown = sorted(set(config) - {"review_kinds"})
-        if unknown:
-            raise PluginConfigError(f"the always activation takes only review_kinds, not {unknown}")
-        kinds = config.get("review_kinds", [])
-        if isinstance(kinds, str) or not isinstance(kinds, list):
-            raise PluginConfigError("activation.config.review_kinds must be a list of node kind names")
-        try:
-            return cls(frozenset(kinds))
-        except ValueError as exc:
-            raise PluginConfigError(f"activation.config.{exc}") from exc
-
     def activates(self, made: MadeArtifact) -> bool:
-        return not (made.changed_kinds & self.review_kinds)
+        return True
 
     def accepts(self, scores: VersionScores) -> bool:
         return True
@@ -86,30 +67,41 @@ class NeverActivate(ActivationRule):
 class EvaluatedActivation(ActivationRule):
     """Activate an artifact once an evaluation of it finishes with a ``mean_score`` of at least ``min_mean_score``.
 
-    Values: ``min_mean_score`` is a finite number. Operations: ``activates`` is false.
+    Values: ``min_mean_score`` is a finite number. ``min_scored_share`` is a number from 0 to 1; 0, the default,
+    sets no limit. Operations: ``activates`` is false.
     ``activates_evaluated(artifact_id, evaluation)`` is true exactly when ``evaluation.mean_score`` is not None
-    and at least ``min_mean_score``. An evaluation whose rollouts all failed has no mean score, so it activates
-    nothing. ``accepts(scores)`` is the same condition on ``scores.mean_score``. Purpose: the ``evaluated``
-    activation section.
+    and at least ``min_mean_score``, and ``evaluation.scores.scored_share()`` is at least ``min_scored_share``. An
+    evaluation whose rollouts all failed has no mean score, so it activates nothing. ``accepts(scores)`` is the
+    same condition on the candidate's scores. Purpose: the ``evaluated`` activation section.
     """
 
     sides = ("candidate",)
 
-    def __init__(self, min_mean_score: float) -> None:
+    def __init__(self, min_mean_score: float, min_scored_share: float = 0.0) -> None:
         if (
             isinstance(min_mean_score, bool)
             or not isinstance(min_mean_score, (int, float))
             or not math.isfinite(min_mean_score)
         ):
             raise ValueError("min_mean_score is a finite number")
+        if (
+            isinstance(min_scored_share, bool)
+            or not isinstance(min_scored_share, (int, float))
+            or not 0 <= min_scored_share <= 1
+        ):
+            raise ValueError("min_scored_share is a number from 0 to 1")
         self.min_mean_score = float(min_mean_score)
+        self.min_scored_share = float(min_scored_share)
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        if set(config) != {"min_mean_score"}:
-            raise PluginConfigError("the evaluated activation takes exactly min_mean_score")
+        if "min_mean_score" not in config or set(config) - {"min_mean_score", "min_scored_share"}:
+            raise PluginConfigError("the evaluated activation takes min_mean_score, and optionally min_scored_share")
         try:
-            return cls(config["min_mean_score"])
+            # Without min_scored_share, the rule is built with one argument, as a subclass may expect.
+            if "min_scored_share" not in config:
+                return cls(config["min_mean_score"])
+            return cls(config["min_mean_score"], config["min_scored_share"])
         except ValueError as exc:
             raise PluginConfigError(f"activation.config.{exc}") from exc
 
@@ -117,14 +109,108 @@ class EvaluatedActivation(ActivationRule):
         return False
 
     def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
-        return self.meets_threshold(evaluation.mean_score)
+        return self.meets_threshold(evaluation.mean_score) and self.has_scored_share(evaluation.scores)
 
     def accepts(self, scores: VersionScores) -> bool:
-        return self.meets_threshold(scores.mean_score)
+        if scores.candidate is None:
+            return False
+        return self.meets_threshold(scores.mean_score) and self.has_scored_share(scores.candidate)
 
     def meets_threshold(self, score: float | None) -> bool:
         """Whether the evaluation has a score at or above the threshold."""
         return score is not None and score >= self.min_mean_score
+
+    def has_scored_share(self, scores: RolloutScores) -> bool:
+        """Whether enough of the rollouts of ``scores`` have a score."""
+        return scores.scored_share() >= self.min_scored_share
+
+    def decided_outcome(
+        self,
+        total: int,
+        ended_scores: Sequence[float | None],
+        *,
+        score_bounds: tuple[float, float] | None = (0.0, 1.0),
+    ) -> Literal["pass", "fail"] | None:
+        """Return ``"pass"`` or ``"fail"`` when remaining rollouts cannot change this rule's decision, else None.
+
+        ``None`` entries in ``ended_scores`` represent failed (unscored) rollouts. When ``min_scored_share`` is
+        already unreachable, returns ``"fail"`` for any score range. When ``score_bounds`` is ``None``, only
+        ``min_scored_share`` is checked and no bound is assumed for ``min_mean_score``. Otherwise uses
+        ``score_bounds`` (default ``(0.0, 1.0)``) and falls back to ``None`` if any observed score lies outside
+        those bounds.
+        """
+        if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+            raise ValueError(f"total must be a positive integer, got {total!r}")
+        if len(ended_scores) > total:
+            raise ValueError(f"ended_scores length {len(ended_scores)} exceeds total {total}")
+        if score_bounds is not None:
+            low, high = score_bounds
+            if (
+                isinstance(low, bool)
+                or isinstance(high, bool)
+                or not isinstance(low, int | float)
+                or not isinstance(high, int | float)
+                or not math.isfinite(low)
+                or not math.isfinite(high)
+                or low > high
+            ):
+                raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
+
+        scored: list[float] = []
+        n_failed = 0
+        out_of_bounds = False
+        for value in ended_scores:
+            if value is None:
+                n_failed += 1
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"observed score must be a finite number or None, got {value!r}")
+            score = float(value)
+            scored.append(score)
+            if score_bounds is not None and (score < score_bounds[0] or score > score_bounds[1]):
+                out_of_bounds = True
+
+        n_scored = len(scored)
+        if (total - n_failed) / total < self.min_scored_share:
+            return "fail"
+        if score_bounds is None or out_of_bounds:
+            return None
+
+        low, high = score_bounds
+        remaining = total - len(ended_scores)
+        s_sum = math.fsum(scored)
+        s_sum_exact = sum((Fraction(score) for score in scored), Fraction(0))
+        low_exact = Fraction(float(low))
+        high_exact = Fraction(float(high))
+        if n_scored > 0 and n_scored / total >= self.min_scored_share:
+            worst_remaining = (
+                s_sum / n_scored
+                if remaining == 0
+                else math.nextafter(float((s_sum_exact + remaining * low_exact) / (n_scored + remaining)), -math.inf)
+            )
+            if min(s_sum / n_scored, worst_remaining) >= self.min_mean_score:
+                return "pass"
+
+        # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
+        k = max(0, int(self.min_scored_share * total) - n_scored - 1)
+        while k <= remaining and (n_scored + k == 0 or (n_scored + k) / total < self.min_scored_share):
+            k += 1
+        if k > remaining:
+            return "fail"
+        best_k = (
+            s_sum / n_scored
+            if k == 0
+            else math.nextafter(float((s_sum_exact + k * high_exact) / (n_scored + k)), math.inf)
+        )
+        best_remaining = (
+            s_sum / n_scored
+            if remaining == 0
+            else math.nextafter(float((s_sum_exact + remaining * high_exact) / (n_scored + remaining)), math.inf)
+        )
+        best_possible = max(best_k, best_remaining)
+        if best_possible < self.min_mean_score:
+            return "fail"
+        return None
 
 
 class EvaluationActivation(ActivationRule):
@@ -201,7 +287,8 @@ def scenario_activation_reference(value: object) -> PluginReference:
     ``PluginConfigError`` for any other value, also for a ``package.module:ClassName``. Raise it also when the rule
     refuses the config.
     """
-    if not isinstance(value, Mapping) or value.get("module") not in BUILT_IN_RULES:
+    module = value.get("module") if isinstance(value, Mapping) else None
+    if not isinstance(module, str) or module not in BUILT_IN_RULES:
         raise PluginConfigError(f"activation must be an object whose module is one of {', '.join(BUILT_IN_RULES)}")
     return activation_reference(value)
 
@@ -210,14 +297,36 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     """The JSON form ``{"module", "config"}`` of the rule that ``reference`` names.
 
     ``module`` is the name of a built-in rule, or the ``package.module:ClassName`` of a rule class of your own.
-    A None ``reference`` is ``always``, the default rule.
+    ``config`` is the config of ``reference``, but without a ``min_scored_share`` of 0 for ``evaluated``: that is
+    the default, and a Reef without the setting reads the rule. A None ``reference`` is ``always``, the default rule.
     """
     if reference is None:
         return {"module": "always", "config": {}}
     plugin_class = ActivationRule.referenced_class(reference)
     names = {rule_class: name for name, rule_class in BUILT_IN_RULES.items()}
-    module = names.get(plugin_class, f"{plugin_class.__module__}:{plugin_class.__qualname__}")
-    return {"module": module, "config": dict(reference.config)}
+    module = names.get(plugin_class, class_reference(plugin_class))
+    config = dict(reference.config)
+    if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
+        config.pop("min_scored_share")
+    return {"module": module, "config": config}
+
+
+def built_in_setting(rule: ActivationRule) -> dict[str, object]:
+    """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
+
+    Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``, because a
+    scenario cannot store it.
+    """
+    config: dict[str, object] = {}
+    if type(rule) is EvaluatedActivation:
+        config.update(min_mean_score=rule.min_mean_score, min_scored_share=rule.min_scored_share)
+    elif type(rule) not in (AlwaysActivate, NeverActivate):
+        decides = rule.evaluation if isinstance(rule, EvaluationActivation) else rule
+        raise PluginConfigError(
+            f"the activation rule {class_reference(type(decides))} is none of {', '.join(BUILT_IN_RULES)}, so a "
+            "scenario cannot store it"
+        )
+    return activation_setting(PluginReference(type(rule), config))
 
 
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
@@ -225,6 +334,23 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     if reference is None:
         return AlwaysActivate()
     return ActivationRule.referenced_class(reference).from_config(reference.config)
+
+
+def check_rule_can_activate(rule: ActivationRule) -> None:
+    """Raise ``PluginConfigError`` when ``rule`` reads scores (``reads_scores``) but keeps the default
+    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and use no result. The
+    contract of ``ActivationRule`` excludes such a rule, whatever its ``activates`` answers.
+
+    A mount and a new ``activation`` setting check it. A scenario that stored such a rule still loads and serves
+    (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
+    """
+    if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
+        name = type(rule).__name__
+        raise PluginConfigError(
+            f"{name} activates no version after its evaluation: it reads scores (sides is {rule.sides!r}), but it does "
+            "not override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or "
+            f"make {name} an Evaluation, which decides in accepts"
+        )
 
 
 __all__ = [
@@ -236,5 +362,7 @@ __all__ = [
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "built_in_setting",
+    "check_rule_can_activate",
     "scenario_activation_reference",
 ]

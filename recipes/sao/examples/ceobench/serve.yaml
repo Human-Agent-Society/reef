@@ -12,7 +12,7 @@
 # left) and the discounted changes of the weeks after it, scaled against the
 # weeks before (harness/report.py). A global batch size of 8 trains about a week of decision turns per step
 # (the SAO example trains one rollout per step; the paper trains 128), and
-# recipe.yaml's recipe.algorithm.max-artifact-lag admits the turns of a week that earlier steps have aged.
+# max_artifact_lag of config.json admits the turns of a week that earlier steps have aged.
 #
 # Context: a CEO-Bench week is one conversation whose tool outputs accumulate
 # until the agent calls next-week, and the agent reads the benchmark's docs
@@ -33,16 +33,25 @@
 # two frozen 27B bases at TP4 fit beside one step's activations), the critic
 # checkpoints every eighth commit, and a step trains 8 decision turns (the
 # harness reports only the turns that changed the company, a few per week),
-# so training keeps pace with the game (about a week of play per step). Paths are the
-# container's; run.sh mounts the model directory and the run directory. Once the stack is healthy, run.sh mounts
-# recipe.yaml, the recipe file of the sao algorithm, on the rollout's scenario
-# (reef scenario mount <scenario> recipe.yaml).
+# so training keeps pace with the game (about a week of play per step). run.sh mounts the model directory, and the
+# run directory (RUN_DIR) at its path on the host: the host's Docker reads the files of each recipe round there. Once
+# the stack is healthy, run.sh runs the recipe directory recipes/sao/recipe on the rollout's scenario, with the Slime
+# job options of config.json. Its learning rates are for adapters: ten times the paper's full-parameter values, at the
+# paper's 5:1 critic-to-policy ratio.
 
 reef:
   ready-timeout: 3600
-  host: 0.0.0.0                        # the task container reaches Reef by LAN address
+  host: 0.0.0.0                        # the rounds' containers and the host reach Reef by LAN address
   port: 28900
-  token: ${REEF_TOKEN}                 # run.sh mints one per run
+  tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run
+  run-dir: ${RUN_DIR}/run
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${RUN_DIR}/recipe-sources
+  # Each round of the recipe runs in a container of the host's Docker and reaches Reef here.
+  recipe-api-url: ${REEF_SERVICE_URL:?}
 inference:
   timeout-s: 7200
   # A two-GPU tensor-parallel rollout engine beside the four actor GPUs.
@@ -58,7 +67,7 @@ inference:
     mem-fraction-static: "0.5"
     disable-prefill-cuda-graph: true
     cuda-graph-max-bs-decode: "128"
-  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.plugins.inference_runtime:SGLangInferenceHandler
   handler-config:
     tool_call_parser: qwen3_coder
     # The bash agent pins temperature 1.0 and the completion budget on every
@@ -75,15 +84,16 @@ training:
   # actor step, a checkpoint save, and a weight publish.
   timeout-s: 14400
   config:
-    checkpoint_dir: /var/lib/reef/checkpoints
+    checkpoint_dir: ${RUN_DIR}/checkpoints
     checkpoint_retention:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
       policy: latest
   # SAO algorithm as slime flags: --use-critic creates the value-model group;
   # the algorithm spec sets the skip-observation GAE and hard-masked DIS hook
-  # paths. recipe.yaml sets the value-model hyperparameters: the paper's (critic lr 5e-6 against the
-  # 1e-6 policy lr) except the critic-only warm-up, two commits here.
+  # paths. config.json sets the value-model hyperparameters. Its critic-only warm-up is two steps, not the
+  # paper's ten: the value model starts from critic-init below (an earlier rollout's critic, see the README),
+  # and ten warm-up steps would spend the growth weeks of a single-rollout run on the critic alone.
   options:
     reef-checkpoint-max-storage-fraction: "${training.config.checkpoint_retention.max_storage_fraction}"
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
@@ -140,7 +150,7 @@ training:
     use-critic: true
     # The value model's start: an earlier rollout's critic (see the README). Uncomment only after placing a valid
     # checkpoint in this directory. An explicitly configured but missing checkpoint fails startup.
-    # critic-init: /var/lib/reef/critic-init
+    # critic-init: ${RUN_DIR}/critic-init
     padded-vocab-size: "248320"
     position-embedding-type: "rope"
     swiglu: true
@@ -149,10 +159,10 @@ training:
     group-query-attention: true
     qk-layernorm: true
 storage:
-  artifact-repository: /var/lib/reef/artifacts.git
-  artifact-work-dir: /var/lib/reef/artifact-work
-  artifact-cache-dir: /var/lib/reef/artifact-cache
-  agent-record-dir: /var/lib/reef/agent-record
+  artifact-repository: ${RUN_DIR}/artifacts.git
+  artifact-work-dir: ${RUN_DIR}/artifact-work
+  artifact-cache-dir: ${RUN_DIR}/artifact-cache
+  agent-record-dir: ${RUN_DIR}/agent-record
 
 execution:
   training: ray
@@ -167,5 +177,5 @@ observability:
     # name_prefix: ceobench
     tags: []
     mode: online                       # online, offline, or disabled
-    directory: /var/lib/reef/wandb
+    directory: ${RUN_DIR}/wandb
     upload_checkpoints: false

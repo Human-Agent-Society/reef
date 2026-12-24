@@ -6,7 +6,8 @@
     containers: Docker Compose commands, events and bounded CLI processes.
     reef_lifecycle_client: The private Unix-socket client of the REEF child's lifecycle.
     policy: The router's management API and the policy-update journal.
-    deployment_controller: Startup, observation, recovery, policy updates and shutdown.
+    deployment_controller: Startup, observation, recovery and shutdown.
+    deployment_controller_policy: Policy verification, rendering, replacement and rollback.
 
 Import each module directly; this package exports nothing, so importing it never loads the controller.
 """

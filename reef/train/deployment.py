@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.plugins import PluginConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
-from reef.train.component import training_component_factory_for
+from reef.train.component import TrainingComponentFactory
 
 #: The ``inference.backend`` that runs no engine: no weights leave the trainer and no request is served.
 NO_INFERENCE_BACKEND = "none"
@@ -126,10 +127,10 @@ class InProcessTrainingDeployment(TrainingDeployment):
                 "in-process training owns its execution; remove Ray and training executor settings"
             )
         try:
-            factory = training_component_factory_for(self.component_type)
+            factory = TrainingComponentFactory.named(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
             factory.parse_config(self.component_config(settings), os.environ)
-        except RuntimeConfigError as exc:
+        except (PluginConfigError, RuntimeConfigError) as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import random
 import secrets
@@ -14,14 +13,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError
+from reef.core.http.origins import loopback_host
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
-from reef.inference.http import PROVIDER_APIS
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
+from reef.inference.types import PROVIDER_APIS, normalize_provider_apis
 
 
 @dataclass(frozen=True)
@@ -123,7 +123,7 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> None
         raise DeployConfigError(
             "standalone inference launches one engine; inference.num-gpus must equal inference.tensor-parallel-size"
         )
-    if settings.upstream_url or settings.upstream_api != "openai":
+    if settings.upstream_url or settings.upstream_api != "openai" or settings.upstream_apis:
         raise DeployConfigError("a local inference engine cannot be combined with upstream provider selection")
     reserved = {token[2:] for token in definition.command if token.startswith("--")}
     extra_args = native_arguments(settings.inference_options, reserved=reserved | set(definition.reserved_options))
@@ -248,7 +248,7 @@ def local_inference_component(config: dict[str, Any], settings: ServiceSettings)
 _ENVIRONMENT_FIELDS = {
     ("inference", "upstream-url"): "REEF_UPSTREAM_URL",
     ("inference", "upstream-api-key"): "REEF_UPSTREAM_API_KEY",
-    ("reef", "token"): "REEF_TOKEN",
+    ("reef", "tokens"): "REEF_TOKEN",
 }
 _CONFIGURED_FIELDS = {
     "teacher_model_path",
@@ -277,7 +277,9 @@ def command_line_config(environ: Mapping[str, str]) -> dict[str, Any]:
     config: dict[str, Any] = {}
     for (section, name), variable in _ENVIRONMENT_FIELDS.items():
         if environ.get(variable, "").strip():
-            config.setdefault(section, {})[name] = environ[variable]
+            config.setdefault(section, {})[name] = (
+                [environ[variable].strip()] if variable == "REEF_TOKEN" else environ[variable]
+            )
     return config
 
 
@@ -335,6 +337,15 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         )
     if settings.upstream_api not in PROVIDER_APIS:
         raise DeployConfigError("--inference.upstream-api must be openai, responses, or anthropic")
+    if settings.upstream_apis:
+        try:
+            normalize_provider_apis(
+                api=settings.upstream_api,
+                apis=settings.upstream_apis,
+                label="--inference.upstream-api",
+            )
+        except ValueError as exc:
+            raise DeployConfigError(str(exc)) from exc
     if settings.inference_timeout_s <= 0:
         raise DeployConfigError("--inference.timeout-s must be positive")
     config["processes"] = [reef_server_process(config, settings)]
@@ -369,22 +380,12 @@ def reef_server_process(config: Mapping[str, Any], settings: ServiceSettings) ->
 
 def require_authentication(settings: ServiceSettings) -> None:
     """Refuse to serve without bearer tokens on an address that other machines can reach."""
-    if settings.tokens or settings.allow_unauthenticated or is_loopback_host(settings.host):
+    if settings.tokens or settings.allow_unauthenticated or loopback_host(settings.host):
         return
     raise DeployConfigError(
         f"reef.host {settings.host!r} accepts connections from other machines, but reef.tokens is empty. "
         "Set reef.tokens, bind reef.host to 127.0.0.1, or set reef.allow-unauthenticated to true."
     )
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True when only this machine can connect to host."""
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def is_local_path(value: str) -> bool:

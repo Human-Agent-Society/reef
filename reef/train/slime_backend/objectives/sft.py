@@ -10,8 +10,8 @@ from __future__ import annotations
 from argparse import Namespace
 from typing import Any
 
-from reef.core.job_data import TrajectorySample
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.samples import TrajectorySample
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 
 

@@ -10,7 +10,7 @@ from sqlalchemy import ColumnElement, and_
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 
 def prefix_upper_bound(prefix: str) -> str | None:
@@ -71,6 +71,23 @@ def enable_wal(connection: Connection, database: str, *, timeout_seconds: float,
         time.sleep(retry_seconds)
 
 
+def configure_sqlite_wal(
+    connection: Connection, database: str, *, timeout_seconds: float, retry_seconds: float
+) -> None:
+    """Enable WAL mode and low-latency SQLite pragmas on ``connection``. ``synchronous`` stays ``FULL``: with
+    ``NORMAL``, WAL can lose a committed transaction to an OS crash or a power loss, and the stores promise durable
+    writes."""
+    enable_wal(connection, database, timeout_seconds=timeout_seconds, retry_seconds=retry_seconds)
+    for pragma in (
+        "PRAGMA synchronous = FULL",
+        "PRAGMA busy_timeout = 30000",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA cache_size = -16384",
+        "PRAGMA mmap_size = 67108864",
+    ):
+        connection.exec_driver_sql(pragma)
+
+
 #: The libpq parameters that end a connection to a server that stopped answering, as when the server restarts. Without
 #: them, a call waits for its answer forever and holds what its thread holds. A connect waits up to 10 s. A connection
 #: that waits for an answer sends a keepalive after 30 s idle, and fails after 3 probes 10 s apart. Data that the server
@@ -85,9 +102,10 @@ DEAD_SERVER_PARAMETERS = {
 }
 
 
-def postgres_url(database_url: str) -> URL:
+def postgres_url(database_url: str, setting: str = "record_database_url") -> URL:
     """Validate a PostgreSQL URL and select psycopg 3 without exposing credentials. The URL gets each
-    ``DEAD_SERVER_PARAMETERS`` value that it does not set."""
+    ``DEAD_SERVER_PARAMETERS`` value that it does not set. An invalid URL raises ``ValueError``, which names
+    ``setting`` and not the URL."""
     try:
         url = make_url(database_url)
         if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}:
@@ -96,14 +114,15 @@ def postgres_url(database_url: str) -> URL:
         if url.port is not None and not 0 < url.port < 65536:
             raise ValueError
     except (TypeError, ValueError, AttributeError, ArgumentError):
-        raise ValueError("record_database_url must be a PostgreSQL URL using psycopg 3") from None
+        raise ValueError(f"{setting} must be a PostgreSQL URL using psycopg 3") from None
     defaults = {name: value for name, value in DEAD_SERVER_PARAMETERS.items() if name not in url.query}
     return url.set(drivername="postgresql+psycopg").update_query_dict(defaults)
 
 
-def validate_postgres_schema(schema: str) -> None:
-    """Require a dedicated, portable SQL schema name for deployment isolation."""
+def validate_postgres_schema(schema: str, setting: str = "record_database_schema") -> None:
+    """Require a dedicated, portable SQL schema name for deployment isolation. An invalid name raises ``ValueError``,
+    which names ``setting``."""
     if not isinstance(schema, str) or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema) is None:
-        raise ValueError("record_database_schema must be a lowercase SQL identifier of at most 63 characters")
+        raise ValueError(f"{setting} must be a lowercase SQL identifier of at most 63 characters")
     if schema == "public" or schema == "information_schema" or schema.startswith("pg_"):
-        raise ValueError("record_database_schema must be a dedicated Reef schema")
+        raise ValueError(f"{setting} must be a dedicated Reef schema")

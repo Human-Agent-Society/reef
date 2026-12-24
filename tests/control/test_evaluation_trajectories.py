@@ -9,20 +9,22 @@ from dataclasses import replace
 
 import pytest
 
-from reef.control.operations.evaluation_trajectories import (
+from reef.control.evaluation_trajectories import (
     READ_CALLS,
     StoredCalls,
     attempt_trajectories,
+    conversation_positions,
     iter_attempt_trajectories,
 )
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.trajectory.atif import CONVERSATION_FIELDS
-from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, EvaluationRollout
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
+from reef.core.work.queue import WorkItem
+from reef.storage.data.item_kinds import evaluation_call_id
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def chat_call(attempt: int, index: int, messages: list[dict[str, str]], reply: str, status: int = 200):
@@ -84,6 +86,11 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     )
     records = scored["extra"]["reef"]["records"]
     assert [record["agent_record_id"] for record in records] == ["e1:2:0:3:0", "e1:2:0:3:2"]
+    # The texts that the rollout added after the instruction are on the trajectories of the attempt that has the result.
+    hinted = replace(item, result={"score": 0.75, "extra_instructions": ["Read the lock file."]})
+    earlier_hinted, scored_hinted = attempt_trajectories("s", "e1", hinted, calls)
+    assert scored_hinted["extra"]["reef"]["evaluation"]["extra_instructions"] == ["Read the lock file."]
+    assert "extra_instructions" not in earlier_hinted["extra"]["reef"]["evaluation"]
     # Each record is the call's summary: its time and its settings, without the conversation that the steps hold.
     assert records[0]["created_at"] == 30.0
     assert not CONVERSATION_FIELDS & set(records[0]["payload"])
@@ -187,14 +194,10 @@ def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_ra
     assert "records" not in lean["extra"]["reef"] and lean["extra"]["reef"]["reward"] == 1.0
 
 
-class CountedReads(MemoryDataStore):
-    """A memory data store that counts its reads of items."""
+class CountedReads(SQLiteDataStore):
+    """A memory data store that counts its reads of items: ``read`` is one ``read_many``."""
 
     reads = 0
-
-    def read(self, owner, item_id):
-        self.reads += 1
-        return super().read(owner, item_id)
 
     def read_many(self, owner, item_ids, *, content=True):
         self.reads += 1
@@ -217,16 +220,121 @@ def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() ->
         name = ("Ann", "Ben")[index % 2]
         calls.append(chat_call(1, index, list(roles[name]), f"{name} {index}"))
         roles[name] += [{"role": "assistant", "content": f"{name} {index}"}, {"role": "user", "content": "go on"}]
-    store = CountedReads(LocalTaskFileStore())
+    store = CountedReads(None, LocalTaskFileStore())
     stored = store.create("o", [evaluation_call_item("s", "a1", "e1", call) for call in calls])
     store.reads = 0
     read = attempt_trajectories("s", "e1", item, StoredCalls(store, "o", stored), include_records=False)
-    # Two reads of the 40 calls, 16 calls a read: 3 reads each, not one read for each call.
-    assert store.reads == 2 * math.ceil(40 / READ_CALLS)
+    # The stored links give the conversations, so the 40 calls are read once, 16 calls a read.
+    assert store.reads == math.ceil(40 / READ_CALLS)
     in_memory = attempt_trajectories("s", "e1", item, calls, include_records=False)
     assert [trajectory["steps"] for trajectory in read] == [trajectory["steps"] for trajectory in in_memory]
     # Each role: its system message, 20 replies and the 19 turns between them.
     assert [len(trajectory["steps"]) for trajectory in read] == [40, 40]
+
+
+def store_calls(calls: list[EvaluationCall]) -> StoredCalls:
+    """``calls`` in a new store, which links each call when it keeps it, as a rollout writes them."""
+    store = CountedReads(None, LocalTaskFileStore())
+    items = (store.create("o", [evaluation_call_item("s", "a1", "e1", call)])[0] for call in calls)
+    return StoredCalls(store, "o", tuple(items))
+
+
+@pytest.mark.unit
+def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_reads_only_its_calls() -> None:
+    rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
+    item = WorkItem(
+        EVALUATIONS_QUEUE, rollout.item_id(), "s", EVALUATION_ROLLOUT_KIND, rollout.to_json(),
+        state="finished", started_at=1.0, ended_at=2.0, attempt_count=2, result={"score": 0.5},
+    )  # fmt: skip
+    title = [{"role": "system", "content": "You are a title generator."}, {"role": "user", "content": "add"}]
+    question = [{"role": "user", "content": "question"}]
+    shared = [*question, {"role": "assistant", "content": "shared"}]
+    left, right = ([*shared, {"role": "user", "content": side}] for side in ("left", "right"))
+    left_again = [*left, {"role": "assistant", "content": "answer"}, {"role": "user", "content": "more"}]
+    calls = [
+        chat_call(1, 0, question, "shared"),
+        chat_call(2, 0, title, "Add"),
+        chat_call(2, 1, question, "shared"),
+        # A failed call and a replaced call are in no conversation. The store links the later calls to them.
+        chat_call(2, 2, left, "the engine stopped", status=502),
+        chat_call(2, 3, left, ""),
+        chat_call(2, 4, left, "answer"),
+        chat_call(2, 5, right, "other"),
+        chat_call(2, 6, left_again, "done"),
+    ]
+    stored = store_calls(calls)
+    store = stored.data
+    assert conversation_positions("s", "e1", stored) == conversation_positions("s", "e1", calls)
+    assert conversation_positions("s", "e1", stored) == {1: [[0]], 2: [[1], [6], [2, 5, 7]]}
+
+    whole = attempt_trajectories("s", "e1", item, calls)
+    for document in whole:
+        evaluation = document["extra"]["reef"]["evaluation"]
+        chosen = (evaluation["attempt"], evaluation["conversation"])
+        store.reads = 0
+        assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=chosen)) == [document]
+        # A conversation of one call can be a title call: its call is read first, and the attempt's other single calls
+        # only when it is one.
+        reads = {(1, 0): 2, (2, 0): 3, (2, 1): 2, (2, 2): 1}
+        assert store.reads == reads[chosen]
+    for missing in ((2, 3), (3, 0)):
+        assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=missing)) == []
+
+
+@pytest.mark.unit
+def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and_without_stored_links() -> None:
+    question = [{"role": "user", "content": "question"}]
+    more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
+    follow = chat_call(1, 2, more, "done")
+    # Both first calls match the third. The newer one replaces the older one, unless the third names the older one.
+    named = {**follow.request, "metadata": {"parent": evaluation_call_id("e1", 2, 0, 1, 0, "agent")}}
+    for request, groups in ((follow.request, [[1, 2]]), (named, [[1], [0, 2]])):
+        calls = [
+            chat_call(1, 0, question, "same"),
+            chat_call(1, 1, question, "same"),
+            replace(follow, request=request),
+        ]
+        for given in (calls, store_calls(calls)):
+            positions = conversation_positions("s", "e1", given)
+            assert sorted(positions[1]) == sorted(groups)
+    failed = store_calls([chat_call(1, 0, question, "the engine stopped", status=502)])
+    assert conversation_positions("s", "e1", failed) == {}
+    assert failed.data.reads == 0
+
+
+@pytest.mark.unit
+def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -> None:
+    question = [{"role": "user", "content": "question"}]
+    more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
+    other = [{"role": "user", "content": "another session"}]
+    first, stopped = chat_call(1, 0, question, "same"), chat_call(1, 1, more, "the engine stopped", status=502)
+    # The store links the last call to the failed one, whose parent is the replaced first call.
+    retried = [first, stopped, chat_call(1, 2, question, "same"), chat_call(1, 3, more, "done")]
+    # The failed call has no parent: its shorter prefix came later.
+    late = [replace(stopped, summary=replace(stopped.summary, index=0)), chat_call(1, 1, question, "same"), retried[3]]
+    # A call of another session between them changes nothing, so no body is read.
+    apart = [first, stopped, chat_call(1, 2, other, "hello"), chat_call(1, 3, more, "done")]
+    # The failed call names a shorter parent than the best one, which the last call follows.
+    longest = [*more, {"role": "assistant", "content": "answer"}, {"role": "user", "content": "last"}]
+    ids = [evaluation_call_id("e1", 2, 0, 1, index, "agent") for index in range(2)]
+    short = chat_call(1, 2, longest, "the engine stopped", status=502)
+    short = replace(short, request={**short.request, "metadata": {"parent": ids[0]}})
+    named_short = [first, chat_call(1, 1, more, "answer"), short, chat_call(1, 3, longest, "done")]
+    # The last call names the failed call, but replaces an answered call with the same request.
+    again = chat_call(1, 3, more, "done")
+    again = replace(again, request={**again.request, "metadata": {"parent": ids[1]}})
+    named_failed = [first, stopped, chat_call(1, 2, more, "done"), again]
+    for calls, groups, reads_bodies in (
+        (retried, [[2, 3]], True),
+        (late, [[1, 2]], True),
+        (named_short, [[0, 1, 3]], True),
+        (named_failed, [[0, 3]], True),
+        (apart, [[0, 3], [2]], False),
+    ):
+        stored = store_calls(calls)
+        assert conversation_positions("s", "e1", calls) == {1: groups}
+        assert conversation_positions("s", "e1", stored) == {1: groups}
+        assert (stored.data.reads > 0) == reads_bodies
 
 
 @pytest.mark.unit

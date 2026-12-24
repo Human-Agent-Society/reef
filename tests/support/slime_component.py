@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from reef.train.component import JobStatus, TrainingComponent
+from reef.core.training_jobs import JobStatus
+from reef.train.component import TrainingComponent
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings

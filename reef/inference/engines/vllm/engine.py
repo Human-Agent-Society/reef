@@ -15,10 +15,10 @@ from typing import Any
 
 import requests
 
+from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import check_server_owner, node_address_and_port, ports_in_use, wait_ready
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.process import EngineProcess, launch_server
-from reef.inference.interfaces import InferenceEngine
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ class ReefVLLMEngine(InferenceEngine):
         self.process: EngineProcess | None = None
         self.server_host = ""
         self.server_port = 0
+        self.http_session = requests.Session()
 
     def node_address_and_port(self, start_port: int = 15000) -> tuple[str, int]:
         """This actor's node address and a free serving port, chosen where the server will bind."""
@@ -96,12 +97,15 @@ class ReefVLLMEngine(InferenceEngine):
         return f"http://{self.server_host}:{self.server_port}"
 
     def shutdown(self) -> None:
-        if self.process is None:
-            return
-        self.process.shutdown()
-        if self.process.is_alive():
-            raise RuntimeError("vLLM process did not retire")
-        self.process = None
+        try:
+            if self.process is None:
+                return
+            self.process.shutdown()
+            if self.process.is_alive():
+                raise RuntimeError("vLLM process did not retire")
+            self.process = None
+        finally:
+            self.http_session.close()
 
     # -- Weight version -----------------------------------------------------------
 
@@ -162,7 +166,7 @@ class ReefVLLMEngine(InferenceEngine):
 
     def _adapter_change(self, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """vLLM answers adapter routes with a message and a status; report both in the ``success`` shape."""
-        response = requests.post(
+        response = self.http_session.post(
             f"{self.get_url()}/{endpoint}", json=dict(payload), timeout=self.config.request_timeout
         )
         return {"success": response.ok, "message": response.text}
@@ -170,13 +174,15 @@ class ReefVLLMEngine(InferenceEngine):
     # -- Memory -------------------------------------------------------------------
 
     def _get(self, endpoint: str) -> Any:
-        response = requests.get(f"{self.get_url()}/{endpoint}", timeout=min(30.0, self.config.request_timeout))
+        response = self.http_session.get(
+            f"{self.get_url()}/{endpoint}", timeout=min(30.0, self.config.request_timeout)
+        )
         return self._body(response)
 
     def _post(
         self, endpoint: str, *, params: Mapping[str, Any] | None = None, body: Mapping[str, Any] | None = None
     ) -> Any:
-        response = requests.post(
+        response = self.http_session.post(
             f"{self.get_url()}/{endpoint}",
             params=None if params is None else dict(params),
             json=None if body is None else dict(body),

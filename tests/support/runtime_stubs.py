@@ -7,32 +7,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.artifact import Artifact, DefaultStart
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.errors import ReefError
-from reef.core.evaluation import PolicyModel
-from reef.core.job_data import Sample
-from reef.core.served_models import ServedArtifact
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
-from reef.core.values import JsonValue
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ArtifactFormat
-from reef.harness.adapters import get_adapter
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.serving import OpenedEngines, ServingEngines
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.samples import Sample, SampleKind
 from reef.storage.data.store import DataStore
-from reef.train.component import (
-    JobStatus,
-    SavedCheckpoint,
-    ScenarioRoot,
-    TrainingBackendFacts,
-    TrainingComponent,
-    TrainingJob,
-)
-from reef.train.harness_backend.facts import HarnessFacts
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 #: The artifact format of a stub component that does not name one.
@@ -52,14 +44,14 @@ class StubTrainingComponent(TrainingComponent):
     checkpoint, ``<checkpoint_root>/<n>``, that holds ``model.txt`` with the
     version name ``w<n>`` for the ``n``-th job. ``submitted`` lists the jobs
     in submission order and ``imported`` the snapshots given to
-    :meth:`import_start`. ``shares_scenarios`` is what the component reports
-    for :attr:`TrainingComponent.shares_scenarios`, and ``artifact_format`` for
-    :attr:`TrainingComponent.artifact_format` (full weights by default). Like
-    the Tinker component, it runs task jobs that carry a ``rollout`` object.
-    ``algorithm_backend`` is the key of the algorithm classes that its facts state
-    (``StubFacts``): ``slime`` by default. ``builtin_algorithms`` are the built-in names that its facts state: the
-    names of Slime's ``BUILTIN_ALGORITHMS`` by default, or None for a backend that checks each job's objective only
-    when it admits the job.
+    :meth:`import_start`. Like the Tinker component, it runs task jobs that carry a ``rollout`` object.
+
+    Its ``facts`` are a ``StubFacts`` of the component, made in the constructor from these arguments:
+    ``shares_scenarios``, ``artifact_format`` (full weights by default) and ``job_defaults`` are the facts' members,
+    and ``spec`` is the component that the facts declare (``StubFacts.component_spec``).
+    ``algorithm_backend`` is the key of the algorithm classes that its facts state: ``slime`` by default.
+    ``builtin_algorithms`` are the built-in names that its facts state: the names of Slime's ``BUILTIN_ALGORITHMS``
+    by default, or None for a backend that checks each job's objective only when it admits the job.
     """
 
     def __init__(
@@ -72,6 +64,7 @@ class StubTrainingComponent(TrainingComponent):
         job_defaults: Mapping[str, Any] | None = None,
         algorithm_backend: str | None = "slime",
         builtin_algorithms: frozenset[str] | None = frozenset(SLIME_ALGORITHMS),
+        spec: ComponentSpec | None = None,
     ) -> None:
         self.checkpoint_root = checkpoint_root
         self.backend_name = name
@@ -86,30 +79,17 @@ class StubTrainingComponent(TrainingComponent):
         self.imported: list[Path] = []
         self.statuses: dict[str, JobStatus] = {}
         self.closed = False
-
-    @property
-    def name(self) -> str:
-        return self.backend_name
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.scenarios_shared
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.snapshot_format
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.job_parameter_defaults
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        if not isinstance(parameters.get("rollout"), Mapping):
-            raise ValueError("a task job needs the rollout parameter as an object")
+        super().__init__(StubFacts(self, spec))
 
     def stub_default_start(self) -> DefaultStart:
         """The default start that the stub's facts write (``StubFacts``): an empty root, since a stub checkpoint is
         any directory. A subclass overrides it to start its scenarios from other files."""
         return DefaultStart(inputs={"model": self.backend_name})
+
+    def stub_parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
+        """The parameters schema that the stub's facts state (``StubFacts``): none. A subclass overrides it to
+        declare one."""
+        return None
 
     @property
     def base_start(self) -> str:
@@ -119,10 +99,9 @@ class StubTrainingComponent(TrainingComponent):
         """Every scenario root starts a stub's jobs at ``base_start``; a train-from goes through ``import_start``."""
         return self.base_start
 
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        """The stub's checks read no file of a start; a subclass whose checks read some names them."""
-        return ()
+    #: The ``start_files`` that the stub's facts state: its checks read no file of a start. A subclass whose
+    #: checks read some names them.
+    stub_start_files: tuple[str, ...] | None = ()
 
     def check_import_start(self, artifact_dir: Path) -> None:
         """Raise ``ValueError`` for a snapshot that the stub cannot start from; the stub's facts ask it too. A stub
@@ -186,7 +165,7 @@ class RecordingComponent(StubTrainingComponent):
         self.batches: list[RecordedJob] = [] if batches is None else batches
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        data = job.read_data()
+        data = job.data.read()
         self.batches.append(RecordedJob(data.data_id, data.samples, job.request_id))
         return ()
 
@@ -302,13 +281,16 @@ class StubInferenceRuntime(InferenceRuntime):
 
 
 class StubFacts(TrainingBackendFacts):
-    """The facts of the test component ``component``: each member answers from the component itself.
+    """The facts of the test component ``component``: each member answers from the settings of the component.
 
-    ``job_defaults`` is the component's, as a backend's facts and its component state the same defaults.
-    ``default_start`` is ``component.stub_default_start()``, ``check_root_start`` raises exactly when
-    ``component.root_start`` raises, and ``check_import_start`` exactly when ``component.import_start`` raises.
-    A test gives the value to ``LiveObjects.training_facts`` beside the component, as a deployment's assembly
-    gives the facts of the backend's configuration.
+    The data members are the component's constructor arguments, and ``start_files`` its ``stub_start_files``, when
+    the value is made; ``concurrent_jobs`` is False. ``job_defaults`` are the component's ``job_defaults`` argument and
+    ``parameters_schema`` is ``component.stub_parameters_schema``. ``default_start`` is
+    ``component.stub_default_start()``, ``check_root_start`` raises exactly when ``component.root_start`` raises,
+    and ``check_import_start`` exactly when ``component.import_start`` raises. ``component_spec()`` is ``spec``.
+
+    The component makes one as its ``facts``. A test gives the component to ``LiveObjects.training``, or another
+    value alone, as the facts of a process that runs no training service.
     """
 
     def __init__(self, component: StubTrainingComponent, spec: ComponentSpec | None = None) -> None:
@@ -316,26 +298,17 @@ class StubFacts(TrainingBackendFacts):
             raise TypeError("StubFacts states the facts of a StubTrainingComponent")
         self.component = component
         self.spec = ComponentSpec() if spec is None else spec
+        self.name = component.backend_name
+        self.artifact_format = component.snapshot_format
+        self.shares_scenarios = component.scenarios_shared
+        self.concurrent_jobs = False
+        self.algorithm_backend = component.algorithm_backend
+        self.builtin_algorithms = component.builtin_algorithms
+        self.start_files = component.stub_start_files
 
     def component_spec(self) -> ComponentSpec:
         """The component that ``spec`` declares; the default declares none of its parts."""
         return self.spec
-
-    @property
-    def name(self) -> str:
-        return self.component.name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return self.component.artifact_format
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return self.component.shares_scenarios
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.component.concurrent_jobs
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -344,23 +317,11 @@ class StubFacts(TrainingBackendFacts):
     def default_start(self) -> DefaultStart:
         return self.component.stub_default_start()
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        return self.component.parameters_schema(kind)
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
+        return self.component.stub_parameters_schema(kind)
 
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        return self.component.job_defaults(kind)
-
-    @property
-    def algorithm_backend(self) -> str | None:
-        return self.component.algorithm_backend
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str] | None:
-        return self.component.builtin_algorithms
-
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        return self.component.start_files
+    def job_defaults(self, kind: SampleKind) -> Mapping[str, Any]:
+        return self.component.job_parameter_defaults
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.component.root_start(root)
@@ -372,37 +333,23 @@ class StubFacts(TrainingBackendFacts):
 class DeclaredFacts(TrainingBackendFacts):
     """The facts of a backend that runs no job and declares one component, ``spec``.
 
-    A test gives the value to ``LiveObjects.training_facts`` or ``LiveObjects.harness_facts``, so that the
+    A test gives the value to ``LiveObjects.training`` or ``LiveObjects.harness``, so that the
     deployment declares the component (``reef.control.scenario.live_objects.scenario_components``) and the
     scenario's recipe trains nothing. The default start is ``start``; every root and import passes the checks.
     """
+
+    artifact_format = None
+    shares_scenarios = True
+    concurrent_jobs = False
+    builtin_algorithms = frozenset()
+    start_files = None
 
     def __init__(
         self, spec: ComponentSpec | None = None, start: DefaultStart | None = None, *, name: str = "declared"
     ) -> None:
         self.spec = ComponentSpec() if spec is None else spec
         self.start = DefaultStart() if start is None else start
-        self.backend_name = name
-
-    @property
-    def name(self) -> str:
-        return self.backend_name
-
-    @property
-    def artifact_format(self) -> ArtifactFormat | None:
-        return None
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def builtin_algorithms(self) -> frozenset[str]:
-        return frozenset()
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return False
+        self.name = name
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -411,15 +358,11 @@ class DeclaredFacts(TrainingBackendFacts):
     def default_start(self) -> DefaultStart:
         return self.start
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         return None
 
     def component_spec(self) -> ComponentSpec:
         return self.spec
-
-    @property
-    def start_files(self) -> None:
-        return None
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         return None
@@ -431,13 +374,7 @@ class DeclaredFacts(TrainingBackendFacts):
 def served_weights_live(runtime: InferenceRuntime, **live: Any) -> LiveObjects:
     """The live objects of a test deployment whose runtime serves a ``weights`` component that no job trains:
     ``runtime`` and ``DeclaredFacts`` as the facts of the training backend, with the other fields ``live``."""
-    return LiveObjects(runtime=runtime, training_facts=DeclaredFacts(), **live)
-
-
-def served_harness_live(adapter: str = "pi", **live: Any) -> LiveObjects:
-    """The live objects of a test deployment that declares a ``harness`` component of ``adapter`` that no job
-    trains: the harness facts of the adapter, with the other fields ``live``."""
-    return LiveObjects(harness_facts=HarnessFacts(get_adapter(adapter)), **live)
+    return LiveObjects(runtime=runtime, training=DeclaredFacts(), **live)
 
 
 def live_objects(
@@ -446,16 +383,11 @@ def live_objects(
     *,
     data_store: DataStore | None = None,
 ) -> LiveObjects:
-    """The live objects of a test deployment that trains weights: the training component ``component``, its facts
-    when it is a stub (``StubFacts``), and the inference runtime ``runtime``; stubs fill what is missing.
-    ``data_store`` is the deployment's data store."""
-    training_component = StubTrainingComponent() if component is None else component
+    """The live objects of a test deployment that trains weights: the training component ``component`` and the
+    inference runtime ``runtime``; stubs fill what is missing. ``data_store`` is the deployment's data store."""
     return LiveObjects(
         runtime=StubInferenceRuntime() if runtime is None else runtime,
-        training_component=training_component,
-        training_facts=(
-            StubFacts(training_component) if isinstance(training_component, StubTrainingComponent) else None
-        ),
+        training=StubTrainingComponent() if component is None else component,
         data_store=data_store,
     )
 
@@ -463,20 +395,7 @@ def live_objects(
 def harness_live_objects(component: StubTrainingComponent, *, data_store: DataStore | None = None) -> LiveObjects:
     """The live objects of a test deployment that evolves a harness: ``component`` as the harness training
     component, and its facts (``StubFacts``). The deployment has no runtime."""
-    return LiveObjects(harness_component=component, harness_facts=StubFacts(component), data_store=data_store)
-
-
-def job_sized_stages(
-    spec: PipelineSpec, section: Mapping[str, Any] | None = None, *, job_samples: int = 1
-) -> PipelineSettings:
-    """The stages of ``spec`` configured by a deployment ``pipeline`` section, with ``job_samples`` set.
-
-    A weight recipe needs ``pipeline.jobs.config.job_samples``; a ``job_samples`` in ``section`` wins.
-    """
-    stages = {key: dict(value) for key, value in (section or {}).items()}
-    jobs = stages.setdefault("jobs", {})
-    jobs["config"] = {"job_samples": job_samples, **jobs.get("config", {})}
-    return PipelineSettings.from_setting(stages, spec=spec, environ={})
+    return LiveObjects(harness=component, data_store=data_store)
 
 
 class RunningEngines(ServingEngines):

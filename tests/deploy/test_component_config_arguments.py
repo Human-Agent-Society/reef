@@ -1,4 +1,4 @@
-"""Recipe/runtime declarations share the public CLI and YAML value contract."""
+"""Runtime declarations share the public CLI and YAML value contract."""
 
 from __future__ import annotations
 
@@ -13,42 +13,25 @@ import pytest
 import yaml
 
 from reef.config.layout import component_config_arguments, normalize_component_config
-from reef.config.loading import DeployConfigError, interpolate_environment
-from reef.config.parsing import normalize_service_config, recipe_settings_from_mapping
-from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, config_field
-from reef.control.recipe.config_fields import resolve_config_field_values
-from reef.control.recipe.loading import load_recipe
+from reef.config.loading import interpolate_environment
+from reef.config.parsing import normalize_service_config
 from reef.core.config import config_arguments, config_option, parse_config_values
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
+from reef.deploy.stack import _Stack
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 
 
-@dataclass(frozen=True)
-class ExtensionRecipe(WeightTrainingRecipe):
-    label: str = config_field("default", env="REEF_EXTENSION_LABEL", help="Label kept verbatim.")
-    enabled: bool = config_field(True)
-    count: int = config_field(4, env="REEF_EXTENSION_COUNT")
-    scale: float = config_field(0.5, allow_nonfinite=False)
-    tags: tuple[str, ...] = config_field(())
-    options: Mapping[str, Any] = config_field(default_factory=dict)
-
-    @classmethod
-    def default_parameters(cls, algorithm_backend):
-        return {kind: {"objective": "sft"} for kind in ("trajectory", "task")}
-
-
-@dataclass(frozen=True)
-class ExtensionServingRecipe(Recipe):
-    label: str = config_field("default")
+#: The ``runtime`` setting that selects the test's runtime (the fixture ``extension``).
+EXTENSION = {"type": "reef_config_extension:Runtime"}
 
 
 @dataclass(frozen=True)
 class ExtensionRuntimeSettings:
-    label: str = config_option("default", env="REEF_EXTENSION_LABEL")
+    label: str = config_option("default", env="REEF_EXTENSION_LABEL", help="Label kept verbatim.")
     enabled: bool = config_option(True)
     count: int = config_option(4, env="REEF_EXTENSION_COUNT")
     scale: float = config_option(0.5)
@@ -71,8 +54,6 @@ class ExtensionRuntimeFactory(RuntimeFactory):
 @pytest.fixture
 def extension(monkeypatch):
     module = ModuleType("reef_config_extension")
-    module.Training = ExtensionRecipe
-    module.Serving = ExtensionServingRecipe
     module.Runtime = ExtensionRuntimeFactory
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return module
@@ -103,91 +84,82 @@ def resolve_deployment(config, argv=()):
         ("options", {}, "{}"),
     ],
 )
-def test_extension_yaml_cli_and_runtime_values_are_equivalent(extension, field, value, cli):
-    base = {"reef": {"recipe": "reef_config_extension:Training"}}
-    yaml_config = resolve_deployment({"reef": {**base["reef"], field: value}})
-    cli_config = resolve_deployment(base, [f"--recipe.config.{field}={cli}"])
-    yaml_values = resolve_config_field_values(ExtensionRecipe, {field: yaml_config["reef"][field]}, {})
-    cli_values = resolve_config_field_values(ExtensionRecipe, {field: cli_config["reef"][field]}, {})
-    backend = extension.Runtime().parse_config({field: value}, {})
-    assert yaml_values[field] == cli_values[field] == backend[field]
-    assert type(yaml_values[field]) is type(cli_values[field]) is type(backend[field])
-    restored = yaml.safe_load(yaml.safe_dump(cli_config))
-    child_values = recipe_settings_from_mapping(restored).recipe_config
-    assert resolve_config_field_values(ExtensionRecipe, {field: child_values[field]}, {})[field] == cli_values[field]
+def test_extension_yaml_and_cli_values_are_equivalent(extension, field, value, cli):
+    yaml_config = resolve_deployment({"reef": {"runtime": {**EXTENSION, field: value}}})
+    cli_config = resolve_deployment({"reef": {"runtime": EXTENSION}}, [f"--inference.runtime.{field}={cli}"])
+    # A service process reads the config of its deployment from YAML.
+    cli_config = yaml.safe_load(yaml.safe_dump(cli_config))
+    yaml_values, cli_values = (
+        RuntimeRegistry().build(config["reef"]["runtime"], model_path="model", environ={}).parsed_config
+        for config in (yaml_config, cli_config)
+    )
+    assert yaml_values[field] == cli_values[field]
+    assert type(yaml_values[field]) is type(cli_values[field])
 
 
 def test_cli_overrides_yaml_then_environment_then_defaults(extension, monkeypatch):
-    monkeypatch.setenv("REEF_EXTENSION_COUNT", "8")
-    config = {"reef": {"recipe": "reef_config_extension:Training", "count": "${MISSING_COUNT:?}"}}
-    combined = resolve_deployment(config, ["--recipe.config.count", "2"])
+    config = {"reef": {"runtime": {**EXTENSION, "count": "${MISSING_COUNT:?}"}}}
+    combined = resolve_deployment(config, ["--inference.runtime.count", "2"])
     env = {"REEF_EXTENSION_COUNT": "8"}
-    assert resolve_config_field_values(ExtensionRecipe, {"count": combined["reef"]["count"]}, env)["count"] == 2
-    assert resolve_config_field_values(ExtensionRecipe, {"count": "6"}, env)["count"] == 6
-    assert resolve_config_field_values(ExtensionRecipe, {}, env)["count"] == 8
-    assert resolve_config_field_values(ExtensionRecipe, {}, {})["count"] == 4
-    assert extension.Runtime().parse_config({}, env)["count"] == 8
-    assert extension.Runtime().parse_config({"count": 0}, env)["count"] == 0
+
+    def count(runtime, environ):
+        return RuntimeRegistry().build(runtime, model_path="model", environ=environ).parsed_config["count"]
+
+    assert count(combined["reef"]["runtime"], env) == 2
+    assert count({**EXTENSION, "count": "6"}, env) == 6
+    assert count({**EXTENSION, "count": 0}, env) == 0
+    assert count(EXTENSION, env) == 8
+    assert count(EXTENSION, {}) == 4
 
 
 def test_last_occurrence_wins_and_boolean_can_be_disabled(extension):
     config = resolve_deployment(
-        {"reef": {"recipe": "reef_config_extension:Training", "count": 9}},
-        ["--recipe.config.count", "1", "--recipe.config.count", "3", "--no-recipe.config.enabled"],
+        {"reef": {"runtime": {**EXTENSION, "count": 9}}},
+        ["--inference.runtime.count", "1", "--inference.runtime.count", "3", "--no-inference.runtime.enabled"],
     )
-    assert config["reef"]["count"] == 3
-    assert config["reef"]["enabled"] is False
+    assert config["reef"]["runtime"]["count"] == 3
+    assert config["reef"]["runtime"]["enabled"] is False
 
 
 @pytest.mark.parametrize(
     "argv",
     [
-        ["--recipe.config.label"],
-        ["--recipe.config.count"],
-        ["--no-recipe.config.enabled=true"],
-        ["--no-recipe.config.enabled", "true"],
+        ["--inference.runtime.label"],
+        ["--inference.runtime.count"],
+        ["--no-inference.runtime.enabled=true"],
+        ["--no-inference.runtime.enabled", "true"],
     ],
 )
 def test_component_flags_validate_arity_after_discovery(extension, argv):
     with pytest.raises(ValueError, match="value"):
-        resolve_deployment({"reef": {"recipe": "reef_config_extension:Training"}}, argv)
+        resolve_deployment({"reef": {"runtime": EXTENSION}}, argv)
 
 
 @pytest.mark.parametrize("field,value", [("count", True), ("scale", "nan"), ("tags", [2]), ("label", 1)])
-def test_recipe_and_runtime_reject_the_same_invalid_values(extension, field, value):
-    with pytest.raises(RecipeConfigError, match=field):
-        resolve_config_field_values(ExtensionRecipe, {field: value}, {})
+def test_a_runtime_rejects_an_invalid_value(extension, field, value):
     with pytest.raises(RuntimeConfigError, match=field):
         extension.Runtime().parse_config({field: value}, {})
 
 
-def test_recipe_and_runtime_errors_do_not_echo_values(extension):
+def test_a_runtime_error_does_not_echo_the_value(extension):
     secret = "private-invalid-number"
-    for resolve in (
-        lambda: resolve_config_field_values(ExtensionRecipe, {"count": secret}, {}),
-        lambda: extension.Runtime().parse_config({"count": secret}, {}),
-    ):
-        with pytest.raises((RecipeConfigError, RuntimeConfigError)) as caught:
-            resolve()
-        assert secret not in str(caught.value)
+    with pytest.raises(RuntimeConfigError) as caught:
+        extension.Runtime().parse_config({"count": secret}, {})
+    assert secret not in str(caught.value)
 
 
 def test_runtime_definition_is_loaded_from_selected_dotted_factory(extension):
     config = resolve_deployment(
-        {"reef": {"recipe": "reef_config_extension:Serving", "runtime": {"type": "reef_config_extension:Runtime"}}},
-        ["--recipe.config.label", "001", "--inference.runtime.label", "true", "--no-inference.runtime.enabled"],
+        {"reef": {"runtime": EXTENSION}},
+        ["--inference.runtime.label", "true", "--no-inference.runtime.enabled"],
     )
     runtime = RuntimeRegistry().build(config["reef"]["runtime"], model_path="model", environ={})
     assert runtime.parsed_config["label"] == "true"
     assert runtime.parsed_config["enabled"] is False
     assert runtime.parsed_config["type"] == "reef_config_extension:Runtime"
-    recipe = load_recipe(ExtensionServingRecipe, config["reef"], {})
-    assert recipe.label == "001"
 
 
-def test_unknown_declared_recipe_and_runtime_fields_are_rejected(extension):
-    with pytest.raises(RecipeConfigError, match=r"reef\.typo"):
-        resolve_deployment({"reef": {"recipe": "reef_config_extension:Training", "typo": 4}})
+def test_an_unknown_runtime_field_is_rejected(extension):
     with pytest.raises(RuntimeConfigError, match=r"unknown config fields.*typo"):
         RuntimeRegistry().build({"type": "reef_config_extension:Runtime", "typo": 1}, model_path="model")
 
@@ -209,10 +181,10 @@ def test_executor_aliases_preserve_profile_and_parse_resources(extension):
 
 
 def test_component_help_has_namespaced_fields_without_destination_collisions(extension):
-    config = {"reef": {"recipe": "reef_config_extension:Training"}}
+    config = {"reef": {"runtime": EXTENSION}}
     parser = build_serve_parser(config=config)
     help_text = parser.format_help()
-    assert "--recipe.config.label" in help_text and "Label kept verbatim" in help_text
+    assert "--inference.runtime.label" in help_text and "Label kept verbatim" in help_text
     assert "--execution.training.backend" in help_text
     args = vars(parser.parse_args(["--execution.training.backend", "ray", "--execution.rollout.backend", "custom:X"]))
     assert args["execution.training.backend"] == "ray"
@@ -241,7 +213,7 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
         raise AssertionError("invalid configuration reached model download or startup")
 
     monkeypatch.setattr(orchestrator, "resolve_model_paths", forbidden)
-    monkeypatch.setattr(orchestrator._Stack, "start", forbidden)
+    monkeypatch.setattr(_Stack, "start", forbidden)
     with pytest.raises(DeployConfigError, match="count"):
         orchestrator._run_orchestrator(str(path), _parse_overrides(["--inference.runtime.count", "invalid"]))
 
@@ -271,32 +243,10 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
     result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "--inference.runtime.label" in result.stdout and "Lightweight label" in result.stdout
-
-
-def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
-    from reef.api.assembly import server as assembly
-    from reef.config.settings import RecipeSettings, ServiceSettings
-
-    resolved = []
-    original = assembly.resolve_config_field_values
-
-    def resolve(*args, **kwargs):
-        values = original(*args, **kwargs)
-        resolved.append(values)
-        return values
-
-    def connect(settings, *, model_path, runs_training):
-        raise AssertionError("loading a recipe connects no training backend")
-
-    monkeypatch.setattr(assembly, "resolve_config_field_values", resolve)
-    monkeypatch.setattr(assembly, "connect_weight_objects", connect)
-    settings = ServiceSettings(
-        model_path="model", ray_address="local", training_backend_options={"global-batch-size": 1}
-    )
-    mounted = RecipeSettings(recipe="reef_config_extension:Training", recipe_config={"count": "2", "label": "run-a"})
-    recipe = assembly.recipe_of(mounted, settings, {})
-    assert recipe.count == 2 and recipe.label == "run-a"
-    assert len(resolved) == 1
+    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
+    # Each scenario names its model, so no flag names the deployment's model.
+    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
+    assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -312,11 +262,11 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
 )
 def test_training_and_serving_runtimes_share_typed_fields_without_allocating_resources(runtime_type, required):
     from reef.core.config import ConfiguredFactory
-    from reef.inference.registry import runtime_factory_for
-    from reef.train.component import training_component_factory_for
+    from reef.inference.registry import RuntimeFactory
+    from reef.train.component import TrainingComponentFactory
 
     factory: ConfiguredFactory = (
-        training_component_factory_for(runtime_type) if ":" in runtime_type else runtime_factory_for(runtime_type)
+        TrainingComponentFactory.named(runtime_type) if ":" in runtime_type else RuntimeFactory.named(runtime_type)
     )
     parsed = factory.parse_config({"type": runtime_type, "inference_timeout_s": "5.5", **required}, {})
     assert parsed["inference_timeout_s"] == 5.5
@@ -338,13 +288,13 @@ def test_optional_extension_null_and_string_null_are_distinct():
     assert parse_config_values(arguments, {"label": "null", "count": "null"}) == {"label": "null", "count": None}
 
 
-def test_switching_recipe_uses_only_the_final_selected_schema(extension):
-    config = {"reef": {"recipe": "missing_recipe:Missing"}}
+def test_switching_a_runtime_uses_only_the_final_selected_schema(extension):
+    config = {"reef": {"runtime": {"type": "missing_runtime:Missing"}}}
     combined = resolve_deployment(
-        config, ["--reef.recipe", "reef_config_extension:Training", "--recipe.config.label", "001"]
+        config, ["--inference.runtime.type", "reef_config_extension:Runtime", "--inference.runtime.label", "001"]
     )
-    assert combined["reef"]["label"] == "001"
-    assert "missing_recipe" not in sys.modules
+    assert combined["reef"]["runtime"]["label"] == "001"
+    assert "missing_runtime" not in sys.modules
 
 
 def test_required_component_field_fails_without_inventing_a_default():
@@ -364,31 +314,18 @@ def test_opaque_python_backend_options_preserve_backend_objects():
     assert parsed.options["backend_object"] is marker
 
 
-def test_references_expand_inside_declared_recipe_containers(extension):
+def test_references_expand_inside_declared_containers(extension):
     combined = resolve_deployment(
         {
             "reef": {
-                "recipe": "reef_config_extension:Training",
-                "tags": ["${shared.label}"],
-                "options": {"nested": {"label": "${shared.label}"}},
+                "runtime": {
+                    **EXTENSION,
+                    "tags": ["${shared.label}"],
+                    "options": {"nested": {"label": "${shared.label}"}},
+                },
             },
             "shared": {"label": "001"},
         }
     )
-    assert combined["reef"]["tags"] == ("001",)
-    assert combined["reef"]["options"] == {"nested": {"label": "001"}}
-
-
-def test_recipe_layout_uses_selected_schema(extension):
-    from reef.config.layout import normalize_component_layout, translate_layout
-
-    config = translate_layout(
-        {"recipe": {"implementation": "reef_config_extension:Training", "config": {"label": "001", "count": 2}}},
-        recipe=True,
-    )
-    arguments = component_config_arguments(config)
-    config = normalize_component_layout(config, arguments)
-    config = _apply_overrides(config, {"recipe.config.count": "5"}, arguments=arguments)
-    config = normalize_component_config(normalize_service_config(config), arguments)
-    assert config["reef"]["count"] == 5 and config["reef"]["label"] == "001"
-    assert "data" not in config["reef"]
+    assert combined["reef"]["runtime"]["tags"] == ("001",)
+    assert combined["reef"]["runtime"]["options"] == {"nested": {"label": "001"}}

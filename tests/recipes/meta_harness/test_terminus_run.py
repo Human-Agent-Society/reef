@@ -30,7 +30,8 @@ from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError, run_task
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 # Stands in for the runner: prove the run reaches it with what it needs.
 STUB = """#!/usr/bin/env python3
@@ -108,6 +109,7 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     events = result.trajectory
     assert [event["type"] for event in events] == ["verifier", "step"]
     assert events[0]["reward"] == 1.0
+    assert Path(events[0]["cwd"]).name == "workspace"
     # Both skill roots reached the runner: terminus-commands is a sibling of
     # terminus, so a tree read one level down would have lost the command.
     assert events[0]["tree"] == [
@@ -118,14 +120,6 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     ]
     # Harbor's trial tree and the session file are run state, not drift.
     assert result.residue == ()
-
-
-@pytest.mark.unit
-def test_the_run_runs_in_the_workspace(tmp_path: Path) -> None:
-    descriptor = get_adapter("terminus")
-    files = render(TREE)
-    result = run_task(descriptor, files, "hello-world", binary=_stub(tmp_path), timeout=60.0)
-    assert Path(result.trajectory[0]["cwd"]).name == "workspace"
 
 
 @pytest.mark.unit

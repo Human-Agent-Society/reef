@@ -15,25 +15,24 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.serving import serve_payload
+from tests.support.coordination import memory_coordination
+from tests.support.serving import serve_payload, take_inference_owner
 
-from reef.api.inference.service import (
-    ATTEMPT_HEADER,
-    BINDING_HEADER,
-    RECORD_HEADER,
-    InferenceReplica,
-    ServedModelsCache,
-    add_inference_routes,
-)
 from reef.artifact.artifact import Artifact
-from reef.core import RequestType
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.http.errors import translate_errors
+from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
+from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.core.values import JsonValue
-from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
-from reef.storage.coordination.served_models import SERVING_KIND, SERVING_QUEUE
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
+from reef.inference.api.app import add_inference_routes
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import InferenceReplica
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
+from reef.protocol.base import JsonValue
+from reef.protocol.records import RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "reef-sampling"
@@ -88,8 +87,13 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
-    replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, FixedEngineClients(handler))
-    app = web.Application()
+    replica = InferenceReplica(
+        ServedModelsCache(coordination.served_models),
+        coordination.serving_requests,
+        storage,
+        FixedEngineClients(handler),
+    )
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
 
@@ -241,15 +245,22 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
     coordination = memory_coordination()
     table = coordination.served_models
     lease = coordination.control_lease.acquire("control-1").number
-    table.request(SCENARIO, serve_payload("artifact-1"), control_lease_number=lease)
+    coordination.serving_requests.request(SCENARIO, serve_payload("artifact-1"), control_lease_number=lease)
     item = coordination.work_queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
     served = ServedArtifact("artifact-1", "http://engine.invalid", "engine-model")
-    table.complete_request(
-        item, "worker", {ACTIVE: served, "artifact-1": served}, serving_config=SERVING_CONFIG, stop_delay_seconds=0
+    coordination.serving_requests.complete_request(
+        item,
+        "worker",
+        {ACTIVE: served, "artifact-1": served},
+        owner=take_inference_owner(coordination.work_queue, "worker"),
+        serving_config=SERVING_CONFIG,
+        stop_delay_seconds=0,
     )
     storage = SQLiteScenarioStorage(tmp_path / "records")
-    replica = InferenceReplica(ServedModelsCache(table), storage, FixedEngineClients(handler))
-    app = web.Application()
+    replica = InferenceReplica(
+        ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
+    )
+    app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app))
 

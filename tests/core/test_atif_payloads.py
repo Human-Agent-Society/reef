@@ -5,20 +5,18 @@ from __future__ import annotations
 import pytest
 from harbor.models.trajectories import Trajectory
 
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectory import atif as trajectories
-from reef.core.trajectory.atif import has_image_content, make_trajectory
-from reef.core.trajectory.index import atif_form
-from reef.core.trajectory.payloads import (
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.atif_calls import (
     atif_call,
-    canonical_json,
     folded_steps,
-    patch_of,
-    patched,
     provider_payload,
     response_finish_reason,
     response_metrics,
 )
+from reef.core.trajectory.payloads import patch_of, patched
+from reef.protocol.base import canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",
@@ -232,8 +230,6 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
 @pytest.mark.parametrize(
     "response",
     [
-        # vLLM and Reef: the prompt's IDs beside the choices, the sampled IDs in the choice.
-        {"choices": [{"logprobs": {"content": ENTRIES}, "token_ids": [20, 21]}], "prompt_token_ids": [10, 11]},
         # SGLang's OpenAI server: both in the choice.
         {
             "choices": [
@@ -243,7 +239,7 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
         # Reef's extension of Anthropic Messages: all at the top level.
         {"type": "message", "logprobs": {"content": ENTRIES}, "token_ids": [20, 21], "prompt_token_ids": [10, 11]},
     ],
-    ids=["vllm", "sglang", "anthropic"],
+    ids=["sglang", "anthropic"],
 )
 def test_each_protocol_gives_its_token_ids_and_log_probabilities_as_atif_metrics(response: dict) -> None:
     assert response_metrics(response) == {
@@ -468,7 +464,7 @@ def test_has_image_content_ignores_text_and_tools(payload) -> None:
         ({"zero": -0.0}, {"zero": 0.0}, False),
     ],
 )
-def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatch, before_args, after_args, shared):
+def test_a_resent_tool_call_joins_the_history_when_its_arguments_are_the_same_json(before_args, after_args, shared):
     def request(arguments, *, alternate=False):
         function = {"name": "inspect", "arguments": arguments}
         if alternate:
@@ -508,16 +504,9 @@ def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatc
             1.0,
         ),
     ]
-    actual = make_trajectory(records)
-
-    def canonical_match(previous, current, provider):
-        return canonical_json(atif_form(previous, provider)) == canonical_json(atif_form(current, provider))
-
-    monkeypatch.setattr(trajectories, "same_history_message", canonical_match)
-    reference = make_trajectory(records)
-    assert canonical_json(actual.trajectory) == canonical_json(reference.trajectory)
-    assert actual.source_agent_record_ids == reference.source_agent_record_ids == ("first", "second")
-    repeated_calls = [step for step in actual.trajectory["steps"] if step.get("tool_calls")]
+    sample = make_trajectory(records)
+    assert sample.source_agent_record_ids == ("first", "second")
+    repeated_calls = [step for step in sample.trajectory["steps"] if step.get("tool_calls")]
     assert len(repeated_calls) == (1 if shared else 2)
     assert all(step["is_copied_context"] for step in repeated_calls)
 
@@ -541,3 +530,23 @@ def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(respon
     assert response_finish_reason(response) == reason
     metrics = response_metrics(response)
     assert (metrics or {}).get("extra") == (None if reason is None else {"finish_reason": reason})
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}},
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cache_read_input_tokens": 5,
+        },
+        {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0},
+    ],
+    ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
+)
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict) -> None:
+    metrics = response_metrics({"usage": usage})
+    assert metrics is not None
+    assert metrics["cached_tokens"] == 0

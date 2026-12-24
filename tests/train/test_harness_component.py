@@ -1,34 +1,50 @@
 """The harness training component: each training job as one run of the method, its starts, and its state across jobs.
 
-Each job runs on the component's own job thread over the pi recipe of ``tests.support.harness_jobs``, whose fake
+Each job runs on the component's own job thread over the pi deployment of ``tests.support.harness_jobs``, whose fake
 binary scores rules that hold the marker higher.
 """
 
 from __future__ import annotations
 
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, changed_rules, harness_recipe
+from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, IdleMethod, changed_rules, harness_jobs
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.files import DirectoryFiles
-from reef.core.job_data import JobData
-from reef.harness.tree import HarnessTree, TreePatch
-from reef.train.component import JobStatus, TrainingArtifactLayout, TrainingJob
+from reef.core.plugins import PluginConfigError
+from reef.core.training_jobs import JobStatus
+from reef.evaluation.harness.settings import EvaluationSettings
+from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.component import HarnessTrainingComponent
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 
 
+class ComparingMethod(IdleMethod):
+    """A method that refuses a job whose evaluation does not compare the candidate with the served tree."""
+
+    @classmethod
+    def check_recipe(
+        cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
+    ) -> None:
+        if evaluation.policy != "compare":
+            raise PluginConfigError(f"evolution.evaluation.policy must be compare, not {evaluation.policy}")
+
+
 def component_of(tmp_path: Path, method) -> HarnessTrainingComponent:
-    _, live = harness_recipe(tmp_path, method)
+    _, live = harness_jobs(tmp_path, method)
     component = live.harness_component
     assert isinstance(component, HarnessTrainingComponent)
     return component
@@ -43,17 +59,17 @@ def seed_start(component: HarnessTrainingComponent, tmp_path: Path) -> str:
 
 
 def harness_parameter(component: HarnessTrainingComponent) -> dict[str, Any]:
-    """The ``harness`` parameter of the jobs of the recipe whose objects ``component_of`` gave ``component``."""
+    """The ``harness`` parameter of the jobs whose objects ``component_of`` gave ``component``."""
     (objects,) = component.built_objects.values()
     return objects.settings.to_json()
 
 
 def job(component: HarnessTrainingComponent, name: str, *, start: str, previous: str | None = None):
-    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the recipe's
+    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the component's
     ``harness`` parameter."""
     return TrainingJob(
         name,
-        component.name,
+        component.facts.name,
         start,
         job_data_ref(JobData(name, (recorded_trajectory(f"{name}-trace", {"messages": []}, 0.0),))),
         {"evaluation_tasks": None, "harness": harness_parameter(component)},
@@ -64,13 +80,16 @@ def job(component: HarnessTrainingComponent, name: str, *, start: str, previous:
 
 
 def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.0) -> JobStatus:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    def read_status() -> JobStatus | None:
         status = component.status(job_id)
-        if status.state != "running":
-            return status
-        time.sleep(0.02)
-    raise AssertionError(f"job {job_id} did not end in {seconds}s")
+        return status if status.state != "running" else None
+
+    return wait_for_value(
+        read_status,
+        timeout_seconds=seconds,
+        interval_seconds=0.02,
+        message=f"job {job_id} did not end",
+    )
 
 
 @pytest.mark.unit
@@ -92,6 +111,9 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert "head_release_id" not in checkpoint.metrics
         assert checkpoint.path == checkpoint.artifact_path
         assert HarnessTree.read(Path(checkpoint.path)) == PI_SEED.apply(MARKER)
+        # The training worker records these parts with the checkpoint.
+        assert component.changed_parts(first.start, checkpoint) == {"rules"}
+        assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
         # The next job starts from the checkpoint and continues the state after this job.
         component.submit(job(component, "two", start=checkpoint.path, previous="one"))
         second = ended(component, "two")
@@ -101,23 +123,6 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert component.state_after("two")[0] == 2 and component.state_after(None)[0] == 0
     finally:
         component.close()
-
-
-@pytest.mark.unit
-def test_a_checkpoint_commit_names_the_parts_that_its_tree_changed_from_the_jobs_start(tmp_path: Path) -> None:
-    component = component_of(tmp_path, lambda workspace, services: MARKER)
-    component.start_jobs()
-    try:
-        component.submit(job(component, "one", start=seed_start(component, tmp_path)))
-        (checkpoint,) = ended(component, "one").checkpoints
-    finally:
-        component.close()
-    # The training worker asks the component for the parts and records them with the checkpoint; the activation
-    # rule reads them. The parts are those that changed from the job's own start: the job rewrote the rules of the
-    # seed tree.
-    assert component.changed_parts(seed_start(component, tmp_path), checkpoint) == {"rules"}
-    # From a start that holds the same tree, nothing changed.
-    assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
 
 
 @pytest.mark.unit
@@ -170,14 +175,14 @@ def test_a_failed_step_ends_its_job_with_its_error_and_keeps_the_state(tmp_path:
 @pytest.mark.unit
 def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: None)
-    assert component.artifact_format is None and component.shares_scenarios
-    # The seed tree is the recipe's (``HarnessEvolutionRecipe.default_start``): the backend alone starts empty.
+    assert component.facts.artifact_format is None and component.facts.shares_scenarios
+    # A scenario that starts from no artifact starts from the empty tree.
     assert component.facts.default_start().files == {}
     # An imported start is a copy of the snapshot's tree, under its checksum, without the repository's own files.
     artifact_dir = tmp_path / "snapshot"
     PI_SEED.apply(MARKER).write(artifact_dir)
     # An import's directory holds the tree alone.
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(artifact_dir))
+    TrainingArtifactLayout(component).check(DirectoryFiles(artifact_dir))
     (artifact_dir / ".gitattributes").write_text("* filter=lfs\n")
     (artifact_dir / "reef-artifact.json").write_text("{}\n")
     start = component.import_start(artifact_dir)
@@ -202,6 +207,17 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match=message):
             component.check_job(broken_job)
+    # A job of a scenario with no harness recipe names its method, and runs no evaluation. Each method runs its own
+    # check of the job: one that evaluates its candidates needs a recipe's comparison.
+    for method in sorted(component.facts.builtin_algorithms or frozenset()):
+        component.check_job(replace(valid, parameters={"objective": method}))
+    comparing = f"{__name__}:ComparingMethod"
+    with pytest.raises(ValueError, match=r"policy must be compare.*every job without a harness recipe"):
+        component.check_job(replace(valid, parameters={"objective": comparing}))
+    scorer = {"module": "tests.support.harness_jobs:FixedScorer", "config": {"score": 0.5}}
+    evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}
+    compared = {**valid.parameters["harness"], "evaluation": evaluation}
+    component.check_job(replace(valid, parameters={"objective": comparing, "harness": compared}))
     component.close()
 
 

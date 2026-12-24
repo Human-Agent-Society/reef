@@ -22,12 +22,15 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.evaluation.harness import EvaluationSettings, RunRecord
+from reef.evaluation.harness.history import RunRecord
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.sandbox.process import ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, ValidationResult
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import ValidationResult
+from reef.train.harness_backend.multimodal import MultimodalProvider
 from reef.train.harness_backend.workspace import Workspace
 
 
@@ -132,6 +135,16 @@ class Services(ABC):
         run.
         """
 
+    @property
+    @abstractmethod
+    def multimodal(self) -> MultimodalProvider | None:
+        """The deployment's gateway for images, embeddings, speech and decisions (``harness.multimodal``).
+
+        ``None`` when the deployment configures none, or when it has no key
+        for it. The value holds the gateway's key: a method keeps it out of
+        the workspace and out of the agent's environment.
+        """
+
     @abstractmethod
     def check(self, tree: HarnessTree) -> ValidationResult:
         """Every problem ``tree`` has for the adapter; a candidate with problems is not evaluated."""
@@ -208,7 +221,8 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     :meth:`job_samples` when it loads. The harness training component builds
     the method with ``from_config`` (its ``config`` holds the method's own
     settings, such as a time limit), and the backend calls ``run`` once per
-    job. A method takes what runs, such as a model, the
+    job. Control also builds the method when a scenario mounts the recipe, to
+    check the config. A method takes what runs, such as a model, the
     coding agent or the evaluation, from ``job.services``, never from its
     constructor. A method keeps what it learns across jobs in the workspace's
     ``state/``; the backend commits that directory with the job.

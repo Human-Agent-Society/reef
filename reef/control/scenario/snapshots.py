@@ -10,11 +10,13 @@ from collections.abc import Mapping
 from threading import RLock
 from typing import Any
 
-from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError, SnapshotRef
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.artifact import ArtifactError
+from reef.artifact.repository import Repository
+from reef.control.trainers.trainer_types import record_component
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ServedBesideArtifact
-from reef.core.snapshot import RootSource
+from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
+from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
 
@@ -26,17 +28,23 @@ class ScenarioSnapshots:
         self,
         *,
         name: str,
-        artifacts: ArtifactSnapshotChain,
+        repository: Repository,
         store: ScenarioStore,
         publication_lock: RLock,
         root_source: RootSource,
+        root_artifacts: ArtifactSelection,
+        stores: TrainerStores | None = None,
     ) -> None:
+        #: Which component owns the training commits and starts that name none; None in a scenario of one component.
+        self.stores = stores
         self._name = name
-        self._artifacts = artifacts
+        self._repository = repository
         self._store = store
         self.publication_lock = publication_lock
         #: Where the creation artifact, the scenario's root snapshot, came from; its row lists it as ``source``.
         self.root_source = root_source
+        # The factory read this identity at load. A later failure to fetch the manifest must not stop serving.
+        self.empty_weights_id = root_artifacts.components.get("weights") if root_source.empty_weights else None
         self.recorded_creation_components: Mapping[str, str] | None = None
         self.creation_components_read = False
         self.creation_read_failed_at: int | None = None
@@ -44,11 +52,18 @@ class ScenarioSnapshots:
         self.served_read: tuple[int, Mapping[str, ServedBesideArtifact]] | None = None
         #: The commit number and current revision that ``manifests`` last read, and what it returned then.
         self.manifests_read: tuple[int, str, dict[str, Mapping[str, str]]] | None = None
+        self.history_read: tuple[int, str, tuple[CommitRecord, ...]] | None = None
+        self.snapshot_rows_cache: tuple[int, str, tuple[dict[str, Any], ...]] | None = None
+        self.active_components_cache: tuple[int, str, Mapping[str, str] | None] | None = None
+        self.activated_cache: tuple[int, str, tuple[str, ...], dict[str, set[str]]] | None = None
+        self.artifact_parents_cache: tuple[int, str, tuple[str, ...], dict[str, str | None]] | None = None
+        self.artifacts_cache: tuple[int, str, tuple[str, ...], tuple[dict[str, Any], ...]] | None = None
+        self.snapshot_index_cache: tuple[int, str, dict[str, tuple[SnapshotRef, bool]]] | None = None
 
     @property
     def creation_artifact(self) -> SnapshotRef:
         """The scenario's root snapshot, which the scenario was created with."""
-        return self._artifacts.start
+        return self._repository.start_artifact
 
     def creation_components(self, commit_number: int, *, retry: bool = False) -> Mapping[str, str] | None:
         """The ``artifact_id`` of each component the creation artifact binds; ``None`` without a manifest or when it cannot be read.
@@ -63,7 +78,7 @@ class ScenarioSnapshots:
             if self.creation_read_failed_at == commit_number and not retry:
                 return None
             try:
-                manifest = self._artifacts.repository.snapshot(self.creation_artifact).components
+                manifest = self._repository.snapshot(self.creation_artifact).components
             except ArtifactError:
                 self.creation_read_failed_at = commit_number
                 return None
@@ -76,7 +91,20 @@ class ScenarioSnapshots:
         """The durable commit history; empty for a store that keeps none."""
         return self._store.history() if self._store.durable else ()
 
-    def snapshot_rows(self, commit_number: int) -> tuple[dict[str, Any], ...]:
+    def projection_records(self, commit_number: int) -> tuple[CommitRecord, ...]:
+        """The durable commit history cached by ``(commit_number, current_revision)`` for projection queries."""
+        if not self._store.durable:
+            return ()
+        current_revision = self._repository.require_current_artifact().revision
+        if self.history_read is not None and self.history_read[:2] == (commit_number, current_revision):
+            return self.history_read[2]
+        history = self._store.history()
+        self.history_read = (commit_number, current_revision, history)
+        return history
+
+    def snapshot_rows(
+        self, commit_number: int, *, records: tuple[CommitRecord, ...] | None = None
+    ) -> tuple[dict[str, Any], ...]:
         """List the creation, every training step, every import and every sync, newest first; activations and new
         training starts are not listed. The creation row is the scenario's root snapshot, with its ``source``.
 
@@ -88,11 +116,17 @@ class ScenarioSnapshots:
         row for the active selection.
         """
         with self.publication_lock:
-            records = self.records()
+            current_revision = self._repository.require_current_artifact().revision
+            if self.snapshot_rows_cache is not None and self.snapshot_rows_cache[:2] == (
+                commit_number,
+                current_revision,
+            ):
+                return tuple(dict(row) for row in self.snapshot_rows_cache[2])
+            history = self.records() if records is None else records
             # Without a durable log nothing names the active selection but the chain: a recovery row stands for it.
-            recovered = not records and commit_number > 0
-            activating = [record for record in records if record.activates]
-            active_id = activating[-1].snapshot.revision if activating else self._artifacts.current.revision
+            recovered = not history and commit_number > 0
+            activating = [record for record in history if record.activates]
+            active_id = activating[-1].snapshot.revision if activating else current_revision
             activated = {self.creation_artifact.revision, active_id} | {
                 record.snapshot.revision for record in activating
             }
@@ -118,17 +152,18 @@ class ScenarioSnapshots:
                     high_water_sequence=record.high_water_sequence,
                     high_water_offset=record.high_water_offset,
                     metrics=record.metrics,
+                    isolated=record.isolated,
                     component=record.component,
                     components=record.components,
                 )
-                for record in records
+                for record in history
                 if record.operation in ("training", "import", "sync")
             )
             if recovered:
                 rows.append(
                     self.snapshot_row(
                         commit_number=commit_number,
-                        snapshot=self._artifacts.current,
+                        snapshot=self._repository.require_current_artifact(),
                         checkpoint=True,
                         recorded_at=None,
                         operation="recovery",
@@ -136,9 +171,13 @@ class ScenarioSnapshots:
                         activated=True,
                     )
                 )
-            return tuple(reversed(rows))
+            result = tuple(reversed(rows))
+            self.snapshot_rows_cache = (commit_number, current_revision, result)
+            return tuple(dict(row) for row in result)
 
-    def manifests(self, commit_number: int) -> dict[str, Mapping[str, str]]:
+    def manifests(
+        self, commit_number: int, *, records: tuple[CommitRecord, ...] | None = None
+    ) -> dict[str, Mapping[str, str]]:
         """The ``artifact_id`` of each component, by snapshot revision, for every snapshot whose manifest is known.
 
         A training record that made a snapshot and an activation that
@@ -146,48 +185,87 @@ class ScenarioSnapshots:
         snapshot. Without a durable journal, the current snapshot supplies its own manifest.
         Each ``commit_number`` and current revision is read once.
         """
-        current_revision = self._artifacts.current.revision
+        current_revision = self._repository.require_current_artifact().revision
         if self.manifests_read is not None and self.manifests_read[:2] == (commit_number, current_revision):
             return self.manifests_read[2]
         known: dict[str, Mapping[str, str]] = {}
         creation = self.creation_components(commit_number)
         if creation is not None:
             known[self.creation_artifact.revision] = creation
-        for record in self.records():
+        history = self.records() if records is None else records
+        for record in history:
             if record.artifact_ids is not None:
                 known[record.snapshot.revision] = record.artifact_ids
-        if not self._store.durable and self._artifacts.current.revision not in known:
-            current = self._artifacts.repository.snapshot(self._artifacts.current)
+        if not self._store.durable and current_revision not in known:
+            current = self._repository.snapshot(self._repository.require_current_artifact())
             if current.components is not None:
                 known[current.ref.revision] = current.components.artifact_ids(current.ref.revision)
         self.manifests_read = (commit_number, current_revision, known)
         return known
 
-    def active_components(self, commit_number: int) -> Mapping[str, str] | None:
+    def active_components(
+        self, commit_number: int, *, records: tuple[CommitRecord, ...] | None = None
+    ) -> Mapping[str, str] | None:
         """The ``artifact_id`` of each component the active selection binds; ``None`` for a flat snapshot or when unknown."""
-        record = active_record(self.records())
+        current_revision = self._repository.require_current_artifact().revision
+        if self.active_components_cache is not None and self.active_components_cache[:2] == (
+            commit_number,
+            current_revision,
+        ):
+            return self.active_components_cache[2]
+        history = self.records() if records is None else records
+        record = active_record(history)
         if record is None:
-            if self._artifacts.current != self.creation_artifact:
-                artifact = self._artifacts.repository.snapshot(self._artifacts.current)
+            if self._repository.require_current_artifact() != self.creation_artifact:
+                artifact = self._repository.snapshot(self._repository.require_current_artifact())
                 manifest = artifact.components
-                return None if manifest is None else manifest.artifact_ids(artifact.ref.revision)
-            return self.creation_components(commit_number)
-        return record.artifact_ids
+                result: Mapping[str, str] | None = (
+                    None if manifest is None else manifest.artifact_ids(artifact.ref.revision)
+                )
+            else:
+                result = self.creation_components(commit_number)
+        else:
+            result = record.artifact_ids
+        self.active_components_cache = (commit_number, current_revision, result)
+        return result
 
-    def artifact_parents(self, commit_number: int, components: tuple[str, ...]) -> dict[str, str | None]:
+    def artifact_parents(
+        self,
+        commit_number: int,
+        components: tuple[str, ...],
+        *,
+        records: tuple[CommitRecord, ...] | None = None,
+    ) -> dict[str, str | None]:
         """The parent artifact of each output, derived from that component's training start or synced active tree.
 
-        Creation and external imports have no local parent. Training follows the start that its job named
+        Creation and external imports have no local parent. An import of an edited artifact follows the artifact that
+        its record names (``metrics.parent_artifact_id``). Training follows the start that its job named
         (``CommitRecord.train_from``), or else its component's training start, including explicit ``train_from``
         operations. A sync follows its previously active artifact. Storage
         commit ancestry never substitutes for these component relationships.
         """
-        active = self.bound_artifact_ids(self.creation_artifact.revision, components, commit_number)
+        current_revision = self._repository.require_current_artifact().revision
+        if self.artifact_parents_cache is not None and self.artifact_parents_cache[:3] == (
+            commit_number,
+            current_revision,
+            components,
+        ):
+            return dict(self.artifact_parents_cache[3])
+        history = self.records() if records is None else records
+        manifests = self.manifests(commit_number, records=history)
+        active = self.bound_artifact_ids(
+            self.creation_artifact.revision, components, commit_number, manifests=manifests
+        )
         starts = dict(active)
         parents: dict[str, str | None] = dict.fromkeys(active.values())
-        for record in self.records():
-            bound = record.artifact_ids or self.bound_artifact_ids(record.snapshot.revision, components, commit_number)
+        for record in history:
+            bound = record.artifact_ids or self.bound_artifact_ids(
+                record.snapshot.revision, components, commit_number, manifests=manifests
+            )
             changed = components if record.component is None else (record.component,)
+            if self.stores is not None and record.operation in ("training", "train_from"):
+                owner = record_component(record, self.stores)
+                changed = components if owner is None else (owner,)
             if record.made_artifact:
                 for name in changed:
                     artifact_id = bound.get(name)
@@ -198,15 +276,22 @@ class ScenarioSnapshots:
                     elif record.operation == "sync":
                         parent = active.get(name)
                     else:
-                        parent = None
+                        parent = (record.metrics or {}).get("parent_artifact_id")
                     parents[artifact_id] = parent
             if record.sets_training_start:
                 starts.update({name: bound[name] for name in changed if name in bound})
             if record.activates:
                 active = dict(bound)
-        return parents
+        self.artifact_parents_cache = (commit_number, current_revision, components, parents)
+        return dict(parents)
 
-    def artifacts(self, commit_number: int, components: tuple[str, ...]) -> tuple[dict[str, Any], ...]:
+    def artifacts(
+        self,
+        commit_number: int,
+        components: tuple[str, ...],
+        *,
+        records: tuple[CommitRecord, ...] | None = None,
+    ) -> tuple[dict[str, Any], ...]:
         """List the artifacts of each component in ``components``, newest first, with each component's active one.
 
         Each artifact appears once, at the first retained publication that
@@ -218,16 +303,27 @@ class ScenarioSnapshots:
         import's row has ``source``: where its content was read from.
         """
         with self.publication_lock:
-            made = [row for row in self.snapshot_rows(commit_number) if row["checkpoint"]]
-            beside = self.served_beside(commit_number, components)
-            active = self.active_components(commit_number) or self.bound_artifact_ids(
-                self._artifacts.current.revision, components, commit_number
+            current_revision = self._repository.require_current_artifact().revision
+            if self.artifacts_cache is not None and self.artifacts_cache[:3] == (
+                commit_number,
+                current_revision,
+                components,
+            ):
+                return tuple(dict(row) for row in self.artifacts_cache[3])
+            history = self.records() if records is None else records
+            manifests = self.manifests(commit_number, records=history)
+            made = [row for row in self.snapshot_rows(commit_number, records=history) if row["checkpoint"]]
+            beside = self.served_beside(commit_number, components, records=history, manifests=manifests)
+            active = self.active_components(commit_number, records=history) or self.bound_artifact_ids(
+                current_revision, components, commit_number, manifests=manifests
             )
-            activated = self.activated_artifacts(commit_number, components)
+            activated = self.activated_artifacts(commit_number, components, records=history, manifests=manifests)
             seen: set[tuple[str, str]] = set()
             listed: list[dict[str, Any]] = []
             for row in reversed(made):
-                bound = self.bound_artifact_ids(row["snapshot"].revision, components, commit_number)
+                bound = self.bound_artifact_ids(
+                    row["snapshot"].revision, components, commit_number, manifests=manifests
+                )
                 for component in components:
                     artifact_id = bound.get(component)
                     if artifact_id is None or (component, artifact_id) in seen:
@@ -243,34 +339,68 @@ class ScenarioSnapshots:
                             artifact_id in beside,
                         )
                     )
-            return tuple(reversed(listed))
+            result = tuple(reversed(listed))
+            self.artifacts_cache = (commit_number, current_revision, components, result)
+            return tuple(dict(row) for row in result)
 
-    def bound_artifact_ids(self, revision: str, components: tuple[str, ...], commit_number: int) -> dict[str, str]:
+    def bound_artifact_ids(
+        self,
+        revision: str,
+        components: tuple[str, ...],
+        commit_number: int,
+        *,
+        manifests: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, str]:
         """The ``artifact_id`` of each of ``components`` that the snapshot ``revision`` binds, as the records name it.
 
         ``components`` are all the components of the scenario. A snapshot with a known manifest gives its entries;
         a component that the manifest does not name is left out. Otherwise, the result is empty.
         """
-        manifest = self.manifests(commit_number).get(revision)
+        known = self.manifests(commit_number) if manifests is None else manifests
+        manifest = known.get(revision)
         if manifest is None:
             return {}
-        return {name: manifest[name] for name in components if name in manifest}
+        bound = {name: manifest[name] for name in components if name in manifest}
+        if self.binds_empty_weights(bound):
+            bound.pop("weights", None)
+        return bound
 
-    def served_history(self, commit_number: int, component: str, components: tuple[str, ...]) -> tuple[str, ...]:
+    def binds_empty_weights(self, components: Mapping[str, str]) -> bool:
+        """A harness change can carry the empty weights of creation into another snapshot."""
+        return self.empty_weights_id is not None and components.get("weights") == self.empty_weights_id
+
+    def served_history(
+        self,
+        commit_number: int,
+        component: str,
+        components: tuple[str, ...],
+        *,
+        records: tuple[CommitRecord, ...] | None = None,
+    ) -> tuple[str, ...]:
         """The artifacts of ``component`` that the active snapshots of the scenario bound, oldest first, with no two
         neighbors equal: the creation's, then each activating record's. Empty for a store without a durable history."""
-        records = self.records()
-        if not records:
+        history_records = self.records() if records is None else records
+        if not history_records:
             return ()
+        manifests = self.manifests(commit_number, records=history_records)
         history: list[str] = []
-        revisions = (self.creation_artifact.revision, *(r.snapshot.revision for r in records if r.activates))
+        revisions = (self.creation_artifact.revision, *(r.snapshot.revision for r in history_records if r.activates))
         for revision in revisions:
-            artifact_id = self.bound_artifact_ids(revision, components, commit_number).get(component)
+            artifact_id = self.bound_artifact_ids(revision, components, commit_number, manifests=manifests).get(
+                component
+            )
             if artifact_id is not None and (not history or history[-1] != artifact_id):
                 history.append(artifact_id)
         return tuple(history)
 
-    def served_beside(self, commit_number: int, components: tuple[str, ...]) -> Mapping[str, ServedBesideArtifact]:
+    def served_beside(
+        self,
+        commit_number: int,
+        components: tuple[str, ...],
+        *,
+        records: tuple[CommitRecord, ...] | None = None,
+        manifests: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> Mapping[str, ServedBesideArtifact]:
         """The artifacts that the scenario serves beside its active selection, by ``artifact_id``.
 
         The result is the fold of the commit history. A ``"serve"`` record adds its artifact, and a
@@ -280,12 +410,14 @@ class ScenarioSnapshots:
         """
         if self.served_read is not None and self.served_read[0] == commit_number:
             return self.served_read[1]
+        history = self.records() if records is None else records
+        known = self.manifests(commit_number, records=history) if manifests is None else manifests
         served: dict[str, ServedBesideArtifact] = {}
-        for record in self.records():
+        for record in history:
             if record.operation in ("serve", "stop_serving"):
                 component = components[0] if record.component is None else record.component
                 bound = record.components or self.bound_artifact_ids(
-                    record.snapshot.revision, components, commit_number
+                    record.snapshot.revision, components, commit_number, manifests=known
                 )
                 artifact_id = bound[component]
                 if record.operation == "serve":
@@ -295,24 +427,44 @@ class ScenarioSnapshots:
         self.served_read = (commit_number, served)
         return served
 
-    def activated_artifacts(self, commit_number: int, components: tuple[str, ...]) -> dict[str, set[str]]:
+    def activated_artifacts(
+        self,
+        commit_number: int,
+        components: tuple[str, ...],
+        *,
+        records: tuple[CommitRecord, ...] | None = None,
+        manifests: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, set[str]]:
         """The ``artifact_id`` values that each of ``components`` has served.
 
         These are the creation's, each activating record's, and the active ones. ``components`` are all the
         components of the scenario, so a one-component tuple means a flat scenario.
         """
+        current_revision = self._repository.require_current_artifact().revision
+        if self.activated_cache is not None and self.activated_cache[:3] == (
+            commit_number,
+            current_revision,
+            components,
+        ):
+            return {name: set(values) for name, values in self.activated_cache[3].items()}
+        history = self.records() if records is None else records
+        known = self.manifests(commit_number, records=history) if manifests is None else manifests
         served: dict[str, set[str]] = {name: set() for name in components}
-        selections = [self.creation_components(commit_number) or {}, self.active_components(commit_number) or {}]
+        selections = [
+            self.creation_components(commit_number) or {},
+            self.active_components(commit_number, records=history) or {},
+        ]
         selections.extend(
-            self.bound_artifact_ids(record.snapshot.revision, components, commit_number)
-            for record in self.records()
+            self.bound_artifact_ids(record.snapshot.revision, components, commit_number, manifests=known)
+            for record in history
             if record.activates
         )
         for selection in selections:
             for name, artifact_id in selection.items():
                 if name in served:
                     served[name].add(artifact_id)
-        return served
+        self.activated_cache = (commit_number, current_revision, components, served)
+        return {name: set(values) for name, values in served.items()}
 
     @staticmethod
     def artifact_row(
@@ -339,8 +491,10 @@ class ScenarioSnapshots:
         }
         if row["operation"] == "training":
             listed["record_progress"] = dict(row["record_progress"])
+            if row.get("isolated") and row.get("component") in (None, component):
+                listed["isolated"] = True
         if row["operation"] == "import":
-            # An import's metrics hold only where its content was read from.
+            # An import's metrics hold where its content was read from, and the parent that ``artifact_parents`` gives.
             listed["source"] = row["metrics"]["source"]
         elif row["operation"] == "creation":
             listed["source"] = row["source"]
@@ -348,7 +502,13 @@ class ScenarioSnapshots:
             listed["metrics"] = dict(row["metrics"])
         return listed
 
-    def find_snapshot(self, revision: str) -> tuple[SnapshotRef, bool] | None:
+    def find_snapshot(
+        self,
+        revision: str,
+        *,
+        commit_number: int | None = None,
+        records: tuple[CommitRecord, ...] | None = None,
+    ) -> tuple[SnapshotRef, bool] | None:
         """The snapshot that ``revision`` names and whether it has durable bytes; ``None`` when no record names it.
 
         A training step that made the artifact, or the creation, gives it
@@ -356,9 +516,31 @@ class ScenarioSnapshots:
         activation, a new training start) only name an artifact, so the
         newest of them answers without bytes when nothing made it.
         """
-        records = self.records()
+        current = self._repository.require_current_artifact()
+        if commit_number is not None:
+            if self.snapshot_index_cache is not None and self.snapshot_index_cache[:2] == (
+                commit_number,
+                current.revision,
+            ):
+                return self.snapshot_index_cache[2].get(revision)
+            history = self.records() if records is None else records
+            index: dict[str, tuple[SnapshotRef, bool]] = {}
+            for record in reversed(history):
+                existing = index.get(record.snapshot.revision)
+                if record.made_artifact:
+                    if existing is None or not existing[1]:
+                        index[record.snapshot.revision] = (record.snapshot, True)
+                elif existing is None:
+                    index[record.snapshot.revision] = (record.snapshot, False)
+            index.setdefault(current.revision, (current, current.durable))
+            existing_creation = index.get(self.creation_artifact.revision)
+            if existing_creation is None or not existing_creation[1]:
+                index[self.creation_artifact.revision] = (self.creation_artifact, True)
+            self.snapshot_index_cache = (commit_number, current.revision, index)
+            return index.get(revision)
+        history = self.records() if records is None else records
         found: tuple[SnapshotRef, bool] | None = None
-        for record in reversed(records):
+        for record in reversed(history):
             if record.snapshot.revision == revision:
                 if record.made_artifact:
                     return record.snapshot, True
@@ -369,36 +551,10 @@ class ScenarioSnapshots:
             return self.creation_artifact, True
         if found is not None:
             return found
-        current = self._artifacts.current
         if current.revision == revision:
             # A logless scenario still publishes durable snapshots; local selection views have no stored bytes.
             return current, current.durable
         return None
-
-    def artifact_for_version(self, revision: str) -> Artifact:
-        """Materialize a scenario snapshot for a read-only content serve.
-
-        The read-side counterpart of ``activate``: the same snapshot lookup,
-        but no head moves and no commit is written; the caller only wants the
-        version's file tree. Every failure is ``ArtifactNotFoundError`` naming the
-        version (not ``SnapshotNotRestorableError``, which answers a rejected
-        write): to a reader, a version whose bytes are gone and a version
-        that was recorded but not kept are the same absent content.
-        """
-        if not isinstance(revision, str) or not revision.strip():
-            raise ValueError("revision must be a non-empty string")
-        revision = revision.strip()
-        with self.publication_lock:
-            found = self.find_snapshot(revision)
-        if found is None:
-            raise ArtifactNotFoundError(f"scenario {self._name!r} has no snapshot {revision!r}")
-        ref, _ = found
-        try:
-            return self._artifacts.resolve(ref)
-        except ArtifactError as exc:
-            raise ArtifactNotFoundError(
-                f"scenario {self._name!r} cannot restore snapshot {revision!r}: {exc}"
-            ) from exc
 
     @staticmethod
     def snapshot_row(
@@ -413,6 +569,7 @@ class ScenarioSnapshots:
         high_water_sequence: int = 0,
         high_water_offset: int = 0,
         metrics: Mapping[str, Any] | None = None,
+        isolated: bool = False,
         component: str | None = None,
         components: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -432,6 +589,8 @@ class ScenarioSnapshots:
         }
         if metrics is not None:
             row["metrics"] = dict(metrics)
+        if isolated:
+            row["isolated"] = True
         if component is not None:
             row["component"] = component
         if components is not None:

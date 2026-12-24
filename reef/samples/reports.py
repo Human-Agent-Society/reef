@@ -13,21 +13,21 @@ inference is in two candidates: a report whose trajectories hold an inference of
 from __future__ import annotations
 
 import logging
-import math
 import time
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, ClassVar, Self
 
-from reef.core.job_data import Sample, TaskSample, TrajectorySample
 from reef.core.plugins import NoSettings, PluginSettings
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import Report, ReportValidationError, validate_report_payload
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.index import TrajectoryIndex, declared_parent
-from reef.samples.base import SampleResult, Samples, SampleStage
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report, ReportValidationError, validate_report_payload
+from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
+from reef.samples.base import Samples, SampleStage, is_unfinished_call
 from reef.samples.context import PipelineContext
+from reef.samples.report_context import ReportContext, report_score, reported_task
 from reef.samples.sets import RecordSet, RecordSetUnit
 
 logger = logging.getLogger(__name__)
@@ -39,69 +39,6 @@ class GroupDecision(Enum):
     READY = "ready"
     INCOMPLETE = "incomplete"
     DISCARD = "discard"
-
-
-@dataclass(frozen=True)
-class ReportContext:
-    """A valid report and the calls of the trajectories that it scores.
-
-    Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
-    in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
-    (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
-    Purpose: ``ReportSamples`` makes it, and its ``make_sample`` reads it.
-    """
-
-    report: AgentRecord
-    score: float | None
-    inferences: tuple[AgentRecord, ...]
-    parsed_report: Report | None = None
-
-    @property
-    def references(self) -> tuple[str, ...]:
-        """The IDs of the calls of the report's trajectories, as ``inferences`` holds them."""
-        return tuple(record.agent_record_id for record in self.inferences)
-
-    @property
-    def ends(self) -> tuple[AgentRecord, ...]:
-        """The last call of each trajectory, in reference order: the calls that the report references. A method
-        that trains one call trains an end, whose request holds its whole trajectory."""
-        by_id = {record.agent_record_id: record for record in self.inferences}
-        return tuple(by_id[reference] for reference in self.report.references if reference in by_id)
-
-    def require_score(self) -> float:
-        """Read a finite reward for a training method that needs one. Raise ``ValueError`` when the report has none."""
-        if self.score is None or not math.isfinite(self.score):
-            raise ValueError("training data requires a finite report score")
-        return self.score
-
-
-def reported_task(metadata: object) -> dict[str, Any] | None:
-    """The task a report names, so a recipe can group samples by task; None when the report names none.
-
-    ``metadata.task`` is a mapping with at least a ``name`` (the rollout runner also sends ``path`` and
-    ``digest``); a Harbor report from the shipped harness names the task as ``metadata.harbor.task_name``.
-    """
-    if not isinstance(metadata, Mapping):
-        return None
-    task = metadata.get("task")
-    if isinstance(task, Mapping) and isinstance(task.get("name"), str) and task["name"]:
-        return dict(task)
-    harbor = metadata.get("harbor")
-    if isinstance(harbor, Mapping) and isinstance(harbor.get("task_name"), str) and harbor["task_name"]:
-        return {"name": harbor["task_name"]}
-    return None
-
-
-def report_score(report: AgentRecord) -> float | None:
-    """Return the report's numeric score, or ``None`` when absent or non-numeric.
-
-    Bool is not a score. Callers layer their own selection policy (windows,
-    finiteness, minimums) on top of this one shared reading of the payload.
-    """
-    score = report.payload.get("score")
-    if not isinstance(score, (int, float)) or isinstance(score, bool):
-        return None
-    return float(score)
 
 
 def accepted_by(report_type: type[Report], payload: Mapping[str, Any]) -> bool:
@@ -136,7 +73,7 @@ class ReportGrouping:
         """Return the training group and retry slot of a report that has samples. The default is an independent report.
 
         These coordinates belong to the stage, separately from an item's
-        comparison group. For example, TTTD trains a whole step containing
+        comparison group. For example, SDPO trains a whole step containing
         several comparison groups. A None slot uses the report ID. A group
         keeps the first report of a slot: a later report of that slot ends
         without training.
@@ -161,10 +98,13 @@ class ReportCandidate(RecordSet):
 
     Values: a record set whose records are the inferences of ``context``, in
     reference order, and then the report. ``set_id`` is the report ID.
+    ``left_out`` holds the IDs of the calls of the report's trajectories that are
+    not in ``context``, because their reply is unfinished (``is_unfinished_call``).
     Purpose: ``ReportSamples`` forms it and makes its samples (``make_samples``).
     """
 
     context: ReportContext
+    left_out: tuple[str, ...] = ()
 
     def records(self) -> tuple[AgentRecord, ...]:
         return (*self.context.inferences, self.context.report)
@@ -201,6 +141,11 @@ class ReportSet(RecordSetUnit):
 
     def record_sets(self) -> tuple[RecordSet, ...]:
         return tuple(entry.candidate for entry in self.entries)
+
+    def consumed_ids(self) -> frozenset[str]:
+        """The records of the unit and the calls that its candidates left out: they end with the report."""
+        left_out = (record_id for entry in self.entries for record_id in entry.candidate.left_out)
+        return super().consumed_ids().union(left_out)
 
 
 def report_set(unit: RecordSetUnit) -> ReportSet:
@@ -255,10 +200,22 @@ class ReportGroup:
 
 @dataclass(frozen=True)
 class SkippedReport:
-    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and logs
-    ``reason`` at the debug level."""
+    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and the reports
+    after it train. The process that called ``make_sample`` logs ``reason`` as a warning with the report's ID."""
 
     reason: str
+
+
+def last_call_sample(context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
+    """The one call that a report references, as a trajectory with ``score`` whose last step is the recorded reply.
+    ``SkippedReport`` when the report references several calls, or when the call has no recorded reply."""
+    if len(context.ends) != 1:
+        return SkippedReport(f"it must reference one recorded request, and it references {len(context.ends)}")
+    sample = make_trajectory(context.ends, score)
+    last = sample.trajectory["steps"][-1]
+    if last["source"] != "agent" or last.get("is_copied_context"):
+        return SkippedReport("the recorded request that it references has no reply")
+    return sample
 
 
 class ReportSamples(Samples):
@@ -332,7 +289,8 @@ class ReportSamples(Samples):
         return ReportGrouping()
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
-        """Assemble valid feedback into data; raise on a broken training contract.
+        """Assemble valid feedback into data; raise on a fault of the configuration, which stops every report after
+        this one too.
 
         The default is the report's trajectories as one ATIF trajectory sample (``make_trajectory``) with the
         report's score and its ``feedback``, when that is a string or an object, and the task that the report names
@@ -350,10 +308,11 @@ class ReportSamples(Samples):
         context = report_candidate(record_set).context
         sample = self.make_sample(context)
         if isinstance(sample, SkippedReport):
-            logger.debug(
-                "%s made no sample of the report %s: %s",
-                type(self).__name__,
+            logger.warning(
+                "scenario %r: report %s does not train, because %s made no sample of it: %s",
+                context.report.scenario,
                 context.report.agent_record_id,
+                type(self).__name__,
                 sample.reason,
             )
             return SampleResult.skipped()
@@ -380,8 +339,6 @@ class ReportStage(SampleStage):
     def __init__(self, samples: ReportSamples, context: PipelineContext) -> None:
         super().__init__(samples)
         self.scenario = context.scenario
-        #: The reader of the records that the trainer gives from its stores, with their links; None without stores.
-        self.records = context.records
         self.report_type = context.report_type
         self.admitted_report_type = context.admitted_report_type
         self.grouping = samples.grouping
@@ -402,7 +359,7 @@ class ReportStage(SampleStage):
 
     # ------------------------------------------------------------- formation
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.scenario != self.scenario:
             raise ReportValidationError("records must belong to the pipeline's scenario")
         if record.request_type is RequestType.INFERENCE:
@@ -410,7 +367,7 @@ class ReportStage(SampleStage):
             # The store linked the record when it wrote it; a record that the trainer does not give is linked by content.
             self.trajectories.add(
                 record,
-                link=None if self.records is None else self.records.link_of(record),
+                link=link,
                 named_parent=declared_parent(record.payload),
             )
             return
@@ -456,13 +413,19 @@ class ReportStage(SampleStage):
         if any(self.set_of_record.get(call, report_id) != report_id for call in calls):
             self.end_report(record, calls)
             return
-        context = ReportContext(
-            record, report_score(record), tuple(self.inferences[call] for call in calls), parsed_report
+        # An unfinished reply trains nothing, and the request of the call that follows it holds all that its call adds.
+        # The call that the report references stays, so ``form`` ends a report that scores an unfinished reply.
+        trained = tuple(
+            self.inferences[call]
+            for call in calls
+            if call in record.references or not is_unfinished_call(self.inferences[call])
         )
+        context = ReportContext(record, report_score(record), trained, parsed_report)
         # The report is live before its samples are made: a contract failure must not let
         # buffer release drop its inputs or turn a retry into a successful no-op.
         self.reports[record.agent_record_id] = ReportState(record, ReportStatus.FORMED, calls)
-        self.form(ReportCandidate(set_id=record.agent_record_id, context=context))
+        left_out = tuple(call for call in calls if call not in context.references)
+        self.form(ReportCandidate(set_id=record.agent_record_id, context=context, left_out=left_out))
 
     def handle_other_report(self, report: AgentRecord) -> None:
         """End a valid report that this method does not train on. A subclass can keep it for another use."""
@@ -581,10 +544,10 @@ class ReportStage(SampleStage):
         A ready group holds every entry of its key (``refresh_group``), so storing it empties the group.
         """
         for entry in report_set(unit).entries:
-            self.reports[entry.report_id] = ReportState(
-                entry.context.report, ReportStatus.STORED, entry.context.references
-            )
-            self.stored_sources.update(entry.context.references)
+            # The state's calls also hold the calls that the candidate left out.
+            calls = self.reports[entry.report_id].calls
+            self.reports[entry.report_id] = ReportState(entry.context.report, ReportStatus.STORED, calls)
+            self.stored_sources.update(calls)
             self.end_set(entry.report_id)
             if entry.group_key is not None:
                 self.groups.pop(entry.group_key, None)

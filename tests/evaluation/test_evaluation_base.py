@@ -11,28 +11,19 @@ from typing import Any, cast
 
 import pytest
 
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import (
-    EVALUATION_SIDES,
-    Evaluation,
-    EvaluationResult,
-    PairedMeans,
-    RolloutScore,
-    RolloutScores,
-    UpdateCandidate,
-    VersionScores,
-)
-from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
-from reef.evaluation.activation import EvaluationActivation
-from reef.evaluation.harness import (
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import (
     ComparePolicy,
     EvaluationPolicy,
     FloorPolicy,
-    HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     policy_name_of,
 )
+from reef.protocol.evaluation.scores import PairedMeans, RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
 
 def scores(*values: float) -> RolloutScores:
@@ -191,13 +182,6 @@ def test_paired_means_hold_finite_means_exactly_when_a_pair_is_complete() -> Non
 
 
 @pytest.mark.unit
-def test_a_harness_recipe_takes_its_policy_name_from_the_sides_of_its_evaluation() -> None:
+def test_the_policy_name_of_an_evaluation_class_follows_its_sides() -> None:
     assert [policy_name_of(each) for each in (EveryVersion, HalfOrMore, BetterMean)] == ["none", "floor", "compare"]
     assert policy_name_of(FloorPolicy) == "floor"
-
-    class GatedRecipe(HarnessEvolutionRecipe):
-        evaluation = HalfOrMore
-
-    assert GatedRecipe.section_defaults["evolution"]["evaluation"] == {"policy": "floor"}
-    with pytest.raises(TypeError, match=r"Broken\.evaluation is an Evaluation class"):
-        type("Broken", (HarnessEvolutionRecipe,), {"evaluation": "compare"})

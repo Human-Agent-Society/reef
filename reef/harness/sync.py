@@ -20,7 +20,7 @@ Client to Reef
     client installed. ``merge_trees`` then puts the client's changes on the
     active selection, which may have moved on since that snapshot. The service
     commits the merged tree as a ``"sync"``: it becomes the active selection
-    and the training start (``ScenarioCommitter.sync_artifact``).
+    and the training start (``ArtifactChanges.sync_artifact``).
 
 For a tree whose files are each in the form their render writes,
 ``import_files(render_tree(tree))`` is the tree again.
@@ -52,7 +52,9 @@ from reef.artifact.files import ArtifactFiles
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 #: The component name of a harness evolution recipe's harness.
 HARNESS_COMPONENT = "harness"

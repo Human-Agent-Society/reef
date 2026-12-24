@@ -1,0 +1,477 @@
+"""The SGLang engine actor, and the plugin that Reef installs in an SGLang server process."""
+
+from __future__ import annotations
+
+import dataclasses
+import pickle
+import sys
+import types
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+from reef.core.weight_layout import ArtifactFormat
+from reef.inference.engines.sglang import engine as engine_module
+from reef.inference.engines.sglang import plugin as sglang_plugin
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.engine import ReefSGLangEngine
+from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
+from reef.inference.engines.sglang.plugin import (
+    REEF_SGLANG_PLUGIN_ENV,
+    install_colocated_retract_offload,
+    install_runtime_load_id_updates,
+)
+from reef.inference.remote.runtime import serving_engine_config
+
+
+@pytest.fixture
+def engine() -> ReefSGLangEngine:
+    """An engine whose server takes every request. ``engine.requests`` holds the endpoint and body of each one."""
+    engine = ReefSGLangEngine(SGLangSettings("model", 1, 1, 1), rank=0)
+    engine.server_host, engine.server_port = "127.0.0.1", 30000
+    engine.requests = []
+
+    def request(endpoint, payload=None, **_kwargs):
+        engine.requests.append((endpoint, payload))
+        return {"success": True}
+
+    engine._make_request = request
+    return engine
+
+
+@pytest.mark.unit
+def test_engine_extension_preserves_version_and_adapter_unload_requests(engine) -> None:
+    assert engine.set_runtime_load_id("deployment:2") == {"success": True}
+    assert engine.load_lora_adapter_from_disk("adapter", "/release/adapter") == {"success": True}
+    assert engine.unload_lora_adapter("adapter") == {"success": True}
+    assert engine.requests == [
+        ("update_weight_version", {"new_version": "deployment:2", "abort_all_requests": False}),
+        ("load_lora_adapter", {"lora_name": "adapter", "lora_path": "/release/adapter"}),
+        ("unload_lora_adapter", {"lora_name": "adapter"}),
+    ]
+
+
+@pytest.mark.unit
+def test_the_engine_reads_through_one_session_that_shutdown_closes(engine) -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.reads: list[tuple[str, float]] = []
+            self.closed = False
+
+        def get(self, url: str, *, timeout: float):
+            self.reads.append((url, timeout))
+            if url.endswith("/flush_cache"):
+                raise engine_module.requests.ConnectionError("refused")
+            return SimpleNamespace(
+                raise_for_status=lambda: None, json=lambda: {"weight_version": "training-incarnation:3"}
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = engine.http_session = Session()
+    assert engine.get_runtime_load_id() == "training-incarnation:3"
+    # A server that refuses the connection is gone: the engine does not wait for it.
+    with pytest.raises(engine_module.requests.ConnectionError, match="refused"):
+        engine.flush_cache()
+    assert session.reads == [("http://127.0.0.1:30000/model_info", 30.0), ("http://127.0.0.1:30000/flush_cache", 5.0)]
+    assert not session.closed
+    engine.shutdown()
+    assert session.closed
+
+
+@pytest.mark.unit
+def test_engine_gives_the_scheduler_its_runtime_load_id_before_registration(engine) -> None:
+    engine.get_runtime_load_id = lambda: "engine:3"
+    engine._register_to_router()
+    assert engine.requests == [("update_weight_version", {"new_version": "engine:3", "abort_all_requests": False})]
+    # An engine that does not take the version fails registration.
+    engine._make_request = lambda endpoint, payload, **_kwargs: {"success": False, "message": "refused"}
+    with pytest.raises(RuntimeError, match="did not accept the runtime-load-ID"):
+        engine._register_to_router()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["retract", "in_place"])
+def test_only_a_retracting_pause_clears_the_prefix_cache_and_does_so_after_the_pause(engine, mode: str) -> None:
+    """Nothing the previous weights built may survive into the next ones; an in-place pause keeps the KV."""
+    engine.flush_cache = lambda: engine.requests.append(("flush_cache", None))
+    engine.pause_generation(mode)
+    engine.continue_generation()
+    flushed = [("flush_cache", None)] if mode == "retract" else []
+    assert engine.requests == [("pause_generation", {"mode": mode}), *flushed, ("continue_generation", None)]
+
+
+@pytest.mark.unit
+def test_disk_weight_update_does_not_implicitly_flush_kv_cache(engine) -> None:
+    engine.update_weights_from_disk("/weights/v2", runtime_load_id="engine:2")
+    assert engine.requests == [
+        (
+            "update_weights_from_disk",
+            {"model_path": "/weights/v2", "flush_cache": False, "weight_version": "engine:2"},
+        )
+    ]
+
+
+@pytest.mark.unit
+def test_reef_engine_carries_lora_server_args_across_ray_process() -> None:
+    values = serving_engine_config(
+        "sglang",
+        model_path="model",
+        num_gpus=1,
+        tensor_parallel_size=1,
+        options={},
+        artifact_format=ArtifactFormat("adapter", 8, ("q_proj",)),
+        adapter_capacity=1,
+        prefix_sharing=False,
+        executor="auto",
+        executor_options={},
+        inference_timeout_s=300,
+        environ={},
+    )
+    config = pickle.loads(pickle.dumps(SGLangSettings(**values)))
+    engine = ReefSGLangEngine(config, 0)
+    assert engine.config.options["enable_lora"] is True
+    assert engine.config.options["lora_target_modules"] == ["q_proj"]
+    assert engine.config.options["max_lora_rank"] == 8
+    assert engine.config.options["max_loaded_loras"] == 1
+    assert engine.config.options["tokenizer_worker_num"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["dataclass", "struct"])
+def test_server_options_keep_only_the_fields_of_either_server_args_kind(monkeypatch, kind):
+    """SGLang 0.5.21 made ServerArgs a msgspec Struct; earlier versions declare a dataclass. Both name their fields."""
+    names = (
+        "model_path",
+        "host",
+        "port",
+        "nccl_port",
+        "dist_init_addr",
+        "tp_size",
+        "pp_size",
+        "base_gpu_id",
+        "gpu_id_step",
+        "mem_fraction_static",
+    )
+    if kind == "dataclass":
+        server_args = dataclasses.make_dataclass(
+            "ServerArgs", [(name, object, dataclasses.field(default=None)) for name in names]
+        )
+    else:
+        server_args = type("ServerArgs", (), {"__struct_fields__": names})
+    module = types.ModuleType("sglang.srt.server_args")
+    module.ServerArgs = server_args  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(engine_module, "local_gpu_id", lambda gpu: gpu)
+    config = SGLangSettings("model", 1, 1, 1, options={"mem_fraction_static": 0.5, "not_a_server_arg": 1})
+    options = ReefSGLangEngine(config, 0)._server_options("10.0.0.1:5000", 30000, None, "10.0.0.1")
+    assert set(options) <= set(names)
+    assert "not_a_server_arg" not in options
+    assert (options["mem_fraction_static"], options["tp_size"], options["port"]) == (0.5, 1, 30000)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("broken", [None, "request", "radix", "request_id", "unsupported", "unforeseen"])
+def test_adapter_prefix_check_exercises_actual_key_isolation(
+    monkeypatch: pytest.MonkeyPatch, broken: str | None
+) -> None:
+    requests = types.ModuleType("sglang.srt.managers.schedule_batch")
+    radix = types.ModuleType("sglang.srt.mem_cache.radix_cache")
+    sampling = types.ModuleType("sglang.srt.sampling.sampling_params")
+
+    class Req:
+        def __init__(self, *, rid, origin_input_text, origin_input_ids, sampling_params, lora_id):
+            if broken == "unsupported":
+                raise TypeError("unsupported request API")
+            if broken == "unforeseen":
+                raise ValueError("a later pin rejects this request shape")
+            self.extra_key = None if broken == "request" else lora_id
+            if broken == "request_id":
+                self.extra_key = rid
+
+    class RadixKey:
+        def __init__(self, *, token_ids, extra_key):
+            self.token_ids = token_ids
+            self.extra_key = extra_key
+
+        def child_key(self):
+            if broken == "radix":
+                return tuple(self.token_ids)
+            return self.extra_key, tuple(self.token_ids)
+
+    requests.Req = Req  # type: ignore[attr-defined]
+    radix.RadixKey = RadixKey  # type: ignore[attr-defined]
+    sampling.SamplingParams = lambda **kwargs: types.SimpleNamespace(**kwargs)  # type: ignore[attr-defined]
+    for module in (requests, radix, sampling):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    adapter_scoped_prefix_cache_supported.cache_clear()
+
+    try:
+        assert adapter_scoped_prefix_cache_supported() is (broken is None)
+    finally:
+        adapter_scoped_prefix_cache_supported.cache_clear()
+
+
+@pytest.mark.unit
+def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed = []
+    monkeypatch.setattr(
+        sglang_plugin,
+        "install_runtime_load_id_updates",
+        lambda: installed.append("runtime_load_ids"),
+    )
+    monkeypatch.setattr(
+        sglang_plugin,
+        "install_colocated_retract_offload",
+        lambda: installed.append("colocated"),
+    )
+    monkeypatch.delenv(REEF_SGLANG_PLUGIN_ENV, raising=False)
+
+    sglang_plugin.install_sglang_plugin()
+    assert installed == []
+
+    monkeypatch.setenv(REEF_SGLANG_PLUGIN_ENV, "1")
+    sglang_plugin.install_sglang_plugin()
+    assert installed == ["runtime_load_ids", "colocated"]
+
+
+@pytest.fixture
+def scheduler(monkeypatch: pytest.MonkeyPatch):
+    """An SGLang scheduler with its weight updater, after both parts of the plugin changed their classes.
+
+    The two classes keep the rules that SGLang has: a distributed or tensor update needs an open session, and work
+    on the GPU, a waiting request, or a queued grammar makes the scheduler busy.
+    """
+    serving = SimpleNamespace(weight_version="engine:1")
+    calls: list[tuple[str, str | None]] = []
+
+    class SchedulerWeightUpdaterManager:
+        def __init__(self) -> None:
+            self.calls = calls
+            self._weight_update_in_progress = False
+
+        def begin_weight_update(self, recv_req):
+            assert not self._weight_update_in_progress, "session already open"
+            self._weight_update_in_progress = True
+            self.calls.append(("begin", recv_req.selector))
+
+        def end_weight_update(self, recv_req):
+            assert self._weight_update_in_progress, "end without begin"
+            self._weight_update_in_progress = False
+            self.calls.append(("end", None))
+
+        def record(self, kind, recv_req):
+            # SGLang's updater records the version on the scheduler after a successful load.
+            self.calls.append((kind, recv_req.weight_version))
+            serving.weight_version = recv_req.weight_version
+            return SimpleNamespace(success=True, message="updated")
+
+        def update_weights_from_disk(self, recv_req):
+            return self.record("disk", recv_req)
+
+        def update_weights_from_distributed(self, recv_req):
+            assert self._weight_update_in_progress, "requires an open begin_weight_update session"
+            return self.record("distributed", recv_req)
+
+        def update_weights_from_tensor(self, recv_req):
+            assert self._weight_update_in_progress, "requires an open begin_weight_update session"
+            return self.record("tensor", recv_req)
+
+        def release_memory_occupation(self, recv_req):
+            self.calls.append(("release", None))
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.weight_updater = SchedulerWeightUpdaterManager()
+            self.serving = serving
+            self.waiting_queue: list[object] = []
+            self.grammar_manager = SimpleNamespace(grammar_queue=[])
+            self.gpu_busy = False
+            self.pause_error = self.idle_error = False
+            self.idle_checks: list[tuple[bool, bool]] = []
+            self.cache = {"old-prefix": "old-kv"}
+
+        def pause_generation(self, recv_req):
+            if self.pause_error:
+                raise RuntimeError("pause failed")
+            calls.append(("pause", recv_req.mode))
+
+        def continue_generation(self, recv_req):
+            calls.append(("continue", None))
+
+        def is_fully_idle(self, for_health_check=False, ignore_waiting=False):
+            self.idle_checks.append((for_health_check, ignore_waiting))
+            if self.idle_error:
+                raise RuntimeError("idle check failed")
+            return (
+                not self.gpu_busy
+                and (ignore_waiting or not self.waiting_queue)
+                and (for_health_check or not self.grammar_manager.grammar_queue)
+            )
+
+        def flush_cache(self):
+            if not self.is_fully_idle():
+                return False
+            self.cache.clear()
+            return True
+
+    contents = {
+        "runtime_context": {"get_serving": lambda: serving},
+        "managers.scheduler_components": {},
+        "managers.scheduler_components.weight_updater": {
+            "SchedulerWeightUpdaterManager": SchedulerWeightUpdaterManager
+        },
+        "managers.scheduler": {"Scheduler": Scheduler},
+        "managers.io_struct": {
+            "UpdateWeightFromDiskReqOutput": SimpleNamespace,
+            "BeginWeightUpdateReqInput": lambda selector="all": SimpleNamespace(selector=selector),
+            "EndWeightUpdateReqInput": SimpleNamespace,
+        },
+    }
+    for name, attributes in contents.items():
+        module = types.ModuleType(f"sglang.srt.{name}")
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    install_runtime_load_id_updates()
+    install_colocated_retract_offload()
+    return Scheduler()
+
+
+def pause(mode: str) -> SimpleNamespace:
+    return SimpleNamespace(mode=mode)
+
+
+def update(version: str, **fields: object) -> SimpleNamespace:
+    return SimpleNamespace(weight_version=version, **fields)
+
+
+@pytest.mark.unit
+def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push(scheduler) -> None:
+    updater = scheduler.weight_updater
+    scheduler.serving.weight_version = "engine:7"
+    stale = updater.update_weights_from_disk(update("engine:6", load_format="delta"))
+    cross_incarnation = updater.update_weights_from_disk(update("previous:99", load_format="delta"))
+    assert stale.success is False
+    assert "refusing stale delta" in stale.message
+    assert cross_incarnation.success is False
+    assert updater.calls == []
+
+    assert updater.update_weights_from_disk(update("engine:7", load_format="delta")).success is True
+    assert updater.update_weights_from_tensor(update("engine:8")).success is True
+    assert updater.update_weights_from_distributed(update("engine:9")).success is True
+    # The disk load needs no session. The two updates that assert one are
+    # wrapped in begin -> update -> end, the sequence Slime's single-call form
+    # omits and SGLang refuses without.
+    assert updater.calls == [
+        ("disk", "engine:7"),
+        ("begin", "all"),
+        ("tensor", "engine:8"),
+        ("end", None),
+        ("begin", "all"),
+        ("distributed", "engine:9"),
+        ("end", None),
+    ]
+    assert updater._weight_update_in_progress is False
+    assert scheduler.serving.weight_version == "engine:9"
+
+
+@pytest.mark.unit
+def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -> None:
+    scheduler.pause_generation(pause("retract"))
+    for bucket in range(4):
+        scheduler.weight_updater.update_weights_from_distributed(update(f"engine:{bucket}"))
+    scheduler.continue_generation(SimpleNamespace())
+    assert scheduler.weight_updater.calls == [
+        ("pause", "retract"),
+        ("begin", "all"),
+        *[("distributed", f"engine:{bucket}") for bucket in range(4)],
+        ("end", None),
+        ("continue", None),
+    ]
+    assert scheduler.weight_updater._weight_update_in_progress is False
+
+
+@pytest.mark.unit
+def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(scheduler) -> None:
+    updater = scheduler.weight_updater
+    # A caller that opened its own session keeps it: opening a second one is
+    # what SGLang asserts against, and closing someone else's would end it early.
+    updater._weight_update_in_progress = True
+    with sglang_plugin._weight_update_session(updater):
+        pass
+    assert updater.calls == []
+    assert updater._weight_update_in_progress is True
+
+    # An SGLang predating the two-phase protocol has neither method.
+    with sglang_plugin._weight_update_session(object()):
+        pass
+
+    # A failing update still closes the session it opened.
+    updater._weight_update_in_progress = False
+    with pytest.raises(RuntimeError, match="broadcast failed"), sglang_plugin._weight_update_session(updater):
+        raise RuntimeError("broadcast failed")
+    assert updater.calls == [("begin", "all"), ("end", None)]
+    assert updater._weight_update_in_progress is False
+
+
+@pytest.mark.unit
+def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(scheduler) -> None:
+    suspended = scheduler.waiting_queue = [object(), object()]
+
+    scheduler.pause_generation(pause("in_place"))
+    assert scheduler.is_fully_idle() is False
+
+    scheduler.pause_generation(pause("retract"))
+    assert scheduler.is_fully_idle(ignore_waiting=False) is True
+    assert scheduler.idle_checks[-1] == (False, True)
+    assert scheduler.waiting_queue is suspended
+    # A health check asks SGLang what its caller asked, by name and by position.
+    assert scheduler.is_fully_idle(for_health_check=True) is False
+    assert scheduler.is_fully_idle(True, False) is False
+    assert scheduler.idle_checks[-2:] == [(True, False), (True, False)]
+
+    scheduler.continue_generation(SimpleNamespace())
+    assert scheduler.is_fully_idle() is False
+
+    scheduler.pause_error = True
+    with pytest.raises(RuntimeError, match="pause failed"):
+        scheduler.pause_generation(pause("retract"))
+    assert scheduler.is_fully_idle() is False
+
+    scheduler.pause_error = False
+    scheduler.pause_generation(pause("retract"))
+    scheduler.gpu_busy = True
+    assert scheduler.is_fully_idle() is False
+    assert scheduler.waiting_queue is suspended
+
+
+@pytest.mark.unit
+def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> None:
+    # An SGLang whose scheduler has no weight updater pauses and flushes in the same way.
+    del scheduler.weight_updater
+    request = SimpleNamespace(grammar=Future())
+    queue = scheduler.grammar_manager.grammar_queue = [request]
+    scheduler.pause_generation(pause("in_place"))
+    assert scheduler.flush_cache() is False
+    scheduler.pause_generation(pause("retract"))
+    scheduler.gpu_busy = True
+    assert scheduler.flush_cache() is False
+    assert scheduler.cache
+    scheduler.gpu_busy = False
+    assert scheduler.flush_cache() is True
+    assert not scheduler.cache
+    assert scheduler.grammar_manager.grammar_queue is queue
+    assert not request.grammar.done()
+
+    scheduler.idle_error = True
+    with pytest.raises(RuntimeError, match="idle check failed"):
+        scheduler.is_fully_idle()
+    assert scheduler.grammar_manager.grammar_queue is queue
+    scheduler.idle_error = False
+    scheduler.continue_generation(SimpleNamespace())
+    assert scheduler.is_fully_idle() is False
+    assert queue == [request]
+    request.grammar.set_result("compiled grammar")
+    assert request.grammar.result() == "compiled grammar"

@@ -6,8 +6,6 @@ import multiprocessing
 import os
 from typing import Any
 
-from reef.inference.engines.process import local_gpu_id, node_address_and_port, wait_ready
-
 
 def _run_engine(options: dict[str, Any]) -> None:
     # The inference allocator must not inherit training's expandable segments.
@@ -37,4 +35,4 @@ def launch_router(options: dict[str, Any]) -> Any:
     return process
 
 
-__all__ = ["launch_engine", "launch_router", "local_gpu_id", "node_address_and_port", "wait_ready"]
+__all__ = ["launch_engine", "launch_router"]

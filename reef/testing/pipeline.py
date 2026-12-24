@@ -9,24 +9,24 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.api.assembly.server import recipe_of
-from reef.api.request_handling import normalize_request_payload
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
-from reef.control.recipe import Recipe, WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.job_data import JobData, Sample
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportValidationError, validate_report_payload
+from reef.core.http.records import normalize_request_payload
 from reef.core.trajectory.index import TrajectoryIndex
 from reef.deploy.orchestrator import load_deployment
 from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.startup_recipes import recipe_of
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import ReportValidationError, validate_report_payload
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.train.component import training_backend_facts
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.signals import TrainingSignal as SlimeTrainingSignal
 from reef.train.tinker_backend import objectives as tinker_objectives
-from reef.train.tinker_backend.signals import TrainingSignal as TinkerTrainingSignal
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class OfflineJob:
     """The data and the parameters of one training job, as control submits the job to the training service.
 
     Values: ``data`` is the job data that the recipe's jobs class made from the waiting samples.
-    ``parameters`` are the job's parameters (``Jobs.job_parameters(data)``), such as its ``objective``.
+    ``parameters`` are the job's parameters (``Jobs.job_parameters``), such as its ``objective``.
     Purpose: ``OfflinePipeline.next_job`` makes it, and ``OfflinePipeline.prepare`` reads it.
     """
 
@@ -56,8 +56,8 @@ class OfflinePipeline:
     (``prepare``). Nothing here starts a process, opens a store or calls a model.
 
     ``report`` checks a report as control does before it stores one, and raises ``ReportValidationError`` where
-    control returns 400. A stage that does background work, such as a model judge, needs its worker: this class does
-    not run one.
+    control returns 400. The pipeline makes each sample at once, also a judged one, and runs the rounds of a
+    generated-task stage at once.
     """
 
     def __init__(self, recipe: Recipe, *, backend: str | None = None, scenario: str = "test") -> None:
@@ -78,7 +78,7 @@ class OfflinePipeline:
         deployment file at ``path``.
 
         Both files are read as ``reef serve`` and ``reef scenario mount`` read them, environment variables included,
-        and the recipe is loaded as control loads a mounted recipe (``reef.api.assembly.server.recipe_of``): its
+        and the recipe is loaded as control loads a mounted recipe (``reef.deploy.server.startup_recipes.recipe_of``): its
         ``recipe.config``, ``pipeline`` and ``activation`` sections apply. The jobs are for the deployment's training
         backend, whose facts give ``backend``. The training backend and the inference engines are not started.
         ``ValueError``: the recipe does not train weights, or the deployment names no training backend.
@@ -200,23 +200,23 @@ class OfflinePipeline:
         """The samples that wait for an automatic job, oldest first: what the recipe made of the reports so far."""
         self.pipeline.produce()
         self.pipeline.advance()
-        return tuple(sample for _, sample in self.pipeline.auto_entries())
+        return tuple(sample for _, sample in self.pipeline.sample_reads.auto_entries())
 
     def next_job(self) -> OfflineJob | None:
         """The next automatic job, as control would submit it now; None while fewer than ``job-samples`` samples
         wait. The job's samples no longer wait: the next call makes the job after it."""
         self.pipeline.produce()
-        job_samples = self.pipeline.jobs.job_samples
+        job_samples = self.pipeline.facts.job_samples
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data)))
-        self.pipeline.acknowledge(data.data_id)
+        recipe = self.pipeline.classic_recipe
+        evaluation_tasks = recipe.evaluation_tasks(self.pipeline.queries)
+        job = OfflineJob(data, dict(recipe.jobs.job_parameters(data, evaluation_tasks)))
+        self.pipeline.job_data.acknowledge(data.data_id)
         return job
 
-    def prepare(
-        self, job: OfflineJob, state: Mapping[str, Any] | None = None
-    ) -> SlimeTrainingSignal | TinkerTrainingSignal:
+    def prepare(self, job: OfflineJob, state: Mapping[str, Any] | None = None) -> TrainingSignal:
         """The result of the job's algorithm for the job's data on ``backend``, as the training service computes it
         before it trains: ``prepare_job(job.data, state)`` of the algorithm that ``job.parameters["objective"]`` names.
 

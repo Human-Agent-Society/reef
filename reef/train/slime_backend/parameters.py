@@ -2,27 +2,29 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.storage.data.job_data import JobDataKind
-from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
+from reef.protocol.samples import SampleKind
+from reef.train.learning_rate import LearningRateSchedule
+from reef.train.parameters import (
+    LEARNING_RATE_SCHEDULE_SCHEMA,
+    OBJECTIVE_SCHEMA,
+    SAVE_INTERVAL_SCHEMA,
+    SCHEDULING_SCHEMA,
+    check_save_interval,
+    harbor_rollout_schema,
+    job_parameters_schema,
+    parse_optional_learning_rate_schedule,
+    require_objective_parameter,
+)
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import HarborSettings, harbor_values
+from reef.train.task_rollouts import HarborSettings, task_rollout_settings
 
-
-def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
-    """The ``harbor`` parameter of a task job. ``ValueError``: it is missing, malformed or has an unknown key."""
-    value = parameters.get("harbor")
-    if not isinstance(value, Mapping):
-        raise ValueError("a task job needs the harbor parameter as an object")
-    value = harbor_values(value)
-    unknown = set(value) - set(HarborSettings.__dataclass_fields__)
-    if unknown:
-        raise ValueError(f"the harbor parameter takes no {sorted(unknown)}")
-    return HarborSettings(**value)
+logger = logging.getLogger(__name__)
 
 
 #: The Slime flags that a job's ``options`` set: the training hyperparameters. The deployment's ``training.options``
@@ -143,61 +145,45 @@ class SlimeJobParameters:
             raise ValueError("algorithm_options must map non-empty option names to strings, numbers or booleans")
         if self.load_optimizer_state is not None and not isinstance(self.load_optimizer_state, bool):
             raise ValueError("load_optimizer_state must be true, false or null")
-        interval = self.save_interval
-        if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0):
-            raise ValueError("save_interval must be a positive int")
+        check_save_interval(self.save_interval)
 
     @classmethod
-    def from_parameters(cls, parameters: Mapping[str, Any]) -> SlimeJobParameters:
-        """``parameters`` as this value. ``ValueError``: a key is unknown, or a value is missing or malformed."""
+    def from_parameters(cls, parameters: Mapping[str, Any], *, is_submitted: bool = False) -> SlimeJobParameters:
+        """``parameters`` as this value. ``ValueError``: a key is unknown, or a value is missing or malformed.
+
+        ``harbor.step_deadline_seconds`` is a key of Tinker's rollouts that Slime never applied, and an earlier Reef
+        accepted it. Null reads as absent. Another value is refused for a new job. With ``is_submitted``, for a job that
+        a Reef accepted before, it is left out with a warning, so that the job goes on as it started.
+        """
+        harbor = parameters.get("harbor")
+        if isinstance(harbor, Mapping) and (is_submitted or harbor.get("step_deadline_seconds") is None):
+            parameters = {**parameters, "harbor": without_step_deadline(harbor)}
         unknown = set(parameters) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Slime jobs accept no parameters {sorted(unknown)}")
-        objective = parameters.get("objective")
-        if not isinstance(objective, str) or not objective.strip():
-            raise ValueError(
-                "a Slime job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
-            )
-        schedule = parameters.get("learning_rate_schedule")
         return cls(
-            objective,
-            None if schedule is None else LearningRateSchedule.from_dict(schedule),
+            require_objective_parameter(parameters, "Slime"),
+            parse_optional_learning_rate_schedule(parameters),
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
-            harbor_settings(parameters) if "harbor" in parameters else None,
+            task_rollout_settings(parameters, "harbor", HarborSettings) if "harbor" in parameters else None,
             parameters.get("load_optimizer_state"),
             parameters.get("algorithm_options", {}),
             parameters.get("options", {}),
         )
 
 
-LEARNING_RATE_SCHEDULE_SCHEMA: dict[str, Any] = {
-    "type": ["object", "null"],
-    "description": "The learning-rate schedule that the job selects; null or absent keeps the active schedule.",
-    "additionalProperties": False,
-    "required": ["name", "peak_learning_rate"],
-    "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "peak_learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "warmup_steps": {"type": "integer", "minimum": 0},
-        "decay_style": {"enum": list(LEARNING_RATE_DECAY_STYLES)},
-        "decay_steps": {"type": "integer", "minimum": 0},
-        "min_learning_rate": {"type": "number", "minimum": 0},
-        "initial_learning_rate": {"type": "number", "minimum": 0},
-    },
-}
-SCHEDULING_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "description": "How the job's data becomes optimizer steps.",
-    "additionalProperties": False,
-    "properties": {
-        "epochs": {"type": "integer", "minimum": 1},
-        "shuffle": {"type": "boolean"},
-        "remainder": {"enum": ["partial", "drop", "error"]},
-        "packing_length": {"type": ["integer", "null"], "minimum": 1},
-    },
-}
+def without_step_deadline(harbor: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``harbor`` settings of an accepted job without ``step_deadline_seconds``, which Slime never applied. A value
+    other than null is logged."""
+    kept = dict(harbor)
+    deadline = kept.pop("step_deadline_seconds", None)
+    if deadline is not None:
+        logger.warning("Slime does not apply harbor.step_deadline_seconds (%s)", deadline)
+    return kept
+
+
 DATASET_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": "The prompt dataset of a job without samples, which Slime rolls out and rewards.",
@@ -208,38 +194,30 @@ DATASET_SCHEMA: dict[str, Any] = {
         "epochs": {"type": "integer", "minimum": 1},
     },
 }
-HARBOR_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "description": "How to run the Harbor rollouts of a task job's tasks.",
-    "additionalProperties": False,
-    "properties": {
-        "sandbox": {"type": "string", "minLength": 1, "description": "The Harbor environment: docker, e2b or modal."},
-        "concurrency": {"type": "integer", "minimum": 1},
-        "agent": {"type": ["object", "null"]},
-        "agent_host": {"type": ["string", "null"], "minLength": 1},
-        "verifier_timeout_reward": {"type": ["number", "null"]},
-        "scaffold_tolerance": {"type": "integer", "minimum": 0},
+HARBOR_SCHEMA: dict[str, Any] = harbor_rollout_schema(
+    description="How to run the Harbor rollouts of a task job's tasks.",
+    extra_properties={
+        "max_failed_fraction": {
+            "type": ["number", "null"],
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1,
+            "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
+        },
     },
-}
+)
 
 
-def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
+def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Slime job's parameters, for a job of ``kind`` samples.
 
     A job without samples, a dataset job, takes the recipe's ``trajectory`` parameters, so the ``trajectory`` schema
     holds ``dataset``. The ``task`` schema requires ``harbor``.
     """
     properties: dict[str, Any] = {
-        "objective": {
-            "type": "string",
-            "minLength": 1,
-            "description": (
-                "An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."
-            ),
-        },
+        "objective": OBJECTIVE_SCHEMA,
         "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
         "scheduling": SCHEDULING_SCHEMA,
-        "save_interval": {"type": ["integer", "null"], "minimum": 1},
+        "save_interval": SAVE_INTERVAL_SCHEMA,
         "algorithm_options": {
             "type": "object",
             "description": (
@@ -270,10 +248,4 @@ def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
         properties["harbor"] = HARBOR_SCHEMA
     else:
         properties["dataset"] = DATASET_SCHEMA
-    return {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["objective", "harbor"] if kind == "task" else ["objective"],
-        "properties": properties,
-    }
+    return job_parameters_schema(properties, required=["objective", "harbor"] if kind == "task" else ["objective"])

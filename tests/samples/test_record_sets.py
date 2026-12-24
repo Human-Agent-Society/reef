@@ -11,21 +11,14 @@ from tests.support import records
 from tests.support.record_stages import EachRecordSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import TaskSample
 from reef.core.plugins import NoSettings, PluginConfigError
-from reef.samples import (
-    RecordSet,
-    RecordSetUnit,
-    ReportSamples,
-    SampleResult,
-    SampleStage,
-    SampleStatus,
-    SingleRecordSet,
-    SingleSetUnit,
-)
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import SampleResult, SampleStatus, TaskSample
+from reef.samples.base import SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples
+from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
 from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train import PipelineContext
 
 inference = partial(records.inference, scenario="s")
 report = partial(records.report, scenario="s")

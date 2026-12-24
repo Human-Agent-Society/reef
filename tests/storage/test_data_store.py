@@ -3,56 +3,78 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing, nullcontext
-from dataclasses import replace
+from contextlib import closing
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls, conversation
+from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
-from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, EvaluationCallTotals, EvaluationTrajectory
-from reef.core.job_data import JobData
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
-from reef.core.trajectory.index import TrajectoryIndex, call_key, trajectory_calls
-from reef.core.trajectory.payloads import canonical_json
+from reef.core.evaluation.calls import (
+    EvaluationCall,
+    EvaluationCallSummary,
+    EvaluationCallTotals,
+    EvaluationTrajectory,
+)
+from reef.core.model_calls import CallSummary
+from reef.core.records_types import RecordLoss
+from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError, canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, task_partition
-from reef.storage.data.store import (
+from reef.storage.data.item_kinds import TaskFilesReference, json_digest, run_call_id, task_partition
+from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
     ItemNotFoundError,
-    MemoryDataStore,
     NewItem,
-    RecordLink,
     ScenarioArchivedError,
-    ScenarioHold,
     StoredItem,
 )
-from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFilesNotFoundError, files_digest
+from reef.storage.data.job_data import JOB_DATA_PREFIX
+from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
+from reef.storage.data.metadata import ListChange
+from reef.storage.data.queries import ItemFilter
+from reef.storage.data.sets import (
+    INSTANCE_ID_PATTERN,
+    MAX_SET_ATTRIBUTES_BYTES,
+    ScenarioHold,
+    SetInUseError,
+    SetRevisionConflictError,
+    StoredSet,
+)
+from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
+from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
     evaluation_call_item,
     evaluation_call_items,
     evaluation_trajectory_item,
     evaluation_trajectory_items,
     record_item,
+    run_call_item,
     stored_evaluation_call,
 )
+from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data.schema import USES_TABLE
-from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
+from reef.storage.sql.tables import IN_LIST_SIZE
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
 ORIGIN = {"scenario": "coding", "artifact_id": "a1"}
@@ -79,12 +101,10 @@ def trajectory(item_id: str, text: str = "hi", **metadata) -> NewItem:
     return NewItem(item_id, content, {"kind": "trajectory", **metadata})
 
 
-@pytest.fixture(params=["memory", "sqlite-memory", "sqlite", "postgres"])
+@pytest.fixture(params=["sqlite-memory", "sqlite", "postgres"])
 def store(request, tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    if request.param == "memory":
-        opened = MemoryDataStore(task_files)
-    elif request.param == "sqlite-memory":
+    if request.param == "sqlite-memory":
         opened = SQLiteDataStore(None, task_files)
     elif request.param == "sqlite":
         opened = SQLiteDataStore(tmp_path / "data", task_files)
@@ -114,9 +134,9 @@ def test_created_items_keep_their_content_and_arrival_order(store):
     assert first.digest == json_digest(store.read("acme", "t1").content)
     assert second.metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}, "note": "kept"}
     assert replace(store.read("acme", "t2"), content=None) == second
-    assert [item.item_id for item in store.query("acme")] == ["t1", "t2"]
-    assert [item.item_id for item in store.query("acme", after=first.sequence)] == ["t2"]
-    assert [item.item_id for item in store.query("acme", limit=1)] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1", "t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), after=first.sequence)] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), limit=1)] == ["t1"]
 
 
 def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store):
@@ -128,73 +148,39 @@ def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store
     assert store.read_many("acme", []) == ()
 
 
-def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
-    (first,) = store.create("acme", [trajectory("t1")])
-    assert first.inserted
-    again, second = store.create("acme", [trajectory("t1"), trajectory("t2")])
-    assert (again.inserted, second.inserted) == (False, True)
-    assert again == first
-    assert not store.read("acme", "t1").inserted
+def test_read_many_with_empty_ids_validates_owner_and_opens_no_transaction(store, monkeypatch):
+    transaction_calls = 0
+    real_transaction = store.transaction
 
+    def spy_transaction(*args, **kwargs):
+        nonlocal transaction_calls
+        transaction_calls += 1
+        return real_transaction(*args, **kwargs)
 
-@pytest.mark.parametrize("accept", [False, True])
-def test_a_sql_create_commits_the_items_and_receipt_together(open_durable_store, tmp_path, accept):
-    folder = tmp_path / "example"
-    folder.mkdir()
-    (folder / "instruction.md").write_text("Count the blue squares.")
-    task = NewItem("example", folder, {"kind": "task"})
-    existing = trajectory("earlier")
-    with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
-        (original,) = writer.create("acme", [existing])
-        receipts = sqlalchemy.Table(
-            "example_receipt",
-            sqlalchemy.MetaData(schema=writer.items_table.schema),
-            sqlalchemy.Column("sequence", sqlalchemy.BigInteger, primary_key=True),
-        )
-        with writer.transaction() as connection:
-            receipts.create(connection)
-
-        def visible():
-            with reader.engine.connect() as connection:
-                ids = list(
-                    connection.scalars(select(reader.items_table.c.item_id).order_by(reader.items_table.c.sequence))
-                )
-                return ids, list(connection.scalars(select(receipts.c.sequence)))
-
-        decision = nullcontext() if accept else pytest.raises(ValueError, match="job cancelled")
-        with decision, writer.item_writes.create_transaction("acme", [existing, task]) as (connection, items):
-            prior, added = items
-            assert prior.sequence == original.sequence and not prior.inserted
-            connection.execute(receipts.insert().values(sequence=added.sequence))
-            assert visible() == (["earlier"], [])
-            if not accept:
-                raise ValueError("job cancelled")
-        assert visible() == ((["earlier", "example"], [added.sequence]) if accept else (["earlier"], []))
-        if accept:
-            with writer.item_writes.create_transaction("acme", [task]) as (_, replay):
-                assert replay[0].sequence == added.sequence and not replay[0].inserted
-        with (
-            pytest.raises(ItemConflictError),
-            writer.item_writes.create_transaction("acme", [trajectory("discard"), trajectory("earlier", "changed")]),
-        ):
-            pytest.fail("The caller received a conflicting batch")
-        assert reader.read("acme", "discard") is None
-        with writer.item_writes.create_transaction("acme", []) as (_, empty):
-            assert empty == ()
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    assert store.read_many("acme", []) == ()
+    assert store.read_many("acme", [], content=False) == ()
+    assert transaction_calls == 0
+    with pytest.raises(ValueError, match="owner"):
+        store.read_many("bad/owner", [])
+    assert transaction_calls == 0
+    assert store.read_many("acme", ["missing"]) == ()
+    assert transaction_calls == 1
 
 
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
     (first,) = store.create("acme", [trajectory("t1", "one")])
-    assert store.create("acme", [trajectory("t1", "one")]) == (first,)
+    assert first.inserted and not store.read("acme", "t1").inserted
+    again, second = store.create("acme", [trajectory("t1", "one"), trajectory("t2", "two")])
+    assert again == first and (again.inserted, second.inserted) == (False, True)
     with pytest.raises(ItemConflictError):
         store.create("acme", [trajectory("t3", "three"), trajectory("t1", "changed")])
-    assert [item.item_id for item in store.query("acme")] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1", "t2"]
 
 
-@pytest.mark.parametrize("store", ["sqlite-memory", "sqlite", "postgres"], indirect=True)
 def test_trajectory_publication_preserves_the_previous_revision_on_interruption_or_conflict(store):
     def ids():
-        return [item.item_id for item in store.query("acme", trajectory_set="tests", content=False)]
+        return [item.item_id for item in store.query("acme", ItemFilter(trajectory_set="tests"), content=False)]
 
     old = trajectory("old", trajectory_sets=["tests"])
     a = trajectory("a", trajectory_sets=["tests"])
@@ -225,14 +211,6 @@ def test_trajectory_publication_preserves_the_previous_revision_on_interruption_
     assert ids() == []
 
 
-def test_a_store_without_atomic_publication_keeps_its_existing_api(tmp_path):
-    with closing(LocalTaskFileStore(tmp_path)) as files, closing(MemoryDataStore(files)) as store:
-        store.create("acme", [trajectory("existing")])
-        with pytest.raises(NotImplementedError, match="atomic trajectory publication"):
-            store.replace_trajectories("acme", iter([trajectory("new")]), ["existing"])
-        assert [item.item_id for item in store.query("acme")] == ["existing"]
-
-
 def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durable_store):
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
         writer.create("acme", [trajectory("old")])
@@ -251,7 +229,7 @@ def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durab
             finally:
                 resume.set()
             job.result(timeout=5)
-        assert [item.item_id for item in other.query("acme")] == ["independent", "new"]
+        assert [item.item_id for item in other.query("acme", ItemFilter())] == ["independent", "new"]
 
 
 def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monkeypatch):
@@ -283,11 +261,11 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                             "old"
                         ]
                 else:
-                    assert [r.item_id for r in reader.query("acme", content=False)] == ["old"]
+                    assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["old"]
             finally:
                 resume.set()
             job.result(timeout=5)
-        assert [r.item_id for r in reader.query("acme", content=False)] == ["one", "two"]
+        assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["one", "two"]
 
 
 def test_each_owner_sees_only_its_own_items(store):
@@ -296,7 +274,7 @@ def test_each_owner_sees_only_its_own_items(store):
     assert store.read("acme", "t1").content["steps"][0]["message"] == "acme"
     assert store.read("globex", "t1").content["steps"][0]["message"] == "globex"
     assert store.read("initech", "t1") is None
-    assert [item.owner for item in store.query("globex")] == ["globex"]
+    assert [item.owner for item in store.query("globex", ItemFilter())] == ["globex"]
     assert store.delete("globex", "t1") is True
     assert store.read("acme", "t1") is not None
 
@@ -358,19 +336,37 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("a/b", [trajectory("y")])
 
 
+@pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
+@pytest.mark.parametrize("adapter", [None, "pi"])
+def test_harness_items_store_the_current_kind_and_its_digest(store, kind, adapter):
+    content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
+    (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
+    assert made.digest == json_digest(content)
+    with store.transaction(read_only=True) as connection:
+        assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(content)
+    assert store.read("acme", "tree").content == content
+    # A retry in either spelling finds the stored item.
+    for retry in ("harness_plugin", "harness"):
+        (again,) = store.create("acme", [NewItem("tree", {**content, "kind": retry}, metadata)])
+        assert not again.inserted and again.digest == made.digest
+    with pytest.raises(ItemConflictError):
+        store.create("acme", [NewItem("tree", {**content, "source_uri": "s3://bucket/other/"}, metadata)])
+
+
 def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):
     item = trajectory("t", scenarios={"coding": "train"})
     (created,) = store.create("owner", [item])
     created.metadata["scenarios"].clear()
     found = store.read("owner", "t")
     found.content["steps"][0]["message"] = "caller edit"
-    (query_item,) = store.query("owner", scenario="coding")
+    (query_item,) = store.query("owner", ItemFilter(scenario="coding"))
     assert query_item.content == item.content
     query_item.metadata["scenarios"].clear()
     (summary,) = store.read_many("owner", ["t"], content=False)
     assert summary.content is None and summary.metadata["scenarios"] == {"coding": "train"}
     summary.metadata["scenarios"].clear()
-    (use,) = store.scenario_items("owner", "coding", kinds=["trajectory"])
+    (use,) = store.uses.page("owner", "coding", kinds=["trajectory"])
     assert use.item.metadata["scenarios"] == {"coding": "train"}
     assert json_digest(use.item.content) == created.digest
 
@@ -378,11 +374,11 @@ def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(st
 def test_an_update_patches_the_metadata_and_a_scenario_query_follows_it(store):
     store.create("acme", [trajectory("t1"), trajectory("t2"), trajectory("t3", scenarios={"other": "train"})])
     store.update("acme", ["t1", "t2"], {"scenarios": {"coding": "train"}, "label": "week 43"})
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1", "t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1", "t2"]
     (patched,) = store.update("acme", ["t2"], {"scenarios": {"coding": None}, "label": None})
     assert patched.metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}}
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1"]
-    assert [item.item_id for item in store.query("acme", scenario="other")] == ["t3"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="other"))] == ["t3"]
     assert store.read("acme", "t2").content == store.read("acme", "t1").content
 
 
@@ -395,14 +391,14 @@ def test_a_scenario_reads_its_items_in_the_order_that_their_uses_began(store, tm
             (item.item_id, sequence)
             for sequence, item in (
                 (use.sequence, use.item)
-                for use in store.scenario_items("acme", "coding", kinds=("trajectory", "task"), after=after)
+                for use in store.uses.page("acme", "coding", kinds=("trajectory", "task"), after=after)
             )
         ]
 
     first = used()
     assert [item_id for item_id, _ in first] == ["t1", "t3"]
-    assert store.scenario_items("acme", "coding", kinds=("task",)) == ()
-    assert store.scenario_items("acme", "coding", kinds=("trajectory",))[0].item.content == ATIF
+    assert store.uses.page("acme", "coding", kinds=("task",)) == ()
+    assert store.uses.page("acme", "coding", kinds=("trajectory",))[0].item.content == ATIF
     # An older item that joins later is read after the others; a metadata change keeps a use's sequence.
     store.update("acme", ["t2"], {"scenarios": {"coding": "train"}})
     store.update("acme", ["t1"], {"label": "week 43"})
@@ -422,19 +418,6 @@ def test_a_scenario_reads_its_items_in_the_order_that_their_uses_began(store, tm
     assert [item_id for item_id, _ in used()] == ["t3", "fix-bug"]
 
 
-def index_names(store) -> set[str]:
-    """The names of the indexes of the ``data_item`` table of the SQL data store ``store``."""
-    items = store.items_table
-    with store.transaction(read_only=True) as connection:
-        if connection.dialect.name == "sqlite":
-            statement = sqlalchemy.text("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table")
-            return set(connection.execute(statement, {"table": items.name}).scalars())
-        statement = sqlalchemy.text(
-            "SELECT indexname FROM pg_indexes WHERE schemaname = :schema AND tablename = :table"
-        )
-        return set(connection.execute(statement, {"schema": items.schema, "table": items.name}).scalars())
-
-
 def test_an_update_never_changes_the_fixed_metadata_and_refuses_as_a_whole(store):
     store.create("acme", [trajectory("t1"), trajectory("t2")])
     for patch, reason in [
@@ -447,7 +430,7 @@ def test_an_update_never_changes_the_fixed_metadata_and_refuses_as_a_whole(store
             store.update("acme", ["t1"], patch)
     with pytest.raises(ItemNotFoundError):
         store.update("acme", ["t1", "missing"], {"scenarios": {"coding": "train"}})
-    assert store.query("acme", scenario="coding") == ()
+    assert store.query("acme", ItemFilter(scenario="coding")) == ()
 
 
 def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(store, tmp_path):
@@ -457,7 +440,7 @@ def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(st
         (directory / "instruction.md").write_text(text)
     (item,) = store.create("acme", [NewItem("fix-bug", first, {"kind": "task", "scenarios": {"coding": "train"}})])
     old_path = store.task_path(store.read("acme", "fix-bug"))
-    used_before = store.scenario_items("acme", "coding", kinds=("task",))[0].sequence
+    used_before = store.uses.page("acme", "coding", kinds=("task",))[0].sequence
 
     replaced = store.replace_task("acme", "fix-bug", second)
     assert (replaced.sequence, replaced.metadata, replaced.digest) == (
@@ -468,13 +451,13 @@ def test_a_task_items_files_are_replaced_in_place_and_its_uses_are_read_again(st
     assert (store.task_path(store.read("acme", "fix-bug")) / "instruction.md").read_text() == "Fix the bug in parse.\n"
     # A reader that opened the old files can go on, and a trainer reads the task again after its cursor.
     assert (old_path / "instruction.md").read_text() == "Fix the bug.\n"
-    assert [
-        use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("task",), after=used_before)
-    ] == ["fix-bug"]
+    assert [use.item.item_id for use in store.uses.page("acme", "coding", kinds=("task",), after=used_before)] == [
+        "fix-bug"
+    ]
     # The same files again change nothing, not even the use.
-    (used_after,) = [use.sequence for use in store.scenario_items("acme", "coding", kinds=("task",))]
+    (used_after,) = [use.sequence for use in store.uses.page("acme", "coding", kinds=("task",))]
     assert store.replace_task("acme", "fix-bug", second) == replaced
-    assert store.scenario_items("acme", "coding", kinds=("task",))[0].sequence == used_after
+    assert store.uses.page("acme", "coding", kinds=("task",))[0].sequence == used_after
 
     with pytest.raises(ItemNotFoundError):
         store.replace_task("acme", "missing", second)
@@ -533,7 +516,7 @@ def test_a_task_item_is_created_and_replaced_by_a_reference_to_files_in_the_owne
 def test_a_trajectory_items_content_is_replaced_in_place_and_its_uses_are_read_again(store, tmp_path):
     (item,) = store.create("acme", [trajectory("t1", "a long copy", scenarios={"coding": "train"})])
     store.create("acme", [trajectory("t2", "after")])
-    used_before = store.scenario_items("acme", "coding", kinds=("trajectory",))[0].sequence
+    used_before = store.uses.page("acme", "coding", kinds=("trajectory",))[0].sequence
     smaller = {**ATIF, "steps": [{"step_id": 1, "message": "short"}]}
 
     replaced = store.replace_trajectory("acme", "t1", smaller)
@@ -545,14 +528,14 @@ def test_a_trajectory_items_content_is_replaced_in_place_and_its_uses_are_read_a
     )
     assert store.read("acme", "t1").content == smaller
     # The item keeps its place in the arrival order, and a trainer reads it again after its cursor.
-    assert [found.item_id for found in store.query("acme", kind="trajectory")] == ["t1", "t2"]
+    assert [found.item_id for found in store.query("acme", ItemFilter(kind="trajectory"))] == ["t1", "t2"]
     assert [
-        use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("trajectory",), after=used_before)
+        use.item.item_id for use in store.uses.page("acme", "coding", kinds=("trajectory",), after=used_before)
     ] == ["t1"]
     # The same content again changes nothing, not even the use.
-    (used_after,) = [use.sequence for use in store.scenario_items("acme", "coding", kinds=("trajectory",))]
+    (used_after,) = [use.sequence for use in store.uses.page("acme", "coding", kinds=("trajectory",))]
     assert store.replace_trajectory("acme", "t1", smaller) == replaced
-    assert store.scenario_items("acme", "coding", kinds=("trajectory",))[0].sequence == used_after
+    assert store.uses.page("acme", "coding", kinds=("trajectory",))[0].sequence == used_after
 
     with pytest.raises(ItemNotFoundError):
         store.replace_trajectory("acme", "missing", smaller)
@@ -578,9 +561,70 @@ def test_a_task_item_keeps_its_directory_in_the_owners_partition(store, tmp_path
     path = store.task_path(item)
     assert (path / "instruction.md").read_text() == "Fix the bug.\n"
     assert (path / "tests" / "data.bin").read_bytes() == bytes(range(256))
-    assert [found.item_id for found in store.query("acme", kind="task", scenario="coding")] == ["fix-bug"]
+    assert [found.item_id for found in store.query("acme", ItemFilter(kind="task", scenario="coding"))] == ["fix-bug"]
     with pytest.raises(ValueError, match="not a task"):
         store.task_path(store.create("acme", [trajectory("t1")])[0])
+
+
+def test_a_task_is_derived_from_the_files_of_another_task_with_new_files(store, tmp_path):
+    task = tmp_path / "fix-bug"
+    (task / "tests").mkdir(parents=True)
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (task / "tests" / "data.bin").write_bytes(bytes(range(256)))
+    (source,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+
+    files = {"extra_instructions.md": "Read the lock file first.", "notes/why.md": "A hint."}
+    derived = store.derive_task("acme", "fix-bug", "fix-bug-hinted", files, {"kind": "task", "benchmarks": ["hinted"]})
+    path = store.task_path(derived)
+    assert path.name == "fix-bug-hinted" and derived.digest == files_digest(path) != source.digest
+    assert (path / "instruction.md").read_text() == "Fix the bug.\n"
+    assert (path / "tests" / "data.bin").read_bytes() == bytes(range(256))
+    assert (path / "extra_instructions.md").read_text() == "Read the lock file first."
+    assert (path / "notes" / "why.md").read_text() == "A hint."
+    assert derived.metadata["benchmarks"] == ["hinted"]
+    # The source keeps its files, and the same request again leaves the derived task as it is.
+    assert store.read("acme", "fix-bug").digest == source.digest
+    assert not (store.task_path(source) / "extra_instructions.md").exists()
+    again = store.derive_task("acme", "fix-bug", "fix-bug-hinted", files, {"kind": "task", "benchmarks": ["hinted"]})
+    assert again.sequence == derived.sequence
+
+    replaced = store.derive_task("acme", "fix-bug", "fix-bug-other", {"instruction.md": "Fix it.\n"}, {"kind": "task"})
+    assert (store.task_path(replaced) / "instruction.md").read_text() == "Fix it.\n"
+    with pytest.raises(ItemConflictError):
+        store.derive_task("acme", "fix-bug", "fix-bug-hinted", {"extra_instructions.md": "Other."}, {"kind": "task"})
+    with pytest.raises(ItemNotFoundError):
+        store.derive_task("acme", "absent", "new", files, {"kind": "task"})
+    with pytest.raises(ValueError, match="not a task"):
+        store.derive_task("acme", store.create("acme", [trajectory("t2")])[0].item_id, "new", files, {"kind": "task"})
+    with pytest.raises(ValueError, match="at least one file"):
+        store.derive_task("acme", "fix-bug", "new", {}, {"kind": "task"})
+    for name in ("/etc/passwd", "../outside.md", "a//b.md", "", "."):
+        with pytest.raises(ValueError, match="plain relative path"):
+            store.derive_task("acme", "fix-bug", "new", {name: "text"}, {"kind": "task"})
+    # The item ID names the staging directory, so it is one path component and nothing is written outside.
+    for item_id in (str(tmp_path / "escaped"), "../escaped", "a/b", "", "."):
+        with pytest.raises(ValueError, match="one path component"):
+            store.derive_task("acme", "fix-bug", item_id, files, {"kind": "task"})
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_a_task_is_derived_from_a_source_with_read_only_files_and_directories(store, tmp_path):
+    task = tmp_path / "locked"
+    (task / "tests").mkdir(parents=True)
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (task / "tests" / "check.sh").write_text("exit 0\n")
+    (task / "instruction.md").chmod(0o444)
+    (task / "tests" / "check.sh").chmod(0o555)
+    (task / "tests").chmod(0o555)
+    try:
+        store.create("acme", [NewItem("locked", task, {"kind": "task"})])
+        files = {"instruction.md": "Fix it.\n", "tests/notes.md": "A note."}
+        path = store.task_path(store.derive_task("acme", "locked", "locked-derived", files, {"kind": "task"}))
+    finally:
+        (task / "tests").chmod(0o755)
+    assert (path / "instruction.md").read_text() == "Fix it.\n"
+    assert (path / "tests" / "notes.md").read_text() == "A note."
+    assert (path / "tests" / "check.sh").stat().st_mode & 0o111
 
 
 def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, tmp_path):
@@ -594,47 +638,63 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
         [task("add", benchmarks=["lite", "full"]), task("sort", benchmarks=["full"]), task("plain"), trajectory("t1")],
     )
     store.create("globex", [task("other", benchmarks=["full"])])
-    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add", "sort"]
-    assert [item.item_id for item in store.query("acme", kind="task", benchmark="lite")] == ["add"]
-    assert store.query("acme", benchmark="unknown") == ()
-    assert store.query("acme", kind="trajectory", benchmark="full") == ()
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add", "sort"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="task", benchmark="lite"))] == ["add"]
+    assert store.query("acme", ItemFilter(benchmark="unknown")) == ()
+    assert store.query("acme", ItemFilter(kind="trajectory", benchmark="full")) == ()
     assert store.benchmark_item_ids("acme", ()) == {}
     with pytest.raises(ValueError, match="owner"):
         store.benchmark_item_ids("", ())
+    # The IDs of each benchmark come in the order of the sequences of the items.
     assert store.benchmark_item_ids("acme", ["full", "lite", "unknown"]) == {
-        "full": {"add", "sort"},
-        "lite": {"add"},
-        "unknown": set(),
+        "full": ("add", "sort"),
+        "lite": ("add",),
+        "unknown": (),
     }
+    # Chunking keeps every benchmark and its sequence order when a call exceeds one SQL IN list.
+    many_benchmarks = [f"empty-{index}" for index in range(1005)] + ["full", "lite"]
+    many_result = store.benchmark_item_ids("acme", many_benchmarks)
+    assert many_result["full"] == ("add", "sort") and many_result["lite"] == ("add",)
+    assert many_result["empty-0"] == () and len(many_result) == len(many_benchmarks)
+    store.create("acme", [task("abs", benchmarks=["full"])])
+    assert store.benchmark_item_ids("acme", ["full"]) == {"full": ("add", "sort", "abs")}
+    assert store.delete("acme", "abs")
     # A patch replaces the list, and null removes it.
     store.update("acme", ["sort"], {"benchmarks": ["lite"]})
     store.update("acme", ["add"], {"benchmarks": None})
-    assert [item.item_id for item in store.query("acme", benchmark="lite")] == ["sort"]
-    assert store.query("acme", benchmark="full") == ()
-    assert store.benchmark_item_ids("acme", ["full", "lite"]) == {"full": set(), "lite": {"sort"}}
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="lite"))] == ["sort"]
+    assert store.query("acme", ItemFilter(benchmark="full")) == ()
+    assert store.benchmark_item_ids("acme", ["full", "lite"]) == {"full": (), "lite": ("sort",)}
     assert store.delete("acme", "sort")
-    assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": set()}
-    assert store.restore("acme", ["sort"])
-    assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": {"sort"}}
+    assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": ()}
+    assert store.deleted_items.restore("acme", ["sort"])
+    assert store.benchmark_item_ids("acme", ["lite"]) == {"lite": ("sort",)}
     for benchmarks in ("lite", ["lite", "lite"], [""], [1]):
         with pytest.raises(ValueError, match="benchmarks"):
             store.update("acme", ["sort"], {"benchmarks": benchmarks})
     with pytest.raises(ValueError, match="benchmarks"):
         store.create("acme", [trajectory("t2", benchmarks=["lite"])])
     with pytest.raises(ValueError, match="benchmark"):
-        store.query("acme", benchmark="")
+        store.query("acme", ItemFilter(benchmark=""))
 
 
 def test_an_owner_stores_replaces_and_removes_its_collections(store):
     coding = TaskCollection("coding", benchmarks=("lite", "full"))
-    store.write_collection("acme", coding)
-    store.write_collection("acme", TaskCollection("all", collections=("coding",), average="benchmark"))
-    assert store.collections("acme") == (TaskCollection("all", (), ("coding",), "benchmark"), coding)
-    assert store.collections("globex") == ()
-    store.write_collection("acme", TaskCollection("coding", benchmarks=("lite",)))
-    assert [collection.benchmarks for collection in store.collections("acme")] == [(), ("lite",)]
-    assert store.delete_collection("acme", "coding") and not store.delete_collection("acme", "coding")
-    assert [collection.name for collection in store.collections("acme")] == ["all"]
+    store.task_collections.write("acme", coding)
+    store.task_collections.write("acme", TaskCollection("all", collections=("coding",), average="benchmark"))
+    assert store.task_collections.read_all("acme") == (TaskCollection("all", (), ("coding",), "benchmark"), coding)
+    assert store.task_collections.read_all("globex") == ()
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite",)))
+    assert [collection.benchmarks for collection in store.task_collections.read_all("acme")] == [(), ("lite",)]
+    # A write keeps the collections without a cycle and without an unknown name, and a named collection stays.
+    with pytest.raises(ValueError, match="coding -> all -> coding make a cycle"):
+        store.task_collections.write("acme", TaskCollection("coding", collections=("all",)))
+    with pytest.raises(ValueError, match="no collection 'missing'"):
+        store.task_collections.write("acme", TaskCollection("open", collections=("missing",)))
+    with pytest.raises(ValueError, match=r"\['all'\] name the collection 'coding'"):
+        store.task_collections.delete("acme", "coding")
+    assert store.task_collections.delete("acme", "all") and not store.task_collections.delete("acme", "all")
+    assert [collection.name for collection in store.task_collections.read_all("acme")] == ["coding"]
 
 
 def test_a_collection_has_its_benchmarks_and_those_of_the_collections_it_names():
@@ -688,10 +748,10 @@ def test_groups_count_the_items_of_each_metadata_value_newest_first(store):
         store.groups("acme", kind="trajectory", key="set.id")
     # A query reads the items of one group, also of the group without a string value.
     for value, item_ids in [("a", ["a1", "a2"]), (None, ["n1", "x"])]:
-        found = store.query("acme", kind="trajectory", group=("set_id", value), content=False)
+        found = store.query("acme", ItemFilter(kind="trajectory", group=("set_id", value)), content=False)
         assert [item.item_id for item in found] == item_ids
     with pytest.raises(ValueError, match="key"):
-        store.query("acme", group=("set.id", "a"))
+        store.query("acme", ItemFilter(group=("set.id", "a")))
 
 
 def test_groups_of_a_scenario_count_only_the_items_it_uses(store):
@@ -701,53 +761,152 @@ def test_groups_of_a_scenario_count_only_the_items_it_uses(store):
     (group,) = store.groups("acme", kind="trajectory", key="set_id", scenario="coding")
     assert (group.value, group.item_count) == ("a", 2)
     assert [group.first_sequence, group.last_sequence] == [
-        item.sequence for item in store.query("acme", scenario="coding")
+        item.sequence for item in store.query("acme", ItemFilter(scenario="coding"))
     ]
     assert store.groups("acme", kind="trajectory", key="set_id", scenario="unused") == ()
 
 
 def test_query_arguments_are_checked(store):
-    for arguments, reason in [
-        ({"kind": "dataset"}, "kind"),
-        ({"after": -1}, "after"),
-        ({"limit": 0}, "limit"),
-        ({"id_prefix": ""}, "id_prefix"),
-    ]:
+    for arguments, reason in [({"after": -1}, "after"), ({"limit": 0}, "limit"), ({"before": 0}, "before")]:
         with pytest.raises(ValueError, match=reason):
-            store.query("acme", **arguments)
+            store.query("acme", ItemFilter(), **arguments)
+    with pytest.raises(ValueError, match="after"):
+        store.count("acme", ItemFilter(), after=-1)
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"kind": "dataset"}, "kind"),
+        ({"scenario": "a/b"}, "owner"),
+        ({"split": "test", "scenario": "coding"}, "split"),
+        ({"split": "train"}, "give scenario"),
+        ({"origin": "coding"}, "kind='record'"),
+        ({"kind": "record", "request_type": "training"}, "request_type"),
+        ({"group": ("set.id", "a")}, "key"),
+        ({"group": ("set_id", 1)}, "group value"),
+        ({"benchmark": ""}, "benchmark"),
+        ({"trajectory_set": ""}, "trajectory_set"),
+        ({"id_prefix": ""}, "id_prefix"),
+    ],
+)
+def test_an_item_filter_checks_its_fields_at_construction(fields, reason):
+    with pytest.raises(ValueError, match=reason):
+        ItemFilter(**fields)
+
+
+def test_count_is_the_length_of_a_full_pagination_of_query_for_each_filter(store, tmp_path):
+    def task(name: str, **metadata) -> NewItem:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "instruction.md").write_text(f"Do {name}.\n")
+        return NewItem(name, tmp_path / name, {"kind": "task", **metadata})
+
+    report = AgentRecord.create(
+        scenario="coding", request_type=RequestType.REPORT, payload={"score": 1.0}, agent_record_id="rep"
+    )
+    store.create(
+        "acme",
+        [
+            task("add", benchmarks=["lite", "full"], scenarios={"coding": "train"}),
+            task("sort", benchmarks=["full"]),
+            task("plain", scenarios={"coding": "eval"}),
+            trajectory("t1", set_id="a", trajectory_sets=["week-1"], scenarios={"coding": "train"}),
+            trajectory("t2", set_id="a", trajectory_sets=["week-1", "week-2"]),
+            trajectory("t3", scenarios={"review": "train"}),
+            *calls(1, 2),
+            record_item(report),
+            record_item(conversation("other", 1, scenario="review")),
+        ],
+    )
+    store.create("globex", [trajectory("t1", set_id="a", scenarios={"coding": "train"})])
+    # The scenario uses "sort" through a hold in both splits, and "add" through its own metadata and a hold.
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "full", "eval")
+    store.holds.hold("acme", "coding", "trajectory_set", "week-2", "train")
+    filters = [
+        ItemFilter(),
+        ItemFilter(kind="task"),
+        ItemFilter(kind="trajectory"),
+        ItemFilter(scenario="coding"),
+        ItemFilter(scenario="coding", split="train"),
+        ItemFilter(scenario="coding", split="eval"),
+        ItemFilter(kind="task", scenario="coding", split="eval"),
+        ItemFilter(scenario="review"),
+        ItemFilter(kind="record", origin="coding"),
+        ItemFilter(kind="record", request_type="report"),
+        ItemFilter(kind="record", scenario="coding", origin="coding", request_type="inference"),
+        ItemFilter(group=("set_id", "a")),
+        ItemFilter(kind="trajectory", group=("set_id", None)),
+        ItemFilter(benchmark="full"),
+        ItemFilter(benchmark="full", scenario="coding", split="eval"),
+        ItemFilter(trajectory_set="week-1"),
+        ItemFilter(trajectory_set="week-2", scenario="coding"),
+        ItemFilter(id_prefix="coding/"),
+        ItemFilter(id_prefix="t", group=("set_id", "a")),
+        ItemFilter(scenario="unused"),
+    ]
+    for item_filter in filters:
+        for after in (0, store.read("acme", "sort").sequence):
+            paged: list[str] = []
+            cursor = after
+            while page := store.query("acme", item_filter, after=cursor, limit=2, content=False):
+                paged.extend(item.item_id for item in page)
+                cursor = page[-1].sequence
+            assert len(paged) == len(set(paged)), item_filter
+            assert store.count("acme", item_filter, after=after) == len(paged), (item_filter, after, paged)
+            if after == 0:
+                assert store.last_sequence("acme", item_filter) == cursor, item_filter
+    evaluated = store.query("acme", ItemFilter(scenario="coding", split="eval"))
+    assert [item.item_id for item in evaluated] == ["add", "sort", "plain"]
+    trained = store.query("acme", ItemFilter(scenario="coding", split="train"), content=False)
+    assert {"add", "sort", "t1", "t2"} <= {item.item_id for item in trained}
+    assert store.count("globex", ItemFilter(scenario="coding")) == 1
 
 
 def test_a_query_before_a_sequence_pages_backward_newest_first(store):
     store.create("acme", [trajectory(f"t{n}", trajectory_sets=["a"] if n != 3 else []) for n in range(1, 6)])
-    sequence = {item.item_id: item.sequence for item in store.query("acme")}
+    sequence = {item.item_id: item.sequence for item in store.query("acme", ItemFilter())}
     # The trajectory before t4 in the set a is t2: t3 is in no set.
-    assert [item.item_id for item in store.query("acme", trajectory_set="a", before=sequence["t4"], limit=1)] == ["t2"]
-    assert [item.item_id for item in store.query("acme", before=sequence["t5"])] == ["t4", "t3", "t2", "t1"]
-    assert [item.item_id for item in store.query("acme", after=sequence["t1"], before=sequence["t4"])] == ["t3", "t2"]
-    assert store.query("acme", before=sequence["t1"]) == ()
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(trajectory_set="a"), before=sequence["t4"], limit=1)
+    ] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(), before=sequence["t5"])] == [
+        "t4",
+        "t3",
+        "t2",
+        "t1",
+    ]
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(), after=sequence["t1"], before=sequence["t4"])
+    ] == ["t3", "t2"]
+    assert store.query("acme", ItemFilter(), before=sequence["t1"]) == ()
     # A scenario's items page backward too: t2 and t4 are the ones that coding uses.
     store.update("acme", ["t2", "t4"], {"scenarios": {"coding": "train"}})
-    assert [item.item_id for item in store.query("acme", scenario="coding", before=sequence["t5"])] == ["t4", "t2"]
-    assert [item.item_id for item in store.query("acme", scenario="coding", before=sequence["t4"], limit=1)] == ["t2"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), before=sequence["t5"])] == [
+        "t4",
+        "t2",
+    ]
+    assert [
+        item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), before=sequence["t4"], limit=1)
+    ] == ["t2"]
     for before in (0, -1, True, "2"):
         with pytest.raises(ValueError, match="before"):
-            store.query("acme", before=before)
-
-
-def test_a_query_keeps_the_items_whose_id_starts_with_a_prefix(store):
-    store.create("acme", [trajectory(item_id) for item_id in ("e1:1:1:0", "e1:1:10:0", "e1_1:1:0", "e1%1:1:0")])
-    assert [item.item_id for item in store.query("acme", id_prefix="e1:1:1:")] == ["e1:1:1:0"]
-    # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
-    assert [item.item_id for item in store.query("acme", id_prefix="e1_")] == ["e1_1:1:0"]
-    assert [item.item_id for item in store.query("acme", id_prefix="e1%")] == ["e1%1:1:0"]
+            store.query("acme", ItemFilter(), before=before)
 
 
 def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
     # The query is the range from the prefix to prefix_upper_bound: "e1;" is the upper bound of "e1:", and an ID
     # with a character after "e1:" that is larger than any ASCII character is still in the range.
-    item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10")
+    item_ids = ("e1", "e1:", "e1:\U0010ffff", "e1;", "e1:\u00e9", "E1:0", "e10", "e1_1", "e1%1")
     store.create("acme", [trajectory(item_id) for item_id in item_ids])
-    assert [item.item_id for item in store.query("acme", id_prefix="e1:")] == ["e1:", "e1:\U0010ffff", "e1:\u00e9"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1:"))] == [
+        "e1:",
+        "e1:\U0010ffff",
+        "e1:\u00e9",
+    ]
+    # A SQL pattern gives _ and % a meaning: the prefix matches them as characters only.
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1_"))] == ["e1_1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="e1%"))] == ["e1%1"]
 
 
 @pytest.mark.parametrize(
@@ -758,21 +917,18 @@ def test_the_upper_bound_of_a_prefix_is_the_next_string_after_its_strings(prefix
     assert prefix_upper_bound(prefix) == bound
 
 
-def calls(*turns: int) -> list[NewItem]:
-    """The record items of calls of one conversation of the scenario ``coding``, with ``turns`` turns each."""
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
-
-
 def test_record_items_that_share_messages_read_back_exactly(store):
     items = calls(1, 2, 3)
     store.create("acme", items)
-    assert [canonical_json(item.content) for item in store.query("acme")] == [
+    assert [canonical_json(item.content) for item in store.query("acme", ItemFilter())] == [
         canonical_json(item.content) for item in items
     ]
-    assert [item.content for item in store.query("acme", kind="record")] == [item.content for item in items]
+    assert [item.content for item in store.query("acme", ItemFilter(kind="record"))] == [
+        item.content for item in items
+    ]
     assert store.read("acme", "coding/call-2").content == items[1].content
     assert store.delete("acme", "coding/call-2")
-    assert [item.content for item in store.query("acme")] == [items[0].content, items[2].content]
+    assert [item.content for item in store.query("acme", ItemFilter())] == [items[0].content, items[2].content]
     store.create("acme", [items[1]])
     assert store.read("acme", "coding/call-2").content == items[1].content
 
@@ -820,7 +976,7 @@ def test_record_links_place_each_call_in_its_trajectory_and_skip_deleted_ancesto
         "coding/retry-2": RecordLink("coding/call-1", entries[2]),
     }
     # A restored ancestor is linked again.
-    store.restore("acme", ["coding/call-2"])
+    store.deleted_items.restore("acme", ["coding/call-2"])
     assert store.record_links("acme", ["coding/call-3", "coding/call-2"]) == {
         "coding/call-2": RecordLink("coding/call-1", entries[2]),
         "coding/call-3": RecordLink("coding/call-2", entries[3]),
@@ -915,6 +1071,8 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
             # Another process writes evaluation calls of the scenario.
             store.lock_scenarios(holder, "acme", [], shared=["coding"])
             assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            # A call of another run locks the scenario shared too.
+            assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=10)
             own = pool.submit(store.create, "acme", calls(1))
             with pytest.raises(FutureTimeoutError):
                 own.result(timeout=0.5)
@@ -966,7 +1124,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
         futures = held("e", "f", "a", "g")
         assert [future.exception(timeout=10) is None for future in futures] == [True, True, False, True]
         assert isinstance(futures[2].exception(), ItemConflictError)
-        assert {item.item_id for item in store.query("acme")} == set("abcdefg")
+        assert {item.item_id for item in store.query("acme", ItemFilter())} == set("abcdefg")
         # Two creates of one ID in one transaction: only the first stores it.
         futures = held("h", "i", "i")
         assert sorted(future.result(timeout=10)[0].inserted for future in futures[1:]) == [False, True]
@@ -981,13 +1139,13 @@ def test_removing_a_scenario_drops_all_its_uses_and_keeps_the_items(store):
         store.update("acme", [made.item_id], {"scenarios": {"coding": None}})
 
     assert store.delete_scenario("acme", "coding") == 2
-    assert store.query("acme", scenario="coding") == ()
-    assert store.scenario_items("acme", "coding", kinds=("record", "trajectory")) == ()
-    assert [(item.item_id, dict(item.scenarios)) for item in store.query("acme")] == [
+    assert store.query("acme", ItemFilter(scenario="coding")) == ()
+    assert store.uses.page("acme", "coding", kinds=("record", "trajectory")) == ()
+    assert [(item.item_id, dict(item.scenarios)) for item in store.query("acme", ItemFilter())] == [
         (made.item_id, {"review": "train"}),
         ("t1", {"review": "train"}),
     ]
-    assert store.scenarios_with_records("acme") == ("review",)
+    assert tuple(store.uses.record_watermarks("acme")) == ("review",)
     assert store.delete_scenario("acme", "coding") == 0
     assert store.delete_scenario("globex", "review") == 0
 
@@ -997,31 +1155,71 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     (kept,) = store.create(
         "acme", [trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"})]
     )
-    store.hold("acme", "review", "trajectory_set", "week-1", "train")
-    last_use = store.last_use_sequence("acme", "coding")
+    store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
+    last_use = store.uses.last_sequence("acme", "coding")
     started = time.time()
 
     assert store.delete("acme", "t1") is True
     assert store.read("acme", "t1") is None
-    assert [item.item_id for item in store.query("acme")] == ["t0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t0"]
     assert store.sets("acme", "trajectory_set") == ()
     assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
     assert store.delete("acme", "t1") is False
-    (deleted,) = store.deleted_items("acme")
+    (deleted,) = store.deleted_items.page("acme")
     assert deleted.item == replace(kept, inserted=False)
     assert started <= deleted.deleted_at <= time.time()
-    assert store.read_deleted("acme", ["t1", "t0", "t1"]) == (deleted,)
-    assert store.deleted_items("globex") == ()
+    assert store.deleted_items.read("acme", ["t1", "t0", "t1"]) == (deleted,)
+    assert store.deleted_items.page("globex") == ()
 
-    (restored,) = store.restore("acme", ["t1"])
+    (restored,) = store.deleted_items.restore("acme", ["t1"])
     assert restored == replace(kept, inserted=False)
     assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
-    assert [item.item_id for item in store.query("acme")] == ["t0", "t1"]
-    assert [group.value for group in store.sets("acme", "trajectory_set")] == ["week-1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t0", "t1"]
+    assert [group.name for group in store.sets("acme", "trajectory_set")] == ["week-1"]
     # Each use comes back with a new sequence, so a trainer reads the item again.
     assert uses_of(store, "coding", after=last_use, kind="trajectory") == [("t1", "train", None)]
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", "week-1")]
-    assert store.deleted_items("acme") == ()
+    assert store.deleted_items.page("acme") == ()
+
+
+def test_a_delete_of_several_items_is_all_or_none_and_a_restore_brings_them_back(store):
+    kept = store.create(
+        "acme",
+        [
+            trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"}),
+            trajectory("t2", "two", trajectory_sets=["week-1"]),
+            trajectory("t3", "three"),
+        ],
+    )
+    store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
+    with pytest.raises(ItemNotFoundError, match="'gone'"):
+        store.delete_many("acme", ["t1", "gone"])
+    with pytest.raises(ItemNotFoundError):
+        store.delete_many("globex", ["t1"])
+    assert store.deleted_items.page("acme") == ()
+
+    deleted = store.delete_many("acme", ["t2", "t1", "t2"])
+    assert deleted == (replace(kept[1], inserted=False), replace(kept[0], inserted=False))
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t3"]
+    assert store.sets("acme", "trajectory_set") == ()
+    assert uses_of(store, "coding", kind="trajectory") == uses_of(store, "review", kind="trajectory") == []
+    assert [found.item.item_id for found in store.deleted_items.page("acme")] == ["t2", "t1"]
+
+    store.deleted_items.restore("acme", ["t1", "t2"])
+    assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
+    assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", None)]
+    assert sorted(uses_of(store, "review", kind="trajectory")) == [
+        ("t1", "train", "week-1"),
+        ("t2", "train", "week-1"),
+    ]
+
+
+def test_a_delete_of_more_items_than_one_statement_takes_deletes_each(store):
+    ids = [f"t{index}" for index in range(IN_LIST_SIZE + 1)]
+    store.create("acme", [trajectory(item_id) for item_id in ids])
+    assert len(store.delete_many("acme", ids)) == len(ids)
+    assert store.query("acme", ItemFilter()) == ()
+    assert len(store.deleted_items.read("acme", ids)) == len(ids)
 
 
 def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_with_a_stored_item(store):
@@ -1029,19 +1227,19 @@ def test_a_restore_is_all_or_none_and_refuses_an_id_without_a_deleted_item_or_wi
     store.delete("acme", "t1")
     store.delete("acme", "t2")
     with pytest.raises(ItemNotFoundError, match="no deleted item 'gone'"):
-        store.restore("acme", ["t1", "gone"])
+        store.deleted_items.restore("acme", ["t1", "gone"])
     with pytest.raises(ItemNotFoundError):
-        store.restore("globex", ["t1"])
+        store.deleted_items.restore("globex", ["t1"])
     # A create can use the ID of a deleted item, and the deleted item cannot come back then.
     store.create("acme", [trajectory("t2", "new")])
     with pytest.raises(ItemConflictError, match="'t2'"):
-        store.restore("acme", ["t1", "t2"])
+        store.deleted_items.restore("acme", ["t1", "t2"])
     assert store.read("acme", "t1") is None
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t2", "t1"]
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t2", "t1"]
     # A second delete of an ID keeps only the newer deleted item.
     store.delete("acme", "t2")
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t2", "t1"]
-    store.restore("acme", ["t2"])
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t2", "t1"]
+    store.deleted_items.restore("acme", ["t2"])
     assert store.read("acme", "t2").content["steps"][0]["message"] == "new"
 
 
@@ -1050,43 +1248,43 @@ def test_deleted_items_page_newest_first_by_kind(store):
     store.create("acme", [trajectory("t1"), made, trajectory("t2"), trajectory("t3")])
     for item_id in ("t2", made.item_id, "t1", "t3"):
         store.delete("acme", item_id)
-    listed = store.deleted_items("acme")
+    listed = store.deleted_items.page("acme")
     assert [deleted.item.item_id for deleted in listed] == ["t3", "t2", made.item_id, "t1"]
     assert all(isinstance(deleted, DeletedItem) and deleted.item.content is None for deleted in listed)
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme", kind="record")] == [made.item_id]
-    page = store.deleted_items("acme", kind="trajectory", limit=2)
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme", kind="record")] == [made.item_id]
+    page = store.deleted_items.page("acme", kind="trajectory", limit=2)
     assert [deleted.item.item_id for deleted in page] == ["t3", "t2"]
-    after = store.deleted_items("acme", kind="trajectory", before=page[-1].item.sequence)
+    after = store.deleted_items.page("acme", kind="trajectory", before=page[-1].item.sequence)
     assert [deleted.item.item_id for deleted in after] == ["t1"]
     for arguments in ({"kind": "note"}, {"before": 0}, {"limit": 0}, {"limit": 1001}):
         with pytest.raises(ValueError):
-            store.deleted_items("acme", **arguments)
+            store.deleted_items.page("acme", **arguments)
 
 
 def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, monkeypatch):
     store.create("acme", [trajectory("t1"), trajectory("t2"), trajectory("t3")])
     for item_id in ("t1", "t2", "t3"):
         store.delete("acme", item_id)
-    assert store.purge("acme", "t1") is True
-    assert store.purge("acme", "t1") is False
-    assert store.purge("globex", "t2") is False
+    assert store.deleted_items.purge("acme", "t1") is True
+    assert store.deleted_items.purge("acme", "t1") is False
+    assert store.deleted_items.purge("globex", "t2") is False
     with pytest.raises(ItemNotFoundError):
-        store.restore("acme", ["t1"])
-    assert store.purge_deleted(time.time() - 3600) == 0
+        store.deleted_items.restore("acme", ["t1"])
+    assert store.deleted_items.purge_before(time.time() - 3600) == 0
     store.maintain()
-    assert [deleted.item.item_id for deleted in store.deleted_items("acme")] == ["t3", "t2"]
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["t3", "t2"]
     monkeypatch.setattr(data_module, "DELETED_ITEM_TTL_SECONDS", -1.0)
     store.maintain()
-    assert store.deleted_items("acme") == ()
+    assert store.deleted_items.page("acme") == ()
 
 
 def test_the_archive_of_a_scenario_removes_it_from_deleted_items(store):
     store.create("acme", [trajectory("t1", scenarios={"coding": "train", "review": "train"})])
     store.delete("acme", "t1")
     assert store.delete_scenario("acme", "coding") == 0
-    (deleted,) = store.deleted_items("acme")
+    (deleted,) = store.deleted_items.page("acme")
     assert deleted.item.scenarios == {"review": "train"}
-    store.restore("acme", ["t1"])
+    store.deleted_items.restore("acme", ["t1"])
     assert uses_of(store, "coding", kind="trajectory") == []
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", None)]
 
@@ -1140,29 +1338,67 @@ def test_pruning_deletes_the_oldest_record_items_and_counts_the_loss(store):
     created = [store.create(owner, [item])[0] for owner, item in zip(("acme", "globex", "acme"), reports, strict=True)]
     store.create("acme", [trajectory("t1")])
     size = len(canonical_json(reports[0].content))
-    assert store.prune_records(3 * size) == 0
-    assert store.prune_records(2 * size) == 1
+    assert store.record_retention.prune(3 * size) == 0
+    assert store.record_retention.prune(2 * size) == 1
     assert store.read("acme", "coding/r0") is None
-    assert store.record_loss("acme", "coding") == RecordLoss(1, size, created[0].sequence, created[0].sequence)
-    assert store.record_loss("globex", "coding") == RecordLoss()
+    assert store.record_retention.loss("acme", "coding") == RecordLoss(
+        1, size, created[0].sequence, created[0].sequence
+    )
+    assert store.record_retention.loss("globex", "coding") == RecordLoss()
 
     store.create("acme", calls(1, 2, 3))
-    assert store.prune_records(0) == 5
-    assert store.query("acme", kind="record") == () and store.query("globex") == ()
-    assert [item.item_id for item in store.query("acme")] == ["t1"]
-    assert store.record_loss("acme", "coding").record_count == 5
-    if not isinstance(store, MemoryDataStore):
-        assert node_counts(store)[0] == 0
+    assert store.record_retention.prune(0) == 5
+    assert store.query("acme", ItemFilter(kind="record")) == () and store.query("globex", ItemFilter()) == ()
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
+    assert store.record_retention.loss("acme", "coding").record_count == 5
+    assert node_counts(store)[0] == 0
 
 
-def test_the_store_lists_the_scenarios_with_record_items(store):
-    assert store.scenarios_with_records("acme") == ()
-    store.create("acme", calls(1))
-    store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"other": "train"}})])
-    assert store.scenarios_with_records("acme") == ("coding",)
+def test_the_record_watermarks_are_the_last_record_sequence_of_each_scenario(store):
+    assert store.uses.record_watermarks("acme") == {}
+    first, second = store.create("acme", calls(1, 2))
+    store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "scenarios": {"coding": "train"}})])
+    assert store.uses.record_watermarks("acme") == {"coding": second.sequence}
+    # A new use of an older item moves no watermark past the item: ``query`` pages by item sequence.
     store.update("acme", ["coding/call-1"], {"scenarios": {"reader": "train"}})
-    assert store.scenarios_with_records("acme") == ("coding", "reader")
-    assert store.scenarios_with_records("globex") == ()
+    watermarks = store.uses.record_watermarks("acme")
+    assert watermarks == {"coding": second.sequence, "reader": first.sequence}
+    assert watermarks == {
+        scenario: store.last_sequence("acme", ItemFilter(kind="record", scenario=scenario)) for scenario in watermarks
+    }
+    assert store.query("acme", ItemFilter(kind="record", scenario="reader"), after=watermarks["reader"]) == ()
+    assert store.uses.record_watermarks("globex") == {}
+
+
+def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
+    """SQLite bounds the variables of one statement (32766 by default): an inserted row takes one for each column,
+    and a list of IDs one for each ID. The store sends the rows and the IDs of one call in bounded lists."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
+        for read_only in (False, True):
+            with store.transaction(read_only=read_only) as connection:
+                connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+        ids = [f"t{index:04d}" for index in range(610)]
+        created = store.create("acme", [trajectory(item_id) for item_id in ids])
+        assert [item.item_id for item in created] == ids
+        assert [item.sequence for item in created] == sorted(item.sequence for item in created)
+        assert [item.item_id for item in store.read_many("acme", ids)] == ids
+        patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
+        assert len(store.update("acme", ids, patch)) == len(ids)
+        assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 610)]
+
+
+def test_a_large_create_numbers_its_new_items_in_input_order(store):
+    kept = store.create("acme", [trajectory("t0050"), trajectory("t0000")])
+    # Several insert statements, and rows that they skip.
+    ids = [f"t{index:04d}" for index in reversed(range(2 * ITEM_INSERT_ROWS + 10))]
+    created = store.create("acme", [trajectory(item_id) for item_id in ids])
+    assert [item.item_id for item in created] == ids
+    new = [item for item in created if item.inserted]
+    assert len(new) == len(ids) - 2
+    assert [item.sequence for item in new] == sorted(item.sequence for item in new)
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == [item.item_id for item in (*kept, *new)]
 
 
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):
@@ -1190,7 +1426,9 @@ def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(op
         assert [item.sequence for item in created] == sorted(item.sequence for item in created)
         links = store.record_links("acme", [item.item_id for item in created])
         assert [links[item.item_id].parent for item in created] == [f"coding/call-{turn}" for turn in range(2, 12)]
-        assert [item.content for item in store.query("acme")] == [item.content for item in calls(*range(1, 13))]
+        assert [item.content for item in store.query("acme", ItemFilter())] == [
+            item.content for item in calls(*range(1, 13))
+        ]
 
 
 def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
@@ -1211,35 +1449,35 @@ def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
 
 
 @pytest.mark.parametrize(
-    "read",
+    ("read", "expected"),
     [
-        lambda store: store.read("acme", "coding/call-2").item_id,
-        lambda store: [item.item_id for item in store.query("acme", kind="record")],
-        lambda store: list(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
+        (lambda store: [store.read("acme", "coding/call-2").item_id], ["coding/call-2"]),
+        (
+            lambda store: [item.item_id for item in store.query("acme", ItemFilter(kind="record"))],
+            ["coding/call-1", "coding/call-2"],
+        ),
+        (
+            lambda store: sorted(store.record_links("acme", ["coding/call-1", "coding/call-2"])),
+            ["coding/call-1", "coding/call-2"],
+        ),
     ],
     ids=["read", "query", "record_links"],
 )
-def test_a_read_sees_one_snapshot_while_a_delete_commits(postgres_config, tmp_path, monkeypatch, read):
-    url, schema = postgres_config
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with (
-        closing(task_files),
-        closing(PostgresDataStore(url, task_files, schema=schema)) as reader,
-        closing(PostgresDataStore(url, task_files, schema=schema)) as writer,
-    ):
-        writer.create("acme", calls(1, 2))
+def test_a_read_sees_one_snapshot_while_a_purge_commits(open_durable_store, monkeypatch, read, expected):
+    with closing(open_durable_store()) as store:
+        store.create("acme", calls(1, 2))
         paths = TrajectoryNodes.paths
 
-        def paths_after_delete(self, connection, node_sequences, *columns):
+        def paths_after_purge(self, connection, node_sequences, *columns):
             # The leaf call-2 and its node go between the read's item rows and its node rows.
-            writer.delete("acme", "coding/call-2")
+            assert store.delete("acme", "coding/call-2")
+            assert store.deleted_items.purge("acme", "coding/call-2")
             return paths(self, connection, node_sequences, *columns)
 
-        monkeypatch.setattr(TrajectoryNodes, "paths", paths_after_delete)
-        before = read(reader)
-        monkeypatch.undo()
-        assert before in ("coding/call-2", ["coding/call-1", "coding/call-2"])
-        assert reader.read("acme", "coding/call-2") is None
+        with monkeypatch.context() as patch:
+            patch.setattr(TrajectoryNodes, "paths", paths_after_purge)
+            assert read(store) == expected
+        assert store.read("acme", "coding/call-2") is None
 
 
 def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgres_config, tmp_path, monkeypatch):
@@ -1283,7 +1521,7 @@ def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path
             found = candidates(self, connection, new_nodes)
             # Another writer releases the node of call-1 between this read and the write.
             other.delete("acme", "coding/call-1")
-            other.purge("acme", "coding/call-1")
+            other.deleted_items.purge("acme", "coding/call-1")
             return found
 
         monkeypatch.setattr(TrajectoryNodes, "candidates", read_then_release)
@@ -1315,14 +1553,14 @@ def test_an_owner_keeps_a_node_while_a_record_item_needs_its_messages(open_durab
         # A deleted record keeps its node until the purge.
         store.delete("acme", "coding/call-3")
         assert node_counts(store) == (3 + 1, 2 + 2 + 1 + 1)
-        assert store.purge("acme", "coding/call-3")
+        assert store.deleted_items.purge("acme", "coding/call-3")
         assert node_counts(store) == (2 + 1, 2 + 1 + 1)
         # call-2 continues call-1, so call-1's node stays while call-2 is stored.
         store.delete("acme", "coding/call-1")
-        store.purge("acme", "coding/call-1")
+        store.deleted_items.purge("acme", "coding/call-1")
         assert store.read("acme", "coding/call-2").content == calls(2)[0].content
         store.delete("acme", "coding/call-2")
-        store.purge("acme", "coding/call-2")
+        store.deleted_items.purge("acme", "coding/call-2")
         assert node_counts(store) == (1, 1)
 
 
@@ -1334,9 +1572,10 @@ def test_query_and_count_keep_the_records_of_one_origin_and_request_type(store):
     store.create("acme", [*calls(1, 2), record_item(report), other, trajectory("t1", scenarios={"coding": "train"})])
     store.update("acme", [other.item_id], {"scenarios": {"coding": "train"}})
 
-    def ids(**filters):
-        found = [item.item_id for item in store.query("acme", kind="record", scenario="coding", **filters)]
-        assert store.count("acme", kind="record", scenario="coding", **filters) == len(found)
+    def ids(after=0, **filters):
+        records = ItemFilter(kind="record", scenario="coding", **filters)
+        found = [item.item_id for item in store.query("acme", records, after=after)]
+        assert store.count("acme", records, after=after) == len(found)
         return found
 
     assert ids() == ["coding/call-1", "coding/call-2", "coding/rep", "review/other"]
@@ -1345,22 +1584,25 @@ def test_query_and_count_keep_the_records_of_one_origin_and_request_type(store):
     assert ids(request_type="inference") == ["coding/call-1", "coding/call-2", "review/other"]
     first = store.read("acme", "coding/call-1").sequence
     assert ids(origin="coding", after=first) == ["coding/call-2", "coding/rep"]
-    assert store.count("acme") == 5
+    assert store.count("acme", ItemFilter()) == 5
     newest = store.read("acme", "coding/rep").sequence
-    assert store.last_sequence("acme", kind="record", scenario="coding", origin="coding") == newest
-    assert store.last_sequence("acme", kind="record", origin="review") == store.read("acme", "review/other").sequence
-    assert store.last_sequence("globex") == 0
+    assert store.last_sequence("acme", ItemFilter(kind="record", scenario="coding", origin="coding")) == newest
+    assert (
+        store.last_sequence("acme", ItemFilter(kind="record", origin="review"))
+        == store.read("acme", "review/other").sequence
+    )
+    assert store.last_sequence("globex", ItemFilter()) == 0
     with pytest.raises(ValueError, match="kind='record'"):
-        store.query("acme", origin="coding")
+        store.query("acme", ItemFilter(origin="coding"))
     with pytest.raises(ValueError, match="request_type"):
-        store.count("acme", kind="record", request_type="training")
+        store.count("acme", ItemFilter(kind="record", request_type="training"))
 
 
 def test_items_survive_a_restart(open_durable_store):
     with closing(open_durable_store()) as first:
         first.create("acme", [trajectory("t1", scenarios={"coding": "train"})])
     with closing(open_durable_store()) as second:
-        assert [item.item_id for item in second.query("acme", scenario="coding")] == ["t1"]
+        assert [item.item_id for item in second.query("acme", ItemFilter(scenario="coding"))] == ["t1"]
         assert second.delete("acme", "t1") is True
         assert second.delete("acme", "t1") is False
 
@@ -1376,35 +1618,28 @@ def deployment(tmp_path, **storage) -> ServiceSettings:
     )
 
 
-@pytest.mark.parametrize(
-    ("data_store", "store_class"),
-    [
-        (None, SQLiteDataStore),
-        ("sqlite", SQLiteDataStore),
-        ({"module": "reef.storage.data.store:MemoryDataStore"}, MemoryDataStore),
-    ],
-)
-def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store, store_class):
+@pytest.mark.parametrize("data_store", [None, "sqlite"])
+def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store):
     dispatcher = build_dispatcher(deployment(tmp_path, data_store=data_store))
     try:
-        store = dispatcher.data_store
-        assert type(store) is store_class
+        store = dispatcher.data.store
+        assert type(store) is SQLiteDataStore
         store.create("acme", [trajectory("t1")])
-        assert [item.item_id for item in store.query("acme")] == ["t1"]
+        assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t1"]
     finally:
         dispatcher.close()
-    if store_class is SQLiteDataStore:
-        assert (tmp_path / "records" / "data" / "data-store.sqlite3").is_file()
-        assert store.connection is None
+    assert (tmp_path / "records" / "data" / "data-store.sqlite3").is_file()
+    assert store.connection is None
 
 
 @pytest.mark.parametrize(
     ("data_store", "reason"),
     [
-        ("unknown", "storage.data_store"),
-        ("reef.storage.data.store:DataStore", "abstract"),
-        ({"module": "reef.storage.sql.scenario.sqlite:SQLiteScenarioStorage"}, "DataStore"),
-        ("postgres", "record_backend: postgres"),
+        ("unknown", "storage.data-store must be sqlite or postgres"),
+        # Reef keeps the items in its own storage: no class takes its place.
+        ("reef.storage.sql.data.store:SQLiteDataStore", "storage.data-store must be sqlite or postgres"),
+        ({"module": "reef.storage.sql.data.store:SQLiteDataStore"}, "storage.data-store must be sqlite or postgres"),
+        ("postgres", "needs storage.data-database-url, or storage.record-backend: postgres"),
     ],
 )
 def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
@@ -1412,9 +1647,38 @@ def test_the_deployment_refuses_an_invalid_data_store(data_store, reason):
         ServiceSettings(data_store=data_store)
 
 
+@pytest.mark.parametrize(
+    ("storage", "reason"),
+    [
+        ({"data_database_url": "postgresql:///data"}, "require storage.data-store: postgres"),
+        ({"data_database_schema": "other"}, "require storage.data-store: postgres"),
+        ({"data_store": "postgres", "data_database_url": "sqlite:///local"}, "data-database-url must be a PostgreSQL"),
+        (
+            {"data_store": "postgres", "data_database_url": "postgresql:///data", "data_database_schema": "bad;sql"},
+            "data-database-schema must be a lowercase SQL identifier",
+        ),
+    ],
+)
+def test_the_deployment_refuses_an_invalid_data_database(storage, reason):
+    with pytest.raises(ValueError, match=reason):
+        ServiceSettings(**storage)
+
+
+def test_a_postgres_data_store_takes_its_own_database():
+    settings = ServiceSettings(
+        data_store="postgres", data_database_url="postgresql:///data", data_database_schema="reef_data_acme"
+    )
+    assert (settings.data_store, settings.data_database_url, settings.data_database_schema) == (
+        "postgres",
+        "postgresql:///data",
+        "reef_data_acme",
+    )
+    assert "postgresql:///data" not in repr(settings)
+
+
 def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with closing(task_files), closing(MemoryDataStore(task_files)) as store:
+    with closing(task_files), closing(SQLiteDataStore(None, task_files)) as store:
         task = tmp_path / "fix-bug"
         task.mkdir()
         (task / "instruction.md").write_text("Fix the bug.\n")
@@ -1426,8 +1690,6 @@ def test_archiving_a_scenario_never_moves_an_owners_task_files(tmp_path):
 
 
 def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_store):
-    from concurrent.futures import ThreadPoolExecutor
-
     stores = [open_durable_store() for _ in range(4)]
     try:
 
@@ -1442,7 +1704,7 @@ def test_concurrent_creates_of_one_id_end_in_a_no_op_or_a_conflict(open_durable_
         with ThreadPoolExecutor(max_workers=8) as pool:
             outcomes = list(pool.map(create, range(8)))
         reader = stores[0]
-        assert len(reader.query("acme")) == 10
+        assert len(reader.query("acme", ItemFilter())) == 10
         stored_text = reader.read("acme", "t0").content["steps"][0]["message"]
         # Whichever content came first is stored; every other call with that content changed nothing.
         assert outcomes.count("conflict") == (7 if stored_text == "changed" else 1)
@@ -1466,55 +1728,55 @@ def test_a_record_retry_with_a_new_time_matches(store):
 def test_refresh_after_expiration_scan_preserves_delayed_read(store, monkeypatch):
     sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
     monkeypatch.setattr(time, "time", lambda: 10.0)
-    written = store.write_job_directory(JobData("first", (sample,)))
-    scan = store.job_directories_unused_since
+    written = store.job_directories.write(JobData("first", (sample,)))
+    scan = store.job_directories.uses.unused_since
     opened = []
 
     def refresh_after_scan(cutoff):
         expired = scan(cutoff)
-        opened.append(store.open_job_directory(written.to_dict()))
+        opened.append(store.job_directories.open(written.to_dict()))
         return expired
 
     monkeypatch.setattr(time, "time", lambda: 200.0)
-    monkeypatch.setattr(store, "job_directories_unused_since", refresh_after_scan)
-    assert store.delete_unused_job_directories(100.0) == 0
+    monkeypatch.setattr(store.job_directories.uses, "unused_since", refresh_after_scan)
+    assert store.job_directories.delete_unused(100.0) == 0
     assert opened[0].read().samples == (sample,)
 
 
 @pytest.mark.parametrize("by_rows", [False, True])
 def test_a_directory_published_before_an_error_remains_eligible_for_cleanup(store, monkeypatch, by_rows):
-    publish = store.job_directories.write_directory
+    publish = store.job_directories.directories.write_directory
     written = []
 
     def publish_then_fail(key, source):
         written.append(publish(key, source))
         raise OSError("lost publication acknowledgement")
 
-    monkeypatch.setattr(store.job_directories, "write_directory", publish_then_fail)
+    monkeypatch.setattr(store.job_directories.directories, "write_directory", publish_then_fail)
     monkeypatch.setattr(time, "time", lambda: 20.0)
     with pytest.raises(OSError, match="publication acknowledgement"):
         if by_rows:
-            store.write_job_directory_rows("empty", ())
+            store.job_directories.write_batches("empty", FixedBatches(()))
         else:
-            store.write_job_directory(JobData("empty"))
-    assert store.job_directory(written[0]).is_dir()
-    assert store.delete_unused_job_directories(21) == 1
+            store.job_directories.write(JobData("empty"))
+    assert store.job_directories.job_directory(written[0]).is_dir()
+    assert store.job_directories.delete_unused(21) == 1
     with pytest.raises(FileNotFoundError):
-        store.job_directory(written[0])
+        store.job_directories.job_directory(written[0])
 
 
 def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(tmp_path):
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files:
-        memory = MemoryDataStore(files)
-        private = memory.write_job_directory(JobData("empty")).path
+        memory = SQLiteDataStore(None, files)
+        private = memory.job_directories.write(JobData("empty")).path
         memory.close()
         memory.close()
         assert not private.exists()
 
         with closing(SQLiteDataStore(tmp_path / "data", files)) as writer:
-            saved = writer.write_job_directory(JobData("empty")).to_dict()
+            saved = writer.job_directories.write(JobData("empty")).to_dict()
         with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
-            assert reader.open_job_directory(saved).read() == JobData("empty")
+            assert reader.job_directories.open(saved).read() == JobData("empty")
 
 
 def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_durable_store):
@@ -1523,36 +1785,36 @@ def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_
 
         def register(store, used_at):
             ready.wait(timeout=10)
-            store.write_job_directory_use("key", used_at)
+            store.job_directories.uses.write_use("key", used_at)
 
         with ThreadPoolExecutor(2) as pool:
             writes = [pool.submit(register, first, 10.0), pool.submit(register, second, 20.0)]
             for write in writes:
                 write.result(timeout=10)
-        assert first.job_directories_unused_since(15.0) == ()
-        assert second.job_directories_unused_since(25.0) == ("key",)
+        assert first.job_directories.uses.unused_since(15.0) == ()
+        assert second.job_directories.uses.unused_since(25.0) == ("key",)
 
 
 def test_the_store_keeps_one_job_data_directory_for_the_same_samples_until_no_job_uses_it(store, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 10.0)
     sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
-    first = store.write_job_directory(JobData("s:data:1", (sample,)))
+    first = store.job_directories.write(JobData("s:data:1", (sample,)))
     # A job of the same samples, under another data ID, uses the same directory.
-    again = store.write_job_directory(JobData("s:request:r1", (sample,)))
+    again = store.job_directories.write(JobData("s:request:r1", (sample,)))
     assert (again.uri, again.data_id, again.sample_count, again.kind) == (first.uri, "s:request:r1", 1, "trajectory")
-    assert store.open_job_directory(again.to_dict()).read().samples == (sample,)
+    assert store.job_directories.open(again.to_dict()).read().samples == (sample,)
     monkeypatch.setattr(time, "time", lambda: 200.0)
-    other = store.write_job_directory(JobData("s:data:2", (sample, sample)))
+    other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
     assert other.uri != first.uri
     # A directory that no job used since the time goes; a used one stays.
-    store.write_job_directory_use(other.key, 1.0)
-    assert store.delete_unused_job_directories(100.0) == 1
+    store.job_directories.uses.write_use(other.key, 1.0)
+    assert store.job_directories.delete_unused(100.0) == 1
     with pytest.raises(FileNotFoundError):
-        store.open_job_directory(first.to_dict()).read()
-    assert store.open_job_directory(other.to_dict()).read().samples == (sample, sample)
+        store.job_directories.open(first.to_dict()).read()
+    assert store.job_directories.open(other.to_dict()).read().samples == (sample, sample)
     # The periodic work keeps a directory that a job used within the time to live.
     store.maintain()
-    assert store.open_job_directory(other.to_dict()).read().samples == (sample, sample)
+    assert store.job_directories.open(other.to_dict()).read().samples == (sample, sample)
 
 
 def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, response: object = "reply"):
@@ -1565,6 +1827,56 @@ def evaluation_call(turns: int, attempt: int, index: int, status: int = 200, res
     )
     call = EvaluationCall(summary, payload, reply if response == "reply" else response)
     return call, evaluation_call_item("coding", "a1", "e1", call)
+
+
+def earlier_form(item: NewItem) -> NewItem:
+    """``item``, an evaluation call, with the form of its origin from before RFC #2246: the same ID and content."""
+    origin = dict(item.metadata["origin"])
+    run, call = origin.pop("run"), origin.pop("call")
+    task_index, repeat, attempt, *caller = run["session"].split(":")
+    origin["evaluation"] = {
+        "evaluation_id": run["id"],
+        "task_index": int(task_index),
+        "repeat": int(repeat),
+        "attempt": int(attempt),
+        **call,
+        "caller": caller[0] if caller else "agent",
+    }
+    return NewItem(item.item_id, item.content, {**item.metadata, "origin": origin})
+
+
+def test_an_evaluation_call_links_to_the_calls_of_its_attempt_that_have_the_form_before(store):
+    first, second = evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)
+    agent, _ = evaluation_call(1, 1, 0)
+    judged = EvaluationCall(replace(agent.summary, caller="verifier", label="judge"), agent.request, agent.response)
+    verifier = evaluation_call_item("coding", "a1", "e1", judged)
+    # One attempt holds a call of each form: the new call links to the one that an earlier release stored.
+    store.create("acme", [earlier_form(first[1]), second[1], earlier_form(verifier)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    assert store.record_links("acme", [second[1].item_id, verifier.item_id]) == {
+        second[1].item_id: RecordLink(first[1].item_id, entries[2]),
+        verifier.item_id: RecordLink(None, entries[1]),
+    }
+    assert stored_evaluation_call(store.read("acme", second[1].item_id)) == second[0]
+    assert stored_evaluation_call(store.read("acme", verifier.item_id)) == judged
+    found = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
+    assert [item.item_id for item in found] == [first[1].item_id, second[1].item_id, verifier.item_id]
+    totals = store.call_totals.read("acme", "coding", "e1", [(0, 0)])
+    assert {key: total.count for key, total in totals[(0, 0)].items()} == {(1, "agent"): 2, (1, "verifier"): 1}
+
+    changed = evaluation_call(3, 1, 2)[1]
+    for change, message in (
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0"}}, "session"),
+        (lambda origin: {**origin, "run": {**origin["run"], "session": "0:0:2"}}, "evaluation call has the ID"),
+        (lambda origin: {**origin, "run": {**origin["run"], "id": "e2"}}, "evaluation_id"),
+        (lambda origin: {**origin, "call": {**origin["call"], "task_index": 0}}, "origin.call"),
+        (lambda origin: {**origin, "call": {**origin["call"], "status": 99}}, "status"),
+        (lambda origin: {**origin, "evaluation": {}}, "run and call"),
+    ):
+        metadata = {**changed.metadata, "origin": change(changed.metadata["origin"])}
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(changed.item_id, changed.content, metadata)])
+    assert store.create("acme", [changed])[0].inserted
 
 
 def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation(store):
@@ -1624,18 +1936,18 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
     store.create("acme", [rollout_call(1, 1, 5, scenario="other"), trajectory("coding/e1:1:0:not-a-call")])
     store.create("another-owner", [rollout_call(1, 1, 9)])
     rollout_one = totals((1, "agent", 2, 1, 3, 2), (2, "agent", 1, 0, 3, 2), (1, "verifier", 1, 0, 7, 0))
-    assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+    assert store.call_totals.read("acme", "coding", "e1", None) == {
         (1, 0): rollout_one,
         (2, 0): totals((1, "agent", 1, 0, 3, 2)),
     }, "a call that the owner stores already counts once"
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
-    assert store.rollout_call_totals("acme", "coding", "e2", None) == {}
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
+    assert store.call_totals.read("acme", "coding", "e2", None) == {}
     assert store.delete("acme", first[2].item_id)
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0)]) == {
         (1, 0): totals((1, "agent", 2, 1, 3, 2), (1, "verifier", 1, 0, 7, 0))
     }, "a deleted call leaves its totals, and an attempt without a call has none"
-    store.restore("acme", [first[2].item_id])
-    assert store.rollout_call_totals("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
+    store.deleted_items.restore("acme", [first[2].item_id])
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0)]) == {(1, 0): rollout_one}
 
 
 def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_durable_store, monkeypatch):
@@ -1648,34 +1960,34 @@ def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_
             store.call_totals_table.drop(connection)
             store.call_total_fill_table.drop(connection)
     with closing(open_durable_store()) as store:
-        assert store.rollout_call_totals("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
-        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
+        assert store.call_totals.read("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
+        store.call_totals.write("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
         # Calls that this Reef writes count at once, and the fill does not count them again.
         later = rollout_call(1, 1, 3)
         store.create("acme", [later])
         assert not store.call_totals.fill_call_totals(0.0), "a fill stops after a page when its time is up"
-        assert store.delete("acme", later.item_id) and store.restore("acme", [later.item_id])
+        assert store.delete("acme", later.item_id) and store.deleted_items.restore("acme", [later.item_id])
         assert store.call_totals.fill_call_totals(60.0)
-        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        assert store.call_totals.read("acme", "coding", "e1", None) == {
             (1, 0): totals((1, "agent", 4, 0, 12, 8)),
             (2, 0): totals((1, "agent", 1, 0, 3, 2)),
         }
         assert store.call_totals.fill_call_totals(60.0), "a complete fill reads nothing"
     with closing(open_durable_store()) as store:
-        assert store.rollout_call_totals("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
+        assert store.call_totals.read("acme", "other", "e1", None) == {(1, 0): totals((1, "agent", 1, 0, 3, 2))}
 
 
 def test_a_reader_repairs_the_totals_of_one_rollout(open_durable_store):
     with closing(open_durable_store()) as store:
         store.create("acme", [rollout_call(1, 1, 0), rollout_call(1, 2, 0), rollout_call(2, 1, 0)])
         repaired = totals((1, "agent", 5, 1, 0, 0), (3, "verifier", 1, 0, 2, 2))
-        store.write_rollout_call_totals("acme", "coding", "e1", (1, 0), repaired)
-        assert store.rollout_call_totals("acme", "coding", "e1", None) == {
+        store.call_totals.write("acme", "coding", "e1", (1, 0), repaired)
+        assert store.call_totals.read("acme", "coding", "e1", None) == {
             (1, 0): repaired,
             (2, 0): totals((1, "agent", 1, 0, 3, 2)),
         }
-        store.write_rollout_call_totals("acme", "coding", "e1", (2, 0), {})
-        assert store.rollout_call_totals("acme", "coding", "e1", [(2, 0)]) == {}
+        store.call_totals.write("acme", "coding", "e1", (2, 0), {})
+        assert store.call_totals.read("acme", "coding", "e1", [(2, 0)]) == {}
 
 
 def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_path):
@@ -1711,7 +2023,7 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
         with store.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
-        store.create("acme", [call_item(0), call_item(95)])
+        store.create("acme", [call_item(0), call_item(11)])
 
         def read_sparse_rollouts() -> int:
             progress = 0
@@ -1725,21 +2037,21 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
             try:
                 found = [
                     item.item_id
-                    for index in range(96)
+                    for index in range(12)
                     for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(index, 0))
                 ]
-                assert found == ["coding/e1:0:0:1:0", "coding/e1:95:0:1:0"]
+                assert found == ["coding/e1:0:0:1:0", "coding/e1:11:0:1:0"]
                 return progress
             finally:
                 sqlite.set_progress_handler(None, 0)
 
         sparse = read_sparse_rollouts()
-        store.create("acme", [call_item(index) for index in range(96, 2_096)])
+        store.create("acme", [call_item(index) for index in range(12, 512)])
         crowded = read_sparse_rollouts()
         assert crowded <= 2 * sparse + 10
 
         # One rollout can span several storage pages. The cursor follows insertion order, not ID sort order.
-        new_calls = [call_item(0, index) for index in range(data_module.MAX_QUERY_LIMIT + 1, 0, -1)]
+        new_calls = [call_item(0, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]
         store.create("acme", new_calls)
         kept = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
         assert [item.item_id for item in kept] == ["coding/e1:0:0:1:0", *(call.item_id for call in new_calls)]
@@ -1768,22 +2080,26 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     }
     for call, item in (first, second, no_reply, error, retried):
         assert stored_evaluation_call(store.read("acme", item.item_id)) == call
-    if not isinstance(store, MemoryDataStore):
-        # The node of a continued call keeps only the messages after its parent's.
-        nodes, items = store.nodes_table, store.items_table
-        with store.transaction() as connection:
-            kept = connection.execute(
-                select(nodes.c.entries_json)
-                .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
-                .where(items.c.item_id == "coding/e1:0:0:1:1")
-            ).scalar_one()
-        assert len(json.loads(kept)) == entries[2] - entries[1]
+    # The node of a continued call keeps only the messages after its parent's.
+    nodes, items = store.nodes_table, store.items_table
+    with store.transaction() as connection:
+        kept = connection.execute(
+            select(nodes.c.entries_json)
+            .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
+            .where(items.c.item_id == "coding/e1:0:0:1:1")
+        ).scalar_one()
+    assert len(json.loads(kept)) == entries[2] - entries[1]
 
-    found = store.query("acme", kind="record", origin="coding", group=("evaluation_id", "e1"), content=False)
+    found = store.query(
+        "acme", ItemFilter(kind="record", origin="coding", group=("evaluation_id", "e1")), content=False
+    )
     assert [item.item_id for item in found] == ids
     assert all(item.scenarios == {} for item in found)
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["coding/call-1", "coding/call-2"]
-    assert [use.item.item_id for use in store.scenario_items("acme", "coding", kinds=("record",))] == [
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == [
+        "coding/call-1",
+        "coding/call-2",
+    ]
+    assert [use.item.item_id for use in store.uses.page("acme", "coding", kinds=("record",))] == [
         "coding/call-1",
         "coding/call-2",
     ]
@@ -1791,22 +2107,21 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
         store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
     with pytest.raises(ValueError, match="never changes"):
         store.update("acme", [ids[0]], {"evaluation_id": "e2"})
-    if not isinstance(store, MemoryDataStore):
-        # The budget holds the bytes of the scenario's own calls and of their nodes, not of the evaluation calls.
-        items, nodes = store.items_table, store.nodes_table
-        own = items.c.item_id.in_(["coding/call-1", "coding/call-2"])
-        with store.transaction(read_only=True) as connection:
-            held = connection.execute(select(func.sum(func.length(items.c.content_json))).where(own)).scalar_one()
-            held += connection.execute(
-                select(func.sum(nodes.c.body_bytes))
-                .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
-                .where(own)
-            ).scalar_one()
-        assert store.prune_records(held) == 0
+    # The budget holds the bytes of the scenario's own calls and of their nodes, not of the evaluation calls.
+    items, nodes = store.items_table, store.nodes_table
+    own = items.c.item_id.in_(["coding/call-1", "coding/call-2"])
+    with store.transaction(read_only=True) as connection:
+        held = connection.execute(select(func.sum(func.length(items.c.content_json))).where(own)).scalar_one()
+        held += connection.execute(
+            select(func.sum(nodes.c.body_bytes))
+            .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
+            .where(own)
+        ).scalar_one()
+    assert store.record_retention.prune(held) == 0
     # Pruning deletes and counts the scenario's own calls only; evaluation calls stay.
-    assert store.prune_records(0) == 2
-    assert store.record_loss("acme", "coding").record_count == 2
-    assert [item.item_id for item in store.query("acme", kind="record")] == ids
+    assert store.record_retention.prune(0) == 2
+    assert store.record_retention.loss("acme", "coding").record_count == 2
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == ids
 
 
 def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before_reads_as_an_agent_call(store):
@@ -1816,7 +2131,7 @@ def test_a_verifier_call_links_apart_from_the_agent_calls_and_a_call_kept_before
     verifier_item = evaluation_call_item("coding", "a1", "e1", verifier)
     assert verifier_item.item_id == "coding/e1:0:0:1:verifier:0"
     # A call kept before RFC #1293 has no caller and no label in its metadata.
-    old = evaluation_call_item("coding", "a1", "e1", agent)
+    old = earlier_form(evaluation_call_item("coding", "a1", "e1", agent))
     location = {
         key: value for key, value in old.metadata["origin"]["evaluation"].items() if key not in ("caller", "label")
     }
@@ -1852,55 +2167,105 @@ def test_a_trajectory_that_a_verifier_wrote_is_no_scenarios_data(store):
             store.create("acme", [NewItem("coding/other", ATIF, metadata)])
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        (lambda metadata: {**metadata, "scenarios": {"coding": "train"}}, "no scenario"),
-        (lambda metadata: {**metadata, "evaluation_id": "e2"}, "evaluation_id"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "replay"}}, "source"),
-        (lambda metadata: {**metadata, "origin": {**metadata["origin"], "source": "inference"}}, "evaluation"),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "attempt": 0}},
-            },
-            "attempt",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "index": 7}},
-            },
-            "evaluation call has the ID",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {
-                    **metadata["origin"],
-                    "evaluation": {**metadata["origin"]["evaluation"], "caller": "judge"},
-                },
-            },
-            "caller",
-        ),
-        (
-            lambda metadata: {
-                **metadata,
-                "origin": {**metadata["origin"], "evaluation": {**metadata["origin"]["evaluation"], "label": "x"}},
-            },
-            "an agent call has no label",
-        ),
-    ],
-)
-def test_the_metadata_of_an_evaluation_call_is_checked(store, change, message):
-    _, item = evaluation_call(1, 1, 0)
-    with pytest.raises(ValueError, match=message):
-        store.create("acme", [NewItem(item.item_id, item.content, change(item.metadata))])
+def test_the_metadata_of_an_evaluation_call_is_checked(store):
+    item = earlier_form(evaluation_call(1, 1, 0)[1])
+    origin = item.metadata["origin"]
+    call = origin["evaluation"]
+    for change, message in (
+        ({"scenarios": {"coding": "train"}}, "no scenario"),
+        ({"evaluation_id": "e2"}, "evaluation_id"),
+        ({"origin": {**origin, "source": "replay"}}, "source"),
+        ({"origin": {**origin, "source": "inference"}}, "evaluation"),
+        ({"origin": {**origin, "evaluation": {**call, "attempt": 0}}}, "attempt"),
+        ({"origin": {**origin, "evaluation": {**call, "index": 7}}}, "evaluation call has the ID"),
+        ({"origin": {**origin, "evaluation": {**call, "caller": "judge"}}}, "caller"),
+        ({"origin": {**origin, "evaluation": {**call, "label": "x"}}}, "an agent call has no label"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(item.item_id, item.content, {**item.metadata, **change})])
+    assert store.create("acme", [item])[0].inserted
     plain = record_item(conversation("call-1", 1, scenario="coding"))
     with pytest.raises(ValueError, match="evaluation_id"):
         store.create("acme", [NewItem(plain.item_id, plain.content, {**plain.metadata, "evaluation_id": "e1"})])
     explicit = {**plain.metadata, "origin": {**plain.metadata["origin"], "source": "inference"}}
     assert store.create("acme", [NewItem(plain.item_id, plain.content, explicit)])[0].inserted
+
+
+def run_call(turns: int, session: str, index: int, run_id: str = "r1") -> NewItem:
+    """The record item of call ``index`` of session ``session`` of the generation run ``run_id`` of ``coding``: a
+    conversation of ``turns`` turns."""
+    record = conversation(run_call_id("generation", run_id, session, index), turns, scenario="coding")
+    summary = CallSummary(index, "/v1/chat/completions", 200, 10.0 + index, 0.5)
+    return run_call_item(replace(record, artifact_id="a1"), "generation", run_id, session, asdict(summary))
+
+
+def test_a_call_of_a_run_links_only_within_its_session_and_is_no_scenarios_data(store):
+    first, second, other_session, other_run = (
+        run_call(1, "s1", 0),
+        run_call(2, "s1", 1),
+        run_call(2, "s2", 0),
+        run_call(2, "s1", 0, run_id="r2"),
+    )
+    evaluation = evaluation_call(2, 1, 0)[1]
+    store.create("acme", [first, second, other_session, other_run, evaluation, *calls(1, 2)])
+    entries = {turns: call_key(conversation("c", turns).payload).entry_count for turns in (1, 2)}
+    ids = [item.item_id for item in (first, second, other_session, other_run)]
+    assert ids == [
+        "coding/generation:r1:s1:0",
+        "coding/generation:r1:s1:1",
+        "coding/generation:r1:s2:0",
+        "coding/generation:r2:s1:0",
+    ]
+    assert store.record_links("acme", [*ids, evaluation.item_id, "coding/call-2"]) == {
+        ids[0]: RecordLink(None, entries[1]),
+        ids[1]: RecordLink(ids[0], entries[2]),
+        # The same messages in another session, another run, an evaluation and the scenario's traffic link apart.
+        ids[2]: RecordLink(None, entries[2]),
+        ids[3]: RecordLink(None, entries[2]),
+        evaluation.item_id: RecordLink(None, entries[2]),
+        "coding/call-2": RecordLink("coding/call-1", entries[2]),
+    }
+    assert store.read("acme", ids[1]).content == second.content
+    found = store.query("acme", ItemFilter(kind="record", id_prefix="coding/generation:r1:"), content=False)
+    assert [item.item_id for item in found] == ids[:3]
+    assert all(item.scenarios == {} for item in found)
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == [
+        "coding/call-1",
+        "coding/call-2",
+    ]
+    with pytest.raises(ValueError, match="no scenario"):
+        store.update("acme", [ids[0]], {"scenarios": {"coding": "train"}})
+    # Pruning deletes and counts the scenario's own calls only.
+    assert store.record_retention.prune(0) == 2
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == [*ids, evaluation.item_id]
+
+
+def test_the_metadata_of_a_call_of_a_run_is_checked(store):
+    item = run_call(1, "s1", 0)
+    origin = item.metadata["origin"]
+    call = origin["call"]
+    other_id = "call of a run is an inference with the ID"
+    for change, message in (
+        ({"scenarios": {"coding": "train"}}, "no scenario"),
+        ({"evaluation_id": "e1"}, "evaluation_id"),
+        ({"origin": {**origin, "source": "Generation"}}, "source"),
+        ({"origin": {**origin, "source": "g" * 32}}, "source"),
+        ({"origin": {**origin, "source": "inference"}}, "run and call"),
+        ({"origin": {key: value for key, value in origin.items() if key != "run"}}, "run and call"),
+        ({"origin": {key: value for key, value in origin.items() if key != "call"}}, "run and call"),
+        ({"origin": {**origin, "call": {**call, "label": "x"}}}, "origin.call"),
+        ({"origin": {**origin, "call": {**call, "status": 99}}}, "status"),
+        ({"origin": {**origin, "call": {**call, "duration_s": None}}}, "no call summary"),
+        ({"origin": {**origin, "call": {**call, "index": 3}}}, other_id),
+        ({"origin": {**origin, "run": {"id": "r1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r:1", "session": "s1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r1", "session": "s/1"}}}, "origin.run"),
+        ({"origin": {**origin, "run": {"id": "r1", "session": "s2"}}}, other_id),
+        ({"origin": {**origin, "source": "replay"}}, other_id),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [NewItem(item.item_id, item.content, {**item.metadata, **change})])
+    assert store.create("acme", [item])[0].inserted
 
 
 def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem:
@@ -1913,7 +2278,7 @@ def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem
 
 def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tuple[str, str, str | None]]:
     """Each use by ``scenario`` of an item of ``kind`` of acme after ``after``, in use order: item, split, held set."""
-    uses = store.scenario_items("acme", scenario, kinds=(kind,), after=after, content=False)
+    uses = store.uses.page("acme", scenario, kinds=(kind,), after=after, content=False)
     assert [use.sequence for use in uses] == sorted({use.sequence for use in uses}), "each use has its own sequence"
     return [(use.item.item_id, use.split, use.held_set) for use in uses]
 
@@ -1921,94 +2286,94 @@ def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tu
 def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_them(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sub", "math", "old")])
     store.create("acme", [benchmark_task(tmp_path, "sort", "lists")])
-    before = {item.item_id: item.metadata for item in store.query("acme", kind="task")}
+    before = {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))}
 
     held = ScenarioHold("coding", "benchmark", "math", "train", 2)
-    assert store.hold("acme", "coding", "benchmark", "math", "train") == held
+    assert store.holds.hold("acme", "coding", "benchmark", "math", "train") == held
 
     assert uses_of(store, "coding") == [("add", "train", "math"), ("sub", "train", "math")]
-    assert {item.item_id: item.metadata for item in store.query("acme", kind="task")} == before
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add", "sub"]
-    assert store.item_splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
-    assert store.holds("acme", "coding") == (held,)
-    assert store.holds("acme", "other") == () and uses_of(store, "other") == []
-    assert store.holding_scenarios("acme", "benchmark", ["math", "lists"]) == ("coding",)
-    assert store.holding_scenarios("acme", "trajectory_set", ["math"]) == ()
+    assert {item.item_id: item.metadata for item in store.query("acme", ItemFilter(kind="task"))} == before
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["add", "sub"]
+    assert store.uses.splits("acme", "coding", ["add", "sort", "none"]) == {"add": frozenset({"train"})}
+    assert store.holds.of_scenario("acme", "coding") == (held,)
+    assert store.holds.of_scenario("acme", "other") == () and uses_of(store, "other") == []
+    assert store.holds.holders("acme", "benchmark", ["math", "lists"]) == ("coding",)
+    assert store.holds.holders("acme", "trajectory_set", ["math"]) == ()
     # The same hold again changes nothing, and another owner's scenario holds nothing of acme.
-    last = store.last_use_sequence("acme", "coding")
-    store.hold("acme", "coding", "benchmark", "math", "train")
-    assert store.last_use_sequence("acme", "coding") == last
-    assert store.hold("other", "coding", "benchmark", "math", "train").item_count == 0
+    last = store.uses.last_sequence("acme", "coding")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    assert store.uses.last_sequence("acme", "coding") == last
+    assert store.holds.hold("other", "coding", "benchmark", "math", "train").item_count == 0
     for arguments in (
         ("coding", "benchmark", "", "train"),
         ("", "benchmark", "math", "train"),
         ("coding", "benchmark", "math", "test"),
-        ("coding", "collection", "math", "train"),
+        ("coding", "set", "math", "train"),
         ("coding", "trajectory_set", "day-1", "eval"),
     ):
         with pytest.raises(ValueError, match="a hold"):
-            store.hold("acme", *arguments)
+            store.holds.hold("acme", *arguments)
 
 
 def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_it(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math", "easy", scenarios={"coding": "eval"})])
-    store.hold("acme", "coding", "benchmark", "math", "train")
-    store.hold("acme", "coding", "benchmark", "easy", "train")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "coding", "benchmark", "easy", "train")
     # A task in two held benchmarks is there twice, and it can train and be evaluated at the same time.
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "train", "math"), ("add", "train", "easy")]
-    assert store.item_splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
-    assert [item.item_id for item in store.query("acme", scenario="coding")] == ["add"]
+    assert store.uses.splits("acme", "coding", ["add"]) == {"add": frozenset({"train", "eval"})}
+    assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["add"]
 
     # A scenario can hold one benchmark in both splits: the holds are apart, and each gives its own use.
-    last = store.last_use_sequence("acme", "coding")
-    assert store.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
+    last = store.uses.last_sequence("acme", "coding")
+    assert store.holds.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
     assert uses_of(store, "coding", after=last) == [("add", "eval", "easy")]
-    assert [(hold.name, hold.split) for hold in store.holds("acme", "coding")] == [
+    assert [(hold.name, hold.split) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("easy", "eval"),
         ("easy", "train"),
         ("math", "train"),
     ]
 
-    assert store.release("acme", "coding", "benchmark", "math", "train")
-    assert not store.release("acme", "coding", "benchmark", "math", "train")
-    assert not store.release("acme", "coding", "benchmark", "math", "eval")
-    assert store.release("acme", "coding", "benchmark", "easy", "train")
+    assert store.holds.release("acme", "coding", "benchmark", "math", "train")
+    assert not store.holds.release("acme", "coding", "benchmark", "math", "train")
+    assert not store.holds.release("acme", "coding", "benchmark", "math", "eval")
+    assert store.holds.release("acme", "coding", "benchmark", "easy", "train")
     assert uses_of(store, "coding") == [("add", "eval", None), ("add", "eval", "easy")]
     # The end of a scenario ends its holds, so a new scenario of that name uses nothing.
     assert store.delete_scenario("acme", "coding") == 1
-    assert uses_of(store, "coding") == [] and store.holds("acme", "coding") == ()
-    assert store.holding_scenarios("acme", "benchmark", ["easy"]) == ()
+    assert uses_of(store, "coding") == [] and store.holds.of_scenario("acme", "coding") == ()
+    assert store.holds.holders("acme", "benchmark", ["easy"]) == ()
 
 
 def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenario(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sort")])
-    store.hold("acme", "coding", "benchmark", "math", "train")
-    store.hold("acme", "review", "benchmark", "math", "eval")
-    last = store.last_use_sequence("acme", "coding")
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "review", "benchmark", "math", "eval")
+    last = store.uses.last_sequence("acme", "coding")
 
     # A patch of the benchmarks and a new item both give the holding scenarios a use, after the earlier uses.
     store.update("acme", ["sort"], {"benchmarks": ["math", "lists"]})
     store.create("acme", [benchmark_task(tmp_path, "mul", "math")])
     assert uses_of(store, "coding", after=last) == [("sort", "train", "math"), ("mul", "train", "math")]
     assert uses_of(store, "review") == [("add", "eval", "math"), ("sort", "eval", "math"), ("mul", "eval", "math")]
-    assert store.holds("acme", "coding")[0].item_count == 3
+    assert store.holds.of_scenario("acme", "coding")[0].item_count == 3
     # One listing counts each held set: a task of two held benchmarks counts in each, and a set with no task has 0.
     # A task without a benchmarks list is in no benchmark.
     store.create("acme", [NewItem("loose", benchmark_task(tmp_path, "loose").content, {"kind": "task"})])
-    store.hold("acme", "coding", "benchmark", "lists", "eval")
-    store.hold("acme", "coding", "benchmark", "empty", "train")
-    assert [(hold.name, hold.split, hold.item_count) for hold in store.holds("acme", "coding")] == [
+    store.holds.hold("acme", "coding", "benchmark", "lists", "eval")
+    store.holds.hold("acme", "coding", "benchmark", "empty", "train")
+    assert [(hold.name, hold.split, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("empty", "train", 0),
         ("lists", "eval", 1),
         ("math", "train", 3),
     ]
-    store.release("acme", "coding", "benchmark", "lists", "eval")
-    store.release("acme", "coding", "benchmark", "empty", "train")
+    store.holds.release("acme", "coding", "benchmark", "lists", "eval")
+    store.holds.release("acme", "coding", "benchmark", "empty", "train")
 
     # A patch that leaves the benchmarks keeps the uses of the holds and their sequences.
-    kept = store.scenario_items("acme", "coding", kinds=("task",), content=False)
+    kept = store.uses.page("acme", "coding", kinds=("task",), content=False)
     store.update("acme", ["add"], {"scenarios": {"coding": "eval"}, "note": "x"})
-    after = store.scenario_items("acme", "coding", kinds=("task",), content=False)
+    after = store.uses.page("acme", "coding", kinds=("task",), content=False)
     assert [(use.sequence, use.held_set) for use in after if use.held_set] == [
         (use.sequence, use.held_set) for use in kept
     ]
@@ -2018,7 +2383,7 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert ("add", "train", "math") not in uses_of(store, "coding")
     assert [use[0] for use in uses_of(store, "review")] == ["sort", "mul"]
     # A deleted item and replaced files: the uses end, or begin again.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     changed = tmp_path / "changed" / "mul"
     changed.mkdir(parents=True)
     (changed / "instruction.md").write_text("Multiply.\n")
@@ -2028,6 +2393,43 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert [use[0] for use in uses_of(store, "review")] == ["mul"]
 
 
+def test_a_patch_of_the_benchmarks_changes_only_the_uses_of_the_sets_that_a_task_joins_or_leaves(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+    store.holds.hold("acme", "coding", "benchmark", "math", "train")
+    store.holds.hold("acme", "review", "benchmark", "lists", "eval")
+    kept = [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))]
+
+    # The task joins a second benchmark: the holder of the first keeps its use, with its sequence.
+    store.update("acme", ["add"], {"benchmarks": ["math", "lists"]})
+    assert [(use.sequence, use.held_set) for use in store.uses.page("acme", "coding", kinds=("task",))] == kept
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+    # The task leaves the first benchmark: the use of its holder ends.
+    store.update("acme", ["add"], {"benchmarks": ["lists"]})
+    assert uses_of(store, "coding") == []
+    assert uses_of(store, "review") == [("add", "eval", "lists")]
+
+
+def test_a_patch_of_the_benchmarks_waits_only_for_the_holders_of_the_sets_that_change(postgres_config, tmp_path):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
+        store.create("acme", [benchmark_task(tmp_path, "add", "math")])
+        store.task_collections.write("acme", TaskCollection("suite", benchmarks=("math",)))
+        store.holds.hold("acme", "coding", "benchmark", "math", "train")
+        store.holds.hold("acme", "review", "collection", "suite", "eval")
+        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+            # Another write holds the locks of the holders of the benchmark that the task stays in, one through a
+            # collection.
+            store.lock_scenarios(holder, "acme", ["coding", "review"])
+            assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=10)
+            leaves = pool.submit(store.update, "acme", ["add"], {"benchmarks": ["lists"]})
+            with pytest.raises(FutureTimeoutError):
+                leaves.result(timeout=0.5)
+        assert leaves.result(timeout=10)
+        assert uses_of(store, "coding") == [] and uses_of(store, "review") == []
+
+
 def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp_path):
     store.create(
         "acme",
@@ -2035,13 +2437,13 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     )
     # A benchmark with the name of the set is another set: its task is no trajectory.
     store.create("acme", [benchmark_task(tmp_path, "add", "day-1")])
-    held = store.hold("acme", "coding", "trajectory_set", "day-1", "train")
+    held = store.holds.hold("acme", "coding", "trajectory_set", "day-1", "train")
     assert held == ScenarioHold("coding", "trajectory_set", "day-1", "train", 1)
     assert uses_of(store, "coding", kind="trajectory") == [("t1", "train", "day-1")]
     assert uses_of(store, "coding") == [] and store.read("acme", "t1").scenarios == {}
 
     # A trajectory joins the set by a patch or by its create, and leaves it with another set.
-    last = store.last_use_sequence("acme", "coding")
+    last = store.uses.last_sequence("acme", "coding")
     store.update("acme", ["t3"], {"trajectory_sets": ["day-1"]})
     store.create("acme", [trajectory("t4", "four", trajectory_sets=["day-1"])])
     assert uses_of(store, "coding", after=last, kind="trajectory") == [
@@ -2050,16 +2452,149 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     ]
     store.update("acme", ["t1"], {"trajectory_sets": ["day-2"]})
     assert [use[0] for use in uses_of(store, "coding", kind="trajectory")] == ["t3", "t4"]
-    assert store.holding_scenarios("acme", "trajectory_set", ["day-1", "day-2"]) == ("coding",)
+    assert store.holds.holders("acme", "trajectory_set", ["day-1", "day-2"]) == ("coding",)
 
     # The scenario holds the benchmark of that name too: the release of the set keeps the task's use.
-    store.hold("acme", "coding", "benchmark", "day-1", "eval")
-    assert [(hold.kind, hold.item_count) for hold in store.holds("acme", "coding")] == [
+    store.holds.hold("acme", "coding", "benchmark", "day-1", "eval")
+    assert [(hold.kind, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [
         ("benchmark", 1),
         ("trajectory_set", 2),
     ]
-    assert store.release("acme", "coding", "trajectory_set", "day-1", "train")
+    assert store.holds.release("acme", "coding", "trajectory_set", "day-1", "train")
     assert uses_of(store, "coding", kind="trajectory") == [] and uses_of(store, "coding") == [("add", "eval", "day-1")]
+
+
+def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collection(store, tmp_path):
+    store.create(
+        "acme",
+        [
+            benchmark_task(tmp_path, "add", "lite"),
+            benchmark_task(tmp_path, "sort", "full", "lite"),
+            benchmark_task(tmp_path, "sum", "extra"),
+        ],
+    )
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite",)))
+    store.task_collections.write("acme", TaskCollection("all", benchmarks=("extra",), collections=("coding",)))
+
+    # The hold of "all" holds its own benchmark and that of the collection under it. A task counts once.
+    held = store.holds.hold("acme", "review", "collection", "all", "eval")
+    assert held == ScenarioHold("review", "collection", "all", "eval", 3)
+    assert uses_of(store, "review") == [("sum", "eval", "extra"), ("add", "eval", "lite"), ("sort", "eval", "lite")]
+    assert store.holds.of_scenario("acme", "review") == (held,)
+    assert store.holds.holders("acme", "benchmark", ["lite"]) == ("review",)
+    assert store.holds.holders("acme", "benchmark", ["full"]) == ()
+    assert store.holds.holders("acme", "collection", ["all"]) == ("review",)
+    assert store.holds.holders("acme", "collection", ["coding"]) == ()
+
+    # A benchmark that joins the collection under it joins the scenario, in the split of the hold.
+    last = store.uses.last_sequence("acme", "review")
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite", "full")))
+    assert uses_of(store, "review", after=last) == [("sort", "eval", "full")]
+    # A task that joins a held benchmark joins the scenario too.
+    store.create("acme", [benchmark_task(tmp_path, "mul", "full")])
+    assert uses_of(store, "review", after=last)[-1] == ("mul", "eval", "full")
+    # A benchmark that leaves the collection leaves the scenario.
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("full",)))
+    assert uses_of(store, "review") == [("sum", "eval", "extra"), ("sort", "eval", "full"), ("mul", "eval", "full")]
+
+    # A benchmark that the scenario holds itself and through the collection gives one use. The release of the
+    # collection keeps the benchmark that the scenario holds itself, and a hold in the other split is apart.
+    last = store.uses.last_sequence("acme", "review")
+    store.holds.hold("acme", "review", "benchmark", "full", "eval")
+    assert store.uses.last_sequence("acme", "review") == last
+    store.holds.hold("acme", "review", "collection", "coding", "train")
+    assert uses_of(store, "review", after=last) == [("sort", "train", "full"), ("mul", "train", "full")]
+    assert store.holds.release("acme", "review", "collection", "all", "eval")
+    assert not store.holds.release("acme", "review", "collection", "all", "eval")
+    assert uses_of(store, "review") == [
+        ("sort", "eval", "full"),
+        ("mul", "eval", "full"),
+        ("sort", "train", "full"),
+        ("mul", "train", "full"),
+    ]
+    assert [(hold.kind, hold.name, hold.split) for hold in store.holds.of_scenario("acme", "review")] == [
+        ("benchmark", "full", "eval"),
+        ("collection", "coding", "train"),
+    ]
+
+    # A held collection stays until its holds end, and a scenario cannot hold an unknown collection.
+    assert store.task_collections.delete("acme", "all")
+    with pytest.raises(ValueError, match=r"\['review'\] hold the collection 'coding'"):
+        store.task_collections.delete("acme", "coding")
+    with pytest.raises(CollectionNotFoundError):
+        store.holds.hold("acme", "review", "collection", "missing", "eval")
+    assert store.holds.release("acme", "review", "collection", "coding", "train")
+    assert store.task_collections.delete("acme", "coding")
+    assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
+
+
+def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sort", "lite")])
+    store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+    store.task_collections.write("acme", TaskCollection("inner", benchmarks=("lite",)))
+    store.task_collections.write("acme", TaskCollection("outer", collections=("inner",)))
+    store.task_collections.write("acme", TaskCollection("other", benchmarks=("full",)))
+    store.holds.hold("acme", "math", "benchmark", "lite", "eval")
+    store.holds.hold("acme", "math", "collection", "inner", "eval")
+    store.holds.hold("acme", "code", "collection", "outer", "train")
+    store.holds.hold("acme", "code", "collection", "other", "train")
+    store.holds.hold("acme", "code", "trajectory_set", "day-1", "train")
+
+    # A direct hold comes before a hold through a collection; a nested collection gives the outer one as via.
+    assert store.holds.holds_of_set("acme", "benchmark", "lite") == (
+        ScenarioHold("code", "benchmark", "lite", "train", 2, via="outer"),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2),
+        ScenarioHold("math", "benchmark", "lite", "eval", 2, via="inner"),
+    )
+    # A collection has only its direct holds: "outer" holds "inner" but is no hold of it.
+    assert store.holds.holds_of_set("acme", "collection", "inner") == (
+        ScenarioHold("math", "collection", "inner", "eval", 2),
+    )
+    assert store.holds.holds_of_set("acme", "trajectory_set", "day-1") == (
+        ScenarioHold("code", "trajectory_set", "day-1", "train", 1),
+    )
+    # A held benchmark without items, an unknown set and another owner give the holds that exist, or none.
+    assert store.holds.holds_of_set("acme", "benchmark", "full") == (
+        ScenarioHold("code", "benchmark", "full", "train", 0, via="other"),
+    )
+    assert store.holds.holds_of_set("acme", "benchmark", "missing") == ()
+    assert store.holds.holds_of_set("acme", "collection", "missing") == ()
+    assert store.holds.holds_of_set("other", "benchmark", "lite") == ()
+    for kind, name in (("set", "lite"), ("benchmark", "")):
+        with pytest.raises(ValueError, match="a hold"):
+            store.holds.holds_of_set("acme", kind, name)
+    with pytest.raises(ValueError, match="only a benchmark hold"):
+        ScenarioHold("math", "collection", "inner", "eval", 2, via="outer")
+
+    # A release ends the hold through the collection, and the direct hold stays.
+    store.holds.release("acme", "math", "collection", "inner", "eval")
+    assert [hold.via for hold in store.holds.holds_of_set("acme", "benchmark", "lite")] == ["outer", None]
+
+
+def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_tasks_once(store, tmp_path):
+    from reef.storage.sql.tables import IN_LIST_SIZE
+
+    names = tuple(f"b{index:04d}" for index in range(1005))
+    store.create("acme", [benchmark_task(tmp_path, "shared", names[0], names[-1])])
+    store.task_collections.write("acme", TaskCollection("wide", benchmarks=names))
+    expected = ScenarioHold("math", "collection", "wide", "eval", 1)
+    param_counts: list[int] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if isinstance(parameters, (tuple, list, dict)):
+            param_counts.append(len(parameters))
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record)
+    try:
+        assert store.holds.hold("acme", "math", "collection", "wide", "eval") == expected
+        assert store.holds.of_scenario("acme", "math") == (expected,)
+        assert store.holds.holds_of_set("acme", "collection", "wide") == (expected,)
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record)
+    assert param_counts and max(param_counts) <= IN_LIST_SIZE + 10
+    assert store.holds.holds_of_set("acme", "benchmark", names[0]) == (
+        ScenarioHold("math", "benchmark", names[0], "eval", 1, via="wide"),
+    )
 
 
 def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks(store, tmp_path):
@@ -2068,23 +2603,19 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     store.create("other", [trajectory("o1", trajectory_sets=["a"])])
 
     def listed(kind, **page):
-        return [(group.value, group.item_count) for group in store.sets("acme", kind, **page)]
+        return [(found.name, found.item_count) for found in store.sets("acme", kind, **page)]
 
-    # Newest first by the first item of each set. set_id is no set: it is metadata like any other key.
-    assert listed("trajectory_set") == [("b", 1), ("a", 2)]
-    # Both benchmarks begin with the one task, so their order is not defined.
-    assert sorted(listed("benchmark")) == [("full", 1), ("lite", 1)]
-    (newest,) = store.sets("acme", "trajectory_set", limit=1)
-    assert (newest.metadata["trajectory_sets"], listed("trajectory_set", before=newest.first_sequence)) == (
-        ["a", "b"],
-        [("a", 2)],
-    )
-    assert [item.item_id for item in store.query("acme", trajectory_set="a")] == ["t0", "t1"]
-    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add"]
+    # In name order. set_id is no set: it is metadata like any other key.
+    assert listed("trajectory_set") == [("a", 2), ("b", 1)]
+    assert listed("benchmark") == [("full", 1), ("lite", 1)]
+    (first,) = store.sets("acme", "trajectory_set", limit=1)
+    assert (first.metadata["trajectory_sets"], listed("trajectory_set", after_name=first.name)) == (["a"], [("b", 1)])
+    assert [item.item_id for item in store.query("acme", ItemFilter(trajectory_set="a"))] == ["t0", "t1"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add"]
 
     # A scenario that holds both sets uses t1 once through each.
-    store.hold("acme", "coding", "trajectory_set", "a", "train")
-    store.hold("acme", "coding", "trajectory_set", "b", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "a", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "b", "train")
     assert sorted(uses_of(store, "coding", kind="trajectory")) == [
         ("t0", "train", "a"),
         ("t1", "train", "a"),
@@ -2092,7 +2623,7 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     ]
     # A listing for a scenario counts only the items that it uses, each once; a set without one is left out.
     store.update("acme", ["t2"], {"scenarios": {"writing": "train"}, "trajectory_sets": ["a"]})
-    assert listed("trajectory_set", scenario="coding") == [("b", 1), ("a", 3)]
+    assert listed("trajectory_set", scenario="coding") == [("a", 3), ("b", 1)]
     assert listed("trajectory_set", scenario="writing") == [("a", 1)]
     assert listed("trajectory_set", scenario="unused") == []
     store.update("acme", ["t2"], {"scenarios": {"writing": None}, "trajectory_sets": None})
@@ -2101,7 +2632,7 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     assert sorted(uses_of(store, "coding", kind="trajectory")) == [("t0", "train", "a"), ("t1", "train", "b")]
     assert store.delete("acme", "t0")
     assert listed("trajectory_set") == [("b", 1)]
-    assert [(hold.name, hold.item_count) for hold in store.holds("acme", "coding")] == [("a", 0), ("b", 1)]
+    assert [(hold.name, hold.item_count) for hold in store.holds.of_scenario("acme", "coding")] == [("a", 0), ("b", 1)]
 
     for metadata in ({"trajectory_sets": "a"}, {"trajectory_sets": ["a", "a"]}, {"trajectory_sets": [""]}):
         with pytest.raises(ValueError, match="trajectory_sets"):
@@ -2112,17 +2643,66 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         store.sets("acme", "trajectory")
 
 
+def test_a_listing_of_sets_gives_each_set_and_each_stored_set_once_in_name_order(store):
+    store.create("acme", [trajectory("old", trajectory_sets=["older"])])
+    # One trajectory is the first item of six sets. "é" follows "z" by code point.
+    tied = ["b", "a", "é", "B", "z", "c"]
+    store.create("acme", [trajectory("shared", trajectory_sets=tied)])
+    # Stored sets without an item are in the listing too, between the others, and a stored set with items is once.
+    for name in ("aa", "y", "older"):
+        store.stored_sets.create("acme", "trajectory_set", name=name, source_key=f"source-{name}")
+    in_order = sorted([*tied, "older", "aa", "y"])
+    listed = store.sets("acme", "trajectory_set")
+    assert [found.name for found in listed] == in_order
+    empty = listed[in_order.index("aa")]
+    assert (empty.item_count, empty.first_sequence, empty.metadata, empty.stored.source_key) == (
+        0,
+        None,
+        None,
+        "source-aa",
+    )
+    older = listed[in_order.index("older")]
+    assert (older.item_count, older.stored.source_key) == (1, "source-older")
+    assert listed[in_order.index("a")].stored is None
+
+    for limit in (1, 2, 6, 9):
+        names, after_name = [], None
+        while page := store.sets("acme", "trajectory_set", after_name=after_name, limit=limit):
+            names += [found.name for found in page]
+            after_name = page[-1].name
+        assert names == in_order, limit
+
+    # The filters keep sets by name, by source key, and by the items of a scenario.
+    named = store.sets("acme", "trajectory_set", names=["y", "a", "unknown"])
+    assert [(found.name, found.item_count) for found in named] == [("a", 1), ("y", 0)]
+    assert [found.name for found in store.sets("acme", "trajectory_set", source_key="source-older")] == ["older"]
+    assert store.sets("acme", "trajectory_set", source_key="source-older", names=["a"]) == ()
+    assert store.sets("acme", "trajectory_set", source_key="unknown") == ()
+    store.holds.hold("acme", "coding", "trajectory_set", "older", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "y", "train")
+    assert [found.name for found in store.sets("acme", "trajectory_set", scenario="coding")] == ["older"]
+    assert store.sets("acme", "benchmark") == ()
+    for bad in ({"after_name": ""}, {"names": "a"}, {"names": [""]}, {"source_key": ""}, {"limit": 0}):
+        with pytest.raises(ValueError):
+            store.sets("acme", "trajectory_set", **bad)
+    with pytest.raises(ValueError, match="at most"):
+        store.sets("acme", "trajectory_set", names=[f"n{index}" for index in range(1001)])
+
+
 def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open_durable_store):
     def read(store):
         """What the store gives for the uses of coding: the records and items in item order, their counts, and the
         newest record of coding."""
         return (
-            [item.item_id for item in store.query("acme", kind="record", scenario="coding")],
-            [item.item_id for item in store.query("acme", kind="record", scenario="coding", origin="coding")],
-            [item.item_id for item in store.query("acme", scenario="coding", content=False)],
-            store.count("acme", scenario="coding"),
-            store.count("acme", kind="record", scenario="coding", origin="coding", after=1),
-            store.last_sequence("acme", kind="record", scenario="coding", origin="coding"),
+            [item.item_id for item in store.query("acme", ItemFilter(kind="record", scenario="coding"))],
+            [
+                item.item_id
+                for item in store.query("acme", ItemFilter(kind="record", scenario="coding", origin="coding"))
+            ],
+            [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"), content=False)],
+            store.count("acme", ItemFilter(scenario="coding")),
+            store.count("acme", ItemFilter(kind="record", scenario="coding", origin="coding"), after=1),
+            store.last_sequence("acme", ItemFilter(kind="record", scenario="coding", origin="coding")),
         )
 
     with closing(open_durable_store()) as store:
@@ -2130,7 +2710,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
         store.create("acme", calls(1, 2))
         # coding uses t1 twice: through its own metadata and through the held set a.
         store.create("acme", [trajectory("t1", scenarios={"coding": "train"}, trajectory_sets=["a"])])
-        store.hold("acme", "coding", "trajectory_set", "a", "train")
+        store.holds.hold("acme", "coding", "trajectory_set", "a", "train")
         store.update("acme", ["review/other"], {"scenarios": {"coding": "train"}})
         before = read(store)
         assert before == (
@@ -2166,10 +2746,461 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(12,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
+
+
+def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
+    made, created = store.stored_sets.create(
+        "acme", "trajectory_set", attributes={"title": "Week 43", "source": {"kind": "upload"}}
+    )
+    assert created and len(made.name) == 36 and made.source_key is None
+    assert made.attributes == {"title": "Week 43", "source": {"kind": "upload"}}
+    # The set exists with no item, and the listing shows it with no item.
+    assert store.stored_sets.read("acme", "trajectory_set") == (made,)
+    assert [(found.name, found.item_count, found.stored) for found in store.sets("acme", "trajectory_set")] == [
+        (made.name, 0, made)
+    ]
+    # Another owner and another kind have their own sets.
+    assert (
+        store.stored_sets.read("other", "trajectory_set") == () and store.stored_sets.read("acme", "benchmark") == ()
+    )
+
+    # An item joins the set by its name, as it joins a set that has no stored object.
+    store.create("acme", [trajectory("t1", trajectory_sets=[made.name]), trajectory("t2", trajectory_sets=["day-1"])])
+    assert [found.name for found in store.sets("acme", "trajectory_set")] == sorted(["day-1", made.name])
+    assert store.stored_sets.read("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
+
+    # A create with a name that exists writes nothing and gives the set that exists.
+    again, created = store.stored_sets.create("acme", "trajectory_set", name=made.name, attributes={"title": "Other"})
+    assert not created and again == made
+
+
+def test_the_writers_of_one_source_get_one_set(store):
+    first, created = store.stored_sets.create(
+        "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "E1"}
+    )
+    assert created and first.source_key == "evaluation:e1"
+    second, created = store.stored_sets.create(
+        "acme", "trajectory_set", source_key="evaluation:e1", attributes={"title": "No"}
+    )
+    assert not created and second == first
+    assert store.stored_sets.read("acme", "trajectory_set", source_key="evaluation:e1") == (first,)
+    assert store.stored_sets.read("acme", "trajectory_set", source_key="evaluation:e2") == ()
+    # The same source key of another kind or owner is another set, and many sets have no source key.
+    other, created = store.stored_sets.create("other", "trajectory_set", source_key="evaluation:e1")
+    assert created and other.name != first.name
+    assert store.stored_sets.create("acme", "benchmark", source_key="evaluation:e1")[1]
+    plain = [store.stored_sets.create("acme", "trajectory_set")[0] for _ in range(2)]
+    assert len({first.name, *(each.name for each in plain)}) == 3
+
+    # A set that existed under a name keeps the name when a source takes it.
+    named, created = store.stored_sets.create(
+        "acme", "trajectory_set", name="samples:coding", source_key="samples:coding"
+    )
+    assert created and named.name == "samples:coding"
+    assert store.stored_sets.create("acme", "trajectory_set", source_key="samples:coding") == (named, False)
+    # A name and a source key of two different sets do not make one create.
+    with pytest.raises(ValueError, match="two sets"):
+        store.stored_sets.create("acme", "trajectory_set", name=plain[0].name, source_key="evaluation:e1")
+
+
+def test_an_update_replaces_the_attributes_of_a_stored_set(store):
+    made, _ = store.stored_sets.create("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
+    assert made.revision == 1
+    assert INSTANCE_ID_PATTERN.fullmatch(made.instance_id)
+    assert made.etag == f'"{made.instance_id}:1"'
+    assert "instance_id" not in made.to_json()
+    changed = store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Final"})
+    assert changed == replace(made, attributes={"title": "Final"}, revision=2)
+    assert store.stored_sets.read("acme", "trajectory_set") == (changed,)
+    # An accepted update increments revision even when attributes are unchanged.
+    same = store.stored_sets.update(
+        "acme",
+        "trajectory_set",
+        made.name,
+        {"title": "Final"},
+        expected_revision=2,
+        expected_instance_id=made.instance_id,
+    )
+    assert same == replace(changed, revision=3)
+    with pytest.raises(SetRevisionConflictError, match="revision 3, not 2"):
+        store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Stale"}, expected_revision=2)
+    with pytest.raises(SetRevisionConflictError, match=same.etag):
+        store.stored_sets.update(
+            "acme",
+            "trajectory_set",
+            made.name,
+            {"title": "Stale"},
+            expected_revision=3,
+            expected_instance_id="other-instance",
+        )
+    assert store.stored_sets.read("acme", "trajectory_set") == (same,)
+    assert store.stored_sets.update("acme", "trajectory_set", "unknown", {}) is None
+    with pytest.raises(SetRevisionConflictError, match="is absent, not at revision 1"):
+        store.stored_sets.update("acme", "trajectory_set", "unknown", {}, expected_revision=1)
+    with pytest.raises(SetRevisionConflictError, match=r'absent, not "other-instance:1"'):
+        store.stored_sets.update(
+            "acme",
+            "trajectory_set",
+            "unknown",
+            {},
+            expected_revision=1,
+            expected_instance_id="other-instance",
+        )
+    assert store.stored_sets.update("acme", "benchmark", made.name, {}) is None
+    for invalid in (0, -1, True, "1"):
+        with pytest.raises(ValueError, match="revision"):
+            StoredSet("trajectory_set", "s", None, {}, 1.0, revision=invalid)
+        with pytest.raises(ValueError, match="expected_revision"):
+            store.stored_sets.update("acme", "trajectory_set", made.name, {}, expected_revision=invalid)
+        with pytest.raises(ValueError, match="expected_revision"):
+            store.stored_sets.delete("acme", "trajectory_set", made.name, expected_revision=invalid)
+    for bad_instance in ("", "a:b", "a b", "a/b", 123):
+        with pytest.raises(ValueError, match="instance_id"):
+            StoredSet("trajectory_set", "s", None, {}, 1.0, instance_id=bad_instance)
+        with pytest.raises(ValueError, match="expected_instance_id"):
+            store.stored_sets.update(
+                "acme", "trajectory_set", made.name, {}, expected_revision=3, expected_instance_id=bad_instance
+            )
+        with pytest.raises(ValueError, match="expected_instance_id"):
+            store.stored_sets.delete(
+                "acme", "trajectory_set", made.name, expected_revision=3, expected_instance_id=bad_instance
+            )
+    with pytest.raises(ValueError, match="requires expected_revision"):
+        store.stored_sets.update("acme", "trajectory_set", made.name, {}, expected_instance_id=made.instance_id)
+    with pytest.raises(ValueError, match="requires expected_revision"):
+        store.stored_sets.delete("acme", "trajectory_set", made.name, expected_instance_id=made.instance_id)
+
+
+def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store, tmp_path):
+    assert store.stored_sets.delete("acme", "benchmark", "missing") is False
+    with pytest.raises(SetRevisionConflictError, match="is absent, not at revision 1"):
+        store.stored_sets.delete("acme", "benchmark", "missing", expected_revision=1)
+
+    # Empty, unreferenced stored set: stale revision fails with 412, matching validator deletes it.
+    empty, _ = store.stored_sets.create("acme", "benchmark", name="empty")
+    assert empty.revision == 1
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.delete("acme", "benchmark", "empty", expected_revision=2)
+    assert (
+        store.stored_sets.delete(
+            "acme", "benchmark", "empty", expected_revision=1, expected_instance_id=empty.instance_id
+        )
+        is True
+    )
+    assert store.stored_sets.delete("acme", "benchmark", "empty") is False
+    assert store.stored_sets.read("acme", "benchmark", names=["empty"]) == ()
+
+    # Recreating the same name assigns a new instance_id; the deleted incarnation's validator fails.
+    recreated, created = store.stored_sets.create("acme", "benchmark", name="empty", attributes={"title": "New"})
+    assert created and recreated.revision == 1 and recreated.instance_id != empty.instance_id
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.update(
+            "acme",
+            "benchmark",
+            "empty",
+            {"title": "Old"},
+            expected_revision=1,
+            expected_instance_id=empty.instance_id,
+        )
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.delete(
+            "acme", "benchmark", "empty", expected_revision=1, expected_instance_id=empty.instance_id
+        )
+    assert store.stored_sets.read("acme", "benchmark", names=["empty"]) == (recreated,)
+
+    # Reef-managed workflow sets cannot be deleted even when empty and unreferenced.
+    for protected_name, source_key in (
+        ("marker-round", "recipe-round:s:run1:k1"),
+        ("marker-run", "recipe-run:s:run1"),
+        ("marker-samples", "samples:s"),
+    ):
+        marker, _ = store.stored_sets.create("acme", "trajectory_set", name=protected_name, source_key=source_key)
+        with pytest.raises(SetRevisionConflictError):
+            store.stored_sets.delete(
+                "acme",
+                "trajectory_set",
+                protected_name,
+                expected_revision=marker.revision + 1,
+                expected_instance_id=marker.instance_id,
+            )
+        with pytest.raises(SetInUseError, match="managed by a Reef workflow"):
+            store.stored_sets.delete("acme", "trajectory_set", protected_name)
+        assert store.stored_sets.read("acme", "trajectory_set", names=[protected_name]) == (marker,)
+    custom, _ = store.stored_sets.create("acme", "trajectory_set", name="custom", source_key="custom:1")
+    assert store.stored_sets.delete("acme", "trajectory_set", custom.name) is True
+
+    # Implicit set with items (no stored row): expected_revision fails with 412; unconditional delete raises 409.
+    store.create("acme", [benchmark_task(tmp_path, "t1", "implicit")])
+    with pytest.raises(SetRevisionConflictError, match="absent"):
+        store.stored_sets.delete("acme", "benchmark", "implicit", expected_revision=1)
+    with pytest.raises(SetInUseError, match=r"1 item\(s\)"):
+        store.stored_sets.delete("acme", "benchmark", "implicit")
+    # Soft-deleting the last item of an implicit set still blocks deletion until purged (412 still precedes 409).
+    assert store.delete("acme", "t1")
+    with pytest.raises(SetRevisionConflictError, match="absent"):
+        store.stored_sets.delete("acme", "benchmark", "implicit", expected_revision=1)
+    with pytest.raises(SetInUseError, match=r"1 restorable deleted item\(s\) \(purge them first\)"):
+        store.stored_sets.delete("acme", "benchmark", "implicit")
+    assert store.deleted_items.purge("acme", "t1") is True
+    assert store.stored_sets.delete("acme", "benchmark", "implicit") is False
+
+    # Implicit set held directly with no items is still protected.
+    store.holds.hold("acme", "coding", "benchmark", "held-only", "eval")
+    with pytest.raises(SetInUseError, match="held by scenario"):
+        store.stored_sets.delete("acme", "benchmark", "held-only")
+
+    # Stored benchmark blocked by item, direct hold, nested collection hold, and collection reference.
+    bench, _ = store.stored_sets.create("acme", "benchmark", name="bench")
+    store.create("acme", [benchmark_task(tmp_path, "t2", "bench")])
+    store.holds.hold("acme", "direct-s", "benchmark", "bench", "eval")
+    store.task_collections.write("acme", TaskCollection("inner", benchmarks=("bench",)))
+    store.task_collections.write("acme", TaskCollection("outer", collections=("inner",)))
+    store.holds.hold("acme", "indirect-s", "collection", "outer", "eval")
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=bench.revision + 1)
+    with pytest.raises(SetInUseError) as failure:
+        store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=1)
+    message = str(failure.value)
+    assert "1 item(s)" in message
+    assert "direct-s" in message
+    assert "indirect-s (via outer)" in message
+    assert "inner" in message
+
+    # Soft-deleting the item and removing holds still leave both the deleted item and collection reference blocking.
+    assert store.delete("acme", "t2")
+    assert store.holds.release("acme", "direct-s", "benchmark", "bench", "eval")
+    assert store.holds.release("acme", "indirect-s", "collection", "outer", "eval")
+    with pytest.raises(SetInUseError) as blocked:
+        store.stored_sets.delete("acme", "benchmark", "bench")
+    assert "restorable deleted item" in str(blocked.value)
+    assert "named by collection" in str(blocked.value)
+    store.task_collections.write("acme", TaskCollection("inner", benchmarks=()))
+    with pytest.raises(SetInUseError, match=r"1 restorable deleted item\(s\) \(purge them first\)"):
+        store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=1)
+    assert store.deleted_items.purge("acme", "t2") is True
+    assert store.stored_sets.delete("acme", "benchmark", "bench", expected_revision=1) is True
+
+    # Collections only reference benchmarks, not trajectory sets of the same name.
+    store.task_collections.write("acme", TaskCollection("named", benchmarks=("shared",)))
+    store.stored_sets.create("acme", "trajectory_set", name="shared")
+    assert store.stored_sets.delete("acme", "trajectory_set", "shared") is True
+
+    # ListedSet JSON exposes revision for stored sets and null for implicit sets.
+    listed_set, _ = store.stored_sets.create("acme", "trajectory_set", name="rev-set")
+    store.stored_sets.update("acme", "trajectory_set", listed_set.name, {"title": "Updated"})
+    store.create("acme", [trajectory("tr-implicit", trajectory_sets=["plain"])])
+    by_name = {item.name: item.to_json() for item in store.sets("acme", "trajectory_set")}
+    assert by_name["rev-set"]["revision"] == 2
+    assert by_name["plain"]["revision"] is None
+
+
+def test_a_stored_set_refuses_what_is_no_set(store):
+    for kind, arguments, message in (
+        ("group", {}, "kind"),
+        ("trajectory_set", {"name": ""}, "name"),
+        ("trajectory_set", {"source_key": ""}, "source_key"),
+        ("trajectory_set", {"attributes": {"title": ""}}, "title"),
+        ("trajectory_set", {"attributes": {"source": {"kind": ""}}}, "source"),
+        ("trajectory_set", {"attributes": {"source": "upload"}}, "source"),
+        ("trajectory_set", {"attributes": {"text": "x" * 20000}}, "bytes"),
+        ("trajectory_set", {"attributes": {"when": {1, 2}}}, "JSON object"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.stored_sets.create("acme", kind, **arguments)
+    assert store.stored_sets.read("acme", "trajectory_set") == ()
+
+
+def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        made = list(
+            pool.map(
+                lambda _: store.stored_sets.create("acme", "trajectory_set", source_key="traffic:coding"), range(16)
+            )
+        )
+        assert len({stored.name for stored, _ in made}) == 1
+        assert sum(created for _, created in made) == 1
+        assert len(store.stored_sets.read("acme", "trajectory_set")) == 1
+
+
+def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sub"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    joined = store.join_set("acme", "benchmark", "full", ["add", "sub"])
+    assert [item.metadata["benchmarks"] for item in joined] == [["lite", "full"], ["full"]]
+    assert store.join_set("acme", "benchmark", "full", ["add", "sub"]) == joined
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add", "sub"]
+    assert sorted(uses_of(store, "coding", kind="task")) == [("add", "train", "full"), ("sub", "train", "full")]
+    # All or none: an unknown item, or one that no benchmark has.
+    with pytest.raises(ItemNotFoundError):
+        store.join_set("acme", "benchmark", "third", ["add", "missing"])
+    with pytest.raises(ValueError, match="only a task item"):
+        store.join_set("acme", "benchmark", "third", ["add", "t0"])
+    for kind, name in (("collection", "third"), ("benchmark", "")):
+        with pytest.raises(ValueError, match="a set's"):
+            store.join_set("acme", kind, name, ["add"])
+    assert store.query("acme", ItemFilter(benchmark="third")) == ()
+
+
+def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add")])
+        names = [f"set-{index}" for index in range(16)]
+        list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
+        assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
+
+
+def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    store.holds.hold("acme", "coding", "benchmark", "old", "eval")
+    changes = {"benchmarks": ListChange(added=("full", "lite"), removed=("old",)), "tags": ListChange(added=("a",))}
+    (changed,) = store.update_lists("acme", ["add"], changes)
+    assert changed.metadata["benchmarks"] == ["lite", "full"]
+    assert (changed.metadata["tags"], changed.metadata["note"]) == (["a"], "keep")
+    # The same change again changes nothing.
+    assert store.update_lists("acme", ["add"], changes) == (changed,)
+    assert store.read("acme", "add").metadata == changed.metadata
+    # The sets and the uses that the holds give follow the change.
+    assert [item.item_id for item in store.query("acme", ItemFilter(benchmark="full"))] == ["add"]
+    assert store.query("acme", ItemFilter(benchmark="old")) == ()
+    assert uses_of(store, "coding") == [("add", "train", "full")]
+    # A removal of a value that the list does not have, from a key that the item does not have, adds no key.
+    (unchanged,) = store.update_lists("acme", ["t0"], {"labels": ListChange(removed=("x",))})
+    assert "labels" not in unchanged.metadata
+
+
+def test_a_list_change_refuses_a_value_that_is_no_list_and_changes_nothing(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite", note="text"), trajectory("t0")])
+    before = store.read("acme", "add").metadata
+    add = ListChange(added=("x",))
+    for item_ids, changes, error, message in (
+        (["add"], {"note": add}, ValueError, "metadata.note is not a list"),
+        (["add"], {"scenarios": add}, ValueError, "metadata.scenarios is not a list"),
+        (["add"], {"kind": add}, ValueError, "metadata.kind is not a list"),
+        (["add"], {"origin": add}, ValueError, "metadata.origin is set at creation"),
+        (["add", "t0"], {"benchmarks": add}, ValueError, "only a task item"),
+        (["add"], {}, ValueError, "at least one key"),
+        (["add", "missing"], {"benchmarks": add}, ItemNotFoundError, "missing"),
+    ):
+        with pytest.raises(error, match=message):
+            store.update_lists("acme", item_ids, changes)
+    assert store.read("acme", "add").metadata == before
+    for added, removed, message in (
+        (("x", "x"), (), "distinct"),
+        (("",), (), "non-empty"),
+        (("x",), ("x",), "adds and removes 'x'"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ListChange(added, removed)
+    # A change keeps its own tuple: a later change of the caller's list does not change it.
+    values = ["x"]
+    change = ListChange(added=values)  # type: ignore[arg-type]
+    values.append("x")
+    assert (change.added, change.applied([])) == (("x",), ["x"])
+    # Non-string and unhashable entries stay in place in their original order.
+    mixed = [{"k": 1}, "old", 3, "keep", "old"]
+    assert ListChange(added=("new", "keep"), removed=("old",)).applied(mixed) == [{"k": 1}, 3, "keep", "new"]
+    # Empty item IDs return () for update, update_lists and join_set, while keeping owner and change validation.
+    assert store.update("acme", [], {"note": "x"}) == ()
+    assert store.update_lists("acme", [], {"tags": add}) == ()
+    assert store.join_set("acme", "benchmark", "full", []) == ()
+    with pytest.raises(ValueError, match="owner"):
+        store.update_lists("a/b", [], {"tags": add})
+    with pytest.raises(ValueError, match="at least one key"):
+        store.update_lists("acme", [], {})
+
+
+def test_concurrent_list_changes_of_one_item_lose_no_value(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add", "old-0", "old-1", tags=["old-0", "old-1"])])
+        names = [f"set-{index}" for index in range(16)]
+
+        def change(index: int) -> None:
+            # Each writer adds its own value; two writers also remove the values that the item started with.
+            removed = (f"old-{index}",) if index < 2 else ()
+            change = ListChange(added=(names[index],), removed=removed)
+            store.update_lists("acme", ["add"], {"benchmarks": change, "tags": change})
+
+        list(pool.map(change, range(len(names))))
+        metadata = store.read("acme", "add").metadata
+        assert sorted(metadata["benchmarks"]) == sorted(metadata["tags"]) == sorted(names)
+
+
+def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before RFC #2047 made the tables of this version without ``data_set``. The version does not change, so
+    # that Reef still opens the database beside this one.
+    with closing(open_durable_store()) as store:
+        store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
+    with closing(open_durable_store()) as store:
+        # The set of the item stays a name, with no stored object, and a new set gets its row.
+        assert [group.name for group in store.sets("acme", "trajectory_set")] == ["day-1"]
+        assert store.stored_sets.read("acme", "trajectory_set") == ()
+        assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
+        with store.transaction(read_only=True) as connection:
+            versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+            assert versions.fetchall() == [(12,)]
+
+
+def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before ``data_segment_reclaim`` made the tables of this version without it. The version does not change,
+    # so that Reef still opens the database beside this one.
+    with closing(open_durable_store()) as store:
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_segment_reclaim")
+    with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
+        assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
+        versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+        assert versions.fetchall() == [(12,)]
+
+
+def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_store):
+    with closing(open_durable_store()) as store:
+        store.stored_sets.create("acme", "benchmark", name="legacy-a", attributes={"title": "Legacy A"})
+        store.stored_sets.create("acme", "benchmark", name="legacy-b", attributes={"title": "Legacy B"})
+        schema = store.uses_table.schema
+        prefix = "" if schema is None else f"{schema}."
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_set DROP COLUMN revision")
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_set DROP COLUMN instance_id")
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
+    first_ids: dict[str, str] = {}
+    for attempt in range(2):
+        with closing(open_durable_store()) as store:
+            legacy_a, legacy_b = store.stored_sets.read("acme", "benchmark", names=["legacy-a", "legacy-b"])
+            assert legacy_a.revision == 1 and legacy_b.revision == 1
+            assert legacy_a.attributes == {"title": "Legacy A"}
+            assert legacy_b.attributes == {"title": "Legacy B"}
+            assert INSTANCE_ID_PATTERN.fullmatch(legacy_a.instance_id)
+            assert INSTANCE_ID_PATTERN.fullmatch(legacy_b.instance_id)
+            assert legacy_a.instance_id != "1" and legacy_b.instance_id != "1"
+            assert legacy_a.instance_id != legacy_b.instance_id
+            if attempt == 0:
+                first_ids = {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id}
+            else:
+                assert {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id} == first_ids
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(12,)]
+    with closing(open_durable_store()) as store:
+        updated = store.stored_sets.update(
+            "acme",
+            "benchmark",
+            "legacy-a",
+            {"title": "Next"},
+            expected_revision=1,
+            expected_instance_id=first_ids["legacy-a"],
+        )
+        assert updated is not None and updated.revision == 2 and updated.instance_id == first_ids["legacy-a"]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2212,8 +3243,13 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
         with closing(open_durable_store()) as store:
             assert uses_of(store, "coding", kind="trajectory") == [("t3", "train", None), ("t1", "train", None)]
             # A copied use has the sequence of its item, so a query of the scenario's items reads them in item order.
-            assert [item.item_id for item in store.query("acme", scenario="coding")] == ["t1", "t3"]
-            assert [item.item_id for item in store.query("acme", id_prefix="t")] == ["t1", "t2", "t3", "t4"]
+            assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["t1", "t3"]
+            assert [item.item_id for item in store.query("acme", ItemFilter(id_prefix="t"))] == [
+                "t1",
+                "t2",
+                "t3",
+                "t4",
+            ]
             assert store.read("acme", "t1").metadata == {
                 "kind": "trajectory",
                 "owner": "acme",
@@ -2222,11 +3258,11 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
             }
             assert store.read("acme", "t3").metadata["set_id"] == 7
             assert store.read("acme", "t4").metadata["trajectory_sets"] == ["samples:coding"]
-            assert [(group.value, group.item_count) for group in store.sets("acme", "trajectory_set")] == [
-                ("samples:coding", 1),
+            assert [(group.name, group.item_count) for group in store.sets("acme", "trajectory_set")] == [
                 ("day-1", 2),
+                ("samples:coding", 1),
             ]
-            assert [(group.value, group.item_count) for group in store.sets("acme", "benchmark")] == [("lite", 1)]
+            assert [(group.name, group.item_count) for group in store.sets("acme", "benchmark")] == [("lite", 1)]
             with store.transaction(read_only=True) as connection:
                 tables = sqlalchemy.inspect(connection)
                 assert not tables.has_table("data_item_scenario", schema=schema)
@@ -2234,9 +3270,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(12,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 13")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2268,7 +3304,54 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(12,)]
+
+
+def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
+    current = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    older = {**current, "kind": "harness_plugin"}
+    with closing(open_durable_store()) as store:
+        artifacts = [NewItem(item_id, current, {"kind": "artifact", "adapter": "pi"}) for item_id in ("kept", "gone")]
+        store.create("acme", artifacts)
+        assert store.delete("acme", "gone")
+        # Samples that stages of math and code made before RFC #2047: their set has the source key as its name.
+        store.create("acme", [trajectory("old-math", trajectory_sets=["samples:math"])])
+        store.create("acme", [trajectory("old-code", trajectory_sets=["samples:code"])])
+        assert store.stored_sets.create("acme", "trajectory_set", name="samples:code")[1]
+        # A restore puts a deleted sample in its set again.
+        store.create("acme", [trajectory("old-eval", trajectory_sets=["samples:eval"])])
+        assert store.delete("acme", "old-eval")
+        # No stored set can have the attributes of a scenario name this long.
+        store.create("acme", [trajectory("old-long", trajectory_sets=["samples:" + "a" * MAX_SET_ATTRIBUTES_BYTES])])
+        prefix = "" if store.uses_table.schema is None else f"{store.uses_table.schema}."
+        with store.transaction() as connection:
+            # A database of version 9: an artifact item stores the older harness kind, with the digest of that content.
+            for table in ("data_item", "data_deleted_item"):
+                connection.execute(
+                    sqlalchemy.text(
+                        f"UPDATE {prefix}{table} SET content_json = :content, digest = :digest WHERE kind = 'artifact'"
+                    ),
+                    {"content": canonical_json(older), "digest": json_digest(older)},
+                )
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+    for _ in range(2):
+        # The second open finds the current version and changes nothing.
+        with closing(open_durable_store()) as store:
+            assert store.read("acme", "kept").content == current
+            assert store.read("acme", "kept").digest == json_digest(current)
+            (restored,) = store.deleted_items.restore("acme", ["gone"])
+            assert store.read("acme", "gone").content == current
+            assert restored.digest == json_digest(current)
+            assert store.delete("acme", "gone")
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(12,)]
+            sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
+            assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
+            assert sets["samples:eval"].source_key == "samples:eval"
+            assert sets["samples:math"].source_key == "samples:math"
+            assert sets["samples:math"].attributes == {"source": {"kind": "record_samples", "scenario": "math"}}
+            assert (sets["samples:code"].source_key, sets["samples:code"].attributes) == ("samples:code", {})
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
@@ -2280,3 +3363,182 @@ def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
             assert reader.scalar(select(store.items_table.c.item_id)) == "t"
             with closing(sqlite3.connect(tmp_path / "data-store.sqlite3", timeout=0)) as writer:
                 writer.execute("BEGIN IMMEDIATE")
+
+
+def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has_no_connection(tmp_path, monkeypatch):
+    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        ThreadPoolExecutor(READ_CONNECTIONS + 2) as pool,
+        closing(SQLiteDataStore(tmp_path, files)) as store,
+    ):
+        store.create("acme", [trajectory("t1")])
+        reading, finish = threading.Barrier(READ_CONNECTIONS + 1), threading.Event()
+        count = select(func.count()).select_from(store.items_table)
+
+        def slow_read() -> tuple[int, int]:
+            with store.transaction(read_only=True) as connection:
+                before = connection.scalar(count)
+                reading.wait(10)
+                assert finish.wait(10)
+                return before, connection.scalar(count)
+
+        try:
+            running = [pool.submit(slow_read) for _ in range(READ_CONNECTIONS)]
+            reading.wait(10)
+            waiting = pool.submit(store.count, "acme", ItemFilter())
+            time.sleep(0.05)
+            # The reads hold every read connection, and one more read waits. A write goes on, also when it first tries
+            # to empty the WAL.
+            store.wal_limit_bytes = 1
+            store.create("acme", [trajectory("t2")])
+            closed = pool.submit(store.close)
+            deadline = time.monotonic() + 10
+            while store.connection is not None:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not closed.done() and not waiting.done()
+        finally:
+            finish.set()
+        assert [read.result(timeout=10) for read in running] == [(1, 1)] * READ_CONNECTIONS
+        closed.result(timeout=10)
+        with pytest.raises(ReefError, match="closed"):
+            waiting.result(timeout=10)
+        # SQLite removes the WAL with the last connection.
+        assert not (tmp_path / "data-store.sqlite3-wal").exists()
+
+
+def test_a_sqlite_read_gets_a_connection_beside_threads_that_read_without_a_pause(tmp_path):
+    stop = threading.Event()
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path, files)) as store,
+        ThreadPoolExecutor(5 * READ_CONNECTIONS + 1) as pool,
+    ):
+
+        def read_until_stop() -> None:
+            while not stop.is_set():
+                store.count("acme", ItemFilter())
+
+        try:
+            readers = [pool.submit(read_until_stop) for _ in range(5 * READ_CONNECTIONS)]
+            waiting = pool.submit(lambda: [store.count("acme", ItemFilter()) for _ in range(10)])
+            assert waiting.result(timeout=10) == [0] * 10
+        finally:
+            stop.set()
+        for reader in readers:
+            reader.result(timeout=10)
+
+
+def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
+    # The block of a read starts with its snapshot, so a write that commits in the block is not visible to it. This
+    # test does not observe ``read_start``: ``read_connection`` takes the snapshot while it holds that lock.
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        count = select(func.count()).select_from(store.items_table)
+        with store.transaction(read_only=True) as connection:
+            store.create("acme", [trajectory("t1")])
+            assert connection.scalar(count) == 0
+        assert store.count("acme", ItemFilter()) == 1
+
+
+def test_a_write_empties_a_large_sqlite_wal_unless_a_read_outlasts_its_wait(tmp_path, monkeypatch):
+    wal = tmp_path / "data-store.sqlite3-wal"
+    monkeypatch.setattr(sql_data, "WAL_LIMIT_BYTES", 2**20)
+    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [trajectory("t1", "x" * 2**20)])
+        count = select(func.count()).select_from(store.items_table)
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(count) == 1
+            store.create("acme", [trajectory("t2")])
+            assert connection.scalar(count) == 1
+        assert wal.stat().st_size > 2**20
+        # The next attempt comes when the WAL grew by its limit once more.
+        store.create("acme", [trajectory("t3", "x" * 2**20)])
+        store.create("acme", [trajectory("t4")])
+        assert wal.stat().st_size < 2**20
+        assert store.count("acme", ItemFilter()) == 4
+
+
+def test_a_sqlite_store_of_a_relative_directory_goes_on_after_the_process_changes_its_directory(tmp_path, monkeypatch):
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(Path("data"), files)) as store,
+    ):
+        monkeypatch.chdir(tmp_path / "other")
+        store.create("acme", [trajectory("t1")])
+        assert store.count("acme", ItemFilter()) == 1
+
+
+def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(store, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10.0)
+    sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
+    stuck = store.job_directories.write(JobData("s:data:1", (sample,)))
+    other = store.job_directories.write(JobData("s:data:2", (sample, sample)))
+    delete_directory = store.job_directories.directories.delete_directory
+
+    def fail_once_for_stuck(key):
+        if key.endswith(stuck.key):
+            raise PermissionError("cannot move the directory")
+        delete_directory(key)
+
+    monkeypatch.setattr(store.job_directories.directories, "delete_directory", fail_once_for_stuck)
+    assert store.job_directories.delete_unused(100.0) == 1
+    held = store.job_directories.directories.read_directory_uri
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is not None and held(f"{JOB_DATA_PREFIX}/{other.key}") is None
+    # The stuck directory keeps its record, so the next cleanup tries again.
+    monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
+    assert store.job_directories.delete_unused(100.0) == 1
+    assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+
+
+def test_batched_values_and_in_clauses_handle_large_sqlite_batches(tmp_path):
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        items = [
+            NewItem(
+                f"s/e1:{i}:0:1:0",
+                {
+                    "agent_record_id": f"e1:{i}:0:1:0",
+                    "artifact_id": None,
+                    "request_type": "inference",
+                    "payload": {},
+                    "references": [],
+                    "created_at": 1.0,
+                },
+                {
+                    "kind": "record",
+                    "scenarios": {},
+                    "origin": {
+                        "scenario": "s",
+                        "artifact_id": None,
+                        "source": "evaluation",
+                        "run": {"id": "e1", "session": f"{i}:0:1"},
+                        "call": {
+                            "index": 0,
+                            "path": "/v1/chat/completions",
+                            "status": 200,
+                            "started_at": 1.0,
+                            "duration_s": 0.1,
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "finish_reason": "stop",
+                            "tool_calls": 0,
+                        },
+                    },
+                    "evaluation_id": "e1",
+                },
+            )
+            for i in range(180)
+        ]
+        # add_call_totals inserts >180 rows * 11 cols (>1,980 bind params > SQLite's older 999 limit).
+        created = store.create("acme", items)
+        assert len(created) == 180
+        with store.transaction(read_only=True) as connection:
+            found = store.metadata_of(
+                connection, "acme", [item.sequence for item in created] + list(range(10_000, 11_100))
+            )
+        assert len(found) == 180
+        totals = store.call_totals.read("acme", "s", "e1", [(i, 0) for i in range(1100)])
+        assert totals is not None and len(totals) == 180

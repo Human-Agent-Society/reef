@@ -21,11 +21,11 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.weight_layout import ArtifactWeights, WeightFiles, WeightLayout
 from reef.integration.tinker.checkpoint import TinkerArtifact
 from reef.integration.tinker.service import close_service, tinker_sdk
+from reef.protocol.base import ReefError
 
 
 @dataclass(frozen=True)

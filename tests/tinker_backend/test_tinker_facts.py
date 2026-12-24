@@ -10,14 +10,16 @@ from pathlib import Path
 
 import pytest
 from tests.support.hugging_face_hub import COMMIT
+from tests.support.scenario_roots import refusal
 from tests.support.spindle import BASE
 from tests.support.spindle import MODEL as SPINDLE_MODEL
 from tests.support.spindle import SPINDLE, Exporter, SpindleClient
 from tests.support.spindle import settings as spindle_settings
 from tests.support.tinker_client import MODEL, RemoteClient
 
-from reef.artifact import REFERENCE_FILE, Artifact, HuggingFaceRevision
+from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent, training_backend_facts
@@ -62,27 +64,12 @@ def default_root(directory: Path, facts: TrainingBackendFacts) -> ScenarioRoot:
     return ScenarioRoot(Artifact.local(directory), RootSource("default", inputs=default.inputs))
 
 
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
 def assert_same_answers(
     facts: TrainingBackendFacts, component: TrainingComponent, roots: list[ScenarioRoot], accepted: list[bool]
 ) -> None:
-    """Every member of ``facts`` answers as ``component``; of ``roots``, both accept exactly the ``accepted`` ones."""
-    assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-        component.name,
-        component.artifact_format,
-        component.shares_scenarios,
-        component.concurrent_jobs,
-    )
-    for kind in ("trajectory", "task"):
-        assert facts.parameters_schema(kind) == component.parameters_schema(kind)
+    """``component`` holds ``facts``, and of ``roots`` the facts and the component accept exactly the ``accepted``
+    ones, with the same refusals."""
+    assert component.facts == facts
     answers = [(refusal(facts.check_root_start, root), refusal(component.root_start, root)) for root in roots]
     assert [mine is None for mine, _ in answers] == accepted
     assert all(mine == theirs for mine, theirs in answers)
@@ -135,22 +122,20 @@ def test_the_tinker_facts_of_a_config_answer_as_the_component_of_the_same_config
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("commit", [COMMIT, "1" * 40])
-def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path, commit) -> None:
-    base = f"hf://{SPINDLE_MODEL}@{commit}"
-    settings = spindle_settings(tmp_path, base=base)
+def test_the_spindle_facts_of_a_config_answer_as_the_component_of_the_same_config(tmp_path) -> None:
+    settings = spindle_settings(tmp_path)
     config = {
         "type": SpindleFullDeployment.component_type,
         "state_dir": settings.state_dir,
         "base_url": SPINDLE,
-        "base": base,
+        "base": BASE,
         "release_repo": settings.release_repo,
     }
     facts = training_backend_facts(config, model_path=SPINDLE_MODEL, environ={})
-    revision = HuggingFaceRevision(SPINDLE_MODEL, commit)
+    revision = HuggingFaceRevision(SPINDLE_MODEL, COMMIT)
     assert facts == SpindleFullFacts(SPINDLE_MODEL, SPINDLE, revision, DEFAULTS)
     assert facts.artifact_format == ArtifactFormat("full")
-    assert facts.default_start_inputs == {"model": base, "service": SPINDLE}
+    assert facts.default_start_inputs == {"model": BASE, "service": SPINDLE}
     component = SpindleFullTrainingComponent(SPINDLE_MODEL, settings, SpindleClient(), Exporter())
     try:
         assert component.facts == facts
@@ -217,11 +202,11 @@ def test_the_facts_need_no_sdk_or_training_framework(tmp_path) -> None:
         "from reef.train.component import training_backend_facts; "
         f"tinker = {{'type': {TinkerDeployment.component_type!r}, 'state_dir': {str(tmp_path)!r}}}; "
         f"facts = training_backend_facts(tinker, model_path={MODEL!r}, environ={{}}); "
-        "assert (facts.name, facts.builtin_algorithms) == ('tinker', {'sft', 'tttd'}), facts; "
+        "assert (facts.name, facts.builtin_algorithms) == ('tinker', {'sft', 'group_mean_baseline', 'tttd'}), facts; "
         f"spindle = {{**tinker, 'type': {SpindleFullDeployment.component_type!r}, 'base': {BASE!r}, "
         f"'base_url': {SPINDLE!r}, 'release_repo': 'org/releases'}}; "
         f"facts = training_backend_facts(spindle, model_path={SPINDLE_MODEL!r}, environ={{}}); "
         # Spindle runs Tinker's job loop, and so Tinker's built-in algorithms.
-        "assert (facts.name, facts.builtin_algorithms) == ('spindle_full', {'sft', 'tttd'}), facts"
+        "assert (facts.name, facts.builtin_algorithms) == ('spindle_full', {'sft', 'group_mean_baseline', 'tttd'}), facts"
     )
     subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)

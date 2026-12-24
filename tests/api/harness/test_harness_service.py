@@ -12,14 +12,15 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import PI_SEED, harness_recipe, rebuilt_recipe
-from tests.support.harness_service import harness_repository
+from tests.support.harness_jobs import PI_SEED, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_repository
 
 import reef.control.operations.harness_imports as harness_imports
-from reef.api.app import create_harness_app
+from reef.control.api.app import create_harness_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
-from reef.control.scenario.factory import FixedRecipe
+from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -31,26 +32,25 @@ INFERENCE_URL = "http://inference.example:8902"
 
 
 def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Dispatcher:
-    """One process's dispatcher over the shared stores and ``repository``; each process builds its own recipe."""
-    recipe, live = rebuilt_recipe(*harness_recipe(tmp_path, lambda workspace, services: None))
-    return Dispatcher(
+    """One process's dispatcher over the shared stores and ``repository``; each process builds its own live objects."""
+    _, live = harness_jobs(tmp_path, lambda workspace, services: None)
+    return assemble_dispatcher(
         repository,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
         components=components,
-        recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 @pytest.mark.unit
-def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(tmp_path: Path) -> None:
+def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.get_or_create_scenario("demo")
+    create_harness_scenario(control, "demo")
     # The assembly of a control process without the harness service starts this worker.
-    control.workers.add(HarnessSyncWorker(control.queue, control, worker_id="harness-sync-test"))
-    harness = open_service(tmp_path, repository, frozenset({"harness"}))
+    control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync-test"))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 
     async def run() -> None:
         app = create_harness_app(harness, inference_url=INFERENCE_URL)
@@ -84,16 +84,19 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(tmp
             )
             assert again.status == 200 and (await again.json())["changed"] is False
             # Control's refusals keep their status: a file that both sides changed, an import without its base,
-            # and an unknown scenario.
+            # an unknown scenario and an unknown base.
             conflicting = {**MINE, "plugin/rules.md": "Theirs.\n"}
             refusals = (
-                (HEADERS, {"files": conflicting, "base_artifact_id": base}, 409),
-                (HEADERS, {"files": MINE}, 400),
-                ({"x-reef-scenario": "missing"}, {"files": MINE, "base_artifact_id": base}, 404),
+                (HEADERS, {"files": conflicting, "base_artifact_id": base}, 409, "artifact_conflict"),
+                (HEADERS, {"files": MINE}, 400, "invalid_request"),
+                ({"x-reef-scenario": "missing"}, {"files": MINE, "base_artifact_id": base}, 404, "scenario_not_found"),
+                (HEADERS, {"files": MINE, "base_artifact_id": "artifact:none"}, 404, "artifact_not_found"),
             )
-            for headers, body, status in refusals:
+            for headers, body, status, code in refusals:
                 refused = await client.post("/reef/harness/import", headers=headers, json=body)
-                assert refused.status == status, await refused.text()
+                assert (refused.status, (await refused.json())["error"]["code"]) == (status, code)
+            unknown = await client.get("/reef/harness/artifacts", headers={"x-reef-scenario": "missing"})
+            assert (unknown.status, (await unknown.json())["error"]["code"]) == (404, "scenario_not_found")
             # The pages and the writes stay with control.
             assert (await client.get("/reef/harness/artifacts/0/page", headers=HEADERS)).status == 404
             assert (await client.get("/reef/status")).status == 404
@@ -105,13 +108,15 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(tmp
 
 
 @pytest.mark.unit
-def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(tmp_path: Path, monkeypatch) -> None:
+def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
+    dispatcher_stack, tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 0.2)
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.get_or_create_scenario("demo")
+    create_harness_scenario(control, "demo")
     control.close()
-    harness = open_service(tmp_path, repository, frozenset({"harness"}))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 
     async def run() -> None:
         async with TestClient(TestServer(create_harness_app(harness))) as client:
@@ -123,7 +128,7 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(tmp_p
     asyncio.run(run())
     # The app closed the harness service's dispatcher; the shared queue still holds the import for control.
     with closing(open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None)) as shared:
-        (item,) = shared.work_queue.read_changes(harness_imports.HARNESS_SYNC_QUEUE, 0)
+        (item,) = shared.work_queue.read_changes(HARNESS_SYNC_QUEUE, 0)
     assert item.state == "queued" and item.scenario == "demo"
 
 

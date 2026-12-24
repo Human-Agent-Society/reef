@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.assembly.serving import (
+from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError
+from reef.core.weight_layout import ArtifactFormat
+from reef.deploy.server.serving import (
     ENGINES,
     NONE,
     TRAINER,
@@ -12,9 +15,6 @@ from reef.api.assembly.serving import (
     serving_mode,
     serving_runtime_config,
 )
-from reef.config.settings import ServiceSettings
-from reef.core.errors import DeployConfigError
-from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
@@ -226,3 +226,24 @@ def test_a_module_factory_gets_its_serving_config_and_the_artifact_format(artifa
         "type": "my.serving:Factory",
         "artifact_format": None if artifact_format is None else artifact_format.to_dict(),
     }
+
+
+def test_prefix_sharing_defaults_true_for_engines_and_accepts_explicit_false():
+    default_config = serving_runtime_config(
+        slime(inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1),
+        SlimeDeployment(),
+        ArtifactFormat("full"),
+    )
+    assert default_config["prefix_sharing"] is True
+    disabled = slime(inference_prefix_sharing=False)
+    disabled_config = serving_runtime_config(
+        slime(
+            inference_backend="sglang", inference_num_gpus=1, tensor_parallel_size=1, inference_prefix_sharing=False
+        ),
+        SlimeDeployment(),
+        ArtifactFormat("full"),
+    )
+    assert disabled_config["prefix_sharing"] is False
+    with pytest.raises(DeployConfigError, match=r"remove inference\.prefix-sharing"):
+        serving_mode(tinker(inference_serving=NONE, inference_prefix_sharing=False), TinkerDeployment())
+    assert serving_mode(disabled, SlimeDeployment()) == ENGINES

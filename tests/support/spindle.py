@@ -7,7 +7,7 @@ from pathlib import Path
 from tests.support.chat_templates import CharTemplate
 from tests.support.hugging_face_hub import COMMIT
 
-from reef.artifact import HuggingFaceRevision
+from reef.artifact.sources import HuggingFaceRevision
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
 from reef.train.spindle_backend.export import CheckpointExporter
 from reef.train.spindle_backend.settings import SpindleFullSettings

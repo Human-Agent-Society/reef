@@ -2,8 +2,11 @@ The deployment file
 ===================
 
 The deployment file, such as ``serve.yaml``, sets what Reef runs: the server, the serving engines or the provider,
-the training backend, the harness, storage and the processes. This page shows a minimal file, lists its sections,
-and explains how Reef reads its values. The `settings reference <configuration-settings.rst>`__ lists every key, with its type and default.
+the training backend, the harness, storage and the processes. ``reef serve -c serve.yaml`` reads it once, at startup:
+to change it, stop Reef, edit the file and start Reef again.
+
+This page shows a minimal file, lists its sections, and explains how Reef reads its values. The `settings reference
+<configuration-settings.rst>`__ lists every key, with its type and default.
 
 A minimal file
 --------------
@@ -14,7 +17,7 @@ request:
 .. code:: yaml
 
    reef:
-     token: ${REEF_TOKEN:?}
+     tokens: ["${REEF_TOKEN:?}"]
    inference:
      upstream-url: https://api.openai.com
      upstream-api-key: ${REEF_UPSTREAM_API_KEY:?}
@@ -26,29 +29,31 @@ Set the token and your provider key, and start Reef:
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...
    reef serve -c serve.yaml
 
-A file reads an environment variable only through ``${VAR}``. So with a file that has no ``reef.token`` or
-``reef.tokens``, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set. Without a
-file, Reef reads ``REEF_TOKEN`` (`How Reef reads values`_).
+``${REEF_TOKEN:?}`` reads the environment variable, and startup fails when it is not set. Without ``reef.tokens`` in the
+file, a Reef on ``127.0.0.1`` takes requests without a token, even when ``REEF_TOKEN`` is set.
 
-Without a file, ``reef serve --provider openai`` starts an equivalent server
-(`Quickstart <../getting-started/quickstart.rst>`__). It takes its token from ``REEF_TOKEN`` when that variable is
-set.
+Two other ways to start:
 
-For local inference, remove the upstream keys and set ``inference.backend`` (``sglang`` or ``vllm``). The engine
-starts when the first scenario serves, with that scenario's model, and serves only that model: a scenario of another
-model fails to start. Local inference needs the engine and GPU-enabled PyTorch.
+- **Without a file:** ``reef serve --provider openai`` starts an equivalent server (`Quickstart
+  <../getting-started/quickstart.rst>`__). It reads ``REEF_TOKEN`` when that variable is set.
+- **With local inference:** remove the upstream keys and set ``inference.backend`` (``sglang`` or ``vllm``). The engine
+  starts when the first scenario serves, with that scenario's model, and serves only that model: a scenario of another
+  model fails to start. Local inference needs the engine and GPU-enabled PyTorch.
 
-Reef reads the file once, at startup. To change it, stop Reef, edit the file and start Reef again.
+What the file does not hold
+---------------------------
 
-The deployment file holds no recipe. Each scenario mounts its recipe from a separate recipe file, while Reef runs
-(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
+**No recipe.** ``reef recipe run`` starts a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ on a
+scenario while Reef runs. For it, the deployment file must set three keys:
 
-The deployment file names no model. Each scenario names its model: its recipe file's ``model``, ``reef scenario mount
---model``, or the ``model`` of ``POST /reef/scenarios`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Reef
-refuses a scenario that names none. A Spindle deployment is the one exception: it trains the repository of its
-``training.options.base``, which is the model of a scenario that names none. ``inference.model-path``,
-``inference.upstream-model`` and ``inference.remote.model-path`` were removed, and a file that sets one fails to load
-with a message that says where the model goes.
+- ``reef.tokens``: the command needs a service token.
+- ``reef.recipe-sources``: where Reef keeps the uploaded recipe directories.
+- ``reef.recipe-api-url``: the address at which the scripts of a recipe reach control.
+
+**No model.** Each scenario names its model when it is created: with ``--model`` of ``reef recipe run``, or with
+``model`` of ``POST /reef/scenarios`` (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
+A deployment in front of a provider refuses a scenario that names none. A Spindle deployment trains the repository of
+its ``training.options.base``, so a scenario there needs no model.
 
 The sections
 ------------
@@ -61,73 +66,72 @@ A deployment file can have these sections:
    * - Section
      - What it sets
    * - ``reef``
-     - The server: its address, its tokens and the scenario limits.
+     - The server: its address, its tokens, the scenario limits, the runs of recipe directories, and `routing
+       <configuration-routing.rst>`__.
    * - ``inference``
-     - The serving engine or the upstream provider, and the serving runtime.
+     - The upstream provider, or the serving engines (`Inference serving <configuration-inference.rst>`__).
    * - ``teacher``
      - The teacher engine of a distillation algorithm, such as ``opd``.
    * - ``training``
-     - The training backend and its native options.
+     - The training backend and its native options (`Slime training options <configuration-training.rst>`__).
    * - ``storage``
      - The artifact store, the record store and the data store.
    * - ``data``
-     - The size limit of a task archive upload.
+     - The size limit of a task archive upload, and the address of a separate data service.
    * - ``evaluation``
      - The evaluation service.
    * - ``task-import``
      - The Harbor tasks that Reef imports.
-   * - ``generator``
-     - The generator process, which writes, checks and runs Harbor tasks (`The generator section`_).
    * - ``execution`` and ``executors``
      - Where each kind of worker runs, and named executor profiles.
    * - ``sandbox``
-     - Where tasks and agents run: the Harbor tasks of evaluations and the generator, the runs of a harness recipe,
-       and a harness method's coding agent.
+     - Where tasks and agents run (`The sandboxes`_).
    * - ``observability``
-     - Experiment tracking and record tracing.
+     - Experiment tracking and record tracing (`Observability settings <configuration-observability.rst>`__).
    * - ``harness``
-     - The harness that recipes evolve (`The harness section <configuration-harness.rst>`__).
-
-Reef refuses a deployment file with a ``recipe``, ``pipeline`` or ``activation`` section. Move these sections to a
-recipe file, and mount it on a scenario (`Mount a recipe on a scenario
-<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
+     - The harness that recipes change (`The harness section <configuration-harness.rst>`__).
 
 What the deployment declares
 ----------------------------
 
-The sections decide which components a recipe can train, and how the deployment serves:
+The sections decide which components a recipe can train (``target`` of its ``recipe.yml``), and how the deployment
+serves:
 
 - The deployment trains weights only when it sets ``training.backend``. There is no default backend.
 - The deployment has a harness component only when it has a ``harness`` section.
-- A deployment without ``training.backend`` serves through ``inference.runtime`` when it sets one (``type:
-  inference_proxy``, ``tinker`` or another registered type). Otherwise it serves through the proxy to
-  ``inference.upstream-url``.
+- A deployment without ``training.backend`` serves through the first of these that it sets:
+
+  #. ``inference.runtime`` (``type: inference_proxy``, ``tinker`` or another registered type);
+  #. ``inference.backend``, one local engine;
+  #. ``inference.upstream-url``, a proxy to the provider.
+
 - A deployment with ``training.backend`` selects its serving with ``inference.serving``.
 
-A scenario that mounts no recipe keeps its records and trains nothing, whatever the deployment declares.
+Reef starts no training on its own. A job runs for a training of a `recipe run <http-api-recipe-runs.rst>`__, or for a
+`training request <http-api-training.rst#post-reef-train>`__ that a person sends.
 
-The ``generator`` section
--------------------------
+The sandboxes
+-------------
 
-The ``generator`` section configures the generator process of `generated tasks
-<../user-guide/recipes/generated-tasks.rst>`__. Reef starts the generator before the HTTP server. Select its executor
-with ``execution.generator``.
-
-Install Harbor and the sandbox provider on the generator host. With Tinker, install them on the training host too.
+``sandbox.tasks.provider`` selects where Harbor tasks run: the tasks of an evaluation, and the rounds of a recipe run.
+The host of the evaluation service needs the provider:
 
 .. list-table::
    :header-rows: 1
 
-   * - Provider
+   * - ``sandbox.tasks.provider``
      - Needs
-   * - Docker
-     - A running daemon
-   * - E2B
+   * - ``docker`` (default)
+     - A running Docker daemon
+   * - ``e2b``
      - ``reef-infra[e2b]`` and ``E2B_API_KEY``
-   * - Modal
+   * - ``modal``
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
-The `settings reference <configuration-settings.rst#generator>`__ lists the keys of the section.
+- The rollouts of a task job run where the job says: ``harbor.sandbox`` on Slime (`Task jobs on Slime
+  <configuration-training.rst#task-jobs-on-slime>`__), ``rollout.sandbox`` on Tinker.
+- ``sandbox.harness-agent`` selects where a harness method's coding agent runs (`The sandbox of the agent
+  <configuration-harness.rst#the-sandbox-of-the-agent>`__).
 
 How Reef reads values
 ---------------------
@@ -139,22 +143,59 @@ Reef takes each value from the first source that sets it:
 #. an environment fallback;
 #. the default.
 
-The environment fallbacks apply only when Reef starts without a file (no ``-c``). Then Reef reads
-``REEF_UPSTREAM_URL``, ``REEF_UPSTREAM_API_KEY`` and ``REEF_TOKEN``. With a file, name each
-variable in the file with ``${VAR}``. ``observability.tracing.authorization`` is the exception: it reads
-``REEF_TRACING_AUTHORIZATION`` also with a file.
+Environment fallbacks
+~~~~~~~~~~~~~~~~~~~~~
 
-One flag is the exception: ``--provider openai`` always reads ``REEF_UPSTREAM_API_KEY``, also with a file. It
-fails when the variable is empty, unless ``--inference.upstream-api-key`` gives the key.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
 
-Rules for values:
+   * - Variable
+     - Key
+     - Read
+   * - ``REEF_UPSTREAM_URL``
+     - ``inference.upstream-url``
+     - Only without a file
+   * - ``REEF_UPSTREAM_API_KEY``
+     - ``inference.upstream-api-key``
+     - Only without a file. ``--provider openai`` reads it also with a file.
+   * - ``REEF_TOKEN``
+     - ``reef.tokens``
+     - Only without a file
+   * - ``REEF_TRACING_AUTHORIZATION``
+     - ``observability.tracing.authorization``
+     - With and without a file
 
-- A flag uses the path of a deployment key, such as ``--inference.backend``. Flags take deployment keys only: set
-  recipe keys in the recipe file.
-- In YAML, ``${VAR}`` expands to an environment variable or an empty string. Use ``${VAR:?}`` to require a value.
-- Use ``${dotted.path}`` for an explicit file or flag value. References to defaults remain literal.
-- Pass lists and objects as quoted JSON or YAML on the command line. Use ``--no-<path>`` to disable a boolean option.
-- Use the spelling in the settings reference. Some nested sections require underscores.
+- With a file, name each other variable in the file with ``${VAR}``.
+- ``--provider openai`` fails when ``REEF_UPSTREAM_API_KEY`` is empty, unless ``--inference.upstream-api-key`` gives the
+  key.
+- Without a file, Reef keeps ``REEF_TOKEN`` first and adds the values of ``--reef.tokens`` in order. It ignores empty
+  and duplicate tokens. Even ``--reef.tokens '[]'`` keeps the environment token. Unset ``REEF_TOKEN`` to stop accepting
+  it.
+
+Value syntax
+~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - You write
+     - Reef reads
+   * - ``${VAR}`` in the file
+     - The environment variable, or an empty string when it is not set.
+   * - ``${VAR:?}`` in the file
+     - The environment variable. Startup fails when it is not set.
+   * - ``${dotted.path}`` in the file
+     - The value that the file or a flag sets for that key. A reference to a default stays as you wrote it.
+   * - ``--<section>.<key> VALUE``
+     - One deployment key, such as ``--inference.backend``.
+   * - ``--<section>.<key> '["a", "b"]'``
+     - A list or an object, as quoted JSON or YAML.
+   * - ``--no-<section>.<key>``
+     - ``false`` for a boolean key.
+
+Use the spelling in the settings reference. Some nested sections require underscores.
 
 Check a file before you start
 -----------------------------
@@ -168,18 +209,15 @@ processes. Output (shortened):
    resolved settings:
      reef.host = 127.0.0.1  (default)
      reef.port = 8900  (default)
+     reef.tokens = ["****"]  (file)
      ...
      training.backend = null  (default)
      ...
      inference.upstream-url = https://api.openai.com  (file)
      inference.upstream-api-key = ****  (file)
      ...
-     reef.token = ****  (file)
-     ...
 
 Reef masks secret fields in ``--print-config``. Credentials embedded in ordinary URLs can still appear.
 
-When Reef cannot start:
-
-- An invalid configuration exits with status 2.
-- A failed startup exits with status 1, and names the process and the log directory.
+An invalid configuration exits with status 2, and a failed startup with status 1 (`Exit status of reef serve
+<cli.rst#reef-serve>`__).

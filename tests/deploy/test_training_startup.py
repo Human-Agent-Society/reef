@@ -8,19 +8,19 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import yaml
 
-from reef.api.assembly.serving import serving_runtime_config
 from reef.cli import main
-from reef.config.loading import DeployConfigError, interpolate_config
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.core.config import interpolate_config
+from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import inference as inference_deploy
 from reef.deploy import orchestrator
+from reef.deploy import stack as stack_module
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import (
     INFERENCE_COMPONENT_PROCESS,
@@ -28,9 +28,14 @@ from reef.deploy.inference import (
     free_loopback_port,
     local_inference_component,
 )
-from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.serving import serving_runtime_config
+from reef.deploy.stack import _Stack
 from reef.execution.listener import bind_listener
-from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
+from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.launch import SlimeDeployment
+
+pytestmark = pytest.mark.usefixtures("clean_environment")
 
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
@@ -56,15 +61,6 @@ def slime_argv(config):
 def serving_config(config, artifact_format=FULL_WEIGHTS):
     """The serving runtime config that the Reef server builds for Slime's artifacts of ``artifact_format``."""
     return serving_runtime_config(service_config_from_mapping(config), SlimeDeployment(), artifact_format)
-
-
-@pytest.fixture(autouse=True)
-def clean_environment():
-    # Deployment resolution generates the inference component's tokens into os.environ; drop them afterwards.
-    with patch.dict(os.environ):
-        for key in [key for key in os.environ if key.startswith("REEF_") or key == "RAY_ADDRESS"]:
-            os.environ.pop(key)
-        yield
 
 
 def test_cli_and_yaml_share_native_option_parsing(tmp_path):
@@ -307,7 +303,7 @@ def test_generated_processes_share_tokens_and_ray_cluster_and_clean_up(
         assert not external_cluster
         return SimpleNamespace(address="127.0.0.1:6379", close=lambda: released.append(True))
 
-    monkeypatch.setattr(orchestrator, "acquire_ray_runtime", acquire)
+    monkeypatch.setattr(stack_module, "acquire_ray_runtime", acquire)
     raw = training_config()
     listener = bind_listener("127.0.0.1", 0)
     raw["reef"] = {"port": listener.getsockname()[1], "ready-timeout": 15}

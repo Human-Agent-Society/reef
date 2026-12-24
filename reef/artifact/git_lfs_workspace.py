@@ -9,20 +9,25 @@ the file helpers of the work tree.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import re
 import shutil
 import stat
+import subprocess
+import tempfile
 import uuid
+from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, RLock
 from urllib.parse import urlsplit
 
-from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.artifact import ArtifactMaterializationError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
 
@@ -35,6 +40,14 @@ LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for 
 LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"
 #: Most files that one ``write_tree`` hashes at the same time.
 HASH_THREAD_COUNT = 8
+#: Chunk size used when copying and hashing non-sole-name LFS files in one pass (1 MiB).
+LFS_COPY_CHUNK_BYTES = 1 << 20
+#: Pattern matching immutable 40-character lowercase Git commit SHAs.
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+#: Maximum immutable commit manifests cached in memory per workspace.
+MAX_MANIFEST_CACHE = 2048
+#: Maximum known-local commit SHAs retained per workspace.
+MAX_KNOWN_LOCAL_COMMITS = 8192
 #: The lock file of a local repository's LFS objects (``LocalLFSObjects``).
 OBJECTS_LOCK_FILE = "reef-objects.lock"
 #: The write log of a local repository: each write that makes a ref reference LFS objects adds one byte.
@@ -42,6 +55,70 @@ OBJECTS_WRITES_FILE = "reef-objects.writes"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 WORKSPACE_LOCKS_LOCK = Lock()
+
+
+@dataclass
+class RefCountedLock:
+    """A mutex paired with the count of callers holding or waiting for it.
+
+    Values: ``lock`` serializes concurrent work for one cache destination; ``waiters`` is a positive integer while
+    the entry is stored in ``CHECKOUT_LOCKS``.
+    Purpose: ``checkout_lock`` uses it to provide singleflight materialization without leaking dictionary entries.
+    """
+
+    lock: Lock
+    waiters: int = 0
+
+
+CHECKOUT_LOCKS: dict[Path, RefCountedLock] = {}
+CHECKOUT_LOCKS_LOCK = Lock()
+
+
+@contextmanager
+def checkout_lock(destination: Path) -> Iterator[None]:
+    """Serialize concurrent cache checkouts targeting the same resolved ``destination``."""
+    key = destination.resolve()
+    with CHECKOUT_LOCKS_LOCK:
+        entry = CHECKOUT_LOCKS.get(key)
+        if entry is None:
+            entry = RefCountedLock(Lock())
+            CHECKOUT_LOCKS[key] = entry
+        entry.waiters += 1
+    try:
+        with entry.lock:
+            yield
+    finally:
+        with CHECKOUT_LOCKS_LOCK:
+            entry.waiters -= 1
+            if entry.waiters == 0 and CHECKOUT_LOCKS.get(key) is entry:
+                CHECKOUT_LOCKS.pop(key, None)
+
+
+#: The clone of a scenario in its work directory.
+CLONE_DIRECTORY = "repository"
+#: The prefix of a directory beside the clone that holds what a clone or a removal has not finished.
+UNFINISHED_PREFIX = ".unfinished-"
+
+
+def remove_workspace(work_dir: Path) -> bool:
+    """Remove the scenario work directory ``work_dir`` and its clone; return whether it was there.
+
+    The removal does not wait for an operation that runs in the clone, such as the push of a checkpoint: the clone
+    leaves its name in one step, and what is left of it goes. The next Git command of that operation finds no
+    directory and fails. A Git command that runs now writes to the directory under its other name.
+
+    Some of it can stay: what that command writes during the removal, and the directory ``.git/lfs`` that a running
+    Git LFS program makes again under the first name, which Git reads as no repository (``GitWorkspace.has_clone``).
+    So a caller removes the directory again once the operation ended: the cleanup of a delete, which opens the
+    scenario first and so waits for the operation (``DeletedScenarioCleanup``), and the training worker whose store
+    failed. Only a deleted scenario may go: a push whose clone goes may leave out its LFS objects."""
+    if not work_dir.exists():
+        return False
+    # Without the rename, the removal still follows.
+    with suppress(OSError):
+        (work_dir / CLONE_DIRECTORY).rename(work_dir / f"{UNFINISHED_PREFIX}{uuid.uuid4().hex}")
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return True
 
 
 def local_directory(repository: str) -> Path | None:
@@ -188,65 +265,219 @@ HUB_REFS = RefLayout("refs/heads/reef/", "refs/tags/reef/")
 REF_LAYOUTS = {"reef": REEF_REFS, "branches-and-tags": HUB_REFS}
 
 
-class GitWorkspace:
-    """Manage one git working tree shared by scenario backend instances.
+def encoded_scenario(scenario: str) -> str:
+    """The nonempty, unpadded base64url name used for a scenario's Git refs and clone directory."""
+    if not scenario:
+        raise ValueError("scenario must be non-empty")
+    return base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
 
-    Encapsulates git clone/checkout/commit/push so the backend does not
-    call git directly. Holds the work_dir, clone_dir, and a per-process
-    lock shared by backends that use this working directory.
+
+def initialize_local_repository(repository: Path, git: GitClient) -> None:
+    repository.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
+    try:
+        git.run(("git", "init", "--bare", str(temporary)), source_error=True)
+        try:
+            temporary.rename(repository)
+        except OSError:
+            if not repository.is_dir():
+                raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+class GitWorkspace:
+    """The working tree that scenario backends share for checkout and publication.
+
+    Values: ``repository`` names a remote or local repository. ``refs`` gives its ref layout.
+    Construction initializes a missing ``Path`` as a bare repository. After initialization, if a path
+    or file URL names an existing directory, ``local_repository`` is that directory and ``local_objects``
+    is its lfs/objects path. Otherwise both are None.
+
+    ``encoded_scenario`` is the unpadded base64url encoding of the nonempty scenario name.
+    ``cache_dir`` holds checkouts by commit for both snapshots and content.
+    The resolved ``work_dir`` determines the process lock and the clone path ``clone_dir`` below it.
+    The client uses the supplied Git configuration. Initialization and cloning use explicit paths.
+    After ``open_repository``, the client's Git commands use the configured clone by default.
+    Callers hold ``lock`` while opening or changing the shared working tree.
     """
 
     def __init__(
         self,
         *,
-        repository: str,
+        scenario: str,
+        repository: str | Path,
         work_dir: Path,
-        git_client: GitClient,
+        cache_dir: Path,
+        git_config: Mapping[str, str] | None,
         refs: RefLayout,
     ) -> None:
-        self.repository = repository
+        self.encoded_scenario = encoded_scenario(scenario)
+        self.cache_dir = Path(cache_dir)
+        self.repository = str(repository)
         self.refs = refs
         # Git resolves GIT_INDEX_FILE against the subprocess's working directory.
         self.work_dir = Path(work_dir).resolve()
-        self.clone_dir = self.work_dir / "repository"
-        self._git_client = git_client
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.clone_dir = self.work_dir / CLONE_DIRECTORY
+        self.client = GitClient(self.clone_dir, git_config)
+        if isinstance(repository, Path) and not repository.exists():
+            initialize_local_repository(repository, self.client)
         #: The repository's directory when it is local (``local_directory``), else None.
-        self.local_repository = local_directory(repository)
+        self.local_repository = local_directory(self.repository)
         #: The LFS object directory of a local repository, else None.
         self.local_objects = None if self.local_repository is None else self.local_repository / "lfs" / "objects"
         with WORKSPACE_LOCKS_LOCK:
             self.lock = WORKSPACE_LOCKS.setdefault(self.work_dir, RLock())
+        self.lfs_clean_configured = False
+        self.manifest_cache: OrderedDict[str, Mapping[str, object]] = OrderedDict()
+        self.manifest_cache_lock = Lock()
+        self.known_local_commits: OrderedDict[str, None] = OrderedDict()
+        #: The full IDs of the commits that ``fetch_version`` got from the remote into the clone.
+        self.fetched_commits: set[str] = set()
+
+    def cached_manifest(self, commit: str) -> Mapping[str, object] | None:
+        if not COMMIT_SHA.fullmatch(commit):
+            return None
+        if not self.clone_dir.is_dir():
+            with self.manifest_cache_lock:
+                self.manifest_cache.clear()
+            return None
+        with self.manifest_cache_lock:
+            manifest = self.manifest_cache.get(commit)
+            if manifest is not None:
+                self.manifest_cache.move_to_end(commit)
+            return manifest
+
+    def remember_manifest(self, commit: str, manifest: Mapping[str, object]) -> None:
+        if not COMMIT_SHA.fullmatch(commit):
+            return
+        with self.manifest_cache_lock:
+            self.manifest_cache[commit] = manifest
+            self.manifest_cache.move_to_end(commit)
+            while len(self.manifest_cache) > MAX_MANIFEST_CACHE:
+                self.manifest_cache.popitem(last=False)
+
+    def remember_local_commit(self, commit: str) -> None:
+        if not COMMIT_SHA.fullmatch(commit):
+            return
+        with self.lock:
+            self.known_local_commits[commit] = None
+            self.known_local_commits.move_to_end(commit)
+            while len(self.known_local_commits) > MAX_KNOWN_LOCAL_COMMITS:
+                self.known_local_commits.popitem(last=False)
+
+    def ensure_commit(self, version: str) -> str:
+        """Return ``version`` without fetching when it is an immutable commit SHA already present locally."""
+        if COMMIT_SHA.fullmatch(version):
+            with self.lock:
+                if not self.clone_dir.is_dir():
+                    self.known_local_commits.clear()
+                    with self.manifest_cache_lock:
+                        self.manifest_cache.clear()
+                elif version in self.known_local_commits:
+                    self.known_local_commits.move_to_end(version)
+                    return version
+                else:
+                    try:
+                        self.client.git("cat-file", "-e", f"{version}^{{commit}}")
+                    except ArtifactPublicationError:
+                        pass
+                    else:
+                        self.remember_local_commit(version)
+                        return version
+        return self.fetch_version(version)
 
     def open_repository(self) -> None:
-        if not (self.clone_dir / ".git").exists():
-            if self.clone_dir.exists():
-                shutil.rmtree(self.clone_dir)
-            self._run(("git", "clone", "--no-checkout", self.repository, str(self.clone_dir)))
-        self.git("config", "user.name", "Reef Repository Backend")
-        self.git("config", "user.email", "reef-artifacts@localhost")
+        """Clone if needed and configure the commit author, LFS hooks and file attributes. The caller holds
+        ``lock``."""
+        if not self.has_clone():
+            self.make_clone()
+        self.client.git("config", "user.name", "Reef Repository Backend")
+        self.client.git("config", "user.email", "reef-artifacts@localhost")
         self._install_lfs(self.clone_dir)
+        try:
+            clean_filter = self.client.run(
+                ("git", "config", "--local", "--get", "filter.lfs.clean"), cwd=self.clone_dir
+            )
+        except ArtifactPublicationError:
+            clean_filter = ""
+        self.lfs_clean_configured = bool(clean_filter)
         # A publish indexes a staged tree that has no .gitattributes of Reef's own, so the LFS
         # patterns also live in the repository's attributes, which take precedence over the tree's.
         repository_attributes = self.clone_dir / ".git" / "info" / "attributes"
         repository_attributes.parent.mkdir(exist_ok=True)
         write_fresh(repository_attributes, LFS_ATTRIBUTES)
 
+    def has_clone(self) -> bool:
+        """Whether Git reads ``clone_dir`` as a repository with a remote ``origin``.
+
+        ``.git`` can exist and be none: a ``git clone`` that was killed leaves it, and so does a Git command that ran
+        while something removed the clone. The check names the directory, since Git would else go on to a repository
+        above it, such as the checkout that holds Reef's state. An error that says nothing of the clone, such as a Git
+        process that cannot start, is raised."""
+        git_directory = self.clone_dir / ".git"
+        if not git_directory.exists():
+            return False
+        try:
+            self.client.run(("git", "--git-dir", str(git_directory), "remote", "get-url", "origin"))
+        except ArtifactPublicationError as exc:
+            # Git itself answered; a negative code is the signal that ended it.
+            if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode > 0:
+                return False
+            raise
+        return True
+
+    def make_clone(self) -> None:
+        """Clone the repository to ``clone_dir``, in place of what is there. The caller holds ``lock``, and
+        ``has_clone`` is false.
+
+        The clone gets its name once it is complete, so a process that stops in between leaves only a directory with
+        ``UNFINISHED_PREFIX``, which goes with the work directory. Another process that shares the work directory can
+        finish its clone first; that one stays. Nothing is lost with what is there now: Reef names a commit only after
+        its push, so a clone holds nothing that the repository lacks."""
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=UNFINISHED_PREFIX, dir=self.work_dir))
+        try:
+            clone = temporary / CLONE_DIRECTORY
+            # What is there now stays when this fails, such as for a Git setting that no command can read.
+            self.client.run(("git", "clone", "--no-checkout", self.repository, str(clone)))
+            if self.has_clone():
+                return
+            if self.clone_dir.exists():
+                self.clone_dir.rename(temporary / "replaced")
+            try:
+                clone.rename(self.clone_dir)
+                self.known_local_commits.clear()
+                with self.manifest_cache_lock:
+                    self.manifest_cache.clear()
+            except OSError:
+                if not self.has_clone():
+                    raise
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
     def _install_lfs(self, repository: Path) -> None:
         # Keep LFS hooks separate from global hooks and hooks copied by Git templates.
         hooks = repository.resolve() / ".git" / "reef-hooks"
-        self._run(("git", "config", "--local", "core.hooksPath", str(hooks)), cwd=repository)
-        self._run(("git", "lfs", "install", "--local", "--skip-smudge"), cwd=repository)
+        self.client.run(("git", "config", "--local", "core.hooksPath", str(hooks)), cwd=repository)
+        self.client.run(("git", "lfs", "install", "--local", "--skip-smudge"), cwd=repository)
 
     def checkout(self, version: str) -> None:
-        self.fetch_version(version)
-        self.git("checkout", "--detach", "FETCH_HEAD")
-        self.git("reset", "--hard", "FETCH_HEAD")
-        self.git("clean", "-fdx")
+        """Fetch the remote revision or ref ``version`` and leave a clean, detached work tree at that commit."""
+        # ``FETCH_HEAD`` can name another commit: a commit that the clone holds is not fetched again.
+        commit = self.fetch_version(version)
+        # Force skips the LFS clean filter on discarded work tree files, which would rewrite old objects into the clone.
+        self.client.git("checkout", "--force", "--detach", commit)
+        self.client.git("reset", "--hard", commit)
+        self.client.git("clean", "-fdx")
 
     def orphan_checkout(self) -> None:
-        self.git("checkout", "--orphan", f"reef-initial-{uuid.uuid4().hex}")
-        self.git("rm", "-rf", "--ignore-unmatch", ".")
-        self.git("clean", "-fdx")
+        """Start an empty work tree on a new branch whose first commit has no parent."""
+        self.client.git("checkout", "--orphan", f"reef-initial-{uuid.uuid4().hex}")
+        self.client.git("rm", "-rf", "--ignore-unmatch", ".")
+        self.client.git("clean", "-fdx")
 
     def replace_tree(self, source: Path, *, subdirectory: str | None = None) -> None:
         """Replace the work tree with ``source``, placed under ``subdirectory`` when one is named.
@@ -293,13 +524,14 @@ class GitWorkspace:
                     raise ArtifactSourceError(f"artifact contains a broken symlink: {child}") from exc
 
     def write_lfs_attributes(self) -> None:
+        """Write the backend's LFS patterns to the root of the current work tree."""
         write_fresh(self.clone_dir / ".gitattributes", LFS_ATTRIBUTES)
 
     def source_files(self, source: Path) -> tuple[str, ...]:
         """The files ``git add -A`` would take from ``source``, relative to it; nothing is hashed."""
         index = self.work_dir / "source-index"
         index.unlink(missing_ok=True)
-        output = self._run(
+        output = self.client.run(
             ("git", f"--work-tree={source.resolve()}", "ls-files", "-z", "--others", "--exclude-standard"),
             cwd=self.clone_dir,
             environment={"GIT_INDEX_FILE": str(index)},
@@ -330,20 +562,20 @@ class GitWorkspace:
         environment = {"GIT_INDEX_FILE": str(index)}
         try:
             if parent is None:
-                self._run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
+                self.client.run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
             else:
                 self.fetch_version(parent)
-                self._run(("git", "read-tree", parent), cwd=self.clone_dir, environment=environment)
+                self.client.run(("git", "read-tree", parent), cwd=self.clone_dir, environment=environment)
             parent_paths = {
                 path
-                for path in self._run(("git", "ls-files", "-z"), cwd=self.clone_dir, environment=environment).split(
-                    "\0"
-                )
+                for path in self.client.run(
+                    ("git", "ls-files", "-z"), cwd=self.clone_dir, environment=environment
+                ).split("\0")
                 if path
             }
             removed = parent_paths.difference(paths, files)
             if removed:
-                self._run(
+                self.client.run(
                     ("git", "update-index", "-z", "--force-remove", "--stdin"),
                     cwd=self.clone_dir,
                     environment=environment,
@@ -356,14 +588,10 @@ class GitWorkspace:
                 or carried_from is None
                 or not same_file(source / path, carried_from / path)
             ]
-            if changed:
-                self._run(
-                    ("git", f"--work-tree={source.resolve()}", "update-index", "-z", "--add", "--stdin"),
-                    cwd=self.clone_dir,
-                    environment=environment,
-                    input_text="\0".join(changed),
-                )
-            return self.commit_index(environment, files, parent=parent, message=message)
+            self.stage_index_paths(source.resolve(), changed, environment)
+            commit = self.commit_index(environment, files, parent=parent, message=message)
+            self.remember_local_commit(commit)
+            return commit
         finally:
             index.unlink(missing_ok=True)
 
@@ -373,17 +601,17 @@ class GitWorkspace:
         """Add ``files`` (text by path) to the index of ``environment`` and commit it as the child of ``parent``."""
         entries = []
         for path, text in files.items():
-            blob = self._run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=text)
+            blob = self.client.run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=text)
             entries.append(f"100644 {blob}\t{path}\n")
-        self._run(
+        self.client.run(
             ("git", "update-index", "--index-info"),
             cwd=self.clone_dir,
             environment=environment,
             input_text="".join(entries),
         )
-        tree = self._run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
+        tree = self.client.run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
         parents = () if parent is None else ("-p", parent)
-        return self.git("commit-tree", tree, *parents, "-m", message)
+        return self.client.git("commit-tree", tree, *parents, "-m", message)
 
     def commit_trees(
         self,
@@ -407,121 +635,156 @@ class GitWorkspace:
         try:
             if parent is not None:
                 self.fetch_version(parent)
-            self._run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
+            self.client.run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
             for directory, tree in trees.items():
                 if tree is not None:
                     selector = (tree,) if directory is None else (f"--prefix={directory}/", tree)
-                    self._run(("git", "read-tree", *selector), cwd=self.clone_dir, environment=environment)
+                    self.client.run(("git", "read-tree", *selector), cwd=self.clone_dir, environment=environment)
             if removed:
-                self._run(
+                self.client.run(
                     ("git", "update-index", "--force-remove", *removed), cwd=self.clone_dir, environment=environment
                 )
-            return self.commit_index(environment, files, parent=parent, message=message)
+            commit = self.commit_index(environment, files, parent=parent, message=message)
+            self.remember_local_commit(commit)
+            return commit
         finally:
             index.unlink(missing_ok=True)
+
+    def stage_index_paths(self, root: Path, paths: Sequence[str], environment: Mapping[str, str]) -> None:
+        """Index ``paths`` under ``root``, ingesting LFS-matched files in parallel without ``git-lfs clean``."""
+        if not paths:
+            return
+        if self.lfs_clean_configured:
+            answer = self.client.run(
+                ("git", f"--work-tree={root}", "check-attr", "-z", "--stdin", "filter"),
+                cwd=self.clone_dir,
+                environment=environment,
+                input_text="\0".join(paths),
+            ).split("\0")
+            # The answer repeats path, attribute and value for each path.
+            lfs_paths = tuple(path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs")
+            lfs_set = frozenset(lfs_paths)
+            plain_paths = [path for path in paths if path not in lfs_set]
+        else:
+            lfs_paths = ()
+            plain_paths = list(paths)
+        if plain_paths:
+            self.client.run(
+                ("git", f"--work-tree={root}", "update-index", "-z", "--add", "--stdin"),
+                cwd=self.clone_dir,
+                environment=environment,
+                input_text="\0".join(plain_paths),
+            )
+        if lfs_paths:
+            objects = self.clone_dir / ".git" / "lfs" / "objects"
+            objects.mkdir(parents=True, exist_ok=True)
+            self.client.run(
+                ("git", "update-index", "-z", "--index-info"),
+                cwd=self.clone_dir,
+                environment=environment,
+                input_text=self.link_lfs_objects(root, lfs_paths, objects),
+            )
 
     def write_tree(self, source: Path, paths: Sequence[str]) -> str:
         """The Git tree of ``paths`` from ``source``, written to the clone.
 
-        A file that the LFS attributes select is an LFS pointer in the tree, and its bytes are an LFS object of the
-        clone. A regular file with no other name, on the filesystem of the clone's objects, becomes the object by a
-        hard link (``link_lfs_objects``): it is read once, for its SHA-256, and no byte is copied. The LFS clean
-        filter copies every other LFS file, such as a file that an import linked from a person's own directory, so
-        an object never shares its bytes with a file that someone else may change. Both ways give the same tree.
+        When Git LFS is configured, every LFS-selected file is ingested directly in parallel
+        (``link_lfs_objects``): sole-name files on the same device are hard-linked, while shared or cross-device
+        files are stream-copied and hashed in one pass without invoking ``git-lfs clean``.
         """
         index = self.work_dir / "content-index"
         index.unlink(missing_ok=True)
         environment = {"GIT_INDEX_FILE": str(index)}
-        root = source.resolve()
-        objects = self.clone_dir / ".git" / "lfs" / "objects"
-        objects.mkdir(parents=True, exist_ok=True)
         try:
-            self._run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
-            linked: tuple[str, ...] = ()
-            if paths:
-                answer = self._run(
-                    ("git", f"--work-tree={root}", "check-attr", "-z", "--stdin", "filter"),
-                    cwd=self.clone_dir,
-                    environment=environment,
-                    input_text="\0".join(paths),
-                ).split("\0")
-                # The answer repeats path, attribute and value for each path.
-                selected = (path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs")
-                device = objects.stat().st_dev
-                linked = tuple(path for path in selected if sole_name(root / path, device))
-            linked_paths = frozenset(linked)
-            copied = [path for path in paths if path not in linked_paths]
-            if copied:
-                self._run(
-                    ("git", f"--work-tree={root}", "update-index", "-z", "--add", "--stdin"),
-                    cwd=self.clone_dir,
-                    environment=environment,
-                    input_text="\0".join(copied),
-                )
-            if linked:
-                self._run(
-                    ("git", "update-index", "--index-info"),
-                    cwd=self.clone_dir,
-                    environment=environment,
-                    input_text=self.link_lfs_objects(root, linked, objects),
-                )
-            return self._run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
+            self.client.run(("git", "read-tree", "--empty"), cwd=self.clone_dir, environment=environment)
+            self.stage_index_paths(source.resolve(), paths, environment)
+            return self.client.run(("git", "write-tree"), cwd=self.clone_dir, environment=environment)
         finally:
             index.unlink(missing_ok=True)
 
     def link_lfs_objects(self, root: Path, paths: Sequence[str], objects: Path) -> str:
-        """Link each file of ``paths`` under ``root`` into ``objects`` as an LFS object; return the index entries.
+        """Ingest each file of ``paths`` under ``root`` into ``objects`` as an LFS object; return the index entries.
 
-        The result has one ``git update-index --index-info`` line for each path: the blob of the file's LFS pointer,
-        under the file's mode, as the LFS clean filter would give it. An empty file has no object, and its blob is
-        empty, as the clean filter leaves it. The files are hashed in up to ``HASH_THREAD_COUNT`` threads. An object
-        that ``objects`` holds already holds the same bytes, so it stays. A new object is read-only, as a
-        materialization leaves it (``clone_for_materialize``), so a write through any of its names is refused. A
-        filesystem that refuses the link gets a copy (``link_or_copy``), which takes the object's name only when it
-        is complete.
+        Sole-name regular files on the same filesystem become objects by hard link (``link_or_copy``) after
+        parallel SHA-256 hashing. Shared-inode or cross-device files are stream-copied and hashed in one pass into
+        a fresh temp file under ``objects/.tmp`` so caller files are never aliased or made read-only. An empty file
+        has no object and an empty blob. Pointer blobs are hashed once per unique pointer text.
         """
+        device = objects.stat().st_dev
+        temp_dir = objects / ".tmp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
 
-        def described(path: str) -> tuple[str, int, int]:
-            with (root / path).open("rb") as stream:
-                oid = hashlib.file_digest(stream, "sha256").hexdigest()
-            status = (root / path).stat()
-            return oid, status.st_size, status.st_mode
-
-        with ThreadPoolExecutor(min(HASH_THREAD_COUNT, len(paths))) as pool:
-            descriptions = list(pool.map(described, paths))
-        entries = []
-        for path, (oid, size, mode) in zip(paths, descriptions, strict=True):
-            pointer = ""
-            if size:
+        def ingest(path: str) -> tuple[str, int, int]:
+            source_path = root / path
+            status = source_path.stat()
+            if status.st_size == 0:
+                return "", 0, status.st_mode
+            if sole_name(source_path, device):
+                with source_path.open("rb") as stream:
+                    oid = hashlib.file_digest(stream, "sha256").hexdigest()
                 stored = objects / oid[:2] / oid[2:4] / oid
                 if not stored.exists():
                     stored.parent.mkdir(parents=True, exist_ok=True)
                     written = stored.with_name(f"{oid}.{uuid.uuid4().hex}.tmp")
-                    link_or_copy(str(root / path), str(written))
+                    link_or_copy(str(source_path), str(written))
                     written.chmod(0o444)
                     os.replace(written, stored)
-                pointer = LFS_POINTER.format(oid=oid, size=size)
-            blob = self._run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=pointer)
-            entries.append(f"{'100755' if mode & stat.S_IXUSR else '100644'} {blob}\t{path}\n")
+                return oid, status.st_size, status.st_mode
+            digest = hashlib.sha256()
+            written = temp_dir / f"{uuid.uuid4().hex}.tmp"
+            try:
+                with source_path.open("rb") as src, written.open("wb") as dst:
+                    while chunk := src.read(LFS_COPY_CHUNK_BYTES):
+                        digest.update(chunk)
+                        dst.write(chunk)
+                oid = digest.hexdigest()
+                stored = objects / oid[:2] / oid[2:4] / oid
+                if not stored.exists():
+                    stored.parent.mkdir(parents=True, exist_ok=True)
+                    written.chmod(0o444)
+                    os.replace(written, stored)
+            finally:
+                written.unlink(missing_ok=True)
+            return oid, status.st_size, status.st_mode
+
+        with ThreadPoolExecutor(min(HASH_THREAD_COUNT, len(paths))) as pool:
+            descriptions = list(pool.map(ingest, paths))
+        pointer_blobs: dict[str, str] = {}
+        entries = []
+        for path, (oid, size, mode) in zip(paths, descriptions, strict=True):
+            pointer = LFS_POINTER.format(oid=oid, size=size) if size else ""
+            blob = pointer_blobs.get(pointer)
+            if blob is None:
+                blob = self.client.run(("git", "hash-object", "-w", "--stdin"), cwd=self.clone_dir, input_text=pointer)
+                pointer_blobs[pointer] = blob
+            # NUL ends each record (``update-index -z``), so a path may hold a newline or start with a quote.
+            entries.append(f"{'100755' if mode & stat.S_IXUSR else '100644'} {blob}\t{path}\0")
         return "".join(entries)
 
     def commit(self, message: str) -> str:
-        self.git("add", "-A")
-        self.git("commit", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        """Stage all changes, commit them with ``message``, and return the new commit ID."""
+        self.client.git("add", "-A")
+        self.client.git("commit", "-m", message)
+        commit = self.client.git("rev-parse", "HEAD")
+        self.remember_local_commit(commit)
+        return commit
 
-    def push(self, *refs: str, uploads_lfs: bool = True) -> None:
-        """Push ``refs``. ``uploads_lfs=False`` skips the LFS pre push hook (``--no-verify``): the hook refuses a
-        commit whose LFS objects this clone does not hold, although the remote holds them. A caller passes it only
-        for a commit that points at LFS objects that an earlier push uploaded."""
-        self.git("push", *(() if uploads_lfs else ("--no-verify",)), "origin", *refs)
+    def push(self, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True) -> None:
+        """Push refs, optionally requiring a remote ref and revision pair. An empty revision requires absence.
 
-    def force_push_with_lease(self, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
-        """``push`` with the lease ``lease``."""
-        self.git("push", *(() if uploads_lfs else ("--no-verify",)), lease, "origin", *refs)
+        Skip the LFS hook only when an earlier push uploaded all objects.
+        """
+        options = [] if uploads_lfs else ["--no-verify"]
+        if expected is not None:
+            name, revision = expected
+            options.append(f"--force-with-lease={name}:{revision}")
+        self.client.git("push", *options, "origin", *refs)
 
     def fetch_version(self, version: str) -> str:
         """Fetch ``version`` from the remote and return its commit id.
+
+        A commit never changes, so a full commit ID that this workspace fetched before needs no second fetch while the
+        clone still holds it. A ref name is always fetched.
 
         Every publish path fetches the snapshot it builds on or pushes through
         here. The remote holds that commit and its history, and a remote
@@ -532,31 +795,100 @@ class GitWorkspace:
         the scan.
         """
         with self.lock:
-            self.git("fetch", "origin", version)
-            self.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
-            return self.git("rev-parse", "FETCH_HEAD")
-
-    def show_file(self, version: str, path: str) -> str:
-        with self.lock:
-            self.fetch_version(version)
-            return self.git("show", f"FETCH_HEAD:{path}")
+            if version in self.fetched_commits:
+                try:
+                    # Git refuses a ref to an object that the clone lacks.
+                    self.client.git("update-ref", FETCHED_SNAPSHOT_REF, version)
+                    return version
+                except ArtifactPublicationError:
+                    # A new clone took the place of the old one, or Git pruned the commit.
+                    self.fetched_commits.discard(version)
+            self.client.git("fetch", "origin", version)
+            self.client.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
+            commit = self.client.git("rev-parse", "FETCH_HEAD")
+            self.fetched_commits.add(commit)
+            self.remember_local_commit(commit)
+            return commit
 
     def ls_remote(self, ref_name: str) -> str | None:
-        output = self.git("ls-remote", "origin", ref_name)
+        """Return the object ID of the remote ref ``ref_name``, or None when the ref does not exist."""
+        output = self.client.git("ls-remote", "origin", ref_name)
         if not output:
             return None
         return output.split()[0]
 
     def ls_remote_prefix(self, prefix: str) -> dict[str, str]:
         """The commit of each remote ref whose name starts with ``prefix``, by ref name."""
-        output = self.git("ls-remote", "origin", f"{prefix}*")
+        output = self.client.git("ls-remote", "origin", f"{prefix}*")
+        return {name: commit for commit, name in (line.split() for line in output.splitlines())}
+
+    def ls_remote_many(self, ref_names: Sequence[str]) -> dict[str, str]:
+        """Return ``{ref_name: object_id}`` for every existing remote ref in ``ref_names`` using one call."""
+        if not ref_names:
+            return {}
+        output = self.client.git("ls-remote", "origin", *ref_names)
         return {name: commit for commit, name in (line.split() for line in output.splitlines())}
 
     def fetch_commits(self, commits: Collection[str]) -> None:
         """Fetch ``commits``, in groups that fit on a command line."""
         ordered = sorted(commits)
         for start in range(0, len(ordered), FETCH_BATCH_COMMITS):
-            self.git("fetch", "origin", *ordered[start : start + FETCH_BATCH_COMMITS])
+            self.client.git("fetch", "origin", *ordered[start : start + FETCH_BATCH_COMMITS])
+
+    def cache_checkout(
+        self,
+        destination: Path,
+        revision: str,
+        *,
+        component: str | None = None,
+        paths: tuple[str, ...] | None = None,
+    ) -> None:
+        """Install a checkout atomically, keeping a concurrent reader's completed entry.
+
+        A component selects its directory. Paths are relative to that directory or the root.
+        None selects the whole tree under that prefix. An empty tuple needs no Git objects.
+        """
+        if destination.is_dir():
+            return
+        with checkout_lock(destination):
+            if destination.is_dir():
+                return
+            prefix = "" if component is None else f"{component}/"
+            selection: tuple[str, ...] | None
+            if paths is None:
+                selection = None if component is None else (prefix,)
+            else:
+                selection = tuple(f"{prefix}{path}" for path in paths)
+            temporary = Path(tempfile.mkdtemp(prefix=f".{revision}-", dir=destination.parent))
+            checkout = temporary / "artifact"
+            try:
+                if selection != ():
+                    self.clone_for_materialize(checkout, revision, selection)
+                tree = checkout / prefix
+                # Git omits empty directories and selections with no matching files.
+                if selection is not None:
+                    tree.mkdir(parents=True, exist_ok=True)
+                if component is None:
+                    git_metadata = checkout / ".git"
+                    if git_metadata.is_dir():
+                        shutil.rmtree(git_metadata)
+                    else:
+                        git_metadata.unlink(missing_ok=True)
+                try:
+                    tree.rename(destination)
+                except OSError:
+                    if not destination.is_dir():
+                        raise
+            except ArtifactPublicationError as exc:
+                if paths is not None:
+                    source = f"files {list(paths)} of {revision}"
+                elif component is not None:
+                    source = f"component {component!r} of {revision}"
+                else:
+                    source = f"artifact {revision}"
+                raise ArtifactMaterializationError(f"failed to materialize {source}: {exc}") from exc
+            finally:
+                shutil.rmtree(temporary, ignore_errors=True)
 
     def clone_for_materialize(self, destination: Path, version: str, paths: tuple[str, ...] | None = None) -> None:
         """Check out ``version`` in a new clone at ``destination``, with the bytes of its LFS files; with ``paths``,
@@ -572,15 +904,30 @@ class GitWorkspace:
         fetches what is still a pointer: every LFS file of a remote repository, and none when every object was
         linked.
         """
-        self._run(("git", "clone", "--no-checkout", self.repository, str(destination)))
+        destination.mkdir(parents=True, exist_ok=True)
+        self.client.run(("git", "init"), cwd=destination)
+        self.client.run(("git", "remote", "add", "origin", self.repository), cwd=destination)
         self._install_lfs(destination)
-        self._run(("git", "fetch", "origin", version), cwd=destination)
+        if self.local_repository is not None:
+            self.client.run(("git", "fetch", "--depth", "1", "origin", version), cwd=destination)
+        else:
+            try:
+                self.client.run(
+                    ("git", "fetch", "--depth", "1", "--filter=blob:none", "origin", version), cwd=destination
+                )
+            except ArtifactPublicationError:
+                try:
+                    self.client.run(("git", "fetch", "--depth", "1", "origin", version), cwd=destination)
+                except ArtifactPublicationError:
+                    self.client.run(("git", "fetch", "origin", version), cwd=destination)
         if paths is not None:
-            self._run(("git", "sparse-checkout", "set", "--no-cone", *(f"/{path}" for path in paths)), cwd=destination)
-        self._run(("git", "checkout", "--detach", "FETCH_HEAD"), cwd=destination)
+            self.client.run(
+                ("git", "sparse-checkout", "set", "--no-cone", *(f"/{path}" for path in paths)), cwd=destination
+            )
+        self.client.run(("git", "checkout", "--detach", "FETCH_HEAD"), cwd=destination)
         pointers = [
             line.split(" ", 2)
-            for line in self._run(("git", "lfs", "ls-files", "--long"), cwd=destination).splitlines()
+            for line in self.client.run(("git", "lfs", "ls-files", "--long"), cwd=destination).splitlines()
             if line
         ]
         if paths is not None:
@@ -610,7 +957,7 @@ class GitWorkspace:
                 if paths is None
                 else ("--include", ",".join(f"{path}**" if path.endswith("/") else path for path in paths))
             )
-            self._run(("git", "lfs", "pull", *only), cwd=destination)
+            self.client.run(("git", "lfs", "pull", *only), cwd=destination)
 
     @contextmanager
     def writing_objects(self) -> Iterator[None]:
@@ -631,26 +978,10 @@ class GitWorkspace:
         if self.local_objects is None:
             return
         clone_objects = self.clone_dir / ".git" / "lfs" / "objects"
-        for line in self._run(("git", "lfs", "ls-files", "--long", commit), cwd=self.clone_dir).splitlines():
+        for line in self.client.run(("git", "lfs", "ls-files", "--long", commit), cwd=self.clone_dir).splitlines():
             oid = line.split(" ", 1)[0]
             if oid:
                 (clone_objects / oid[:2] / oid[2:4] / oid).unlink(missing_ok=True)
-
-    def git(self, *args: str) -> str:
-        return self._git_client.git(*args)
-
-    def _run(
-        self,
-        command: Sequence[str],
-        *,
-        cwd: Path | None = None,
-        source_error: bool = False,
-        input_text: str | None = None,
-        environment: Mapping[str, str] | None = None,
-    ) -> str:
-        return self._git_client.run(
-            command, cwd=cwd, source_error=source_error, input_text=input_text, environment=environment
-        )
 
 
 def sole_name(path: Path, device: int) -> bool:

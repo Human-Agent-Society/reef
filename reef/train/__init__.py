@@ -10,7 +10,7 @@ The GPU stack is reached by full path so importing ``reef.train`` itself stays l
 Each training component owns, in its own package, its job parameters, its
 algorithm base class and built-in algorithms, and how the component cuts the
 data into optimizer steps (``schedule``). The Slime and Tinker packages share
-three modules. ``reef.train.objectives`` holds the base class ``WeightAlgorithm``,
+these modules. ``reef.train.objectives`` holds the base class ``WeightAlgorithm``,
 what its ``prepare_job`` returns (``TrainingSignal``), the ``objective`` of a
 job that trains a recipe's algorithm (``job_objective``) and the resolution of a
 job's algorithm by name or reference (``resolve_algorithm``). ``reef.train.step_scheduling`` holds a job's
@@ -18,12 +18,16 @@ job's algorithm by name or reference (``resolve_algorithm``). ``reef.train.step_
 backend: the rollouts of the data, their packing by tokens, and the shuffle
 seed. ``reef.train.entropic_advantages`` holds TTT-Discover's advantages, which
 the built-in ``tttd`` algorithm of each backend computes.
+``reef.train.learning_rate`` holds the learning-rate curve of a job and its
+progress. ``reef.train.task_rollouts`` runs a component's own Harbor rollouts
+of a task job's tasks. ``reef.train.local_jobs`` holds ``LocalJobComponent``,
+the base of the components that run their jobs in this process.
 A harness step runs the recipe's candidate evaluation (``reef.evaluation``)
 inside its job, between prepare and settle.
 
 The package does not import recipes, service assembly or ``reef.inference``.
 The harness evolution recipe lives in ``reef.control.recipe.harness``.
-``reef.train.component`` defines ``TrainingComponent`` and ``TrainingJob``, and
+``reef.train.component`` defines ``TrainingComponent`` and
 builds a component from its config. ``slime_backend.component``,
 ``tinker_backend.component`` and ``spindle_backend.component`` are training
 components over ``reef.train.local_jobs.LocalJobComponent``; Reef's service
@@ -42,19 +46,3 @@ integration subtree: ``tests/slime_backend/`` for runtime internals,
 for service-facing contracts, with runnable examples owned by their method
 packages.
 """
-
-from reef.samples.context import PipelineContext
-from reef.train.backend import PreparedHarnessJob
-from reef.train.jobs import Jobs
-from reef.train.types import JobData, Sample, TaskSample, TrainingCommit, TrajectorySample
-
-__all__ = [
-    "JobData",
-    "Jobs",
-    "PipelineContext",
-    "PreparedHarnessJob",
-    "Sample",
-    "TaskSample",
-    "TrainingCommit",
-    "TrajectorySample",
-]

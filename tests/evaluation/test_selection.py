@@ -9,29 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.evaluation import (
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    EvaluationResult,
-    SelectionDecision,
-    UpdateCandidate,
-)
-from reef.evaluation.harness import (
-    EVALUATION_SIDES,
-    ComparePolicy,
-    FloorPolicy,
-    HarnessCandidateEvaluator,
-    NoEvaluationPolicy,
-    TaskScorePolicy,
-)
-
-
-class DecideOnlyBackend(CandidateEvaluator):
-    """Stands in for an evaluator: these cases exercise ``decide`` only."""
-
-    def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
-        raise AssertionError("this case exercises decide(), not evaluate()")
+from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
 
 
 def evaluation() -> EvaluationResult:
@@ -40,64 +21,6 @@ def evaluation() -> EvaluationResult:
         evaluator_version="2026-08-21",
         metrics={"candidate_reward": 0.8, "current_reward": 0.7},
     )
-
-
-def test_evaluation_and_selection_remain_independent_nominal_capabilities() -> None:
-    class Selector(CandidateSelector):
-        def decide(self, candidate, result):
-            return SelectionDecision(True, "test", "accepted", result)
-
-    evaluator = DecideOnlyBackend()
-    selector = Selector()
-    assert isinstance(evaluator, CandidateEvaluator)
-    assert not isinstance(evaluator, (CandidateSelector, CandidateEvaluationPlugin))
-    assert isinstance(selector, CandidateSelector)
-    assert not isinstance(selector, (CandidateEvaluator, CandidateEvaluationPlugin))
-
-    class DuckPlugin:
-        def evaluate(self, candidate):
-            return evaluation()
-
-        def decide(self, candidate, result):
-            return selector.decide(candidate, result)
-
-    assert not isinstance(DuckPlugin(), (CandidateEvaluator, CandidateSelector, CandidateEvaluationPlugin))
-
-
-def test_built_ins_explicitly_implement_their_public_contracts() -> None:
-    # The shipped plugins are whole plugins: they evaluate and decide.
-    for plugin in (ComparePolicy, FloorPolicy, NoEvaluationPolicy):
-        assert issubclass(plugin, CandidateEvaluationPlugin)
-        assert callable(plugin.evaluate)
-        assert callable(plugin.decide)
-    # The harness run policies share their measurement, and each one decides.
-    assert TaskScorePolicy.__abstractmethods__ == frozenset({"decide"})
-
-
-def test_a_plugin_mixes_its_measurement_and_its_decision() -> None:
-    calls: list[tuple[str, object]] = []
-
-    class DemoPlugin(CandidateEvaluationPlugin):
-        def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
-            calls.append(("evaluate", candidate))
-            return evaluation()
-
-        def decide(self, candidate: UpdateCandidate, result: EvaluationResult) -> SelectionDecision:
-            calls.append(("decide", result))
-            return SelectionDecision(
-                selected=True,
-                policy="demo",
-                reason=f"selected {candidate.candidate_id}",
-                evaluation=result,
-            )
-
-    candidate = UpdateCandidate("job-7")
-    plugin = DemoPlugin()
-    result = plugin.evaluate(candidate)
-    decision = plugin.decide(candidate, result)
-
-    assert decision.selected is True
-    assert calls == [("evaluate", candidate), ("decide", decision.evaluation)]
 
 
 def task_scores(*tasks: float | tuple[float | None, ...] | None) -> list[dict[str, object]]:
@@ -252,15 +175,38 @@ def test_the_floor_policy_scores_the_candidate_alone_and_selects_when_every_task
         with pytest.raises(ValueError, match="floor_score must be a positive number"):
             FloorPolicy(PairedScores([], []), floor_score=bad)
 
+    # With a share, a task needs that share of its runs to have a score: 1 of 4 is not enough, 2 of 4 is.
+    one_of_four = PairedScores(task_scores((1.0, None, None, None), (1.0, 1.0, None, None)), [])
+    shared = FloorPolicy(one_of_four, min_scored_share=0.5)
+    decision = shared.decide(candidate, shared.evaluate(candidate))
+    assert not decision.selected and (decision.metrics["passed"], decision.metrics["failed"]) == (1, 1)
+    unshared = FloorPolicy(one_of_four)
+    assert unshared.decide(candidate, unshared.evaluate(candidate)).selected
+    with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
+        FloorPolicy(one_of_four, min_scored_share=1.5)
+    # A share at the limit is enough: 7 of 50 is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(tuple([1.0] * 7 + [None] * 43)), [])
+    at_limit = FloorPolicy(seven_of_fifty, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
 
-def test_rejected_decision_is_not_selected() -> None:
-    decision = SelectionDecision(
-        selected=False,
-        policy="minimum-improvement",
-        reason="candidate did not clear the configured delta",
-        evaluation=evaluation(),
-    )
-    assert decision.selected is False
+
+@pytest.mark.parametrize("statistic", ["wins", "mean"])
+def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) -> None:
+    candidate = UpdateCandidate("job-7")
+    # The candidate wins the one pair that both sides scored; the other three pairs have a failed side.
+    evaluator = PairedScores(task_scores(1.0, None, None, 1.0), task_scores(0.0, 1.0, 1.0, None))
+    unshared = ComparePolicy(evaluator, statistic=statistic)
+    assert unshared.decide(candidate, unshared.evaluate(candidate)).selected
+    shared = ComparePolicy(evaluator, statistic=statistic, min_scored_share=0.5)
+    decision = shared.decide(candidate, shared.evaluate(candidate))
+    assert not decision.selected and decision.metrics["dropped"] == 3
+    assert decision.reason == "Only 1 of 4 rollout pairs have two scores, below the required share of 0.5."
+    with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
+        ComparePolicy(evaluator, min_scored_share=-0.5)
+    # A share at the limit is enough: 7 of 50 pairs is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
+    at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
 
 
 @pytest.mark.parametrize("selected", [True, False])

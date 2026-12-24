@@ -117,9 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Bound once Ray is up, as a fixed port is, so the port refuses connections until the server can serve.
             listener = bind_listener(arguments.host, 0)
             print(f"listening on {arguments.host}:{listener.getsockname()[1]}", flush=True)
-            web.run_app(server.application(), sock=listener, print=None)
+            web.run_app(server.application(), sock=listener, handler_cancellation=True, print=None)
         else:
-            web.run_app(server.application(), host=arguments.host, port=arguments.port, print=None)
+            web.run_app(
+                server.application(), host=arguments.host, port=arguments.port, handler_cancellation=True, print=None
+            )
     finally:
         ray.shutdown()
     return 0

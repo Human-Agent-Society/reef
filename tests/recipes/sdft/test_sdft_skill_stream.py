@@ -1,20 +1,38 @@
-"""The skill-stream example: the stages' shared rules (training order, the two scorers) and the stream plan."""
+"""The skill-stream example: the stages' shared rules (training order, the two scorers), the config of the recipe's run,
+and a stage against a Reef app with a stub trainer that runs the recipe's rounds."""
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import importlib.util
+import json
+import logging
+import subprocess
 import sys
+import time
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
-from tests.support.config_helpers import offline_pipeline
+import yaml
+from tests.support.config_helpers import load_deployment
+from tests.support.example_entrypoints import install_harbor_protocol
+from tests.support.records import inference
+from tests.support.round_scripts import REPLY, TOKEN, ServedReef
+from tests.support.running_rounds import RunningRounds
+from tests.support.stale_samples import trained_calls
 
-from reef.core.reports import TeacherContextReport
-from reef.samples.distill import DemonstrationSamples
-from reef.train.jobs import DistillJobData
+from reef.config.parsing import service_config_from_mapping
+from reef.core.http.auth import ClientCredential, client_token_for
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.values import deep_merge
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "recipes" / "sdft" / "examples" / "skill_stream"
+RECIPE = REPO_ROOT / "recipes" / "sdft" / "recipe"
 
 
 def _load(name: str, path: Path):
@@ -83,28 +101,288 @@ def test_training_examples_and_evaluation_windows_follow_the_reference(skills) -
         skills.load_split("medical", "train")
 
 
-@pytest.mark.unit
-def test_the_recipe_file_names_the_sdft_algorithm_and_its_stages(monkeypatch) -> None:
-    monkeypatch.setenv("SDFT_MODEL_PATH", "/models/qwen2.5-7b-instruct")
-    monkeypatch.setenv("SDFT_LR_DECAY_ITERS", "252")
-    # The stack binds every address, so it needs a token to start.
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
+@pytest.fixture
+def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """``run.py`` with its state in ``tmp_path``. reef-eval, which only a run needs, is a stand-in."""
+    reef_eval = ModuleType("reef_eval")
+    reef_eval.Lab = object
+    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
+    for name in ("SDFT_STEPS", "SDFT_EPOCHS", "CUDA_VISIBLE_DEVICES", "REEF_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DOCKER_BRIDGE", raising=False)
+    monkeypatch.setenv("RUN_DIR", str(tmp_path))
+    return _load("skill_stream_run", EXAMPLE / "run.py")
 
-    assert pipeline.recipe.report_type is TeacherContextReport
-    assert isinstance(pipeline.pipeline.samples, DemonstrationSamples)
-    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
-    assert pipeline.pipeline.samples.max_teacher_tokens == 8192
-    # On-policy: a sample of an artifact that no longer serves does not train.
-    assert pipeline.recipe.max_artifact_lag == 0
-    # Every sample kind gets the job parameters: Slime's built-in sdft algorithm with its options.
-    parameters = pipeline.pipeline.context.job_parameters
-    assert set(parameters) == {"trajectory", "task"}
-    assert parameters["trajectory"]["objective"] == "sdft"
-    assert parameters["trajectory"]["algorithm_options"] == {
-        "teacher": "self",
-        "divergence": "forward",
-        "importance-sampling-cap": "2.0",
-        "skip-response-tokens": "3",
-        "teacher-update-rate": "0",
+
+@pytest.mark.unit
+def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
+    stream, skills, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert [stream.stage_steps(task) for task in stream.STAGES] == [252, 167]
+    config = deep_merge(read_recipe_manifest(RECIPE).config, stream.run_config(167))
+
+    # The stage's runner, which has no config.json in its container, fills one job with each step.
+    monkeypatch.setenv("JUDGE_URL", "http://judge")
+    for task in stream.STAGES:
+        stage = _load("skill_stream_stage", EXAMPLE / "harbor" / task / "environment" / "stage.py")
+        assert config["job_samples"] == stage.PROMPTS_PER_STEP
+    # One job is one optimizer step on the 32 reports of a step; the trainer's seq-length bounds the teacher.
+    assert config == {
+        "job_samples": 32,
+        "max_teacher_tokens": 8192,
+        # On-policy: a report of a version that no longer serves does not train.
+        "max_artifact_lag": 0,
+        "job_parameters": {
+            "options": {
+                "num-rollout": 100000000,
+                "rollout-batch-size": 32,
+                "global-batch-size": 32,
+                "rollout-max-response-len": 2048,
+                "rollout-max-context-len": 8192,
+                "attention-dropout": 0.0,
+                "hidden-dropout": 0.0,
+                "optimizer": "adam",
+                "lr": 1e-5,
+                "lr-decay-style": "cosine",
+                "lr-warmup-iters": 10,
+                "lr-decay-iters": 167,
+                "weight-decay": 0.0,
+                "clip-grad": 1.0,
+                "disable-compute-advantages-and-returns": True,
+                "n-samples-per-prompt": 1,
+                "rollout-temperature": 1.0,
+            },
+            "algorithm_options": {
+                "teacher": "self",
+                "divergence": "forward",
+                "importance-sampling-cap": 2.0,
+                "skip-response-tokens": 3,
+                "teacher-update-rate": 0,
+            },
+        },
     }
+    # Megatron needs a decay that is longer than the warmup, also for a smoke run.
+    assert stream.run_config(2)["job_parameters"]["options"]["lr-decay-iters"] == 11
+
+
+@pytest.mark.unit
+def test_the_stage_starts_from_the_last_export_of_the_scenario_before(stream, tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="did not train"):
+        stream.latest_export(tmp_path)
+    # Slime trains a scenario in a save root of its own, scenario_save_root, whose module needs Ray.
+    exports = tmp_path / "checkpoints" / "reef-scenarios" / "skill-stream-sdft-tooluse-0123456789ab" / "hf"
+    for name in ("9", "10", "10.tmp"):
+        (exports / name).mkdir(parents=True)
+    assert stream.latest_export(tmp_path) == exports / "10"
+
+
+@pytest.mark.unit
+def test_the_recipe_starts_once_on_the_stage_s_scenario(stream, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = []
+    states: list[str] = []
+
+    def run(command, **_):
+        commands.append(command)
+        # Reef refuses the status of a scenario that it does not have.
+        listed = json.dumps({"runs": [{"run_id": "r", "state": state} for state in states]})
+        return SimpleNamespace(returncode=0 if states else 1, stdout=listed if states else "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    stream.run_recipe("s", "s-sdft-tooluse", "/models/m", 252)
+    assert commands[-1][:7] == ["docker", "exec", "reef-sdft-skills-s", "reef", "recipe", "run", "s-sdft-tooluse"]
+    assert commands[-1][7:10] == ["/workspace/Reef/recipes/sdft/recipe", "--model", "/models/m"]
+    assert json.loads(commands[-1][commands[-1].index("--config") + 1]) == stream.run_config(252)
+
+    states.append("running")
+    stream.run_recipe("s", "s-sdft-tooluse", "/models/m", 252)
+    assert commands[-1][4:6] == ["recipe", "status"]
+    states[0] = "stopped"
+    stream.run_recipe("s", "s-sdft-tooluse", "/models/m", 252)
+    assert commands[-1][4:6] == ["recipe", "run"]
+
+
+@pytest.mark.unit
+def test_the_rounds_of_the_stack_reach_docker_and_reef(
+    stream, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("REEF_PORT", "29000")
+    environment = stream.stack_environment("s")
+    assert environment["SDFT_RECIPE_API_URL"] == "http://172.17.0.1:29000"
+    service = yaml.safe_load((EXAMPLE / "docker-compose.yaml").read_text())["services"]["reef"]
+    # The stack controls the host's Docker, so its port is open on Docker's bridge only.
+    assert service["ports"] == ["${DOCKER_BRIDGE}:${REEF_HOST_PORT}:28902"]
+    assert environment["DOCKER_BRIDGE"] == "172.17.0.1"
+    # The host's Docker reads the files of a round at the path that Reef names.
+    assert "${RUN_DIR}:${RUN_DIR}" in service["volumes"]
+    assert "/var/run/docker.sock:/var/run/docker.sock" in service["volumes"]
+
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    monkeypatch.setenv("SDFT_STAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("SDFT_RECIPE_API_URL", environment["SDFT_RECIPE_API_URL"])
+    settings = service_config_from_mapping(load_deployment(EXAMPLE / "serve.yaml"))
+    assert settings.recipe_sources is not None
+    assert settings.recipe_api_url == "http://172.17.0.1:29000"
+    assert Path(settings.artifact_work_dir).is_relative_to(tmp_path)
+
+
+@pytest.mark.integration
+def test_a_stage_trains_one_job_for_each_step_and_ends_with_the_last_version_served(
+    skills, reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JUDGE_URL", "http://judge")
+    stage = _load("skill_stream_stage", EXAMPLE / "harbor" / "tooluse" / "environment" / "stage.py")
+    monkeypatch.setattr(skills, "SERVICE_URL", f"http://127.0.0.1:{reef.served.port}")
+    # The stage holds a client token, which opens every route that it calls.
+    monkeypatch.setattr(skills, "TOKEN", client_token_for(TOKEN, ClientCredential("s", int(time.time()) + 600)))
+    monkeypatch.setattr(skills, "SCENARIO", "s")
+    monkeypatch.setattr(skills, "time", SimpleNamespace(time=time.time, sleep=lambda _: time.sleep(0.05)))
+    for name, value in (("EPOCHS", 1), ("PROMPTS_PER_STEP", 2), ("EVAL_EVERY", 0), ("TRAIN_TIMEOUT_S", 60)):
+        monkeypatch.setattr(stage, name, value)
+    examples = [([{"role": "user", "content": f"Question {index}?"}], f"Answer {index}") for index in range(7)]
+    monkeypatch.setattr(skills, "training_examples", lambda _: examples)
+    judged, asked = [], []
+
+    def serving() -> str:
+        return reef.dispatcher.lifecycle.registry.require("s").serving_artifact_id()
+
+    def ask_all(client, prompts, **_):
+        """The answers of the version that serves."""
+        outputs = []
+        for messages in prompts:
+            name = f"i{len(asked)}"
+            called = inference(name, scenario="s", messages=messages, response=REPLY)
+            reef.dispatcher.records.accept_record(replace(called, artifact_id=serving()))
+            asked.append(name)
+            outputs.append(("It is 4.", name, 4))
+        return outputs
+
+    monkeypatch.setattr(skills, "ask_all", ask_all)
+    monkeypatch.setattr(stage, "submit", lambda step: judged.append((step, serving())))
+    with RunningRounds(tmp_path, reef, "sdft", {"job_samples": 2}):
+        stage.main()
+
+    # Seven prompts are three steps of two. Each step is one job on the step's two reports.
+    assert [trained_calls(job) for job in reef.batches] == [["i0", "i1"], ["i2", "i3"], ["i4", "i5"]]
+    # The judge scores the start and, after the last step, the version of the last job.
+    rows = reef.dispatcher.lifecycle.registry.require("s").artifact_catalog.artifacts()
+    assert [step for step, _ in judged] == [0, 3]
+    assert len(rows) == 4
+    assert judged[-1][1] == next(row["artifact_id"] for row in rows if row["active"]) == rows[0]["artifact_id"]
+
+
+@pytest.mark.unit
+def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(skills, "SERVICE_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError, match="is gone or rejects"):
+        skills.wait_for_artifact(None, 60)
+    monkeypatch.setattr(skills, "serving_status", lambda: {"state": "ready", "artifact_id": "v1"})
+    with pytest.raises(TimeoutError, match="no artifact after v1"):
+        skills.wait_for_artifact("v1", -1)
+
+
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The package ``harness`` of the example under the name ``_skill_stream_harness``, loaded anew for each test."""
+    install_harbor_protocol(monkeypatch)
+    package = EXAMPLE / "harness"
+    spec = importlib.util.spec_from_file_location(
+        "_skill_stream_harness", package / "__init__.py", submodule_search_locations=[str(package)]
+    )
+    monkeypatch.setitem(sys.modules, "_skill_stream_harness", importlib.util.module_from_spec(spec))
+    yield
+    for name in [name for name in sys.modules if name.startswith("_skill_stream_harness.")]:
+        del sys.modules[name]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("state", "training", "message", "stages"),
+    [
+        ("stopped", None, "no recipe run trains", 0),
+        ("silent", None, "the stage did not start", 0),
+        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full", 1),
+    ],
+)
+def test_the_harness_ends_a_stage_whose_step_cannot_train(
+    harness, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
+) -> None:
+    """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
+    for name, value in {
+        "REEF_SCENARIO": "s",
+        "REEF_TOKEN": "service-token",
+        "SDFT_RECIPE_API_URL": "http://127.0.0.1:1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    trial = importlib.import_module("_skill_stream_harness.agent").HarborAgent()
+    trial.logger = logging.getLogger("test")
+    assert "service-token" not in trial.stage_environment.values()
+    runs = "/reef/scenarios/s/recipe-runs"
+    # The job of round 3 failed before this start of the stage: that alone does not end it.
+    old = {"round": 3, "training": {"state": "failed", "error": "an old failure"}}
+    rounds = iter([[old], [old, {"round": 4, "training": training}]])
+    # The first reads fail for now. The stage starts after one that succeeds, so the failure of round 4 is a new one.
+    busy = iter([True, True])
+
+    def get(path: str) -> dict:
+        if state == "silent" or next(busy, False):
+            raise TimeoutError
+        return {"runs": [{"run_id": "r", "state": state}]} if path == runs else {"rounds": next(rounds)}
+
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    monkeypatch.setattr(recipe_run, "WATCH_INTERVAL_S", 0.001)
+    monkeypatch.setattr(recipe_run, "FIRST_READ_INTERVAL_S", 0.001)
+    if state == "silent":
+        monkeypatch.setattr(recipe_run, "FIRST_READ_TIMEOUT_S", 0.05)
+    trial.reef = SimpleNamespace(get=get)
+    ended = []
+
+    async def endless_stage(command: str, env: dict[str, str], timeout_sec: int) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.append(command)
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
+    assert len(ended) == stages
+
+
+@pytest.mark.unit
+def test_the_task_s_containers_get_the_client_token_and_not_the_service_token(
+    stream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = []
+
+    def run(command, **_):
+        commands.append(command)
+        return SimpleNamespace(stdout="reef-client.token\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert stream.client_token("s", "s-sdft-tooluse") == "reef-client.token"
+    assert commands[0][3:7] == ["reef", "token", "create", "s-sdft-tooluse"]
+    for task in stream.STAGES:
+        text = (EXAMPLE / "harbor" / task / "environment" / "docker-compose.yaml").read_text()
+        tokens = [service["environment"]["REEF_TOKEN"] for service in yaml.safe_load(text)["services"].values()]
+        assert tokens == ["${REEF_CLIENT_TOKEN}"] * 2
+        assert "${REEF_TOKEN" not in text
+
+
+@pytest.mark.unit
+def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    clock = [0.0]
+    tries = []
+
+    async def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def failed_jobs(client, scenario: str) -> None:
+        tries.append(clock[0])
+        clock[0] += 7  # the read fails after some time
+
+    monkeypatch.setattr(recipe_run, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(recipe_run, "failed_jobs", failed_jobs)
+    monkeypatch.setattr(recipe_run.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="the stage did not start"):
+        asyncio.run(recipe_run.jobs_failed_before(None, "math"))
+    assert tries[-1] <= recipe_run.FIRST_READ_TIMEOUT_S

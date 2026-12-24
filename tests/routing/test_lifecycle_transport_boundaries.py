@@ -1,7 +1,7 @@
 """A managed request stays admitted until its response is sent, even after its record is durable.
 
 A local provider returns one large JSON or SSE response, and a raw-socket client reads only the response
-headers, so TCP backpressure holds the rest of the response inside Reef. The fake router answers only Reef's
+headers. Small socket buffers hold the rest of the response inside Reef. The fake router answers only Reef's
 readiness previews: the request pins its target. No Docker or Semantic Router process runs.
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from reef_client.provider_protocol import SSEFrameDecoder
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -28,15 +28,16 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.lifecycle import LifecycleSettings
-from reef.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
+from reef.inference.api.streaming import is_terminal_sse_payload, parse_sse_payload, receipt_sse_events
+from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit
 CHAT_PATH = "/v1/chat/completions"
 LARGE_PROMPT = "transport-large-response"
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
+SEND_BUFFER_BYTES = 32 * 1024
 
 
 def terminal_frame(padding_bytes: int) -> bytes:
@@ -80,7 +81,7 @@ class LargeProvider:
 class PausedClient:
     """One keep-alive loopback connection that reads only response headers until ``read`` is called.
 
-    It owns ``socket``, connected on construction with a 256 KiB receive buffer and a 40-second timeout,
+    It owns ``socket``, connected on construction with a 32 KiB receive buffer and a 40-second timeout,
     and ``connection``, which sends over that socket. ``send`` posts one chat request for the pinned target
     ``student`` and returns once the response headers arrive; ``read`` enlarges the buffer and reads the
     rest of that response. ``close`` closes both, and the test calls it.
@@ -89,7 +90,7 @@ class PausedClient:
     def __init__(self, port: int) -> None:
         self.socket = socket.socket()
         # A small receive window fills quickly; the rest of the response then waits in Reef's send.
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 * 1024)
         self.socket.settimeout(40)
         self.socket.connect(("127.0.0.1", port))
         self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=40)
@@ -131,8 +132,10 @@ def test_a_large_terminal_sse_frame_decodes_whole_and_its_receipt_comes_first() 
     frames.extend(trailing)
     assert not remainder
     assert frames == [first, terminal_frame(size)]
-    assert not is_terminal_sse_event(CHAT_PATH, frames[0])
-    assert is_terminal_sse_event(CHAT_PATH, frames[1])
+    first_data = frame_data(frames[0])
+    second_data = frame_data(frames[1])
+    assert not is_terminal_sse_payload(CHAT_PATH, first_data, parse_sse_payload(first_data))
+    assert is_terminal_sse_payload(CHAT_PATH, second_data, parse_sse_payload(second_data))
     emitted = receipt_sse_events(CHAT_PATH, {}, frames[1], "stored-record")
     # The terminal event is sent unchanged and last, after the frame that carries the receipt.
     assert emitted[-1] == frames[1]
@@ -144,7 +147,7 @@ def test_a_large_response_keeps_its_admission_after_its_record_and_close_rejects
     tmp_path: Path, stream: bool
 ) -> None:
     async def run() -> None:
-        size = 16 * 1024 * 1024
+        size = 1024 * 1024
         provider = LargeProvider(size)
         async with TestServer(provider.app()) as provider_server:
             adapter = routing_adapter(tmp_path, str(provider_server.make_url("")).rstrip("/"), timeout_s=40)
@@ -178,6 +181,17 @@ def test_a_large_response_keeps_its_admission_after_its_record_and_close_rejects
 async def serve_large_response(
     app: web.Application, dispatcher: Dispatcher, provider: LargeProvider, stream: bool
 ) -> None:
+    transport: asyncio.Transport | None = None
+
+    async def limit_send_buffer(request: web.Request, response: web.StreamResponse) -> None:
+        nonlocal transport
+        if transport is None and request.path == CHAT_PATH:
+            transport = request.transport
+            assert transport is not None
+            transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
+            transport.set_write_buffer_limits(high=SEND_BUFFER_BYTES)
+
+    app.on_response_prepare.append(limit_send_buffer)
     # The lifecycle is a separate application: a Unix socket in production, loopback TCP in this test.
     async with (
         TestServer(app) as server,
@@ -200,15 +214,11 @@ async def serve_large_response(
         try:
             response = await asyncio.to_thread(client.send, LARGE_PROMPT, stream)
             assert response.status == 200
-            async with asyncio.timeout(30):
-                while True:
-                    records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
-                    status = await lifecycle_status()
-                    if records and status["active_requests"] == 1 and status["pending_writes"] == 0:
-                        break
-                    await asyncio.sleep(0.025)
+            async with asyncio.timeout(10):
+                while transport is None or transport.get_write_buffer_size() <= SEND_BUFFER_BYTES:
+                    await asyncio.sleep(0.01)
             # The record is durable, yet the request still holds its admission while its response is unsent.
-            await asyncio.sleep(0.25)
+            records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
             status = await lifecycle_status()
             assert (status["active_requests"], status["pending_writes"], len(records)) == (1, 0, 1)
             closed = await control.post(
@@ -230,6 +240,6 @@ async def serve_large_response(
             assert refused.status == 503
             assert client.connection.sock is first_socket
             assert provider.completions == 1
-            assert len(list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))) == 1
+            assert len(list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))) == 1
         finally:
             client.close()

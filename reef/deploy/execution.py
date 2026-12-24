@@ -11,7 +11,7 @@ from typing import Any
 
 from reef.core.errors import DeployConfigError
 from reef.deploy.process import ProcessWorker, RayProcessWorker
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
     ExecutorSettings,

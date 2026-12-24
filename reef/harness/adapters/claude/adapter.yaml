@@ -63,6 +63,9 @@ model:
 run:
   task:
     argv: ["-p", "{task}", "--output-format", "json", "--permission-mode", "auto", "--plugin-dir", "{root}/plugin"]
+    # claude --continue goes on with the last conversation of its working directory.
+    resume_argv:
+      ["-p", "--continue", "{task}", "--output-format", "json", "--permission-mode", "auto", "--plugin-dir", "{root}/plugin"]
     env:
       DISABLE_AUTOUPDATER: "1"
       DISABLE_UPDATES: "1"

@@ -8,16 +8,13 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from reef.control.recipe import RecipeConfigError, load_recipe
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.plugins import PluginConfigError
-from reef.train.harness_backend import HarnessAlgorithm
+from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
+from reef.evaluation.harness.settings import EvaluationSettings
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
-from reef.train.harness_backend.methods.ace import ACE
-from reef.train.harness_backend.methods.gepa import GEPA
-from reef.train.harness_backend.methods.meta_harness import MetaHarness
-from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
+from reef.train.harness_backend.settings import HarnessJobSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
@@ -26,10 +23,6 @@ METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
 @pytest.mark.parametrize(
     ("name", "method_class"),
     [
-        ("ace", ACE),
-        ("gepa", GEPA),
-        ("meta_harness", MetaHarness),
-        ("reasoning_bank", ReasoningBank),
         ("reefine", ReefineMethod),
     ],
 )
@@ -42,36 +35,35 @@ def test_each_built_in_name_resolves_to_its_method(name: str, method_class: type
     assert method_reference(BUILTIN_METHODS[name], setting="evolution.method").plugin_class is method_class
 
 
+def test_queued_harness_jobs_resolve_retired_references_without_changing_the_payload() -> None:
+    method = "reef.train.harness_backend.methods.reefine:ReefineMethod"
+    scorer = "reef.evaluation.harness:VerifierRewardScorer"
+
+    evaluation = {"tasks": ["math"], "scorer": scorer, "policy": "compare", "statistic": "mean"}
+    payload = HarnessJobSettings(
+        method={"module": method, "config": {"trial_timeout_s": 60}},
+        evaluation=EvaluationSettings.from_config(evaluation, setting="evolution.evaluation"),
+    ).to_json()
+
+    settings = HarnessJobSettings.of_parameters({"harness": payload})
+    algorithm = build_method(settings.method, setting="evolution.method")
+    assert isinstance(algorithm, ReefineMethod) and algorithm.trial_timeout_s == 60
+    assert isinstance(TaskScorer.from_setting(settings.evaluation.scorer, setting="scorer"), VerifierRewardScorer)
+    assert settings == HarnessJobSettings.of_parameters(
+        {"harness": payload, "objective": method, "algorithm_options": {"trial_timeout_s": 60}}
+    )
+    assert payload["method"] == {"module": method, "config": {"trial_timeout_s": 60}}
+    assert payload["evaluation"]["scorer"] == scorer
+
+
 def test_the_table_names_every_method_and_a_job_builds_a_method_by_its_name() -> None:
-    assert sorted(BUILTIN_METHODS) == ["ace", "gepa", "meta_harness", "reasoning_bank", "reefine"]
-    built = build_method({"module": "gepa", "config": {"minibatch_size": 2}}, setting="evolution.method")
-    assert type(built) is GEPA and built.settings.minibatch_size == 2
+    assert sorted(BUILTIN_METHODS) == ["reefine"]
+    built = build_method({"module": "reefine", "config": {"trial_timeout_s": 60}}, setting="evolution.method")
+    assert type(built) is ReefineMethod and built.trial_timeout_s == 60
     # A built method passes through, as a Python caller may give one.
     assert build_method(built, setting="evolution.method") is built
-    with pytest.raises(PluginConfigError, match=r"unknown evolution\.method 'meta-harness'; use one of: ace, gepa"):
-        method_reference("meta-harness", setting="evolution.method")
-
-
-def test_a_recipe_class_names_a_built_in_method_by_its_name() -> None:
-    class NamedMethod(HarnessEvolutionRecipe):
-        algorithm = "ace"
-
-    assert NamedMethod.section_defaults["evolution"]["method"] == {"module": "ace"}
-    with pytest.raises(TypeError, match="algorithm is a method's name or a HarnessAlgorithm class"):
-
-        class EmptyName(HarnessEvolutionRecipe):
-            algorithm = " "
-
-
-def test_a_recipe_that_names_no_built_in_method_is_refused_when_it_loads() -> None:
-    class Misspelled(HarnessEvolutionRecipe):
-        algorithm = "gepaa"
-
-    # A scenario loads the recipe when it mounts it, so the mount answers this error.
-    unknown = r"unknown evolution\.method 'gepaa'; use one of: ace, gepa, meta_harness, reasoning_bank, reefine"
-    for recipe_class, method in ((Misspelled, {}), (HarnessEvolutionRecipe, {"method": "gepaa"})):
-        with pytest.raises(RecipeConfigError, match=unknown):
-            load_recipe(recipe_class, {"evolution": {**method, "evaluation": {"policy": "none"}}}, {})
+    with pytest.raises(PluginConfigError, match=r"unknown evolution\.method 'reefine-2'; use one of: reefine"):
+        method_reference("reefine-2", setting="evolution.method")
 
 
 def test_the_files_that_the_methods_read_ship_in_the_wheel() -> None:

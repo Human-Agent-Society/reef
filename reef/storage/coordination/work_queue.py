@@ -1,6 +1,7 @@
 """Work queues: the one protocol through which control gives work to the samples, training and evaluation services.
 
-A producer adds a ``WorkItem``. A worker takes the oldest item it can take, holds a lease on it while it works,
+A producer submits ``NewWork``. The queue stores a ``WorkItem`` (see ``reef.core.work.queue``).
+A worker takes the oldest item it can take, holds a lease on it while it works,
 extends the lease, adds progress, and finishes or fails it. An item whose lease expires goes back to the queue,
 so another worker continues it. A worker that stops gives its items back (``give_back``); such an attempt does not
 count toward the attempts that the queue allows, so restarts of a service do not fail a long item. Readers find changes by ``changed_sequence``. The item ID is a function of the
@@ -12,8 +13,8 @@ Two fields order the work:
   when every earlier item with that key is final. The training jobs of one trainer use this.
 - A worker can take an item only at or after its ``available_at`` time. A polling item uses this to wait.
 
-A worker can also keep the log lines of each attempt of an item (``append_log``, ``read_log``). They go with the item
-when ``delete_final`` deletes it.
+A worker can also keep the log lines of each attempt of an item (``WorkQueue.logs``). They go with the item when
+``WorkQueue.maintenance`` deletes it.
 """
 
 from __future__ import annotations
@@ -24,27 +25,17 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue, require_text
+FairGroup = Literal["scenario", "id_prefix"]
+
+from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine
+from reef.protocol.base import JsonValue, ReefError, require_integer, require_text
 
 logger = logging.getLogger(__name__)
-
-#: The state of a work item. ``finished`` and ``failed`` are final.
-WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
-WORK_STATES: tuple[WorkState, ...] = ("queued", "assigned", "running", "finished", "failed")
-FINAL_STATES: frozenset[str] = frozenset({"finished", "failed"})
-HELD_STATES: frozenset[str] = frozenset({"assigned", "running"})
-#: The metadata key of a work item that a worker gave back because its work found no capacity of a service that it
-#: needs (``WorkQueue.give_back`` with ``deferred``): the number of such give-backs, a positive int. An item without
-#: the key, such as one that an earlier Reef gave back, has the count 0.
-DEFERRED_ATTEMPTS = "deferred_attempts"
-#: The metadata key of the run scope of the current attempt (``WorkQueue.take``, ``WorkItem.run_scope``): a JSON
-#: object ``{"attempt": the attempt count, "scope": a non-empty string}``. Only ``take`` writes it.
-RUN_SCOPE = "reef_worker_run_scope"
 
 
 class WorkConflictError(ReefError):
@@ -55,189 +46,109 @@ class WorkLeaseLostError(ReefError):
     """The worker no longer holds the lease of the item, so it must stop work on it."""
 
 
-@dataclass(frozen=True)
-class WorkItem:
-    """One item of work in a queue.
+class WorkLogs(ABC):
+    """The log lines of the attempts of the items in one store's work queues.
 
-    Values:
+    Values: the state is a finite set of ``WorkLogLine`` values. Each line belongs to one attempt (from 1) of one
+    item ``(queue, id)``, and no two lines of one attempt have the same ``number``. The lines of an item go when
+    ``WorkMaintenance.delete_final`` deletes the item.
 
-    - ``queue`` and ``id`` are non-empty strings; ``id`` is unique in its queue and is a function of the inputs.
-    - ``scenario`` names the scenario the work belongs to. ``kind`` is a non-empty string that workers filter on.
-    - ``payload`` is a JSON object, the input of the work.
-    - ``serial_key`` is None or a non-empty string (see the module docstring).
-    - ``available_at`` and ``created_at`` are finite times in seconds.
-    - ``started_at`` is None or a finite time: when a worker first took the item. It is None while
-      ``attempt_count`` is 0, and also for an item that a store took before it recorded this time.
-    - ``ended_at`` is a finite time set exactly when ``state`` is final: when the item finished or failed.
-    - ``state`` is one of ``WORK_STATES``. ``worker_id`` and ``lease_expires_at`` are set exactly when ``state`` is
-      ``assigned`` or ``running``.
-    - ``attempt_count`` is the number of times a worker took the item, an integer from 0.
-    - ``stopped_attempt_count`` is the number of those attempts that the worker gave back (``WorkQueue.give_back``),
-      because it stopped or because the work found no capacity, an integer from 0 to ``attempt_count``.
-    - ``progress`` is a tuple of JSON objects in the order a worker added them.
-    - ``result`` is set exactly when ``state`` is ``finished``; ``error`` is a non-empty string set exactly when
-      ``state`` is ``failed``, or the last retryable error of a ``queued`` item.
-    - The item's metadata holds facts outside its input payload. Readers can add annotations with write_metadata,
-      such as the experiment run for a training job. The store records retry counts for serving requests,
-      deferrals for lack of capacity, and the optional run scope of the current attempt.
-    - ``created_sequence`` and ``changed_sequence`` are positive integers; ``changed_sequence`` increases at each
-      change except lease-only extensions (``WorkQueue.extend_lease``).
-
-    Purpose: a ``WorkQueue`` makes it; workers read the payload and progress, and readers read the result, the
-    times and the metadata.
+    Purpose: a worker keeps the lines of the attempt that it runs (``append``, through ``reef.execution.work_logs``);
+    readers read them (``read``).
     """
 
-    queue: str
-    id: str
-    scenario: str
-    kind: str
-    payload: Mapping[str, JsonValue]
-    state: WorkState = "queued"
-    serial_key: str | None = None
-    available_at: float = 0.0
-    created_at: float = 0.0
-    started_at: float | None = None
-    ended_at: float | None = None
-    attempt_count: int = 0
-    stopped_attempt_count: int = 0
-    worker_id: str | None = None
-    lease_expires_at: float | None = None
-    progress: tuple[Mapping[str, JsonValue], ...] = ()
-    result: Mapping[str, JsonValue] | None = None
-    error: str | None = None
-    metadata: Mapping[str, JsonValue] = field(default_factory=dict)
-    created_sequence: int = 1
-    changed_sequence: int = 1
+    @abstractmethod
+    def append(
+        self,
+        queue: str,
+        item_id: str,
+        attempt: int,
+        lines: Sequence[WorkLogLine],
+        *,
+        created_sequence: int | None = None,
+    ) -> None:
+        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. A line whose number already exists
+        in the attempt keeps the stored line, so retrying a timed-out write is safe; the Data Service raises
+        ``WorkConflictError`` if the new line differs. A flush can follow completion. With a creation sequence, discard
+        lines for a deleted or replaced item.
+        """
 
-    def __post_init__(self) -> None:
-        for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
-            require_text(value, name)
-        if not isinstance(self.payload, Mapping):
-            raise TypeError("a work item's payload is a JSON object")
-        if self.state not in WORK_STATES:
-            raise ValueError(f"a work item's state is one of {WORK_STATES}, not {self.state!r}")
-        if self.serial_key is not None:
-            require_text(self.serial_key, "serial_key")
-        for time_value, name in ((self.available_at, "available_at"), (self.created_at, "created_at")):
-            if not is_finite_time(time_value):
-                raise ValueError(f"{name} is a finite time")
-        for optional_time, name in ((self.started_at, "started_at"), (self.ended_at, "ended_at")):
-            if optional_time is not None and not is_finite_time(optional_time):
-                raise ValueError(f"{name} is a finite time or None")
-        if isinstance(self.attempt_count, bool) or not isinstance(self.attempt_count, int) or self.attempt_count < 0:
-            raise ValueError("attempt_count is an integer from 0")
-        stopped = self.stopped_attempt_count
-        if isinstance(stopped, bool) or not isinstance(stopped, int) or not 0 <= stopped <= self.attempt_count:
-            raise ValueError("stopped_attempt_count is an integer from 0 to attempt_count")
-        if self.attempt_count == 0 and self.started_at is not None:
-            raise ValueError("a work item that no worker took has no started_at")
-        held = self.state in HELD_STATES
-        if (self.worker_id is not None) != held or (self.lease_expires_at is not None) != held:
-            raise ValueError("a work item has a worker and a lease exactly while it is assigned or running")
-        if (self.result is not None) != (self.state == "finished"):
-            raise ValueError("a work item has a result exactly when it finished")
-        if self.state == "failed" and not self.error:
-            raise ValueError("a failed work item has an error")
-        if self.state in ("finished", "assigned", "running") and self.error is not None:
-            raise ValueError("only a queued or failed work item carries an error")
-        if (self.ended_at is not None) != (self.state in FINAL_STATES):
-            raise ValueError("a work item has an ended_at exactly when it is final")
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("a work item's metadata is a JSON object")
-        if self.created_sequence < 1 or self.changed_sequence < self.created_sequence:
-            raise ValueError("sequences are positive and changed_sequence is not before created_sequence")
-
-    @property
-    def final(self) -> bool:
-        """Whether the item finished or failed. After that only its ``metadata`` changes, until its producer queues
-        it again (``WorkQueue.retry``)."""
-        return self.state in FINAL_STATES
-
-    @property
-    def run_scope(self) -> str | None:
-        """The local run scope recorded for this attempt, or None when its worker supplied none."""
-        recorded = self.metadata.get(RUN_SCOPE)
-        if isinstance(recorded, dict) and recorded.get("attempt") == self.attempt_count:
-            scope = recorded.get("scope")
-            if isinstance(scope, str) and scope:
-                return scope
-        return None
-
-    @property
-    def deferred_attempt_count(self) -> int:
-        """The number of the ``stopped_attempt_count`` attempts that a worker gave back because the work found no
-        capacity: ``metadata[DEFERRED_ATTEMPTS]``, or 0 without the key. The other give-backs are those of a worker
-        that stopped. Raise ``ValueError`` for a value that is no int from 0 to ``stopped_attempt_count``."""
-        count = self.metadata.get(DEFERRED_ATTEMPTS, 0)
-        if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= self.stopped_attempt_count:
-            raise ValueError(f"work item {self.queue}/{self.id} has an invalid {DEFERRED_ATTEMPTS} {count!r}")
-        return count
+    @abstractmethod
+    def read(
+        self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
+    ) -> tuple[WorkLogLine, ...]:
+        """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
+        order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
 
 
-def is_finite_time(value: object) -> bool:
-    """Whether ``value`` is a finite int or float that is not a bool: a time in seconds."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+#: The error of an item whose lease expired (``WorkMaintenance.requeue_expired``). A reader of a failed item compares
+#: its error with it to know that the item's last worker stopped holding it.
+LEASE_EXPIRED_ERROR = "the worker's lease expired"
 
 
-#: The most log lines that one attempt of a work item keeps.
-MAX_LOG_LINES = 2000
-#: The most characters of one log line's message.
-MAX_LOG_MESSAGE = 4096
+class WorkMaintenance(ABC):
+    """The two sweeps over all the queues of one store: return expired work, and delete old final items.
+
+    Values: an instance changes the items of the one ``WorkQueue`` that holds it (``WorkQueue.maintenance``). It
+    uses the attempt settings of that queue.
+
+    Purpose: a worker returns expired work before it takes an item (``requeue_expired``); control deletes old final
+    items (``delete_final``).
+    """
+
+    @abstractmethod
+    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
+        """Return each held item whose lease expired to ``queued``, or make it ``failed``, ended at ``now``, when it
+        has no attempts left; return the changed items. Each changed item has the error ``LEASE_EXPIRED_ERROR``."""
+
+    @abstractmethod
+    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
+        """Delete final items whose ``ended_at`` is before ``finished_before``, and their log lines; return how many
+        items. ``keep`` maps a queue to the IDs of its items that stay, for a caller that could not yet finish what
+        it does before an item goes.
+
+        A reader of a final item, such as the trainer of a job, reads it within the retention that control keeps,
+        so a deleted item is one that no reader needs.
+        Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
+        """
 
 
 @dataclass(frozen=True)
-class WorkLogLine:
-    """One log line of one attempt of a work item.
+class WorkBacklog:
+    """The open items of one queue at one moment, by whether a worker can take them.
 
-    Values: ``number`` is the line's position in the attempt, an integer from 0, unique in the attempt. ``at`` is
-    the finite time in seconds when the line was logged. ``level`` is the name of a ``logging`` level, such as
-    ``INFO``. ``logger`` is the name of the logger. ``message`` is the text, at most ``MAX_LOG_MESSAGE`` characters.
+    Values: ``ready``, ``waiting`` and ``held`` are ints from 0. Each item that is not final is in exactly one of them.
 
-    Purpose: a worker writes the lines of the attempt that it runs (``WorkQueue.append_log``); readers read them
-    (``WorkQueue.read_log``).
+    - ``ready`` items are those that ``WorkQueue.take`` can assign at that moment. No two of them have the same
+      ``serial_key``, so workers with enough free slots can hold all of them at once.
+    - ``waiting`` items are the other queued items: their ``available_at`` is later, or an earlier item with their
+      ``serial_key`` is not final.
+    - ``held`` items are ``assigned`` or ``running``. An item whose lease expired is held until a worker returns it
+      (``WorkMaintenance.requeue_expired``).
+
+    ``oldest_ready_age_seconds`` is the longest time that a ready item has been available, a finite number from 0. It
+    is None exactly when ``ready`` is 0.
+
+    Work that its producer holds back is not open and not counted, such as an evaluation rollout that waits for sandbox
+    capacity.
+
+    Purpose: ``WorkQueue.backlog`` makes it. A deployment reads it to choose its number of workers: ``ready + held`` is
+    the number of slots that have work now.
     """
 
-    number: int
-    at: float
-    level: str
-    logger: str
-    message: str
+    ready: int
+    waiting: int
+    held: int
+    oldest_ready_age_seconds: float | None
 
     def __post_init__(self) -> None:
-        if isinstance(self.number, bool) or not isinstance(self.number, int) or self.number < 0:
-            raise ValueError("a log line's number is an integer from 0")
-        if not is_finite_time(self.at):
-            raise ValueError("a log line's time is a finite time")
-        if len(self.message) > MAX_LOG_MESSAGE:
-            raise ValueError(f"a log line's message has at most {MAX_LOG_MESSAGE} characters")
-
-
-@dataclass(frozen=True)
-class NewWork:
-    """The inputs of ``WorkQueue.append``: an item that is not in a queue yet.
-
-    Values: as the same fields of ``WorkItem``; ``available_at`` None means at once.
-
-    Purpose: producers make it; ``append`` turns it into a queued ``WorkItem``.
-    """
-
-    queue: str
-    id: str
-    scenario: str
-    kind: str
-    payload: Mapping[str, JsonValue] = field(default_factory=dict)
-    serial_key: str | None = None
-    available_at: float | None = None
-
-    def __post_init__(self) -> None:
-        for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
-            require_text(value, name)
-        if not isinstance(self.payload, Mapping):
-            raise TypeError("a work item's payload is a JSON object")
-        if self.serial_key is not None:
-            require_text(self.serial_key, "serial_key")
-        if self.available_at is not None and not is_finite_time(self.available_at):
-            raise ValueError("available_at is a finite time or None")
+        for count, name in ((self.ready, "ready"), (self.waiting, "waiting"), (self.held, "held")):
+            require_integer(count, name, minimum=0)
+        age = self.oldest_ready_age_seconds
+        if (age is None) != (self.ready == 0):
+            raise ValueError("oldest_ready_age_seconds is None exactly when ready is 0")
+        if age is not None and (not math.isfinite(age) or age < 0):
+            raise ValueError("oldest_ready_age_seconds is a finite number from 0")
 
 
 class WorkQueue(ABC):
@@ -249,10 +160,11 @@ class WorkQueue(ABC):
     queue ``max_attempts[queue]`` times, or ``default_attempts`` times for a queue that ``max_attempts`` does not
     name; each is a positive int. An attempt that its worker gave back (``give_back``) is not one of these times.
 
+    ``logs`` keeps the log lines of the attempts. ``maintenance`` returns expired work and deletes old final items.
+
     Purpose: control and the services add work (``append``, ``request``); workers take, extend, progress, finish,
-    fail and give it back; any service returns expired work (``requeue_expired``); readers follow it (``read_changes``, ``read``)
-    and record facts about it (``write_metadata``); a producer queues a final item again (``retry``); control deletes
-    old final items (``delete_final``).
+    fail and give it back; readers follow it (``read_changes``, ``read``) and record facts about it
+    (``write_metadata``); a producer queues a final item again (``retry``).
 
     A held mutation requires an assigned or running item held by the given worker through the operation's time.
     With ``claim=None``, only the worker's lease and any supplied ``attempt`` constrain the mutation.
@@ -263,6 +175,10 @@ class WorkQueue(ABC):
 
     #: Store access failures that can also prevent cleanup after a queue operation failed.
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
+    #: The log lines of the attempts of the items.
+    logs: WorkLogs
+    #: The sweeps that return expired work and delete old final items.
+    maintenance: WorkMaintenance
 
     def __init__(
         self,
@@ -290,10 +206,23 @@ class WorkQueue(ABC):
         ended otherwise than by ``give_back``. The attempt that holds a held item counts."""
         return item.attempt_count - item.stopped_attempt_count < self.attempts_allowed(item.queue)
 
+    def current_time(self) -> float:
+        """The time that this queue compares ``available_at`` and the leases with, in seconds since the epoch.
+
+        A caller that delays an item adds the delay to this time, not to its own clock: the clocks of two hosts can
+        differ. Each operation uses it when its ``now`` is None. The default is this process's clock.
+        """
+        return time.time()
+
     @abstractmethod
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         """Add ``work`` as a queued item and return it. When an item with the same queue and ID exists, return it
         unchanged if its payload equals ``work.payload``, else raise ``WorkConflictError``."""
+
+    def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
+        """Add each item of ``works`` as ``append`` does and return the stored items in the same order."""
+        moment = self.current_time() if now is None else float(now)
+        return tuple(self.append(work, now=moment) for work in works)
 
     @abstractmethod
     def request(
@@ -310,21 +239,11 @@ class WorkQueue(ABC):
         """Ask for one run of the work that ``serial_key`` names; return the item that will do it.
 
         The items of ``serial_key`` share it, so they run one at a time, in order. An item reads the state that it
-        works on when it runs, so a queued item of ``queue`` with ``serial_key`` covers this request: return it,
-        with its ``available_at`` moved to this request's (``now`` when None) if that is earlier. Otherwise add a
+        works on when it runs. A queued coalescing item in the same queue, scenario, kind and serial key covers
+        this request; append-mode items never do. A ``data_sync`` item must also name the same payload owner.
+        Return a matching item with its ``available_at`` moved to this request's (``now`` when None) if earlier. Otherwise add a
         queued item with the ID ``<serial_key>:<n>``, where ``n`` is the store's next change sequence, which no
         earlier item used, and return it. The look and the add are one change, so two requests at once add one item.
-        """
-
-    @abstractmethod
-    def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
-        """Delete final items whose ``ended_at`` is before ``finished_before``; return how many. ``keep`` maps a
-        queue to the IDs of its items that stay, for a caller that could not yet finish what it does before an
-        item goes.
-
-        A reader of a final item, such as the trainer of a job, reads it within the retention that control keeps,
-        so a deleted item is one that no reader needs.
-        Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
         """
 
     @abstractmethod
@@ -336,12 +255,18 @@ class WorkQueue(ABC):
         *,
         now: float | None = None,
         run_scope: str | None = None,
+        fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
-        """Assign the queued item of ``queue`` that ``worker_id`` can take with the lowest ``created_sequence`` and
-        return it, or None when there is none.
+        """Assign a queued item of ``queue`` that ``worker_id`` can take and return it, or None when there is none.
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
-        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. The item becomes
+        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. With ``item_ids``,
+        its ``id`` must also be one of them. When ``fair_group``
+        is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
+        set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
+        or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
+        ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
         ``started_at`` becomes ``now`` when it has none, so it stays the time of the first take. A nonempty run_scope
         identifies the worker's local runs in this assignment (WorkItem.run_scope).
@@ -351,8 +276,9 @@ class WorkQueue(ABC):
     def extend_lease(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
-        """Set ``lease_expires_at = now + lease_seconds`` when ``worker_id`` holds the item, without changing
-        ``changed_sequence``; else raise ``WorkLeaseLostError``."""
+        """Set ``lease_expires_at`` to the later of its value and ``now + lease_seconds`` when ``worker_id`` holds the
+        item, without changing ``changed_sequence``; else raise ``WorkLeaseLostError``. So an extension never shortens
+        a lease, also when the clock was set back."""
 
     @abstractmethod
     def start(
@@ -405,10 +331,17 @@ class WorkQueue(ABC):
         now: float | None = None,
         attempt: int | None = None,
         claim: WorkItem | None = None,
+        metadata: Mapping[str, JsonValue] | None = None,
+        available_at: float | None = None,
+        requeue_at_back: bool = False,
     ) -> WorkItem:
         """End the held attempt with ``error``: the item becomes ``queued`` when ``retryable`` and it has attempts
-        left, else ``failed``, ended at ``now``. Raise ``WorkLeaseLostError`` unless ``worker_id`` holds the item
-        and, if specified, ``attempt`` equals its attempt count."""
+        left, else ``failed``, ended at ``now``. When requeued, ``available_at`` (a finite time) delays the next take
+        and ``requeue_at_back=True`` moves the item to the back of the queue order without changing
+        ``created_sequence``. ``metadata``
+        sets those keys in the same change, in either state, so no other end of the attempt sets them. The queue
+        reserves RUN_SCOPE for take: a ``metadata`` with it raises ValueError. Raise ``WorkLeaseLostError`` unless
+        ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt count."""
 
     @abstractmethod
     def give_back(
@@ -501,32 +434,6 @@ class WorkQueue(ABC):
         """
 
     @abstractmethod
-    def append_log(
-        self,
-        queue: str,
-        item_id: str,
-        attempt: int,
-        lines: Sequence[WorkLogLine],
-        *,
-        created_sequence: int | None = None,
-    ) -> None:
-        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. Each line's number is new in the
-        attempt. A flush can follow completion. With a creation sequence, discard lines for a deleted or replaced item.
-        """
-
-    @abstractmethod
-    def read_log(
-        self, queue: str, item_id: str, attempt: int, *, after: int = -1, limit: int = 500
-    ) -> tuple[WorkLogLine, ...]:
-        """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
-        order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
-
-    @abstractmethod
-    def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
-        """Return each held item whose lease expired to ``queued``, or make it ``failed``, ended at ``now``, when it
-        has no attempts left; return the changed items."""
-
-    @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         """The item, or None."""
 
@@ -549,8 +456,11 @@ class WorkQueue(ABC):
         return tuple(item if payload else replace(item, payload={}) for item in found if item is not None)
 
     @abstractmethod
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
-        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``."""
+    def read_changes(
+        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+    ) -> tuple[WorkItem, ...]:
+        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``.
+        Without ``payload``, each item has an empty payload, as for ``items``."""
 
     @abstractmethod
     def items(
@@ -560,11 +470,13 @@ class WorkQueue(ABC):
         scenario: str | None = None,
         kind: str | None = None,
         id_prefix: str | None = None,
+        states: Collection[str] | None = None,
         payload: bool = True,
     ) -> tuple[WorkItem, ...]:
         """The items of ``queue``, optionally of one scenario and kind, in ``created_sequence`` order. ``id_prefix``,
-        a non-empty string, keeps only the items whose ID starts with it; a store reads only those. Raise
-        ``ValueError`` for another ``id_prefix``.
+        a non-empty string, keeps only the items whose ID starts with it; a store reads only those. ``states``, a
+        non-empty collection of known work states, keeps only items in those states. Raise ``ValueError`` for another
+        ``id_prefix`` or ``states``.
 
         Without ``payload``, each item has an empty payload: a store does not read the stored payloads. A reader of
         the states or the results of many items asks for this, so the read does not grow with the payloads. Such an
@@ -597,14 +509,15 @@ class WorkQueue(ABC):
         state: str | None = None,
         before_sequence: int | None = None,
         limit: int = 50,
+        kind: str | None = None,
     ) -> tuple[WorkItem, ...]:
-        """Return up to ``limit`` items, newest first, of one scenario and optional state.
+        """Return up to ``limit`` items, newest first, of one scenario and optional state and kind.
 
         Exclude sequences at or above ``before_sequence`` when given. The limit is 1 to 1000;
         the cursor is positive. Raise ValueError for an invalid state, limit, or cursor.
         """
         check_page(state, before_sequence, limit)
-        rows = self.items(queue, scenario=scenario)
+        rows = self.items(queue, scenario=scenario, kind=kind)
         return tuple(
             item
             for item in reversed(rows)
@@ -612,18 +525,72 @@ class WorkQueue(ABC):
             and (before_sequence is None or item.created_sequence < before_sequence)
         )[:limit]
 
-    def counts(self, queue: str, *, scenario: str) -> Mapping[str, int]:
-        """Return each work state's non-negative item count for this queue and scenario, including zero counts."""
+    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
+        """Return each work state's non-negative item count for this queue and scenario, and of ``kind`` when given,
+        including zero counts."""
         counts: dict[str, int] = dict.fromkeys(WORK_STATES, 0)
-        for item in self.items(queue, scenario=scenario):
+        for item in self.items(queue, scenario=scenario, kind=kind, payload=False):
             counts[item.state] += 1
         return counts
+
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        """Count the open items of ``queue`` in every scenario, and of ``kinds`` only when given, at ``now``.
+
+        An item is ready exactly when ``take`` with its kind can assign it at ``now``, so the clock and the serial
+        order are those of ``take``. An earlier item of another kind also blocks its serial key. Without ``kinds``,
+        count every kind; an empty ``kinds`` counts nothing, as ``take`` takes nothing. Raise ``ValueError`` for a
+        string in place of a sequence. This default reads each open item without its payload; a store overrides it
+        with one query.
+        """
+        check_kinds(kinds)
+        moment = self.current_time() if now is None else float(now)
+        ready = waiting = held = 0
+        ages: list[float] = []
+        open_serial_keys: set[str] = set()
+        # In creation order, so an earlier open item of the same serial key comes first.
+        for item in self.items(queue, states=OPEN_STATES, payload=False):
+            blocked = item.serial_key in open_serial_keys
+            if item.serial_key is not None:
+                open_serial_keys.add(item.serial_key)
+            if kinds is not None and item.kind not in kinds:
+                continue
+            if item.state in HELD_STATES:
+                held += 1
+            elif blocked or item.available_at > moment:
+                waiting += 1
+            else:
+                ready += 1
+                ages.append(moment - item.available_at)
+        return WorkBacklog(
+            ready=ready, waiting=waiting, held=held, oldest_ready_age_seconds=max(ages) if ages else None
+        )
+
+
+def check_kinds(kinds: object) -> None:
+    """Raise ValueError for a string in place of a sequence of kinds (``WorkQueue.backlog``)."""
+    if isinstance(kinds, str):
+        raise ValueError("kinds is a sequence of kinds, not a string")
 
 
 def check_id_prefix(id_prefix: object) -> None:
     """Raise ValueError unless ``id_prefix`` is a non-empty string."""
     if not isinstance(id_prefix, str) or not id_prefix:
         raise ValueError("id_prefix must be a non-empty string")
+
+
+def check_states(states: object) -> tuple[str, ...]:
+    """Raise ValueError unless ``states`` is a non-empty collection of known work states."""
+    if isinstance(states, (str, bytes)) or not isinstance(states, Collection):
+        raise ValueError("states must be a non-empty collection of work states")
+    seen: list[str] = []
+    for state in states:
+        if not isinstance(state, str) or state not in WORK_STATES:
+            raise ValueError("unknown work state")
+        if state not in seen:
+            seen.append(state)
+    if not seen:
+        raise ValueError("states must be a non-empty collection of work states")
+    return tuple(seen)
 
 
 def check_prefix_state_counts(queue: str, scenario: str, kind: str, id_prefix: str, marker: str) -> None:
@@ -642,7 +609,7 @@ def check_page(state: str | None, before_sequence: int | None, limit: int) -> No
 
 
 def check_log_page(after: int, limit: int) -> None:
-    """Raise ValueError for ``after`` below -1 or ``limit`` outside 1 to 1000 (``WorkQueue.read_log``)."""
+    """Raise ValueError for ``after`` below -1 or ``limit`` outside 1 to 1000 (``WorkLogs.read``)."""
     if after < -1 or not 1 <= limit <= 1000:
         raise ValueError("after must be -1 or more and limit must be 1 to 1000")
 
@@ -706,26 +673,293 @@ class LeaseExtender:
                 wait_seconds = normal_wait_seconds
 
 
+@dataclass
+class LeaseEntry:
+    """One active work item managed by ``LeasePool``.
+
+    Values: ``token`` is a unique monotonically assigned integer key inside its ``LeasePool``; ``item`` is the
+    claimed ``WorkItem``; ``lease_lost`` is set when ``extend_lease`` raises ``WorkLeaseLostError``; ``next_due``
+    is the monotonic timestamp (seconds) for the next extension attempt; ``in_flight`` is True while a renewal
+    call for this entry is executing.
+    Purpose: ``LeasePool`` stores one entry per active item while ``extend()`` is open.
+    """
+
+    token: int
+    item: WorkItem
+    lease_lost: threading.Event
+    next_due: float
+    in_flight: bool = False
+
+
+@dataclass
+class RenewalDispatch:
+    """One scheduled lease renewal handed to ``ThreadPoolExecutor.submit``.
+
+    Values: ``entry`` is the ``LeaseEntry`` marked in flight. ``claimed`` becomes True once ``run_dispatch`` starts
+    executing. ``aborted`` becomes True if ``submit()`` raises before ``run_dispatch`` claims execution.
+    Purpose: ``LeasePool`` coordinates failure rollback so a raised ``submit()`` that still queued the callable
+    in CPython never double-decrements ``in_flight_count``.
+    """
+
+    entry: LeaseEntry
+    claimed: bool = False
+    aborted: bool = False
+
+
+class LeasePool:
+    """Extends the leases of all active items for one worker with bounded concurrent renewal I/O.
+
+    Values: ``queue`` holds the items; ``worker_id`` owns the leases; ``max_concurrency`` is a positive integer
+    capping simultaneous ``extend_lease`` calls (1 runs inline on the scheduler thread; > 1 dispatches to a
+    lazily created ``ThreadPoolExecutor`` of that size). ``lock`` and ``wakeup`` coordinate ``entries``,
+    ``in_flight_count``, ``thread``, and ``executor``. On transient errors other than ``WorkLeaseLostError``, an
+    entry retries after ``min(LEASE_RETRY_MAX_SECONDS, queue.lease_seconds / 10)`` seconds. On
+    ``WorkLeaseLostError``, ``entry.lease_lost`` is set and the entry leaves ``entries``. The scheduler thread
+    exits automatically whenever no entries are registered and no renewal is in flight, and restarts lazily on
+    later reuse.
+    Purpose: ``QueueWorker`` opens ``with self.lease_pool.extend(item) as lease_lost:`` for every claimed item
+    and calls ``close()`` during drain/stop.
+    """
+
+    def __init__(self, queue: WorkQueue, worker_id: str, *, max_concurrency: int = 1) -> None:
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be a positive integer, got {max_concurrency!r}")
+        self.queue = queue
+        self.worker_id = worker_id
+        self.max_concurrency = max_concurrency
+        self.lock = threading.Lock()
+        self.wakeup = threading.Condition(self.lock)
+        self.thread: threading.Thread | None = None
+        self.executor: ThreadPoolExecutor | None = None
+        self.entries: dict[int, LeaseEntry] = {}
+        self.in_flight_count = 0
+        self.next_token = 0
+
+    @contextmanager
+    def extend(self, item: WorkItem, *, wait_on_exit: bool = False) -> Iterator[threading.Event]:
+        """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost.
+
+        When ``wait_on_exit`` is True, exiting waits until any in-flight renewal call for ``item`` finishes so
+        a caller cannot release its worker slot while that item's renewal still occupies pool capacity.
+        """
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        with self.wakeup:
+            token = self.next_token
+            self.next_token += 1
+            entry = LeaseEntry(
+                token=token,
+                item=item,
+                lease_lost=threading.Event(),
+                next_due=time.monotonic() + normal_wait_seconds,
+            )
+            self.entries[token] = entry
+            if self.thread is None:
+                thread = threading.Thread(target=self.run, name=f"reef-leases-{self.worker_id}", daemon=True)
+                self.thread = thread
+                try:
+                    thread.start()
+                except BaseException:
+                    self.entries.pop(token, None)
+                    self.thread = None
+                    raise
+            self.wakeup.notify_all()
+        try:
+            yield entry.lease_lost
+        finally:
+            with self.wakeup:
+                self.entries.pop(token, None)
+                self.wakeup.notify_all()
+                if wait_on_exit:
+                    while entry.in_flight:
+                        self.wakeup.wait()
+
+    def close(self, *, timeout: float | None = None) -> bool:
+        """Wait for the scheduler thread and any in-flight renewals up to ``timeout`` seconds.
+
+        Returns True when no scheduler thread or renewal call remains active; returns False when the deadline
+        expires first while keeping state intact for a later cleanup call.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self.wakeup:
+            thread = self.thread
+            self.wakeup.notify_all()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            if deadline is None:
+                thread.join()
+            else:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        with self.wakeup:
+            if self.thread is thread:
+                self.thread = None
+            elif self.thread is not None and self.thread is not threading.current_thread():
+                # A concurrent ``extend()`` started a new scheduler: it owns the executor, so leave both.
+                return False
+            while self.in_flight_count > 0:
+                if deadline is None:
+                    self.wakeup.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return False
+                    self.wakeup.wait(timeout=remaining)
+            executor = self.executor
+            self.executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        return True
+
+    def renew(self, entry: LeaseEntry) -> None:
+        """Execute one renewal call for ``entry`` and update its schedule or loss flag."""
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        try:
+            with self.wakeup:
+                if entry.token not in self.entries:
+                    return
+            try:
+                self.queue.extend_lease(entry.item.queue, entry.item.id, self.worker_id, claim=entry.item)
+            except WorkLeaseLostError:
+                entry.lease_lost.set()
+                with self.wakeup:
+                    self.entries.pop(entry.token, None)
+            except Exception:
+                logger.exception("could not extend the lease of %s", entry.item.id)
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + retry_wait_seconds
+            else:
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + normal_wait_seconds
+        finally:
+            with self.wakeup:
+                entry.in_flight = False
+                self.in_flight_count -= 1
+                self.wakeup.notify_all()
+
+    def run_dispatch(self, dispatch: RenewalDispatch) -> None:
+        """Run one submitted renewal unless failure rollback already aborted it before start."""
+        with self.wakeup:
+            if dispatch.aborted:
+                return
+            dispatch.claimed = True
+        self.renew(dispatch.entry)
+
+    def run(self) -> None:
+        current = threading.current_thread()
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        detached: ThreadPoolExecutor | None = None
+        own_executor: ThreadPoolExecutor | None = None
+        try:
+            while True:
+                due: list[LeaseEntry] = []
+                executor: ThreadPoolExecutor | None = None
+                need_executor = False
+                with self.wakeup:
+                    if not self.entries and self.in_flight_count == 0:
+                        if self.thread is current:
+                            self.thread = None
+                        detached = self.executor
+                        self.executor = None
+                        break
+                    if not self.entries:
+                        self.wakeup.wait()
+                        continue
+                    now = time.monotonic()
+                    waiting_entries = [entry for entry in self.entries.values() if not entry.in_flight]
+                    if not waiting_entries:
+                        self.wakeup.wait()
+                        continue
+                    earliest = min(entry.next_due for entry in waiting_entries)
+                    if earliest > now:
+                        self.wakeup.wait(timeout=earliest - now)
+                        continue
+                    for entry in waiting_entries:
+                        if entry.next_due <= now:
+                            entry.in_flight = True
+                            self.in_flight_count += 1
+                            due.append(entry)
+                    if self.max_concurrency > 1 and due:
+                        if self.executor is None:
+                            need_executor = True
+                        else:
+                            executor = self.executor
+                if need_executor:
+                    try:
+                        created = ThreadPoolExecutor(
+                            max_workers=self.max_concurrency,
+                            thread_name_prefix=f"reef-lease-io-{self.worker_id}",
+                        )
+                    except Exception:
+                        logger.exception("could not create lease renewal executor for %s", self.worker_id)
+                        retry_due = time.monotonic() + retry_wait_seconds
+                        with self.wakeup:
+                            for entry in due:
+                                entry.in_flight = False
+                                self.in_flight_count -= 1
+                                if entry.token in self.entries:
+                                    entry.next_due = retry_due
+                            self.wakeup.notify_all()
+                        continue
+                    extra: ThreadPoolExecutor | None = None
+                    with self.wakeup:
+                        if self.executor is None:
+                            self.executor = created
+                            own_executor = created
+                            executor = created
+                        else:
+                            executor = self.executor
+                            extra = created
+                    if extra is not None:
+                        extra.shutdown(wait=False)
+                if executor is None:
+                    for entry in due:
+                        self.renew(entry)
+                else:
+                    for entry in due:
+                        dispatch = RenewalDispatch(entry=entry)
+                        try:
+                            executor.submit(self.run_dispatch, dispatch)
+                        except Exception:
+                            logger.exception("could not schedule lease renewal for %s", entry.item.id)
+                            with self.wakeup:
+                                if not dispatch.claimed:
+                                    dispatch.aborted = True
+                                    entry.in_flight = False
+                                    self.in_flight_count -= 1
+                                    if entry.token in self.entries:
+                                        entry.next_due = time.monotonic() + retry_wait_seconds
+                                    self.wakeup.notify_all()
+        finally:
+            with self.wakeup:
+                if self.thread is current:
+                    self.thread = None
+                if detached is None and own_executor is not None and self.executor is own_executor:
+                    detached = self.executor
+                    self.executor = None
+                self.wakeup.notify_all()
+            if detached is not None:
+                detached.shutdown(wait=False)
+
+
 __all__ = [
-    "DEFERRED_ATTEMPTS",
-    "FINAL_STATES",
-    "HELD_STATES",
+    "LEASE_EXPIRED_ERROR",
     "LEASE_RETRY_MAX_SECONDS",
-    "MAX_LOG_LINES",
-    "MAX_LOG_MESSAGE",
-    "RUN_SCOPE",
-    "WORK_STATES",
-    "JsonValue",
+    "FairGroup",
+    "LeaseEntry",
     "LeaseExtender",
-    "NewWork",
+    "LeasePool",
+    "WorkBacklog",
     "WorkConflictError",
-    "WorkItem",
     "WorkLeaseLostError",
-    "WorkLogLine",
+    "WorkLogs",
+    "WorkMaintenance",
     "WorkQueue",
-    "WorkState",
+    "check_kinds",
     "check_log_page",
     "check_page",
+    "check_states",
     "clock",
-    "is_finite_time",
 ]

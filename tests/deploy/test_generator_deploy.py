@@ -7,16 +7,17 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.support.proposing_generator import GENERATOR_URL, generated_task_recipe, tinker_deployment
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
+from reef.core.errors import DeployConfigError
 from reef.deploy import generator_process as generator_main
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.generator import GeneratorSettings, attach_generator_process, generator_process_definition
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.scenario_cli import recipe_object
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings, select_executor
-from reef.samples.generator import HarborChecks, ReefGeneratorRollouts
+from reef.samples.generator.server import HarborChecks, ReefGeneratorRollouts
 
 pytestmark = pytest.mark.unit
 
@@ -131,44 +132,47 @@ def test_the_generator_carries_the_designer_model_when_the_section_names_one(
     assert built.designer_model is None
 
 
-def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_generator(
+def test_a_generator_section_and_a_mounted_recipe_select_the_task_generator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("REEF_TOKEN", "t")
     monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
-    monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
-    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
-    resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
+    resolved, _ = resolve_deployment_config(tinker_deployment(tmp_path), None, tmp_path / "serve.yaml")
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
     # The scenario that trains mounts the recipe file beside the deployment file.
-    settings = mounted_recipe_settings(recipe_object(example.with_name("recipe.yaml")))
-    assert settings.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    recipe_file = tmp_path / "recipe.yaml"
+    recipe_file.write_text(yaml.safe_dump(generated_task_recipe()))
+    settings = mounted_recipe_settings(recipe_object(recipe_file))
+    assert settings.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
     assert pipeline["jobs"]["config"]["buffer-size"] == 2
     # Tinker rolls each task job out itself, with the recipe's rollout job parameter.
     assert settings.recipe_config["job_parameters"]["rollout"]["rollouts_per_task"] == 4
     assert pipeline["samples"]["config"]["rounds"] == 20
-    generator = pipeline["samples"]["config"]["generator"]
-    assert generator["module"] == "recipes.beta.spade:SpadeTaskGenerator"
-    assert "state_dir" not in generator["config"], "the generator keeps its state in the task store"
+    assert pipeline["samples"]["config"]["generator"] == {
+        "module": "tests.support.proposing_generator:ProposingGenerator",
+        "config": {"generator_url": GENERATOR_URL, "count": 1},
+    }
 
 
 @pytest.mark.parametrize(
-    ("upstream_api", "generator", "designer_api"),
+    ("inference", "generator", "designer_api"),
     [
-        ("openai", {}, "openai"),
-        ("responses", {}, "responses"),
-        ("responses", {"designer-api": "openai"}, "openai"),
-        ("responses", {"designer-url": "http://127.0.0.1:9000"}, "openai"),
+        ({"upstream-api": "openai"}, {}, "openai"),
+        ({"upstream-api": "responses"}, {}, "responses"),
+        ({"upstream-api": "responses"}, {"designer-api": "openai"}, "openai"),
+        ({"upstream-api": "responses"}, {"designer-url": "http://127.0.0.1:9000"}, "openai"),
+        # The designer options of a file with this list are fields of Chat Completions.
+        ({"upstream-apis": ["responses", "openai"]}, {"designer-options": {"reasoning_effort": "none"}}, "openai"),
+        ({"upstream-apis": ["responses"]}, {}, "responses"),
     ],
 )
 def test_the_designer_asks_in_the_api_the_section_names_or_the_upstreams(
-    tmp_path: Path, upstream_api: str, generator: dict[str, str], designer_api: str
+    tmp_path: Path, inference: dict[str, object], generator: dict[str, object], designer_api: str
 ) -> None:
     deployment = {
         "reef": {"host": "127.0.0.1", "port": 8900},
-        "inference": {"upstream-url": "http://localhost:8000", "upstream-api": upstream_api},
+        "inference": {"upstream-url": "http://localhost:8000", **inference},
         "generator": {"tasks-root": str(tmp_path / "tasks"), **generator},
     }
     resolved, _ = resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

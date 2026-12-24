@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from tests.support.polling import written_pid
+from tests.support.polling import became_true, written_pid
 
 from reef.execution import owner_guard
 
@@ -41,14 +41,15 @@ def start_guard(*options: str) -> tuple[subprocess.Popen[bytes], int]:
 
 def gone(pid: int) -> bool:
     """Whether ``pid`` names no process within 5 s; a process that init has not reaped yet still counts."""
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+
+    def exited() -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        time.sleep(0.02)
-    return False
+        return False
+
+    return became_true(exited, timeout_seconds=5.0, interval_seconds=0.02)
 
 
 def test_a_closed_owner_pipe_kills_a_command_that_ignores_sigterm_after_the_grace(tmp_path: Path) -> None:
@@ -103,7 +104,14 @@ def test_the_guard_exits_with_the_status_of_a_command_that_exits(exit_code: int,
 
 def test_retire_group_after_exit_stops_a_descendant_that_outlives_the_command(tmp_path: Path) -> None:
     pid_file = tmp_path / "pid"
-    script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {STUBBORN!r}, {str(pid_file)!r}])\n"
+    # The guard ends the group 0.1 s after the command: the command stays until its descendant runs.
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+        f"subprocess.Popen([sys.executable, '-c', {STUBBORN!r}, str(pid_file)])\n"
+        "while not (pid_file.exists() and pid_file.read_text()):\n"
+        "    time.sleep(0.01)\n"
+    )
     guard, owner = start_guard(
         "--grace-seconds", "0.1", "--retire-group-after-exit", "--", sys.executable, "-c", script
     )
@@ -127,3 +135,32 @@ def test_stop_on_signal_retires_the_group_when_the_guard_is_terminated(tmp_path:
         assert gone(command)
     finally:
         os.close(owner)
+
+
+def test_fast_exit_wakes_immediately_on_sigchld_without_polling_floor() -> None:
+    read_fd, write_fd = os.pipe()
+    driver = (
+        "import importlib.util, sys, time\n"
+        f"spec = importlib.util.spec_from_file_location('owner_guard', {str(owner_guard.SCRIPT)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod.CHECK_SECONDS = 5.0\n"
+        "started = time.monotonic()\n"
+        f"code = mod.main([{str(read_fd)!r}, '--', sys.executable, '-c', 'pass'])\n"
+        "print(f'{code}:{time.monotonic() - started:.4f}')\n"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", driver],
+            pass_fds=(read_fd,),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    code_text, elapsed_text = result.stdout.strip().split(":", 1)
+    assert int(code_text) == 0
+    assert float(elapsed_text) < 2.0

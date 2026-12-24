@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import stat
 import sys
+import threading
+import time
 import types
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import pytest
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
+from botocore.exceptions import ClientError
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
-from reef.artifact import (
+from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.files import DirectoryFiles, directory_checksum
+from reef.artifact.sources import (
     REFERENCE_FILE,
-    ArtifactSourceError,
     ArtifactSourceReader,
     ArtifactSources,
-    DirectoryFiles,
     DownloadedSnapshot,
     FileReader,
     HuggingFaceReader,
@@ -27,7 +36,6 @@ from reef.artifact import (
     HuggingFaceRevisionFiles,
     S3Reader,
     SourceFiles,
-    directory_checksum,
     model_directory,
     read_reference,
 )
@@ -153,11 +161,13 @@ def test_a_uri_goes_to_the_reader_of_its_scheme() -> None:
 class FakeS3Client:
     """An S3 client over ``objects``, keys to bytes; ``fail`` makes every call raise ``ClientError``."""
 
-    def __init__(self, objects: dict[str, bytes], error: type[Exception]) -> None:
+    def __init__(self, objects: dict[str, bytes]) -> None:
         self.objects = objects
-        self.error = error
         self.fail = False
         self.downloads: list[str] = []
+
+    def refuse(self, operation: str) -> None:
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "access denied"}}, operation)
 
     def get_paginator(self, name: str) -> Any:
         client = self
@@ -165,7 +175,7 @@ class FakeS3Client:
         class Paginator:
             def paginate(self, **query: str) -> list[dict[str, Any]]:
                 if client.fail:
-                    raise client.error("access denied")
+                    client.refuse("ListObjectsV2")
                 keys = sorted(key for key in client.objects if key.startswith(query["Prefix"]))
                 contents = [{"Key": key, "ETag": f'"{key}-etag"', "Size": len(client.objects[key])} for key in keys]
                 return [{"Contents": contents}]
@@ -175,27 +185,25 @@ class FakeS3Client:
     def get_object(self, **request: str) -> dict[str, Any]:
         # boto3 names the request's fields Bucket and Key.
         self.downloads.append(request["Key"])
-        return {"Body": types.SimpleNamespace(read=lambda: self.objects[request["Key"]])}
+        return {"Body": io.BytesIO(self.objects[request["Key"]])}
 
-    def download_file(self, bucket: str, key: str, filename: str) -> None:
+    def download_file(self, bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
         if self.fail:
-            raise self.error("access denied")
+            self.refuse("GetObject")
         self.downloads.append(key)
         Path(filename).write_bytes(self.objects[key])
 
 
 @pytest.fixture
 def s3(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeS3Client, list[str | None]]:
-    class ClientError(Exception):
-        pass
-
-    client = FakeS3Client({}, ClientError)
+    client = FakeS3Client({})
     endpoints: list[str | None] = []
-    boto3 = types.SimpleNamespace(client=lambda service, endpoint_url: endpoints.append(endpoint_url) or client)
-    exceptions = types.SimpleNamespace(BotoCoreError=OSError, ClientError=ClientError)
-    monkeypatch.setitem(sys.modules, "boto3", boto3)
-    monkeypatch.setitem(sys.modules, "botocore", types.SimpleNamespace(exceptions=exceptions))
-    monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions)
+
+    def open_client(service: str, endpoint_url: str | None, config: Config) -> FakeS3Client:
+        endpoints.append(endpoint_url)
+        return client
+
+    monkeypatch.setattr(boto3, "client", open_client)
     return client, endpoints
 
 
@@ -223,6 +231,178 @@ def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> No
         reader.open("s3://bucket/models/a")
     with pytest.raises(ArtifactSourceError, match="access denied"):
         copied(files, tmp_path / "failed")
+
+
+@pytest.mark.unit
+def test_a_failed_s3_download_stops_the_others_before_it_raises(tmp_path: Path, s3, monkeypatch) -> None:
+    client, _ = s3
+    client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
+    download_file = client.download_file
+    running: set[str] = set()
+    another_runs, failed = threading.Event(), threading.Event()
+
+    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
+        if key == "set/000":
+            assert another_runs.wait(10), "one download runs at a time"
+            failed.set()
+            client.refuse("GetObject")
+        running.add(key)
+        another_runs.set()
+        assert failed.wait(10)
+        # The import sees the failure during this time, and must still wait for this file.
+        time.sleep(0.05)
+        download_file(bucket, key, filename, **options)
+        running.remove(key)
+
+    monkeypatch.setattr(client, "download_file", download)
+    files = S3Reader.from_config({}).open("s3://bucket/set")
+    with pytest.raises(ArtifactSourceError, match=r"failed to read set/000 of s3://bucket/set: .*access denied"):
+        copied(files, tmp_path / "copy")
+    assert running == set()
+    assert 1 <= len(client.downloads) < 999
+
+
+@pytest.mark.unit
+def test_an_interrupt_stops_the_s3_downloads(tmp_path: Path, s3, monkeypatch) -> None:
+    client, _ = s3
+    client.objects = {f"set/{number:03d}": b"x" for number in range(1000)}
+    download_file = client.download_file
+
+    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
+        time.sleep(0.01)
+        download_file(bucket, key, filename, **options)
+
+    def interrupted_wait(downloads: object, return_when: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(client, "download_file", download)
+    monkeypatch.setattr("reef.artifact.sources.wait", interrupted_wait)
+    with pytest.raises(KeyboardInterrupt):
+        copied(S3Reader.from_config({}).open("s3://bucket/set"), tmp_path / "copy")
+    assert len(client.downloads) < 1000
+
+
+class S3Server(ThreadingHTTPServer):
+    """An HTTP server that answers boto3 as S3 does for ``objects``, keys to bytes, in every bucket. It ends the
+    data of a key in ``cut`` early, each time, and answers with another part of a key in ``shifted`` than asked."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), S3Handler)
+        self.objects: dict[str, bytes] = {}
+        self.cut: set[str] = set()
+        self.shifted: set[str] = set()
+
+
+class S3Handler(BaseHTTPRequestHandler):
+    server: S3Server
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        request = urlsplit(self.path)
+        query = parse_qs(request.query)
+        if "list-type" in query:
+            contents = "".join(
+                f"<Contents><Key>{key}</Key><Size>{len(data)}</Size><ETag>&quot;{len(data)}&quot;</ETag></Contents>"
+                for key, data in sorted(self.server.objects.items())
+                if key.startswith(query["prefix"][0])
+            )
+            self.answer(200, f"<ListBucketResult>{contents}</ListBucketResult>".encode())
+            return
+        key = request.path.split("/", 2)[2]
+        data = self.server.objects[key]
+        if "Range" in self.headers:
+            start, last = self.headers["Range"].removeprefix("bytes=").split("-")
+            first = int(start) + (key in self.server.shifted)
+            part = data[first : int(last or len(data)) + 1]
+            self.answer(206, part, {"Content-Range": f"bytes {first}-{first + len(part) - 1}/{len(data)}"})
+        else:
+            self.answer(200, data, cut=key in self.server.cut)
+
+    def answer(self, status: int, data: bytes, headers: Mapping[str, str] | None = None, cut: bool = False) -> None:
+        self.send_response(status)
+        for name, value in {"Content-Length": str(len(data)), "ETag": f'"{len(data)}"', **(headers or {})}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data[:-1] if cut else data)
+            self.close_connection = cut
+
+
+@pytest.fixture
+def s3_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION"):
+        monkeypatch.setenv(name, "test")
+    with S3Server() as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        yield server
+        server.shutdown()
+        thread.join()
+
+
+@pytest.mark.unit
+def test_boto3_copies_small_and_large_objects(tmp_path: Path, s3_server: S3Server) -> None:
+    # boto3 downloads an object from 8 MiB on in parts.
+    small = {f"task-{number}/task.toml": str(number).encode() for number in range(40)}
+    contents = {**small, "empty": b"", "weights.bin": bytes(range(256)) * (36 << 10)}
+    s3_server.objects = {f"set/{path}": data for path, data in contents.items()}
+    reader = S3Reader(f"http://127.0.0.1:{s3_server.server_port}")
+    copy = copied(reader.open("s3://bucket/set"), tmp_path / "copy")
+    assert {path: (copy / path).read_bytes() for path in tree(copy)} == contents
+
+    # The errors of boto3 for another part and for data that ends early are no BotoCoreError and no ClientError.
+    s3_server.shifted = {"set/weights.bin"}
+    with pytest.raises(ArtifactSourceError, match=r"failed to read set/weights\.bin of s3://bucket/set"):
+        copied(reader.open("s3://bucket/set"), tmp_path / "shifted")
+    s3_server.cut = {"set/task-7/task.toml"}
+    s3_server.objects["set/task-7/task.toml"] = b"cut"
+    with pytest.raises(ArtifactSourceError, match=r"failed to read set/task-7/task\.toml of s3://bucket/set"):
+        copied(reader.open("s3://bucket/set"), tmp_path / "failed")
+
+
+@pytest.mark.unit
+def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> None:
+    client, _ = s3
+    payload = b"0123456789abcdef" * 100
+    client.objects = {"models/a/weights.safetensors": payload}
+    read_sizes: list[int | None] = []
+    closed = False
+
+    class ChunkedBody:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.offset = 0
+
+        def read(self, size: int | None = None) -> bytes:
+            assert size is not None and size > 0, "sha256 must stream with bounded reads"
+            read_sizes.append(size)
+            chunk = self.data[self.offset : self.offset + min(size, 128)]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    real_get_object = client.get_object
+
+    def streaming_get_object(**request: str) -> dict[str, Any]:
+        real_get_object(**request)
+        return {"Body": ChunkedBody(payload)}
+
+    client.get_object = streaming_get_object  # type: ignore[method-assign]
+    files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
+    assert closed is True
+    assert len(read_sizes) > 1 and all(size == 1 << 20 for size in read_sizes)
 
 
 @pytest.mark.unit

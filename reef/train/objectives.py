@@ -14,8 +14,8 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeVar
 
-from reef.core.job_data import JobData, trajectories
-from reef.core.plugins import import_plugin_class
+from reef.core.plugins import class_reference, import_plugin_class
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import StepScheduling
 
 
@@ -70,7 +70,7 @@ class WeightAlgorithm:
     #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
     rollout_unit: Literal["sample", "comparison_set"] = "sample"
     #: How many artifacts the data of a job may lag behind the served one: a non-negative int, or None for data of
-    #: any age. 0 trains only the data of the served artifact: an on-policy loss. The samples service marks the
+    #: any age. 0 trains only the data of the served artifact: an on-policy loss. Control marks the
     #: samples past the bound stale (``reef.samples.staleness.lags_behind``), and no job trains them. A recipe file
     #: sets another bound as ``recipe.algorithm.max-artifact-lag``.
     max_artifact_lag: ClassVar[int | None] = 0
@@ -120,11 +120,6 @@ def next_steps(state: Mapping[str, Any]) -> int:
 
 #: What a recipe's ``algorithm`` attribute holds: no algorithm, a built-in name or a reference, or its classes.
 AlgorithmDeclaration = None | str | type[WeightAlgorithm] | tuple[type[WeightAlgorithm], ...]
-
-
-def class_reference(declared: type) -> str:
-    """The ``package.module:Name`` reference of a class, by which another process imports it."""
-    return f"{declared.__module__}:{declared.__qualname__}"
 
 
 def declared_classes(algorithm: AlgorithmDeclaration) -> dict[str, type[WeightAlgorithm]]:

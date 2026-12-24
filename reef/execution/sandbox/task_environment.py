@@ -28,15 +28,25 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from reef.execution.sandbox.prepared_images import PreparedImage, PreparedImageJson, TaskImages
+from reef.core.values import strict_json_object
+from reef.core.work.images import PreparedImage, PreparedImageJson
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in
 #: ``REMOTE_TASK_ENVIRONMENTS``.
 HARBOR_TASK_ENVIRONMENTS: tuple[str, ...] = ("docker", *REMOTE_TASK_ENVIRONMENTS)
-#: The top level names that Harbor's e2b environment imports from the e2b package (harbor 0.25.0,
-#: ``harbor/environments/e2b.py`` lines 32 to 39); without one of them Harbor marks the environment missing.
-HARBOR_E2B_NAMES = ("ALL_TRAFFIC", "AsyncSandbox", "AsyncTemplate", "FileType", "SandboxNetworkOpts", "Template")
+#: The top level names that Harbor's e2b environment imports from the e2b package (Harbor 0.30.0,
+#: ``harbor/environments/e2b.py``); without one of them Harbor marks the environment missing.
+HARBOR_E2B_NAMES = (
+    "ALL_TRAFFIC",
+    "AsyncSandbox",
+    "AsyncTemplate",
+    "FileType",
+    "PtySize",
+    "SandboxNetworkOpts",
+    "Template",
+)
 DOCKER_PROBE_TIMEOUT_S = 5.0
 #: Harbor's time limits for a task whose ``task.toml`` names none, in seconds.
 HARBOR_BUILD_TIMEOUT_S = 600
@@ -44,17 +54,20 @@ HARBOR_VERIFIER_TIMEOUT_S = 600
 #: What a cloud sandbox of a trial lives beyond the time limits that ``environment_config`` adds up: the agent's setup
 #: within Harbor's default limit, and the file transfers.
 SANDBOX_LIFETIME_MARGIN_S = 3600
-#: Harbor's default lifetime of an E2B and of a Modal sandbox, in seconds; a lifetime Reef computes is never longer.
+#: Reef's maximum lifetime of an E2B or Modal sandbox, in seconds; a lifetime Reef computes is never longer.
 SANDBOX_LIFETIME_MAX_S = 24 * 60 * 60
 #: The lifetime of the Modal sandbox of a trial whose agent has no time limit, in seconds.
 MODAL_SANDBOX_DEFAULT_S = 2 * 60 * 60
 #: E2B trial environment stored in Harbor configurations. It deletes the sandbox at its timeout.
-HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment"
+HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b.trial:E2BTrialEnvironment"
+#: The variable that names the E2B trial environment of a process, as ``module:Class``, in place of
+#: ``HARBOR_E2B_ENVIRONMENT`` (``e2b_trial_environment``).
+E2B_TRIAL_ENVIRONMENT_VARIABLE = "REEF_E2B_TRIAL_ENVIRONMENT"
 #: Modal trial environment stored in Harbor configurations. It reports capacity refusals as Reef sandbox errors.
 HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
 #: The variable of a training process that names the manifest of its tasks' prepared images
 #: (``task_images_from_environ``).
-TASK_IMAGES_VARIABLE = "REEF_AGENTENV_TASK_IMAGES"
+TASK_IMAGES_VARIABLE = "REEF_TASK_IMAGES"
 
 
 class ReadinessProbe(ABC):
@@ -314,12 +327,82 @@ class HarborEnvironmentConfig(TypedDict):
     kwargs: NotRequired[dict[str, bool | int | str | list[PreparedImageJson]]]
 
 
+def trial_import_path(environment: str) -> str | None:
+    """The trusted environment override used for both preflight and Harbor trials."""
+    if environment == "e2b":
+        return e2b_trial_environment(os.environ)
+    if environment == "modal":
+        return HARBOR_MODAL_ENVIRONMENT
+    return None
+
+
+def package_source(environment: str) -> str:
+    """Deployment grant for this environment. A missing grant disables packages, including retries."""
+    grants = strict_json_object(os.environ.get("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"catalog"}').encode())
+    source = grants.get(checked_task_environment(environment))
+    if not isinstance(source, str) or source not in ("workspace", "catalog"):
+        raise ValueError(f"this deployment does not authorize Harbor packages on {environment}")
+    return source
+
+
+def package_capabilities(environment: str) -> dict[str, str | bool]:
+    """Static deployment checks for the default task environment. No package, trial or model is opened."""
+    try:
+        source = package_source(environment)
+    except ValueError:
+        source = "disabled"
+
+    def accepts(*, compose: bool, task: bool = False) -> bool:
+        if source == "disabled":
+            return False
+        try:
+            package_needs_overlay(environment, compose=compose, task_compose=task)
+        except ValueError:
+            return False
+        return True
+
+    return {
+        "source": source,
+        "standalone": accepts(compose=False),
+        "services": accepts(compose=True),
+        "task_services": accepts(compose=True, task=True),
+    }
+
+
+def package_needs_overlay(environment: str, *, compose: bool, task_compose: bool = False) -> bool:
+    """Check provider restrictions before startup and return whether the agent needs a Compose file.
+
+    Harbor validates instance capabilities when it constructs the actual environment. For a standalone
+    ACP agent Docker still needs the internal network definition, since it cannot switch a public
+    container to offline mode. Other providers must enforce the offline policy through BaseEnvironment.
+    """
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.environment_type import EnvironmentType
+
+    try:
+        provider = EnvironmentFactory.get_environment_class(
+            EnvironmentType(environment), trial_import_path(environment)
+        )
+    except (ImportError, AttributeError, TypeError) as exc:
+        raise ValueError(f"the Harbor environment for {environment} is unavailable") from exc
+    check = getattr(provider, "validate_harbor_package", None)
+    if check is not None:
+        check(compose=compose or task_compose)
+    if task_compose:
+        # Native Compose support alone does not tell Harbor to use the checked project in place of the raw task.
+        supports = getattr(provider, "supports_harbor_task_services", None)
+        if not callable(supports) or supports() is not True:
+            raise ValueError("this environment cannot combine a Harbor package with task services")
+    return compose or task_compose or environment == "docker"
+
+
 def environment_config(
     environment: str,
     task_path: Path,
     agent: Mapping[str, object] | None = None,
     *,
     builds_templates: bool = True,
+    offline_agent: bool = False,
     prepared_images: Sequence[PreparedImage] = (),
 ) -> HarborEnvironmentConfig:
     """The Harbor environment config of a trial of the task ``task_path`` in the Harbor environment type
@@ -341,6 +424,7 @@ def environment_config(
     - ``import_path`` on ``modal``: ``HARBOR_MODAL_ENVIRONMENT``, Harbor's Modal environment whose sandbox creation
       raises Reef's sandbox errors for Modal's refusals (:mod:`reef.execution.sandbox.modal.trial`). That
       class is a ``modal`` environment too.
+    - ``kwargs.offline_agent`` on ``modal`` enables network policy changes for standalone ACP.
     - ``kwargs.builds_templates`` on ``e2b``: False when ``builds_templates`` is false. Harbor gives it to the class of
       the trial's environment and of each of its separate verifier environments.
     - ``kwargs.prepared_images`` and ``kwargs.task_directory`` on ``e2b``, when ``prepared_images`` is not empty: the
@@ -358,10 +442,10 @@ def environment_config(
       the sandbox when the trial ends. This lifetime ends the sandbox of a trial whose process was killed, which no
       one stops.
     - When the agent has no time limit, no other time limit counts. On ``modal``, ``kwargs.sandbox_timeout_secs`` is
-      ``MODAL_SANDBOX_DEFAULT_S``. On ``e2b``, the config holds no lifetime, and the sandbox keeps Harbor's default.
+      ``MODAL_SANDBOX_DEFAULT_S``. On ``e2b``, the config holds no lifetime, and Reef sets a fixed one-day lifetime.
 
-    The lifetime has two limits. First, it is at most ``SANDBOX_LIFETIME_MAX_S``, Harbor's default. A trial whose time
-    limits add up to more than that loses its sandbox at one day, as it does with Harbor's default. Second, the
+    The lifetime has two limits. First, it is at most ``SANDBOX_LIFETIME_MAX_S``. A trial whose time
+    limits add up to more than that loses its sandbox at one day. Second, the
     lifetime reads no other trial setting. It ignores ``agent["max_timeout_sec"]``, which only shortens the trial. It
     does not read Harbor's timeout multipliers or a verifier override, because no caller of this function passes one
     to Harbor.
@@ -394,21 +478,23 @@ def environment_config(
     task_environment = task.get("environment", {})
     config: HarborEnvironmentConfig = {"type": environment}
     kwargs: dict[str, bool | int | str | list[PreparedImageJson]] = {}
+    if path := trial_import_path(environment):
+        config["import_path"] = path
     if environment == "e2b":
-        config["import_path"] = HARBOR_E2B_ENVIRONMENT
         if not builds_templates:
             kwargs["builds_templates"] = False
         if prepared_images:
             kwargs["prepared_images"] = [image.to_json() for image in prepared_images]
             kwargs["task_directory"] = os.path.abspath(task_path)
     else:
-        config["import_path"] = HARBOR_MODAL_ENVIRONMENT
+        if offline_agent:
+            kwargs["offline_agent"] = True
         if (task_path / "environment" / "docker-compose.yaml").is_file() and task_environment.get("gpus", 0) == 0:
             kwargs["modal_vm_runtime"] = True
-    # Harbor 0.25.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.
+    # Harbor 0.30.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.
     agent_timeout_seconds = agent_limits.override_timeout_sec or task.get("agent", {}).get("timeout_sec")
     if agent_timeout_seconds is None:
-        # E2B sets no lifetime here, so its sandbox keeps Harbor's default.
+        # Reef's E2B trial class supplies the fixed one-day default.
         if environment == "modal":
             kwargs["sandbox_timeout_secs"] = MODAL_SANDBOX_DEFAULT_S
     else:
@@ -427,6 +513,24 @@ def environment_config(
     if kwargs:
         config["kwargs"] = kwargs
     return config
+
+
+def e2b_trial_environment(environ: Mapping[str, str]) -> str:
+    """The ``import_path`` of the environment class of an ``e2b`` trial of a process with the environment ``environ``.
+
+    ``E2B_TRIAL_ENVIRONMENT_VARIABLE`` names the class as ``module:Class`` when it is set and not empty. Else the
+    class is ``HARBOR_E2B_ENVIRONMENT``. A deployment on an E2B-compatible service sets the variable to its subclass
+    of ``E2BTrialEnvironment`` in each process that makes trial configs or builds templates: a service of Reef, a
+    training process, and the process of a task generator. The class must import in each process that runs a trial.
+    Raise ``ValueError``, which names the variable, for a value that is not ``module:Class``.
+    """
+    value = environ.get(E2B_TRIAL_ENVIRONMENT_VARIABLE, "").strip()
+    if not value:
+        return HARBOR_E2B_ENVIRONMENT
+    module, separator, name = value.partition(":")
+    if not separator or not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+        raise ValueError(f"{E2B_TRIAL_ENVIRONMENT_VARIABLE} must be 'package.module:ClassName', not {value!r}")
+    return value
 
 
 def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> TaskImages | None:
@@ -450,6 +554,7 @@ def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> Ta
 
 __all__ = [
     "DOCKER_PROBE_TIMEOUT_S",
+    "E2B_TRIAL_ENVIRONMENT_VARIABLE",
     "HARBOR_BUILD_TIMEOUT_S",
     "HARBOR_E2B_ENVIRONMENT",
     "HARBOR_E2B_NAMES",
@@ -473,7 +578,10 @@ __all__ = [
     "ProbedTaskEnvironment",
     "ReadinessProbe",
     "checked_task_environment",
+    "e2b_trial_environment",
     "environment_config",
+    "package_needs_overlay",
+    "package_source",
     "task_environment_probes",
     "task_images_from_environ",
 ]

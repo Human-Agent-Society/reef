@@ -1,41 +1,44 @@
 Write an algorithm
 ==================
 
-An algorithm trains each job of a recipe
-(`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__): it decides what the job trains, and gives the loss
-of each optimizer step. An algorithm belongs to its training backend, not to a recipe. An algorithm that Reef ships is
-a built-in of the backend, and a recipe names it by its name. This page shows the smallest algorithm and its test,
-where to put a built-in algorithm, then each member of the base classes.
+A recipe chooses which runs to train on. A weight algorithm decides how those runs affect the model.
+Here you will use the score of each run as its advantage in Tinker's importance-sampling loss.
 
-- **You will:** write an algorithm class, name it in a recipe, and test it without a GPU.
-- **You need:** a recipe (`Write a recipe <write-a-recipe.rst>`__). To train: a deployment with the class's
-  ``training.backend``, and on Slime the `GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+- **You will have:** an algorithm class, a test of it, and a recipe directory that trains with it.
+- **You need:** a `development checkout <../contributing/development.rst#setup>`__. The test needs no GPU and no
+  Tinker account.
+- **To train a model with it,** you also need a deployment with the matching `training backend
+  <../user-guide/production.rst#train>`__, which runs Reef from your checkout.
 
-Control sends each job to the training service with its *job parameters*: values for the training backend, such as
-``objective``. The ``objective`` parameter names the job's algorithm: a built-in name such as ``sft``, or a reference
-``package.module:Class``. Control sets it from the recipe's attribute ``algorithm``.
+A recipe directory trains only the algorithms that are built into the deployment's training backend. So you add your
+algorithm to the backend in your checkout of Reef, under a name of its own. A recipe then trains it by that name.
+
+Your algorithm reads `JobData <../reference/python-protocols.rst#training>`__ from ``reef.protocol.training``.
+It returns a ``TrainingSignal`` from ``reef.train.objectives``. Each advantage must correspond to the
+trajectory at the same position in the job. The backend runs the loss at each optimizer step.
+
+To edit prompts, skills or tools instead of weights, `evolve a harness <../user-guide/evolve-your-harness.rst>`__.
 
 The smallest algorithm
 ----------------------
 
-This class gives each run its score as the advantage. It subclasses ``ImportanceSamplingLoss``, Tinker's
-importance-sampling loss that Reef has, and writes only ``prepare_job``
-(`test_algorithm.py <../../tests/recipes/minimal/test_algorithm.py>`__):
+Write the class and its test in one module first. The finished module is `test_algorithm.py
+<../../tests/recipes/minimal/test_algorithm.py>`__.
+
+**1. Write the algorithm.** Start with ``ImportanceSamplingLoss``: reuse its loss, and override only
+``prepare_job``.
 
 .. code:: python
 
    from collections.abc import Mapping
-   from dataclasses import dataclass
-   from pathlib import Path
    from typing import Any
 
    import pytest
 
-   from reef.control.recipe import WeightTrainingRecipe
-   from reef.core.job_data import JobData, trajectories
-   from reef.core.trajectory.atif import trajectory_reward
-   from reef.samples import ReportSamples
-   from reef.testing import OfflinePipeline
+   from reef.core.trajectory.atif import make_trajectory, trajectory_reward
+   from reef.protocol.records import AgentRecord, RequestType
+   from reef.protocol.samples import TrajectorySample
+   from reef.protocol.training import JobData, trajectories
    from reef.train.objectives import TrainingSignal
    from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
@@ -54,87 +57,129 @@ importance-sampling loss that Reef has, and writes only ``prepare_job``
                action="train", next_algorithm_state={"jobs": jobs}, metrics={"jobs": jobs}, advantages=advantages
            )
 
-The recipe names the class in its attribute ``algorithm``. Each job of the recipe then names the class in its
-``objective`` parameter, as ``package.module:ScoredRuns``:
+``register_set`` of a recipe's script gives each run the score of its report as the reward, which
+``trajectory_reward`` reads.
+
+**2. Test it.** Make the data of a job, and call ``prepare_job``. The test scores two runs with 0.5 and 1.0. The
+algorithm must return the advantages ``(0.5, 1.0)`` in that order, and count the jobs in its state.
 
 .. code:: python
 
-   @dataclass(frozen=True, kw_only=True)
-   class ScoredRecipe(WeightTrainingRecipe):
-       """Train each reported run with ScoredRuns."""
-
-       name: str = "scored"
-       samples = ReportSamples
-       algorithm = ScoredRuns
-
-The test loads the recipe as a mount does: from a recipe file, on a deployment file
-(``OfflinePipeline.from_deployment``, as in `Write the test <write-a-recipe.rst#write-the-test>`__). The recipe file
-names the recipe class by its reference and sets ``recipe.jobs.job-samples``. The deployment file is the Tinker
-example of ``minimal``, so the jobs are for the ``tinker`` backend, as ``ScoredRuns`` is. Use a deployment file of
-the backend that your class subclasses: ``tinker`` for ``TinkerAlgorithm``, ``slime`` for ``SlimeAlgorithm``.
-
-The test sends two reported runs and reads the job and the algorithm's result for it, without a GPU. With the three
-blocks in one module, such as ``tests/recipes/<name>/test_algorithm.py``:
-
-.. code:: python
-
-   EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "minimal" / "examples" / "tinker"
+   def scored_run(question: str, answer: str, score: float) -> TrajectorySample:
+       """The trajectory of a run with one model call, whose report gave ``score``."""
+       messages = [{"role": "user", "content": question}]
+       response = {"choices": [{"message": {"role": "assistant", "content": answer}}]}
+       payload = {"messages": messages, "response": response}
+       call = AgentRecord.create(scenario="demo", request_type=RequestType.INFERENCE, payload=payload)
+       return make_trajectory([call], score)
 
 
    @pytest.mark.unit
-   def test_each_run_trains_with_its_score_as_the_advantage(monkeypatch, tmp_path):
-       # The variables that serve.yaml reads. Nothing starts, so the values are placeholders.
-       monkeypatch.setenv("REEF_TOKEN", "test-token")
-       monkeypatch.setenv("TINKER_API_KEY", "test-key")
-       monkeypatch.setenv("REEF_MINIMAL_STATE_DIR", str(tmp_path))
-       # A recipe file that names the recipe of this module, with two samples in each job.
-       recipe_file = tmp_path / "recipe.yaml"
-       recipe_file.write_text(f"recipe:\n  implementation: {__name__}:ScoredRecipe\n  jobs:\n    job-samples: 2\n")
-       # The deployment trains on Tinker, so the jobs are for the tinker backend, as ScoredRuns is.
-       pipeline = OfflinePipeline.from_deployment(EXAMPLE / "serve.yaml", recipe_file)
-       for question, score in (("a", 0.5), ("b", 1.0)):
-           receipt = pipeline.call([{"role": "user", "content": question}], f"answer to {question}")
-           pipeline.report([receipt], score=score)
+   def test_each_run_trains_with_its_score_as_the_advantage():
+       data = JobData("demo:request:1", (scored_run("2 + 2?", "5", 0.5), scored_run("3 + 3?", "6", 1.0)))
 
-       job = pipeline.next_job()
-       assert job is not None and job.parameters == {"objective": f"{__name__}:ScoredRuns"}
-       signal = pipeline.prepare(job)
-       assert signal.advantages == (0.5, 1.0)
-       assert signal.next_algorithm_state == {"jobs": 1}
+       first = ScoredRuns().prepare_job(data, {})
+       assert first.action == "train"
+       assert first.advantages == (0.5, 1.0)
 
-Here the test module defines the classes, and the recipe names the algorithm by its reference. The recipe file's
-keys are in `The recipe file <../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
+       # The next job gets the state that this one returned.
+       second = ScoredRuns().prepare_job(data, first.next_algorithm_state)
+       assert second.next_algorithm_state == {"jobs": 2}
 
-**Where a built-in algorithm goes.** An algorithm that Reef ships goes in its backend, and its name goes in the
-backend's table of built-ins:
+Run it from the root of the checkout:
+
+.. code:: bash
+
+   python -m pytest tests/recipes/minimal/test_algorithm.py -q
+
+Expect ``1 passed``. For a module of your own, give its path.
+
+**3. Add it to the backend.** Move the class to a module of its own in the Tinker backend, such as
+``reef/train/tinker_backend/objectives/scored_runs.py``. Then import it in `objectives/__init__.py
+<../../reef/train/tinker_backend/objectives/__init__.py>`__, and add its name to ``BUILTIN_ALGORITHMS`` there:
+
+.. code:: text
+
+   "scored": class_reference(ScoredRuns),
+
+The key must equal ``name`` of the class. `Add a built-in algorithm`_ has the places for Slime and the tests to
+update.
+
+**4. Train with it.** `Copy the minimal recipe <write-a-recipe.rst#start-your-own-recipe>`__, and change three places
+of the copy:
+
+- ``permissions.objectives`` in ``recipe.yml``: ``[scored]``. Reef refuses each objective that this list leaves out.
+- ``config.min_score`` in ``recipe.yml``: ``0.0``, so that runs with a low score train too.
+- The call of ``reef.train`` in ``src/run.py``: ``objective="scored"``.
+
+Restart ``reef serve`` from your checkout with a Tinker deployment, and `run the recipe
+<write-a-recipe.rst#run-the-recipe>`__.
+
+Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
+whole job, so the result does not depend on how the backend cuts the job into steps. The built-in
+``group_mean_baseline`` does this (`group_mean_baseline.py
+<../../reef/train/tinker_backend/objectives/group_mean_baseline.py>`__).
+
+When a step fails
+-----------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - What you see
+     - Cause
+     - What to do
+   * - ``reef recipe run`` answers 400: ``permissions.objectives`` names an objective that the weights backend does
+       not have
+     - The deployment runs a Reef without your algorithm, or trains on another backend. A class reference
+       ``package.module:Class`` gets the same answer.
+     - Add the algorithm to the table of the deployment's backend, name it as the table does, and restart Reef from
+       your checkout
+   * - ``reef.train`` answers 403
+     - ``permissions.objectives`` does not list the objective
+     - Add it to ``recipe.yml``, and start a new run
+   * - The training fails: ``unknown Tinker objective 'scored'``
+     - The training service runs a Reef without your algorithm
+     - Install the same Reef for every service
+   * - The training fails, and its error names your class, an attribute and a reference
+     - A worker function of a Slime algorithm does not exist
+     - Correct the reference ``package.module:function``
+   * - The training fails: ``objective 'scored' does not support 2 epochs per job``
+     - ``supports_multiple_epochs`` is ``False``
+     - Set it to ``True`` only when the loss stays right for data that already trained
+
+A script reads the error of a failed training from ``reef.training(key).error`` (`training
+<../reference/recipe-script-api.rst#training>`__).
+
+Add a built-in algorithm
+------------------------
+
+An algorithm goes in its backend, and its name goes in the backend's table of built-ins:
 
 - Slime: ``reef/train/slime_backend/objectives/<name>/``, in ``BUILTIN_LOSS_FAMILIES`` of
   `loss_families.py <../../reef/train/slime_backend/objectives/loss_families.py>`__ and in ``BUILTIN_ALGORITHMS`` of
   `objectives/__init__.py <../../reef/train/slime_backend/objectives/__init__.py>`__.
-- Tinker: ``reef/train/tinker_backend/objectives/``, in ``BUILTIN_ALGORITHMS`` of
+- Tinker and Spindle: ``reef/train/tinker_backend/objectives/``, in ``BUILTIN_ALGORITHMS`` of
   `objectives/__init__.py <../../reef/train/tinker_backend/objectives/__init__.py>`__.
 
-A recipe class then names it in ``algorithm``, such as ``algorithm = "sft"``. A recipe file names it in
-``recipe.config.job-parameters.objective``, with ``reef.control.recipe:WeightTrainingRecipe``. The algorithm's
-examples go in ``recipes/<name>/examples/``, beside a README (`recipes/AGENTS.md <../../recipes/AGENTS.md>`__). Do not
-put the class in ``recipes/``: the Reef wheel does not hold that directory, so a deployment that installs the wheel
-could not train the algorithm. A class in a package of your own is named by its reference ``package.module:Class``
-(`Rules`_).
+The backend's tests list the built-in names. Add yours to them: `test_slime_objectives.py
+<../../tests/slime_backend/test_slime_objectives.py>`__ and `test_slime_algorithm_contract.py
+<../../tests/slime_backend/test_slime_algorithm_contract.py>`__ for Slime, and `test_tinker_objectives.py
+<../../tests/tinker_backend/test_tinker_objectives.py>`__ for Tinker.
 
-Compute a group statistic, such as an advantage relative to the group's mean, in ``prepare_job``. It gets the
-whole job, so the result does not depend on how the backend cuts the job into steps.
+A recipe directory names the algorithm in ``permissions.objectives`` and in ``reef.train(objective=...)``. Reef checks
+the name twice: at the start of a run against the backend's table, and at each ``reef.train`` against the manifest.
+
+The recipe and the examples of the algorithm go in ``recipes/<name>/``, beside a README such as `SDPO's
+<../../recipes/sdpo/README.md>`__. Do not put the class in ``recipes/``: the Reef wheel does not hold that directory.
 
 What the training service calls
 -------------------------------
 
 The base class is ``WeightAlgorithm`` (`objectives.py <../../reef/train/objectives.py>`__). The loss runs in the
 training backend, so an algorithm subclasses the class of its backend: ``TinkerAlgorithm`` (Tinker and Spindle) or
-``SlimeAlgorithm``. For both backends, write one class for each, and name them together:
-``algorithm = (MySlimeAlgorithm, MyTinkerAlgorithm)``. A built-in algorithm that both backends hold, such as
-TTT-Discover's ``tttd``, is named by its name: ``algorithm = "tttd"``
-(`recipe.py <../../recipes/tttd/recipe.py>`__). A recipe with a class for one backend only cannot run a deployment
-file of the other: delete the example directory of that backend from your recipe package, or the test of the
-example deployment files fails with ``the recipe's algorithm has a class for tinker (...), and none for slime``.
+``SlimeAlgorithm``. For both backends, write one class for each, and give both the same name, as TTT-Discover's
+``tttd`` does. A recipe that names it then trains on either backend.
 
 .. code:: text
 
@@ -166,34 +211,34 @@ The members of every algorithm
    * - ``name``
      - Yes
      - The algorithm's name. On Slime it is also the prefix of the algorithm's flags, unless the class inherits
-       another ``loss_family``. A job's ``objective`` selects a built-in algorithm by this name, and your class by
-       its reference ``package.module:Class``.
+       another ``loss_family``. A recipe selects the algorithm by this name, the ``objective`` of ``reef.train``.
    * - ``prepare_job(data, state)``
      - No
-     - Called once for each job, with all the samples of the job and the state that the job before returned.
-       Returns a ``TrainingSignal``: ``train`` or ``skip``, the next state, metrics, and optionally one advantage
-       for each trajectory. It changes neither argument, and it runs without a GPU. The default trains every job
+     - Called once for each job, with all the samples of the job and a state. The state is what the job that made
+       the start checkpoint returned, and is empty when that job trained another objective. Returns a
+       ``TrainingSignal``: ``train`` or ``skip``, the next state, metrics, and optionally one advantage for each
+       trajectory. It changes neither argument, and it runs without a GPU. The default trains every job
        without advantages.
    * - ``supports_multiple_epochs``
      - No
      - Whether a job may train its data more than once. The default is ``False``: Reef refuses a job with
-       ``epochs`` above 1. A job's ``epochs`` is in its ``scheduling`` parameter, which the recipe file sets in
-       ``recipe.config.job-parameters`` (``scheduling: {epochs: 2}``) and a training request in its parameters.
+       ``epochs`` above 1. The script sets it in the job parameter ``scheduling``:
+       ``reef.train(parameters={"scheduling": {"epochs": 2}}, ...)``.
    * - ``rollout_unit``
      - No
      - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
-   * - ``max_artifact_lag``
-     - No
-     - How many versions the data of a job may lag behind the served one: an integer of at least 0, or ``None``
-       for data of any age. The default, 0, trains only the data of the served version. The recipe file sets
-       another bound as ``recipe.algorithm.max-artifact-lag``.
+
+The members do not say how old the runs of a job may be: the recipe's script does. ``reef.train`` trains every
+trajectory of its sets, whichever version made it. For a loss that needs data of the serving version, leave older runs
+out of ``register_set``, as the script of `TTT-Discover <../../recipes/tttd/recipe/src/run.py>`__ does with its config
+key ``max_artifact_lag``.
 
 Train on Tinker or Spindle: ``TinkerAlgorithm``
 -----------------------------------------------
 
 Tinker computes the loss on its side. `Spindle <../user-guide/production.rst#train-all-parameters-on-spindle>`__,
-a full-parameter engine that you deploy on Modal, takes the same classes. The class names a loss of Tinker and shapes the values that the loss reads
-(`base.py <../../reef/train/tinker_backend/objectives/base.py>`__).
+a full-parameter engine that you deploy on Modal, takes the same classes. The class names a loss of Tinker and shapes
+the values that the loss reads (`base.py <../../reef/train/tinker_backend/objectives/base.py>`__).
 
 .. list-table::
    :header-rows: 1
@@ -203,8 +248,9 @@ a full-parameter engine that you deploy on Modal, takes the same classes. The cl
      - What it is
    * - ``loss_fn``
      - Yes
-     - The name of a built-in loss of Tinker, such as ``cross_entropy`` or ``importance_sampling``.
-   * - ``inputs(rows, base_logprobs, kl_coef)``
+     - The name of a built-in loss of Tinker, such as ``cross_entropy`` or ``importance_sampling``. A class can inherit
+       it from another algorithm. Reef refuses a named class without it when Python defines the class.
+   * - ``inputs(rows, base_logprobs, *, kl_coef)``
      - Yes
      - The ``loss_fn_inputs`` of each row: one dictionary for each row of ``rows``, in their order.
    * - ``uses_rollout_log_probs``, ``uses_advantages``
@@ -284,9 +330,8 @@ are in three layers. Most algorithms write only the first:
      - ``settings_type``
      - The algorithm's options: a frozen dataclass. Each field ``name`` is the flag ``--<algorithm>-<name>``,
        where ``<algorithm>`` is the ``loss_family``.
-       The recipe file sets the options under ``recipe.algorithm``, or, for a built-in algorithm that it names by
-       ``objective``, under ``recipe.config.job-parameters.algorithm_options``. Each job of the algorithm carries
-       them in its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
+       The script gives the options, by field name, in the job parameter ``algorithm_options`` of ``reef.train``.
+       A ``bool`` field is a switch, another field takes one value of its type.
        The job's driver, the process that runs one job on the GPU workers, gives the job's options to the workers
        as these flags. The base class parses the flags,
        checks the type of ``bind``'s config, and writes each value on Slime's arguments as ``<algorithm>_<name>``,
@@ -372,9 +417,8 @@ function exists, and that the class names the functions it needs: ``loss`` for `
 ``token_loss`` for ``uses_pg_loss_primitive``, and the attributes of ``required_worker_functions``.
 
 So a misspelt reference fails when the training service resolves the algorithm, before any GPU worker starts: at
-the first job of the algorithm. The error names the class, the attribute and the reference. Mounting the recipe
-checks only that the recipe has a class for the deployment's backend, and that each ``objective`` that is a name is
-a built-in algorithm of that backend.
+the first job of the algorithm. The error names the class, the attribute and the reference. The start of a recipe run
+checks only that the name is in the backend's table.
 
 SDFT's loss function (`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
 
@@ -408,16 +452,19 @@ Rules
 
 - The module of the class imports no torch, Ray, Slime or Tinker at module scope. A process without the GPU stack
   imports it to read the algorithm's name and to check a job.
-- The class has a constructor without arguments: each process that needs it builds it from its reference.
-- Install the class's package, or put it on ``PYTHONPATH``, for the training service and, on Slime, the GPU
-  workers.
-- On Slime, name the algorithm's own flags ``--<name>-<option>``. Set each flag in one file only: the recipe file
-  (``recipe.algorithm`` or ``algorithm_options`` in ``recipe.config.job-parameters``) or the deployment file
-  (``training.options``). The training service refuses a job whose
-  ``algorithm_options`` set a flag that ``training.options`` also sets.
+- The class has a constructor without arguments: each process that needs it builds it.
+- Control, the training service and, on Slime, the GPU workers run the same Reef, with your algorithm in it.
+- The settings have two places. The script sets the parameters of a job with ``reef.train(parameters=...)``. The
+  recipes of the cookbook read them from ``job_parameters`` of their config, so that ``reef recipe run --config`` can
+  change them. The deployment file sets the backend itself, such as its GPUs, under ``training.options``.
+- On Slime, the training hyperparameters are in the job parameter ``options``, and the algorithm's own options in
+  ``algorithm_options`` (`the job parameters <../reference/configuration-training.rst#the-job-parameters>`__). The
+  training service refuses a job whose ``algorithm_options`` set a flag that ``training.options`` also sets.
+- On Tinker and Spindle, a job takes no ``algorithm_options``. Its parameters include ``batch_size``,
+  ``learning_rate`` and ``kl_coef``. ``training.options`` holds their defaults.
 - A ``loss-type`` in the job's ``options`` must agree with the algorithm's ``loss_type``, or the training service
   refuses the algorithm's jobs.
-- The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job's
+- The jobs of one deployment can name different algorithms, also the jobs of one recipe. On Slime, each job's
   driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job
   whose algorithm cannot run with the deployment's options, such as a critic when the deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
@@ -426,11 +473,19 @@ Rules
 Test it
 -------
 
-- ``prepare_job``: ``OfflinePipeline.from_deployment(serve, recipe).prepare(job)``, with a deployment file of the
-  backend that your class subclasses, as in `The smallest algorithm`_. ``OfflinePipeline(recipe, backend=...)``
-  takes a recipe object and the key of the backend's algorithm classes instead: ``slime``, or ``tinker`` for
-  Tinker and Spindle.
+- ``prepare_job``: make a ``JobData`` and call the method, as in `The smallest algorithm`_. It needs no GPU, on either
+  backend.
+- ``inputs`` of a Tinker algorithm: give it ``TokenRow`` values, and compare the dictionaries that it returns.
 - The loss on small CPU tensors, as `test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__ does.
-- A Slime algorithm's conventions: add its name to
+- The conventions of a Slime algorithm: add its name to
   `test_slime_algorithm_contract.py <../../tests/slime_backend/test_slime_algorithm_contract.py>`__.
-- One job on the GPU stack.
+- One job on the real backend, with a recipe directory.
+
+Next steps
+----------
+
+- `Write a recipe <write-a-recipe.rst>`__: to choose the runs that your algorithm trains on.
+- `Algorithms <../user-guide/recipes.rst#algorithms>`__: the built-in algorithms, which you may be able to use as they
+  are.
+- `Python protocols <../reference/python-protocols.rst>`__: the values that ``prepare_job`` reads.
+- `Training backend <production-interfaces.rst#training-backend>`__: to train on another engine.

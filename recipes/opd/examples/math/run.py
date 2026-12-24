@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,22 +66,110 @@ def report_id(scenario: str, receipt: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"reef:opd:{scenario}:{receipt}").hex
 
 
+def served_history(artifacts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The artifacts that served, oldest first, of ``artifacts``, one component's rows of the ``/artifacts`` route.
+
+    The last one serves now. The artifact of a training job serves only after the recipe's next round, so the newest
+    row may not serve yet: the result leaves it out. ``RuntimeError`` for a history that holds more than one
+    unserved update, or that is not a creation followed by training updates.
+    """
+    rows = list(reversed(artifacts))
+    active = [index for index, row in enumerate(rows) if row["active"]]
+    if rows and (
+        rows[0]["operation"] != "creation"
+        or any(row["operation"] != "training" for row in rows[1:])
+        or len({row["artifact_id"] for row in rows}) != len(rows)
+        or active not in ([len(rows) - 1], [len(rows) - 2])
+    ):
+        raise RuntimeError("Expected the newest artifact to serve, or one update that waits to serve")
+    return rows[: active[0] + 1] if rows else []
+
+
+def training_commits(
+    commits: Sequence[dict[str, Any]], *, before: str, trained: str, reports: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """The commits of the job that trained the artifact ``trained`` on the samples of ``reports``, from ``before``.
+
+    ``submitted`` is the commit that gave the samples to the job, and ``checkpoint`` the one that made the artifact.
+    ``RuntimeError`` when ``commits`` do not show exactly this job.
+    """
+    jobs = [(commit, (commit.get("metrics") or {}).get("training_job") or {}) for commit in commits]
+    checkpoints = [
+        (commit, job)
+        for commit, job in jobs
+        if job.get("event") == "checkpoint" and commit["components"]["weights"] == trained
+    ]
+    if len(checkpoints) != 1:
+        raise RuntimeError(f"Expected one training job that made {trained}")
+    checkpoint, made = checkpoints[0]
+    submissions = [
+        commit
+        for commit, job in jobs
+        if job.get("event") == "submitted" and job.get("job_id") and job["job_id"] == made.get("job_id")
+    ]
+    # The training request names each sample ``recipe-round/<set>/<report>.<index>``, and a report of one call gives the
+    # sample 0.
+    if (
+        len(submissions) != 1
+        or submissions[0]["components"]["weights"] != before
+        or sorted(name.rsplit("/", 1)[-1] for name in submissions[0]["metrics"]["training_request"]["samples"])
+        != sorted(f"{report}.0" for report in reports)
+    ):
+        raise RuntimeError(
+            f"The job that made {trained} did not train exactly the {len(reports)} given reports from {before}"
+        )
+    return {"submitted": submissions[0], "checkpoint": checkpoint}
+
+
+def serves(client: ReefClient, scenario: str, artifact_id: str | None = None) -> bool:
+    """Whether the engines of ``scenario`` answer with the weights of ``artifact_id``, or of any artifact without one.
+
+    The artifact history may name a new artifact while the engines still answer with the one before it. The route
+    answers 503 while Reef cannot read the state of the engines: they count as not ready then.
+    """
+    try:
+        status = client.get(f"/reef/scenarios/{quote(scenario, safe='')}/inference/status")
+    except ReefClientError as error:
+        if error.status == 503:
+            return False
+        raise
+    return status["state"] == "ready" and (artifact_id is None or status["artifact_id"] == artifact_id)
+
+
+def check_recipe_run(client: ReefClient, scenario: str) -> None:
+    """``RuntimeError`` when no recipe run trains ``scenario``, or when a job of the run failed."""
+    path = f"/reef/scenarios/{quote(scenario, safe='')}/recipe-runs"
+    runs = client.get(path)["runs"]
+    running = [run for run in runs if run["state"] == "running"]
+    if not running:
+        ended = "; ".join(f"run {run['run_id']} {run['state']}: {run['reason']}" for run in runs)
+        raise RuntimeError(f"No recipe run trains {scenario} ({ended or 'it has no run'})")
+    for played in client.get(f"{path}/{running[0]['run_id']}")["rounds"]:
+        training = played["training"]
+        if training is not None and training["state"] == "failed":
+            raise RuntimeError(f"Training failed: {training['error']}")
+
+
 class Campaign:
     """One scenario with synchronous version boundaries and separate evaluation records."""
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         stack = yaml.safe_load(args.config.read_text())
-        batch_size = stack["training"]["config"]["global_batch_size"]
-        if args.steps and batch_size != args.prompts_per_step * args.samples_per_prompt:
-            raise ValueError("The driver's prompts times samples per step must equal the global batch size")
+        job_samples = json.loads(args.recipe_config.read_text())["job_samples"]
+        if args.steps and job_samples != args.prompts_per_step * args.samples_per_prompt:
+            raise ValueError(
+                "The driver's prompts times samples per step must equal job_samples of the recipe's config"
+            )
         if int(stack["inference"]["options"]["context-length"]) <= args.eval_tokens:
             raise ValueError("Inference context must fit evaluation tokens plus the prompt")
         self.client = ReefClient(args.url, token=os.environ.get("REEF_TOKEN"), timeout_s=args.timeout)
         self.output = args.output
         settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
         settings.pop("resume", None)
-        inputs = {name: file_digest(Path(settings[name])) for name in ("config", "train_data", "eval_data")}
+        inputs = {
+            name: file_digest(Path(settings[name])) for name in ("config", "recipe_config", "train_data", "eval_data")
+        }
         inputs["driver"] = file_digest(Path(__file__))
         if args.resume:
             previous = json.loads((self.output / "config.json").read_text())
@@ -108,17 +197,24 @@ class Campaign:
     def wait_for_artifact(self, before: int) -> list[dict[str, Any]]:
         deadline = time.monotonic() + self.args.timeout
         while time.monotonic() < deadline:
-            rows = self.artifacts()
-            count = sum(row.get("operation") == "training" for row in rows)
-            if count == before + 1:
+            rows = self.history()
+            count = len(rows) - 1
+            if count == before + 1 and serves(self.client, self.args.scenario, rows[-1]["artifact_id"]):
                 return rows
             if count > before + 1:
                 raise RuntimeError("More than one training update occurred for this batch")
-            status = self.client.get("/reef/status")
-            if status.get("error"):
-                raise RuntimeError(f"Training failed: {status['error']}")
+            check_recipe_run(self.client, self.args.scenario)
             time.sleep(2)
         raise TimeoutError(f"No publication after training step {before}")
+
+    def wait_until_serving(self) -> None:
+        """Return once the engines answer the scenario: they start after the scenario exists, and refuse calls before.
+        ``TimeoutError`` when they do not within the timeout."""
+        deadline = time.monotonic() + self.args.timeout
+        while not serves(self.client, self.args.scenario):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{self.args.scenario} does not serve")
+            time.sleep(2)
 
     def sample(self, work: tuple[Question, int, bool]) -> dict[str, Any]:
         question, seed, evaluation = work
@@ -135,6 +231,7 @@ class Campaign:
                 "top_p": 1.0,
                 "seed": seed,
                 "max_tokens": self.args.eval_tokens if evaluation else self.args.train_tokens,
+                **({} if evaluation else {"return_token_ids": True}),
             },
         )
         receipt = headers.get("x-reef-agent-record-id")
@@ -165,16 +262,8 @@ class Campaign:
         }
 
     def history(self) -> list[dict[str, Any]]:
-        """Require an uninterrupted creation/training history, oldest first."""
-        rows = list(reversed(self.artifacts()))
-        if rows and (
-            rows[0].get("operation") != "creation"
-            or any(row.get("operation") != "training" for row in rows[1:])
-            or [row.get("active", False) for row in rows] != [False] * (len(rows) - 1) + [True]
-            or len({row["artifact_id"] for row in rows}) != len(rows)
-        ):
-            raise RuntimeError("Campaign requires the newest snapshot to be active and an unchanged training history")
-        return rows
+        """The artifacts that served, oldest first; the last one serves (``served_history``)."""
+        return served_history(self.artifacts())
 
     def collect(
         self,
@@ -319,25 +408,37 @@ class Campaign:
         temporary.replace(self.output / "metrics.jsonl")
         print(json.dumps(metric), flush=True)
 
-    def verify_update(self, step: int, rows: list[dict[str, Any]], history: list[dict[str, Any]]) -> None:
-        result = self.client.get(
-            f"/reef/scenarios/{quote(self.args.scenario, safe='')}/commits?after_commit_number={step - 1}&limit=1"
+    def commits(self) -> Iterator[dict[str, Any]]:
+        """Read the scenario's commits in order, including jobs that span pages."""
+        after: int | None = 0
+        while after is not None:
+            result = self.client.get(
+                f"/reef/scenarios/{quote(self.args.scenario, safe='')}/commits?after_commit_number={after}&limit=100"
+            )
+            yield from result["commits"]
+            after = result.get("next_after_commit_number")
+
+    def has_training(self) -> bool:
+        """Whether a job was submitted for the scenario, or a round of a recipe run asked for one."""
+        if any("training_job" in (commit.get("metrics") or {}) for commit in self.commits()):
+            return True
+        path = f"/reef/scenarios/{quote(self.args.scenario, safe='')}/recipe-runs"
+        return any(
+            played["training"] is not None
+            for run in self.client.get(path)["runs"]
+            for played in self.client.get(f"{path}/{run['run_id']}")["rounds"]
         )
-        commits = result["commits"]
-        expected = {
-            identifier
-            for row in rows
-            for identifier in (row["receipt"], report_id(self.args.scenario, row["receipt"]))
-        }
-        if len(commits) != 1 or (
-            commits[0]["commit_number"] != step
-            or commits[0]["operation"] != "training"
-            or not commits[0]["activated"]
-            or commits[0]["components"]["weights"] != history[step]["artifact_id"]
-            or set(commits[0]["consumed_ids"]) != expected
-        ):
-            raise RuntimeError(f"Committed update {step} does not match this campaign's exact batch")
-        write_json(self.output / f"commit-{step:04d}.json", commits[0])
+
+    def verify_update(self, step: int, rows: list[dict[str, Any]], history: list[dict[str, Any]]) -> None:
+        """Check that one job trained the artifact of ``step`` on this batch, from the artifact that sampled it, and
+        save the job's commits. The driver reports each batch only after the one before it served."""
+        commits = training_commits(
+            list(self.commits()),
+            before=history[step - 1]["artifact_id"],
+            trained=history[step]["artifact_id"],
+            reports=[report_id(self.args.scenario, row["receipt"]) for row in rows],
+        )
+        write_json(self.output / f"commit-{step:04d}.json", commits)
 
     def run(self) -> None:
         with (self.output / ".driver.lock").open("a") as lock:
@@ -349,7 +450,10 @@ class Campaign:
 
     def run_locked(self) -> None:
         history = self.history()
-        if history and not self.args.resume:
+        # run.sh makes the scenario when it starts the recipe, so a fresh scenario may have its first artifact.
+        # A job that has no artifact yet, or whose artifact does not serve yet, is no part of the history, but it is a
+        # training that this campaign did not make.
+        if history and not self.args.resume and (len(self.artifacts()) > 1 or self.has_training()):
             raise RuntimeError("Use a fresh scenario, or --resume with its original output directory")
         if len(history) > self.args.steps + 1:
             raise RuntimeError("Scenario has more updates than the declared campaign")
@@ -363,6 +467,7 @@ class Campaign:
         if not history:
             # The inference routes serve only a scenario that exists: create it at its initial snapshot.
             self.client.post("/reef/scenarios", self.args.scenario, {"name": self.args.scenario})
+        self.wait_until_serving()
         evaluation = load_questions(self.args.eval_data)
         training = load_questions(self.args.train_data) if self.args.steps else []
         if self.args.steps * self.args.prompts_per_step > len(training):
@@ -426,7 +531,8 @@ class Campaign:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, required=True, help="The deployment file of Reef")
+    parser.add_argument("--recipe-config", type=Path, required=True, help="The config of the recipe's run")
     parser.add_argument("--url", default="http://127.0.0.1:28982")
     parser.add_argument("--scenario", default="opd-math")
     parser.add_argument("--model", default="Qwen3.5-9B")

@@ -44,6 +44,6 @@ def test_an_artifact_items_content_is_checked() -> None:
 
 
 def test_only_the_item_of_a_harness_tree_names_its_adapter() -> None:
-    assert artifact_item("coding", ROW, "harness_plugin", None, "pi").metadata["adapter"] == "pi"
+    assert artifact_item("coding", ROW, "harness", None, "pi").metadata["adapter"] == "pi"
     assert "adapter" not in artifact_item("coding", ROW, "model", None, "pi").metadata
-    assert "adapter" not in artifact_item("coding", ROW, "harness_plugin", None).metadata
+    assert "adapter" not in artifact_item("coding", ROW, "harness", None).metadata

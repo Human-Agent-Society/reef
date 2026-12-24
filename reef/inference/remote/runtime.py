@@ -11,31 +11,32 @@ that format; no training backend takes part.
 
 from __future__ import annotations
 
+import logging
+import math
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.config import config_metadata, config_option
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
+from reef.core.http import remote
+from reef.core.http.remote import DEFAULT_ENGINE_GROUP, ENGINE_GROUP_NAME, ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
+    ENGINE_CONTROL_ERRORS,
     AdapterGroupsRuntime,
     EngineGroupLauncher,
     EngineGroupsRuntime,
     engine_group_model,
 )
 from reef.inference.http import ProviderRequestHeaders
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
-from reef.inference.remote.config import (
-    DEFAULT_ENGINE_GROUP,
-    ENGINE_GROUP_NAME,
-    ENGINE_GROUPS_PATH,
-    RemoteInferenceSettings,
-    engine_group_url,
-    require_no_external_kv_cache,
-)
+from reef.inference.remote.config import RemoteInferenceSettings, require_no_external_kv_cache
 from reef.inference.remote.service import RemoteControl, RemoteInferenceService
 from reef.inference.serving import (
     AdapterServingRuntime,
@@ -44,6 +45,20 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
+
+logger = logging.getLogger(__name__)
+
+#: Bound on one stop of a group's engines, which kills their processes. A load can wait for it, so a component that does
+#: not answer must not hold the load for the hours of an upload (``CONTROL_TIMEOUT_S``). The stop is sent again later.
+STOP_TIMEOUT_S = 600.0
+
+
+#: The least time that the SGLang router gives one request, in seconds. Slime sets the same value for this router.
+ROUTER_REQUEST_TIMEOUT_SECONDS = 14400
+#: How much longer the SGLang router waits for a request than Reef does, in seconds.
+ROUTER_TIMEOUT_MARGIN_SECONDS = 60
 
 
 def serving_engine_config(
@@ -58,6 +73,7 @@ def serving_engine_config(
     prefix_sharing: bool,
     executor: str,
     executor_options: Mapping[str, Any],
+    inference_timeout_s: float,
     environ: Mapping[str, str],
 ) -> dict[str, Any]:
     """The input of ``engine``'s inference service for serving engines on one inference component's host.
@@ -66,7 +82,9 @@ def serving_engine_config(
     tensor-parallel engines of ``tensor_parallel_size`` GPUs. ``options`` are
     the engine's native options; Reef adds the ones its serving needs, and
     SGLang's ``router-*`` options configure the router (``router-port`` binds
-    the first one). An
+    the first one). ``inference_timeout_s`` is the positive, finite time in
+    seconds that Reef waits for one call; the router waits longer, so it ends
+    no call that Reef still waits for. An
     ``adapter`` artifact format enables the engine's adapter table, of
     ``adapter_capacity`` adapters. ``prefix_sharing`` selects the retracting
     pause, which clears the prefix cache before each load, so the engines
@@ -100,6 +118,13 @@ def serving_engine_config(
     }
     # A deployment file can quote the port ("23000"), as it quotes the other options; the router takes an int.
     router_port = router_options.pop("port", None)
+    # At this time the router ends a stream, and it sends a call without a stream to an engine again, up to five times
+    # in all. The component reads each call to its end, also after Reef stopped waiting, so this time bounds the
+    # longest generation and not only the longest wait.
+    router_options.setdefault(
+        "request_timeout_secs",
+        max(ROUTER_REQUEST_TIMEOUT_SECONDS, math.ceil(inference_timeout_s) + ROUTER_TIMEOUT_MARGIN_SECONDS),
+    )
     placement.update(router_port=None if router_port is None else int(router_port), router_options=router_options)
     values.update(
         model_path=model_path,
@@ -158,7 +183,7 @@ class RemoteServingRuntimeSettings:
     options: Mapping[str, Any] = field(default_factory=dict, metadata=config_metadata("Native engine options."))
     adapter_capacity: int = config_option(1, help="Adapters the engines keep resident.")
     prefix_sharing: bool = config_option(
-        False, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
+        True, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
     )
     executor: str = config_option("auto", help="Executor backend of the serving engines.")
     executor_options: Mapping[str, Any] = field(
@@ -269,8 +294,11 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     ``inference_handler`` is the handler of the deployment's model at the first component's default group, which
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
-    component. ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
-    that every control call carries.
+    component. ``unstarted`` maps the name of each group whose start and stop both failed to its runtime: its engines
+    may still hold their GPUs, so it keeps its placement until ``stop_unstarted`` stops it.
+    ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
+    that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
+    for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
 
     A group starts on the first component, in the order of ``remote``, that holds fewer of the launcher's groups
     than it has room for. Each group's engines keep each request on its weights (``request_pinning``).
@@ -314,7 +342,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self._inference_timeout_s = inference_timeout_s
         self.weights = weights
         self.placements: dict[str, int] = {}
+        self.unstarted: dict[str, SavedWeightServingRuntime] = {}
         self.owner_sequence: int | None = None
+        self.group_handlers: OrderedDict[str, InferenceHandler] = OrderedDict()
+        self.group_handlers_lock = threading.Lock()
         self.default_handler = self.handler(engine_group_url(remote.url, DEFAULT_ENGINE_GROUP), model_path)
 
     @property
@@ -348,11 +379,27 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         )
 
     def handler_for(self, url: str) -> InferenceHandler | None:
+        """The handler of the group at ``url``, the same one for every call while ``group_handlers`` holds it.
+
+        An inference service asks for the handler of each request. A handler loads its tokenizer on first use, so a
+        new handler for each request would load the tokenizer again each time. A group's name is not used again
+        after the group stops, so the handlers of stopped groups leave ``group_handlers`` as newer URLs arrive.
+        """
         for component in self.remote.components:
             name = url.removeprefix(f"{component.url}{ENGINE_GROUPS_PATH}/")
             if name != url and ENGINE_GROUP_NAME.fullmatch(name):
-                model = engine_group_model(name)
-                return self.handler(url, self.model_path if model is None else model)
+                with self.group_handlers_lock:
+                    kept = self.group_handlers.get(url)
+                    if kept is None:
+                        model = engine_group_model(name)
+                        kept = self.handler(url, self.model_path if model is None else model)
+                        self.group_handlers[url] = kept
+                        # Twice the groups that run at once: the running groups and the ones that they replace.
+                        while len(self.group_handlers) > 2 * self.capacity:
+                            self.group_handlers.popitem(last=False)
+                    else:
+                        self.group_handlers.move_to_end(url)
+                    return kept
         return None
 
     def set_owner_sequence(self, sequence: int) -> None:
@@ -367,15 +414,48 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
 
     def stop_all(self) -> None:
         """Stop the engines of every group on the components. ``RuntimeError`` before ``set_owner_sequence``: only
-        a serving owner changes the engines."""
+        a serving owner changes the engines.
+
+        A new owner must stop every group of an earlier one, because it takes over none and needs their GPUs. So one
+        component that does not stop its engines in ``STOP_TIMEOUT_S`` fails the call.
+
+        A component refuses the requests of an earlier owner's groups from its first call by this owner. So the call
+        lists the groups of every component before it stops one, and a failure at one component does not keep the
+        others from their listing and their stops. The first failure is raised at the end, and each later one is
+        logged. ``InferenceOwnerLostError`` is raised at once."""
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
+        failures: list[Exception] = []
+        group_urls: list[str] = []
         for component in self.remote.components:
-            listing = self.control(component.url).call("GET", "groups", timeout_s=self.remote.startup_timeout_s)
-            for group in listing["groups"]:
-                if group["engines"]:
-                    self.control(engine_group_url(component.url, group["name"])).call("DELETE", "engines")
+            try:
+                with closing(self.control(component.url)) as listing_control:
+                    listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the inference component %s did not list its engine groups: %s", component.url, error)
+                failures.append(error)
+            else:
+                # A group whose stop still runs has no engines any more, but holds its GPUs until that stop ends.
+                group_urls += [
+                    engine_group_url(component.url, group["name"])
+                    for group in listing["groups"]
+                    if group["engines"] or group["num_gpus"]
+                ]
+        for group_url in group_urls:
+            try:
+                with closing(self.control(group_url)) as group_control:
+                    group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the engine group at %s did not stop: %s", group_url, error)
+                failures.append(error)
+        if failures:
+            raise failures[0]
         self.placements.clear()
+        self.unstarted.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
         held = [list(self.placements.values()).count(index) for index in range(len(self.remote.components))]
@@ -424,12 +504,35 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         try:
             group.open()
         except BaseException:
-            self.stop_group(name, group)
+            # No caller knows this group, so the launcher stops it again when the stop fails (``stop_unstarted``).
+            self.unstarted[name] = group
+            self.stop_unstarted_group(name)
             raise
         return group
 
+    @property
+    def unstarted_group_count(self) -> int:
+        return len(self.unstarted)
+
+    def stop_unstarted(self) -> None:
+        for name in tuple(self.unstarted):
+            self.stop_unstarted_group(name)
+            if name not in self.unstarted:
+                return
+
+    def stop_unstarted_group(self, name: str) -> None:
+        """Stop the group ``name`` of ``unstarted`` and forget it, or log why it did not stop. Raise
+        ``InferenceOwnerLostError`` when another owner took the engines."""
+        try:
+            self.stop_group(name, self.unstarted[name])
+        except InferenceOwnerLostError:
+            raise
+        except ENGINE_CONTROL_ERRORS:
+            logger.exception("the engine group %s, whose start failed, did not stop", name)
+        else:
+            self.unstarted.pop(name)
+
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
-        self.placements.pop(name, None)
         try:
             group.shutdown()
         finally:
@@ -437,7 +540,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             if not isinstance(engines, ComponentEngines):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
-            self.control(engines.base_url).call("DELETE", "engines")
+            with closing(self.control(engines.base_url)) as control:
+                control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+            # Only after the stop: until then the component's GPUs are not free for another group.
+            self.placements.pop(name, None)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):
@@ -513,6 +619,7 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
                 prefix_sharing=config["prefix_sharing"],
                 executor=config["executor"],
                 executor_options=config["executor_options"],
+                inference_timeout_s=config["inference_timeout_s"],
                 environ=environ,
             )
             require_no_external_kv_cache(engine, engine_config)

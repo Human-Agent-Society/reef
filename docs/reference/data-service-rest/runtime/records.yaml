@@ -1,0 +1,245 @@
+openapi: 3.1.0
+info:
+  title: Records
+  version: 1.0.0
+  description: Data persists records in an existing scenario. Control owns scenario creation and consumer wakeup.
+    An identical record ID and content returns the original receipt with inserted=false; changed content conflicts.
+    Batches contain one scenario and commit atomically. Audit reads expose retained records only. Use resume_after_sequence
+    to poll after an empty page; next_after_sequence is nonnull only when a page has more results. Both reads and
+    writes require the Control service credential.
+security:
+- ServiceToken: []
+  Deployment: []
+paths:
+  /internal/v1/records:
+    post:
+      operationId: runtimeAppendRecord
+      summary: Persist one record
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Append'}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppendResult'}
+        default: {$ref: common.yaml#/components/responses/Error}
+    get:
+      operationId: runtimeListRecords
+      summary: Read retained record metadata in sequence order
+      parameters:
+      - name: scenario
+        in: query
+        required: true
+        schema: {$ref: common.yaml#/components/schemas/Identifier}
+      - name: after_sequence
+        in: query
+        schema: {type: integer, minimum: 0, default: 0}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      - name: request_type
+        in: query
+        schema: {type: string, enum: [inference, report]}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Page'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/records/batch:
+    post:
+      operationId: runtimeAppendRecordBatch
+      summary: Persist an atomic batch from one scenario
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Batch'}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchResult'}
+        default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/records/{record_id}:
+    get:
+      operationId: runtimeReadRecord
+      summary: Read a retained record and its payload
+      parameters:
+      - name: scenario
+        in: query
+        required: true
+        schema: {$ref: common.yaml#/components/schemas/Identifier}
+      - name: record_id
+        in: path
+        required: true
+        schema: {$ref: common.yaml#/components/schemas/Identifier}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        default: {$ref: common.yaml#/components/responses/Error}
+components:
+  securitySchemes:
+    ServiceToken:
+      type: http
+      scheme: bearer
+      description: Dedicated service-role credential.
+    Deployment:
+      type: apiKey
+      in: header
+      name: X-Reef-Deployment
+  schemas:
+    Record:
+      type: object
+      properties:
+        agent_record_id: {$ref: common.yaml#/components/schemas/Identifier}
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        request_type: {type: string, enum: [inference, report]}
+        payload: {$ref: ../messages.schema.json#/$defs/JsonObject}
+        created_at: {$ref: common.yaml#/components/schemas/UnixTime}
+        references:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+        artifact_id:
+          anyOf:
+          - {$ref: common.yaml#/components/schemas/Identifier}
+          - {type: 'null'}
+      required: [agent_record_id, scenario, request_type, payload, created_at, references, artifact_id]
+      additionalProperties: false
+      examples:
+      - agent_record_id: record-1
+        scenario: demo
+        request_type: report
+        payload:
+          score: 0.75
+        created_at: 1735689600
+        references: []
+        artifact_id: null
+    Append:
+      type: object
+      properties:
+        record: {$ref: '#/components/schemas/Record'}
+      required: [record]
+      additionalProperties: false
+      examples:
+      - record:
+          agent_record_id: record-1
+          scenario: demo
+          request_type: report
+          payload:
+            score: 0.75
+          created_at: 1735689600
+          references: []
+          artifact_id: null
+    AppendResult:
+      type: object
+      properties:
+        record: {$ref: '#/components/schemas/Record'}
+        inserted: {type: boolean}
+      required: [record, inserted]
+      additionalProperties: false
+      examples:
+      - record:
+          agent_record_id: record-1
+          scenario: demo
+          request_type: report
+          payload:
+            score: 0.75
+          created_at: 1735689600
+          references: []
+          artifact_id: null
+        inserted: true
+    Batch:
+      type: object
+      properties:
+        records:
+          type: array
+          items: {$ref: '#/components/schemas/Record'}
+          minItems: 1
+          maxItems: 1000
+      required: [records]
+      additionalProperties: false
+    BatchResult:
+      type: object
+      properties:
+        records:
+          type: array
+          items: {$ref: '#/components/schemas/Record'}
+          minItems: 1
+          maxItems: 1000
+        inserted: {type: boolean}
+      required: [records, inserted]
+      additionalProperties: false
+    Metadata:
+      type: object
+      properties:
+        sequence: {type: integer, minimum: 1}
+        agent_record_id: {$ref: common.yaml#/components/schemas/Identifier}
+        request_type: {type: string, enum: [inference, report]}
+        created_at: {$ref: common.yaml#/components/schemas/UnixTime}
+        references:
+          type: array
+          items: {$ref: common.yaml#/components/schemas/Identifier}
+        artifact_id:
+          anyOf:
+          - {$ref: common.yaml#/components/schemas/Identifier}
+          - {type: 'null'}
+        score: {$ref: ../messages.schema.json#/$defs/JsonValue}
+      required: [sequence, agent_record_id, request_type, created_at, references, artifact_id, score]
+      additionalProperties: false
+    Detail:
+      type: object
+      properties:
+        record:
+          type: object
+          properties:
+            sequence: {type: integer, minimum: 1}
+            agent_record_id: {$ref: common.yaml#/components/schemas/Identifier}
+            request_type: {type: string, enum: [inference, report]}
+            created_at: {$ref: common.yaml#/components/schemas/UnixTime}
+            references:
+              type: array
+              items: {$ref: common.yaml#/components/schemas/Identifier}
+            artifact_id:
+              anyOf:
+              - {$ref: common.yaml#/components/schemas/Identifier}
+              - {type: 'null'}
+            score: {$ref: ../messages.schema.json#/$defs/JsonValue}
+            payload: {$ref: ../messages.schema.json#/$defs/JsonObject}
+          required: [sequence, agent_record_id, request_type, created_at, references, artifact_id, score, payload]
+          additionalProperties: false
+      required: [record]
+      additionalProperties: false
+    Page:
+      type: object
+      properties:
+        scenario: {$ref: common.yaml#/components/schemas/Identifier}
+        records:
+          type: array
+          items: {$ref: '#/components/schemas/Metadata'}
+          maxItems: 100
+        next_after_sequence:
+          anyOf:
+          - {type: integer, minimum: 1}
+          - {type: 'null'}
+        resume_after_sequence: {type: integer, minimum: 0}
+      required: [scenario, records, next_after_sequence, resume_after_sequence]
+      additionalProperties: false
+      examples:
+      - scenario: demo
+        records: []
+        next_after_sequence: null
+        resume_after_sequence: 7

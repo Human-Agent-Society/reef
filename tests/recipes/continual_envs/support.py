@@ -5,35 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
 
-from recipes.beta.continual_envs.generation_service import (
-    GenerationRun,
-    GenerationService,
-    GenerationServiceError,
-    PublishedTask,
-)
-from reef.core import AgentRecord, RequestType
-from reef.core.tasks import write_harbor_task
-from reef.core.values import JsonValue
+from recipes.beta.continual_envs.recipe.src.service import Publication, RefusedError, Run
+from reef.core.tasks.harbor import write_harbor_task
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 SCENARIO = "traffic"
-
-
-def call(record_id: str, messages: list[dict[str, str]]) -> AgentRecord:
-    """An inference record of a chat call with ``messages``, as Reef stores it."""
-    return AgentRecord.create(
-        scenario=SCENARIO,
-        request_type=RequestType.INFERENCE,
-        agent_record_id=record_id,
-        payload={
-            "model": "policy",
-            "messages": messages,
-            "metadata": {"tags": {"source": "traffic"}},
-            "artifact_id": "artifact-1",
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"reply of {record_id}"}}]},
-        },
-    )
 
 
 def report(record_id: str, references: tuple[str, ...], score: float | None) -> AgentRecord:
@@ -50,17 +29,8 @@ def report(record_id: str, references: tuple[str, ...], score: float | None) -> 
     )
 
 
-def session(name: str, score: float | None, turns: int = 2) -> tuple[AgentRecord, ...]:
-    """The records of one session as a round carries them: its calls, then its report on the last call."""
-    calls = tuple(
-        call(f"{name}-call-{turn}", [{"role": "user", "content": f"task {name}"}] * (turn + 1))
-        for turn in range(turns)
-    )
-    return (*calls, report(f"{name}-report", (calls[-1].agent_record_id,), score))
-
-
-class MemoryGenerationService(GenerationService):
-    """A generation service that keeps its runs in memory.
+class MemoryGenerationService:
+    """The generation service of a Reef Platform, which keeps its runs in memory. ``rounds.Platform`` serves it.
 
     Each started run ends after ``polls_to_end`` reads and publishes one task for each record folder of
     its source, whose source record is that folder. With ``publish_per_read``, a running run publishes so many more
@@ -100,7 +70,7 @@ class MemoryGenerationService(GenerationService):
         sources: Sequence[Mapping[str, JsonValue]],
         params: Mapping[str, JsonValue],
         targets: Mapping[str, JsonValue],
-    ) -> GenerationRun:
+    ) -> Run:
         if request_id in self.receipts:
             run_id = self.receipts[request_id]
             (first,) = [started for started in self.started if started["request_id"] == request_id]
@@ -110,8 +80,8 @@ class MemoryGenerationService(GenerationService):
                 [dict(source) for source in sources],
                 dict(params),
             ):
-                raise GenerationServiceError("POST /runs was refused (409): the request ID has another body")
-            return GenerationRun(run_id, self.ended.get(run_id, "queued"), "", 100.0)
+                raise RefusedError("POST /runs", 409, "the request ID has another body")
+            return Run(run_id, self.ended.get(run_id, "queued"), "", "")
         run_id = f"run-{len(self.started) + 1}"
         self.receipts[request_id] = run_id
         self.started.append(
@@ -129,27 +99,27 @@ class MemoryGenerationService(GenerationService):
         self.tasks[run_id] = tuple(f"fail-{len(self.sources) + index:012x}__task" for index in range(len(folders)))
         self.sources.update(zip(self.tasks[run_id], folders, strict=True))
         self.reads[run_id] = 0
-        return GenerationRun(run_id, "queued", "", 100.0)
+        return Run(run_id, "queued", "", "")
 
-    async def run(self, run_id: str) -> GenerationRun:
+    async def run(self, run_id: str) -> Run:
         self.reads[run_id] += 1
         if run_id not in self.ended and self.reads[run_id] >= self.polls_to_end:
             self.ended[run_id] = self.end_state
         state = self.ended.get(run_id, "running")
         progress = "same" if self.stalled else str(self.reads[run_id])
-        return GenerationRun(run_id, state, "a stage failed" if state == "failed" else "", 100.0, progress)
+        return Run(run_id, state, "a stage failed" if state == "failed" else "", progress)
 
     async def cancel(self, run_id: str) -> None:
         self.cancelled.append(run_id)
         self.ended[run_id] = "cancelled"
 
-    async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
+    async def published_tasks(self, run_id: str, stage: str) -> tuple[Publication, ...]:
         names = self.tasks[run_id]
         if self.publish_per_read is not None and run_id not in self.ended:
             names = names[: self.publish_per_read * self.reads[run_id]]
-        return tuple(PublishedTask(run_id, stage, name, name, "a" * 64) for name in names)
+        return tuple(Publication(run_id, stage, name, name, "a" * 64) for name in names)
 
-    async def download_task(self, published: PublishedTask, directory: Path) -> Path:
+    async def download_task(self, published: Publication, directory: Path) -> Path:
         name = published.name
         task = task_for(name, self.sources[name], 9000 + len(name))
         return write_harbor_task(task, directory)

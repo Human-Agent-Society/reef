@@ -11,13 +11,12 @@ from typing import Any
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
+from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData
 
 #: The built-in name of the SAO algorithm on Slime: each job's objective, and the workers' loss family.
 SAO = "sao"
@@ -62,37 +61,6 @@ def test_backend_keeps_an_explicit_observation_boundary_and_defaults_the_action_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "training",
-    [
-        # loss_mask trains index 1, but the action mask marks it an observation. Skip-observation GAE would give it
-        # zero advantage: reject the rollout rather than silently waste gradient on it.
-        pytest.param({"action_mask": [1, 0, 1]}, id="trains-a-non-action-token"),
-        pytest.param({"rollout_log_probs": [-0.1, -0.2]}, id="log-prob-length-mismatch"),
-        pytest.param({"loss_mask": [0, 0, 0]}, id="trains-nothing"),
-    ],
-)
-def test_backend_rejects_malformed_rollout_tensors(training: dict[str, Any]) -> None:
-    prepared = prepare_slime_job(sao_job(**training), SAO, {}, StepScheduling(), step_size=1)
-    with pytest.raises(ValueError):
-        to_slime_rollout_data(prepared.payload, resolve_loss_family(SAO))
-
-
-@pytest.mark.unit
-def test_backend_declares_sao_and_defers_model_dependent_advantages() -> None:
-    batch = JobData(
-        "math:data:1",
-        (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
-    )
-
-    result = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
-
-    assert result.payload is not None and result.payload["loss"] == "sao"
-    assert "advantages" not in result.payload
-    assert result.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
-
-
-@pytest.mark.unit
 def test_backend_preparation_advances_step_state() -> None:
     batch = JobData(
         "math:data:1",
@@ -102,5 +70,6 @@ def test_backend_preparation_advances_step_state() -> None:
     first = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
     second = prepare_slime_job(batch, SAO, first.next_algorithm_state, StepScheduling(), step_size=1)
 
+    assert first.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
     assert first.next_algorithm_state == {"steps": 1}
     assert second.next_algorithm_state == {"steps": 2}

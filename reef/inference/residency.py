@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Literal
 
-from reef.core.errors import ReefError
 from reef.core.weight_layout import WeightFiles
-from reef.inference.interfaces import AdapterEngine, InferenceOwnerLostError
+from reef.inference.engine_contracts import AdapterEngine
+from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,18 @@ class AdapterResidencyManager:
                 ) from unload_error
             self.counters["evictions"] += 1
             self.note("evicted", victim.name, victim.scenario, f"for scenario {scenario!r}")
+
+    def has_room(self) -> bool:
+        """Whether one more adapter fits while every scenario keeps its current revision.
+
+        False with a leaked adapter: the engines refused an unload, so they may need recovery before the next load.
+        """
+        with self.lock:
+            return all(adapter.state != "leaked" for adapter in self.adapters.values()) and (
+                self.capacity is None
+                or len(self.adapters) < self.capacity
+                or self.eviction_candidate(None) is not None
+            )
 
     def capacity_exhausted(self, scenario: str) -> AdapterCapacityExhaustedError:
         """The error for a load that no eviction can make room for; it names the slots needed."""

@@ -6,10 +6,10 @@ run reaches the runner with its tree (``test_terminus_run.py``) and
 that Harbor accepts what the runner builds (``test_terminus_agent.py``) —
 runs in CI.
 
-    REEF_REAL_TERMINUS_TASK=recipes/basic/harbor \\
+    REEF_REAL_TERMINUS_TASK=recipes/basic/examples/arithmetic/harbor \\
     REEF_REAL_TERMINUS_MODEL=openai/gpt-4o \\
     OPENAI_API_KEY=... \\
-    python -m pytest tests/smoke/test_real_terminus.py
+    python -m pytest tests/recipes/meta_harness/test_real_terminus.py
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from tests.support.harness_render import write_rendered
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 MODEL = os.environ.get("REEF_REAL_TERMINUS_MODEL", "")
 TASK = os.environ.get("REEF_REAL_TERMINUS_TASK", "")

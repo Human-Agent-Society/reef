@@ -1,20 +1,15 @@
 """Reef's Harbor environment for E2B task trials, and the builds of their templates.
 
-``KillOnTimeoutE2BEnvironment`` reuses Harbor's E2B environment for task trials. It requests deletion at timeout,
-so AgentENV deletes an abandoned sandbox instead of pausing it. It also keeps the file modes of a task's
-``COPY --chmod``, which E2B's Dockerfile parser ignores (:func:`dockerfile_with_copy_modes`). On AgentENV, whose E2B
-template builds take no files, ``REEF_E2B_DOCKERFILE_BUILD=aenv`` makes it build a task's Dockerfile with
-``aenv build`` (:mod:`reef.execution.sandbox.agentenv.build`). There, ``REEF_E2B_COMPOSE=aenv`` also makes
-it run the Compose project of a task that has one in one sandbox, so that the agent reaches the task's other services
-(:mod:`reef.execution.sandbox.agentenv.compose`). When a deployment supplies verified images for the task,
-AgentENV can start each environment from its image (:mod:`reef.execution.sandbox.agentenv.images`).
-The shared ``environment_config`` selects this class for Reef's Harbor rollouts and generator checks through
-the ``import_path`` that saved trial configs keep,
-``reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment``. A standalone Harbor trial that selects only ``e2b`` uses
-Harbor's own class.
+``E2BTrialEnvironment`` reuses Harbor's E2B environment for task trials. It requests deletion at timeout, so the
+service deletes an abandoned sandbox instead of pausing it. It also keeps the file modes of a task's
+``COPY --chmod``, which E2B's Dockerfile parser ignores (:func:`dockerfile_with_copy_modes`). A subclass changes how
+the template is built and how the sandbox is created through the methods that the class names as its extension
+points, and a deployment selects its subclass with ``REEF_E2B_TRIAL_ENVIRONMENT`` (``e2b_trial_environment``). The
+shared ``environment_config`` puts the class in the config of Reef's Harbor rollouts and generator checks. A
+standalone Harbor trial that selects only ``e2b`` uses Harbor's own class.
 
 This module can load without the optional E2B SDK. Opening a sandbox requires the SDK; the Harbor subclass also
-requires Harbor 0.25, installed through ``reef-infra[e2b]``.
+requires Harbor 0.30.0, installed through ``reef-infra[e2b]``.
 """
 
 from __future__ import annotations
@@ -24,22 +19,18 @@ import hashlib
 import io
 import json
 import logging
-import math
 import os
 import posixpath
 import re
 import shlex
 import tempfile
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, override
 
-import aiohttp
-from harbor.environments.base import ExecResult
-from harbor.environments.definition import effective_exec_cwd
-from harbor.environments.e2b import E2BEnvironment
+from harbor.environments.definition import SNAPSHOT_HASH_LEN
+from harbor.environments.e2b import E2BEnvironment, E2BOptions
 from harbor.models.task.config import EnvironmentConfig, NetworkMode
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
@@ -47,51 +38,16 @@ from harbor.models.trial.paths import TrialPaths
 from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from reef.core.errors import InternalError
-from reef.execution.sandbox.agentenv.build import (
-    DOCKERFILE_BUILD_VARIABLE,
-    AgentEnvTemplates,
-    DockerfileBuild,
-    TemplateBuildDeferredError,
-    dockerfile_build,
-    dockerfile_sets_start_command,
-)
-from reef.execution.sandbox.agentenv.compose import (
-    COMPOSE_FILE,
-    COMPOSE_VARIABLE,
-    AgentEnvComposeOps,
-    ComposeHost,
-    ComposeSandbox,
-    ImageNotFoundError,
-    compose_mode,
-    compose_project,
-    main_image,
-)
-from reef.execution.sandbox.agentenv.images import (
-    ColdSandbox,
-    ColdSandboxError,
-    PreparedImageHost,
-    SandboxCreateError,
-    create_sandbox,
-    is_missing_snapshot,
-    network_body,
-    start_prepared_image,
-)
-from reef.execution.sandbox.prepared_images import (
-    PreparedImage,
-    PreparedImageJson,
-    prepared_images_from_json,
-    select_prepared_image,
-)
-from reef.execution.sandbox.process import SandboxCapacityError, SandboxRequestError
+from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_images_from_json
+from reef.execution.sandbox.prepared_images import select_prepared_image
+from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
+from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, e2b_trial_environment
 
 logger = logging.getLogger(__package__)
 
 #: The end of the template alias of a task whose Dockerfile has ``--chmod``. Harbor's class builds that template
 #: without the modes, so Reef's class does not use a template that Harbor's class built.
 COPY_MODES_TEMPLATE_SUFFIX = "__copy-modes"
-#: The end of the template alias that ``aenv build`` builds, so that it never names a template of E2B's template API,
-#: which AgentENV builds without the task's files.
-AENV_TEMPLATE_SUFFIX = "__aenv"
 #: A character that a template alias on AgentENV must not hold. AgentENV answers every call of such an alias with
 #: HTTP 400 ("snapshot alias only supports ASCII letters, digits, hyphens, and underscores"). Harbor's template name
 #: replaces only ``/`` and ``.``, and a generated task that a training pool uses again is named
@@ -113,10 +69,8 @@ SYSTEMD_TMP_CLEANUP_WAIT = (
     'case "$state" in running|degraded) break;; esac; '
     '[ "$(date +%s)" -ge "$end" ] && break; sleep 1; done; fi'
 )
-#: The seconds that ``KillOnTimeoutE2BEnvironment.start`` gives ``SYSTEMD_TMP_CLEANUP_WAIT``.
+#: The seconds that ``E2BTrialEnvironment.start`` gives ``SYSTEMD_TMP_CLEANUP_WAIT``.
 SYSTEMD_TMP_CLEANUP_WAIT_SECONDS = 150
-#: The longest wait for the deletion of a sandbox whose start failed, in seconds.
-DELETE_WAIT_SECONDS = 30.0
 
 
 def task_template_alias(name: str) -> str:
@@ -191,7 +145,7 @@ def dockerfile_with_copy_modes(dockerfile: str, context_dir: Path) -> str:
 
 
 #: The part of a session ID that Harbor gives a separate verifier environment of a trial
-#: (``Trial._separate_verifier_session_id`` in Harbor 0.25).
+#: (``Trial._separate_verifier_session_id`` in Harbor 0.30.0).
 VERIFIER_SESSION_MARKER = "__verifier__"
 #: The share of startup time available for placement. Leave the rest for attach and readiness.
 CAPACITY_WAIT_SHARE = 0.8
@@ -210,69 +164,68 @@ def sandbox_create_key(session_id: str) -> str:
 
 
 class TemplateNotPreparedError(InternalError):
-    """A trial that builds no template (``KillOnTimeoutE2BEnvironment.builds_templates`` false) found its template
-    missing, or not ready on AgentENV; or the prepared images of a task have no image of one of its environments."""
+    """A trial that builds no template (``E2BTrialEnvironment.builds_templates`` false) found its template missing or
+    not ready; or the prepared images of a task have no image of one of its environments; or the environment has a
+    prepared image and its sandbox service starts none."""
 
 
-class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost):
+class E2BTrialOptions(E2BOptions):
+    """The kwargs of ``E2BTrialEnvironment``: Harbor's ``E2BOptions`` and the three that ``environment_config`` adds.
+
+    Values: ``builds_templates``, ``prepared_images`` and ``task_directory`` as ``E2BTrialEnvironment`` reads them.
+    Purpose: Harbor 0.30 checks the environment kwargs of a job against the class's ``options_model`` before the first
+    trial (``EnvironmentFactory.validate_options``), and a ``harbor run`` child exits 1 for an option that the model does
+    not declare.
+    """
+
+    builds_templates: bool = True
+    prepared_images: list[PreparedImageJson] | None = None
+    task_directory: str | None = None
+
+
+class E2BTrialEnvironment(E2BEnvironment):
     """Harbor's ``E2BEnvironment`` whose sandbox is created with ``lifecycle={"on_timeout": "kill"}``, and whose
     template keeps the modes of ``COPY --chmod``.
 
     Values: those of ``E2BEnvironment``. Harbor makes one from a trial's environment config, so the sandbox's lifetime
-    (``sandbox_timeout_secs``), its metadata, its startup environment and its network options are the parent's, and
-    ``type()`` is ``e2b``. ``dockerfile_build`` is the value of ``REEF_E2B_DOCKERFILE_BUILD`` when it was made. The
-    template alias is the parent's template name in AgentENV's alias grammar (``task_template_alias``). The
-    template is the parent's, with two differences for a task that builds its image from a Dockerfile:
-
-    - With ``dockerfile_build`` ``aenv``, ``aenv build`` builds the template on the AgentENV deployment
-      (``reef.execution.sandbox.agentenv.build``), and its alias ends with ``AENV_TEMPLATE_SUFFIX``.
-    - Else, when the Dockerfile has ``--chmod``, the template is built from ``dockerfile_with_copy_modes`` of it, and
-      its alias ends with ``COPY_MODES_TEMPLATE_SUFFIX``.
+    (``sandbox_timeout_secs``), its startup environment and its network options are the parent's, and
+    ``type()`` is ``e2b``. The template alias uses the task name and environment hash in the grammar of
+    ``task_template_alias``, and then ``template_alias_suffix``: for a task that builds its image from a Dockerfile
+    with ``--chmod``, the template is built from ``dockerfile_with_copy_modes`` of it, and its alias ends with
+    ``COPY_MODES_TEMPLATE_SUFFIX``.
 
     ``builds_templates`` is the bool of the environment config's ``kwargs.builds_templates``, True when the config
     has none. When it is false, the environment builds no template: ``_create_template`` raises
-    ``TemplateNotPreparedError``, and on AgentENV ``_does_template_exist`` is true only for a ready template.
-
-    ``compose_ops`` is not None if and only if ``REEF_E2B_COMPOSE`` was ``aenv`` when the environment was made and
-    the environment directory has ``docker-compose.yaml``. ``REEF_E2B_COMPOSE=aenv`` needs ``dockerfile_build``
-    ``aenv``: the constructor raises ``ValueError`` without it. The environment then runs the task's Compose project
-    in one AgentENV sandbox (``start_compose``), and it differs from the above in these points:
-
-    - The sandbox is the guest of the project, and each command and file transfer of the trial goes to the ``main``
-      service. The project's services reach one another by name.
-    - The environment uses no template. ``aenv build --image`` builds the task's Dockerfile into the image of
-      ``main`` (``main_image`` of the template alias); a task with a ``docker_image`` runs that image.
-      ``_create_template`` builds the image, and ``_does_template_exist`` is false, because AgentENV does not tell
-      whether it has an image. A start builds the image only after AgentENV refused the project for a missing image.
-    - AgentENV pauses the sandbox at its timeout, and does not delete it: ``aenv compose up`` sets no other policy.
-    - The start does not wait for systemd: the first process of ``main`` is the project's command.
+    ``TemplateNotPreparedError``.
 
     ``prepared_image`` is the descriptor of the config's ``kwargs.prepared_images`` for this environment: the one
     whose directory is this environment's in the task at ``kwargs.task_directory``, and whose source image is the
-    task config's ``docker_image`` (``select_prepared_image``). A Compose project uses the verified digest for
-    its main service. The constructor raises ``ValueError`` for an invalid list and ``TemplateNotPreparedError``
-    for a missing environment. With a
-    descriptor, the environment builds no template, also with ``force_build``, and ``_create_sandbox`` starts the
-    image on AgentENV (``start_prepared_image`` of ``reef.execution.sandbox.agentenv.images``), through this class's
-    ``PreparedImageHost`` operations. When a later step of its ``start`` fails or is cancelled, the start deletes that
-    sandbox.
+    task config's ``docker_image`` (``select_prepared_image``). The constructor raises ``ValueError`` for an invalid
+    list and ``TemplateNotPreparedError`` for a missing environment. With a descriptor, the environment builds no
+    template, also with ``force_build``, and ``_create_sandbox`` starts the image with ``start_prepared``. Hosted
+    E2B starts no prepared image, so that method refuses here, and a subclass for a service that does overrides it.
 
-    When ``creates_on_agentenv`` holds, Reef sends the sandbox's create call to AgentENV itself (``create_sandbox`` of
-    ``reef.execution.sandbox.agentenv.images``), with the E2B SDK's body, and then connects the SDK to the sandbox.
-    The call waits for capacity for ``CAPACITY_WAIT_SHARE`` of the start time limit, and is not sent again after an
-    answer that can leave a sandbox. Else the SDK sends it, as Harbor's class does, with the idempotency key
+    The SDK sends the sandbox's create call, as Harbor's class does, with the idempotency key
     ``sandbox_create_key(session_id)``. Each create call of the environment has this key, also after a refusal: E2B
     runs a call again after a refusal that it marks retryable, and gives the sandbox of an earlier call with the key
     to each later call. So a later call cannot make a second sandbox. No create call follows a bad request.
 
-    Purpose: Harbor's ``EnvironmentFactory`` makes one for an ``e2b`` trial whose environment config names this class
+    Extension points, each a method that a subclass for another E2B-compatible service overrides:
+    ``template_alias_suffix``, ``_does_template_exist``, ``build_template``, ``missing_template_text``,
+    ``start_sandbox``, ``discard_failed_start``, ``create_from_template`` and ``start_prepared``. A subclass that adds
+    an error which must end a build or a create at once also overrides ``_create_template`` or ``_create_sandbox``
+    with its own retry rule, and calls ``create_template_once`` or ``create_sandbox_with_capacity_wait``.
+
+    Purpose: Harbor's ``EnvironmentFactory`` makes one for an ``e2b`` trial whose environment config names the class
     as its ``import_path``, and one for each separate verifier environment of the trial, from the same config.
     ``start`` builds a missing template with ``_create_template``, creates the sandbox with ``_create_sandbox``, and
     ``stop`` deletes it, as before. Then ``start`` waits until the sandbox's systemd, if its first process is systemd,
-    emptied ``/tmp`` (``SYSTEMD_TMP_CLEANUP_WAIT``). ``build_task_template`` makes one that builds templates.
+    emptied ``/tmp`` (``SYSTEMD_TMP_CLEANUP_WAIT``).
     """
 
-    #: The template alias, which Harbor's constructor makes from the environment name.
+    options_model = E2BTrialOptions
+
+    #: The alias shared by template preparation and trial startup.
     _template_name: str
 
     def __init__(
@@ -287,19 +240,17 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             raise TypeError("builds_templates is a bool")
         if (prepared_images is None) != (task_directory is None):
             raise ValueError("prepared_images and task_directory are given together")
-        super().__init__(*args, **kwargs)
-        # Harbor's template name can hold a character that AgentENV's alias grammar refuses.
-        self._template_name = task_template_alias(self._template_name)
+        # Keep the fixed lifetime of saved trials. Harbor 0.30 defaults to a renewable one-hour lease.
+        if "sandbox_timeout_secs" in kwargs:
+            kwargs["sandbox_timeout_sec"] = kwargs.pop("sandbox_timeout_secs")
+        kwargs.setdefault("sandbox_timeout_sec", SANDBOX_LIFETIME_MAX_S)
+        super().__init__(*args, renew_interval_sec=0, **kwargs)
+        # Keep existing prepared aliases. Harbor's new tagged templates have a separate lifecycle.
+        alias = f"{self.environment_name}__{self.environment_id[:SNAPSHOT_HASH_LEN]}"
+        self._template_name = task_template_alias(alias.replace("/", "__").replace(".", "-"))
         self.builds_templates = builds_templates
         #: The ``time.monotonic()`` value when ``start`` began, or None before it.
         self.started_at: float | None = None
-        self.dockerfile_build = dockerfile_build(os.environ)
-        runs_compose = compose_mode(os.environ) == "aenv"
-        if runs_compose and self.dockerfile_build != "aenv":
-            raise ValueError(f"{COMPOSE_VARIABLE}=aenv needs {DOCKERFILE_BUILD_VARIABLE}=aenv")
-        self.compose_ops: AgentEnvComposeOps | None = (
-            AgentEnvComposeOps(self) if runs_compose and (self.environment_dir / COMPOSE_FILE).is_file() else None
-        )
         self.prepared_image: PreparedImage | None = None
         if prepared_images is not None and task_directory is not None:
             images = prepared_images_from_json(prepared_images)
@@ -319,263 +270,91 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             )
             if self.prepared_image is None:
                 raise TemplateNotPreparedError(f"no prepared image for the environment at {self.environment_dir}")
-        # Harbor builds the template from the task's image when it has one; then the Dockerfile is not read.
+        self._template_name += self.template_alias_suffix()
+
+    @classmethod
+    def validate_harbor_package(cls, *, compose: bool) -> None:
+        """The prepared-template path starts a single image. Compose deployments override this check."""
+        if compose:
+            raise ValueError("this environment requires a single-container Harbor package")
+
+    def template_alias_suffix(self) -> str:
+        """What the template alias of this environment ends with, after Harbor's template name. Harbor builds the
+        template from the task's image when it has one; then the Dockerfile is not read, and the suffix is empty."""
         if self.task_env_config.docker_image:
-            return
-        if self.dockerfile_build == "aenv":
-            self._template_name += AENV_TEMPLATE_SUFFIX
-            return
+            return ""
         dockerfile = self._environment_definition_path.read_text()
         if dockerfile_with_copy_modes(dockerfile, self.environment_dir) != dockerfile:
-            self._template_name += COPY_MODES_TEMPLATE_SUFFIX
+            return COPY_MODES_TEMPLATE_SUFFIX
+        return ""
 
     @override
     async def start(self, force_build: bool) -> None:
         self.started_at = time.monotonic()
         try:
-            if self.compose_ops is not None:
-                await self.start_compose(force_build)
-                return
-            await super().start(force_build)
-            # A task image can boot systemd, which empties /tmp some seconds after the start. The agent's install
-            # uploads its archives there next, so it waits for that step. The wait is a best effort: its result is not
-            # checked.
-            await self.exec(SYSTEMD_TMP_CLEANUP_WAIT, timeout_sec=SYSTEMD_TMP_CLEANUP_WAIT_SECONDS, user="root")
+            await self.start_sandbox(force_build)
         except BaseException:
-            # The sandbox of a prepared image that a later step of the start did not finish, such as Harbor's
-            # directories or uploads, is this start's own.
-            if self.prepared_image is not None and self._sandbox is not None:
-                await self.discard_sandbox(self._sandbox.sandbox_id)
+            await self.discard_failed_start()
             raise
 
-    async def start_compose(self, force_build: bool) -> None:
-        """Start the task's Compose project in one AgentENV sandbox, and make that sandbox this environment's.
-
-        The project is ``compose_project`` of the task's Compose file, with the image of ``main`` and this
-        environment's startup variables. The sandbox has the task's CPU and memory for all services, and this
-        environment's lifetime; the start has the task's build time limit. ``force_build`` builds the image of
-        ``main`` first. Else the image is built only when AgentENV has none, and then the start runs once more. A
-        network policy other than ``public`` is applied to the sandbox after the start. A start that fails after
-        AgentENV made the sandbox deletes it.
-
-        Raise ``TemplateNotPreparedError`` when the image of ``main`` is missing and this environment builds no
-        template, and ``ComposeStartError`` when AgentENV cannot start the project.
-        """
-        # Keep this optional SDK import inside sandbox creation.
-        from e2b import AsyncSandbox
-
-        from reef.execution.sandbox.e2b import delete_sandbox, prepare_guest
-
-        templates = AgentEnvTemplates.from_environ(os.environ)
-        image = (
-            self.prepared_image.image if self.prepared_image else self.task_env_config.docker_image
-        ) or main_image(self._template_name)[1]
-        cpus = self._effective_cpus
-        sandbox = ComposeSandbox(
-            project=compose_project((self.environment_dir / COMPOSE_FILE).read_text(), image, self._startup_env()),
-            cpu_count=None if cpus is None else int(cpus),
-            memory_mb=self._effective_memory_mb,
-            lifetime_seconds=self._sandbox_timeout,
-            startup_seconds=min(max(math.ceil(self.task_env_config.build_timeout_sec), 1), 86400),
-        )
-        if self.prepared_image is not None:
-            sandbox_id = await sandbox.start(templates)
-        elif force_build:
+    async def start_sandbox(self, force_build: bool) -> None:
+        """Use the same template policy as prebuilding, including for separate verifiers."""
+        if self._compose_mode:
+            raise ValueError("this E2B environment requires a single-container task")
+        if force_build or not await self._does_template_exist():
             await self._create_template()
-            sandbox_id = await sandbox.start(templates)
-        else:
-            try:
-                sandbox_id = await sandbox.start(templates)
-            except ImageNotFoundError:
-                await self._create_template()
-                sandbox_id = await sandbox.start(templates)
-        try:
-            await prepare_guest(templates, sandbox_id)
-            self._sandbox: AsyncSandbox | None = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout)
-        finally:
-            # Harbor's stop deletes only the sandbox that this environment holds.
-            if self._sandbox is None:
-                await delete_sandbox(templates, sandbox_id)
-        if self.network_policy.network_mode != NetworkMode.PUBLIC:
-            await self._apply_network_policy(self.network_policy)
+        await self._create_sandbox()
+        if self._sandbox is None:
+            raise RuntimeError("the E2B service returned no sandbox")
         await self.ensure_dirs(self._mount_targets(writable_only=True))
         await self._upload_environment_dir_after_start()
+        # A task image can boot systemd, which empties /tmp some seconds after the start. The agent's install
+        # uploads its archives there next, so it waits for that step. The wait is a best effort: its result is not
+        # checked.
+        await self.exec(SYSTEMD_TMP_CLEANUP_WAIT, timeout_sec=SYSTEMD_TMP_CLEANUP_WAIT_SECONDS, user="root")
 
-    @override
-    async def host_exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
-        # Keep this optional SDK import inside the command.
-        from e2b.sandbox.commands.command_handle import CommandExitException
+    async def discard_failed_start(self) -> None:
+        """Release what a start that failed or was cancelled left, and that Harbor's ``stop`` does not delete.
+        Harbor's own start leaves nothing."""
 
-        handle = await self._dispatch_command(command, cwd=None, env=None, timeout_sec=timeout_sec, user="root")
-        try:
-            result = await handle.wait()
-        except CommandExitException as error:
-            # A non-zero exit is a result, as in Harbor's exec.
-            result = error
-        return ExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
-
-    @override
-    async def host_write(self, path: str, data: bytes) -> None:
-        if self._sandbox is None:
-            raise RuntimeError("Sandbox not found. Please start the environment first.")
-        await self._sandbox.files.write(path, data)
-
-    @override
-    async def host_read(self, path: str) -> bytes:
-        if self._sandbox is None:
-            raise RuntimeError("Sandbox not found. Please start the environment first.")
-        return bytes(await self._sandbox.files.read(path, format="bytes"))
-
-    # With a Compose project, the trial's commands and files go to the main service. Else they are Harbor's.
-    @override
-    async def exec(
-        self,
-        command: str,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-        timeout_sec: int | None = None,
-        user: str | int | None = None,
-    ) -> ExecResult:
-        if self.compose_ops is None:
-            return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
-        return await self.compose_ops.exec(
-            command,
-            cwd=effective_exec_cwd(cwd, self.task_env_config.workdir, self._workdir),
-            env=self._merge_env(env),
-            timeout_sec=timeout_sec,
-            user=self._resolve_user(user),
-        )
-
-    @override
-    async def upload_file(self, source_path: Path | str, target_path: str) -> None:
-        if self.compose_ops is None:
-            await super().upload_file(source_path, target_path)
-        else:
-            await self.compose_ops.upload_file(source_path, target_path)
-
-    @override
-    async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
-        if self.compose_ops is None:
-            await super().upload_dir(source_dir, target_dir)
-        else:
-            await self.compose_ops.upload_dir(source_dir, target_dir)
-
-    @override
-    async def download_file(self, source_path: str, target_path: Path | str) -> None:
-        if self.compose_ops is None:
-            await super().download_file(source_path, target_path)
-        else:
-            await self.compose_ops.download_file(source_path, target_path)
-
-    @override
-    async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
-        if self.compose_ops is None:
-            await super().download_dir(source_dir, target_dir)
-        else:
-            await self.compose_ops.download_dir(source_dir, target_dir)
-
-    @override
-    async def is_dir(self, path: str, user: str | int | None = None) -> bool:
-        if self.compose_ops is None:
-            return await super().is_dir(path, user=user)
-        return await self.compose_ops.is_dir(path, user=self._resolve_user(user))
-
-    @override
-    async def is_file(self, path: str, user: str | int | None = None) -> bool:
-        if self.compose_ops is None:
-            return await super().is_file(path, user=user)
-        return await self.compose_ops.is_file(path, user=self._resolve_user(user))
-
-    @property
-    def builds_with_aenv(self) -> bool:
-        """Whether ``aenv build`` builds this trial's template: the task builds from a Dockerfile, and
-        ``REEF_E2B_DOCKERFILE_BUILD`` is ``aenv``."""
-        return self.dockerfile_build == "aenv" and not self.task_env_config.docker_image
-
-    @property
-    def creates_on_agentenv(self) -> bool:
-        """Whether AgentENV's own create call (``create_sandbox``) creates this environment's sandbox: the environment
-        has a prepared image, or ``dockerfile_build`` is ``aenv``. Either needs an AgentENV deployment at
-        ``E2B_API_URL`` (``AgentEnvTemplates.from_environ``), which is the only address that gets the call and its
-        ``Prefer`` header."""
-        return self.prepared_image is not None or self.dockerfile_build == "aenv"
-
-    @override
     async def _does_template_exist(self) -> bool:
         if self.prepared_image is not None:
-            # A prepared image needs no template build; ``start_prepared_image`` (AgentENV) checks its template.
+            # A prepared image needs no template build; ``start_prepared`` checks what it starts from.
             return True
-        if self.compose_ops is not None:
-            return False
-        if not self.builds_with_aenv:
-            return await super()._does_template_exist()
-        if self.builds_templates:
-            # An AgentENV alias can name a template that is still building or that failed. ``ensure_aenv_template``
-            # in ``_create_template`` reads its status and returns at once for a ready template.
-            return False
-        state = await AgentEnvTemplates.from_environ(os.environ).state(self._template_name)
-        return state is not None and state.status == "ready"
+        from e2b import AsyncTemplate
 
-    # Harbor 0.25.0's template build, with five changes: an environment with a prepared image builds nothing; an
-    # environment that builds no template refuses; with a Compose project, ``aenv build --image`` builds the image of
-    # the main service; with ``builds_with_aenv``, ``aenv build`` builds the template; else the Dockerfile is
-    # ``dockerfile_with_copy_modes`` of the task's Dockerfile. Harbor's retry policy applies to builds. A trial that
-    # cannot build, or whose AgentENV deployment defers new template builds, fails immediately.
-    # The parity test in tests/sandbox/test_task_environment.py compares the build with Harbor's for a Dockerfile
-    # without ``--chmod``.
+        return await AsyncTemplate.alias_exists(self._template_name)
+
+    # A permanent refusal to build must reach the caller on the first attempt.
     @retry(
         # tenacity gives every BaseException to the condition. A cancelled build must end, not build again.
-        retry=retry_if_exception_type(Exception)
-        & retry_if_not_exception_type((TemplateNotPreparedError, TemplateBuildDeferredError)),
+        retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(TemplateNotPreparedError),
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
     )
-    @override
     async def _create_template(self) -> None:
-        from reef.execution.sandbox.e2b import build_image, ensure_aenv_template
+        await self.create_template_once()
 
+    async def create_template_once(self) -> None:
+        """One try of the template build: nothing with a prepared image, a refusal for an environment that builds no
+        template, else ``build_template``."""
         if self.prepared_image is not None:
             # Also for ``force_build``: the deployment prepared the image, so the task's Dockerfile is not built.
             return
         if not self.builds_templates:
-            missing = (
-                f"the template {self._template_name}"
-                if self.compose_ops is None
-                else f"the image {main_image(self._template_name)[1]} of the main service"
-            )
             raise TemplateNotPreparedError(
-                f"{missing} of {self.environment_name} is not ready, and this trial "
+                f"{self.missing_template_text()} of {self.environment_name} is not ready, and this trial "
                 "builds no template: prepare the task's templates before its trials"
             )
-        if self.compose_ops is not None:
-            if not self.task_env_config.docker_image:
-                image_build = DockerfileBuild(
-                    context_dir=self.environment_dir,
-                    dockerfile=self._environment_definition_path,
-                    alias=main_image(self._template_name)[0],
-                    cpu_count=None,
-                    memory_mb=None,
-                    timeout_seconds=min(max(math.ceil(self.task_env_config.build_timeout_sec), 1), 86400),
-                    start_command=True,
-                    image=True,
-                )
-                await build_image(AgentEnvTemplates.from_environ(os.environ), image_build)
-            return
-        if self.builds_with_aenv:
-            dockerfile = self._environment_definition_path.read_text()
-            cpus = self._effective_cpus
-            build = DockerfileBuild(
-                context_dir=self.environment_dir,
-                dockerfile=self._environment_definition_path,
-                alias=self._template_name,
-                cpu_count=None if cpus is None else int(cpus),
-                memory_mb=self._effective_memory_mb,
-                timeout_seconds=min(max(math.ceil(self.task_env_config.build_timeout_sec), 1), 86400),
-                start_command=dockerfile_sets_start_command(dockerfile),
-            )
-            await ensure_aenv_template(AgentEnvTemplates.from_environ(os.environ), build)
-            return
+        await self.build_template()
+
+    def missing_template_text(self) -> str:
+        """What a trial that builds no template lacks, for the error of ``create_template_once``."""
+        return f"the template {self._template_name}"
+
+    async def build_template(self) -> None:
+        """Build the template of this environment with E2B's template API."""
         # Keep this optional SDK import inside template creation.
         from e2b import AsyncTemplate, Template
 
@@ -598,34 +377,27 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
             memory_mb=self._effective_memory_mb,
         )
 
-    # Harbor 0.25.0 names this method and the attributes that it reads; an override cannot rename them. The decorator
-    # preserves Harbor's retry for transient failures; on hosted E2B each call has the session's idempotency key, so
-    # that a retry cannot make a second sandbox. Bad requests and capacity refusals fail immediately:
-    # verifiers already wait for capacity inside this method, and agent rollouts defer in the queue. On AgentENV, an
-    # answer that can leave a sandbox (``SandboxCreateError``) and a failed cold start fail immediately too: each
-    # create call is sent once (``create_sandbox``), because a sandbox can still start after an unreadable,
-    # unstructured or gateway-timed-out answer.
-    # The SDK's create call, in create_from_template, is Harbor's call with one more argument.
-    # When Harbor adds an argument to the call, add it there too, and to AgentENV's body: the parity tests in
-    # tests/sandbox/test_task_environment.py and tests/sandbox/test_agentenv_trial.py compare the calls. A refusal for
-    # want of capacity becomes ``SandboxCapacityError``, so that an evaluation waits for capacity instead of failing,
-    # and a bad request becomes ``SandboxRequestError``.
+    # Retry transient failures only; each call has the session's idempotency key, so that a retry
+    # cannot make a second sandbox. Bad requests and capacity refusals fail immediately: verifiers already wait for
+    # capacity inside this method, and agent rollouts defer in the queue. An answer that can leave a sandbox
+    # (``SandboxCreateError``) fails immediately too.
+    # Keep Harbor's startup environment and network policy. A refusal for want of capacity becomes
+    # ``SandboxCapacityError``, so that an evaluation waits for capacity instead of failing, and a bad request becomes
+    # ``SandboxRequestError``.
     @retry(
         retry=retry_if_exception_type(Exception)
-        & retry_if_not_exception_type(
-            (SandboxCapacityError, SandboxRequestError, SandboxCreateError, ColdSandboxError)
-        ),
+        & retry_if_not_exception_type((SandboxCapacityError, SandboxRequestError, SandboxCreateError)),
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,
     )
     @override
     async def _create_sandbox(self) -> None:
-        """AgentENV handles placement within a single create request. On hosted E2B, a separate verifier may
-        retry a capacity refusal within its original startup budget."""
-        if self.creates_on_agentenv:
-            await self.create_sandbox_once(self.agentenv_create_deadline())
-            return
+        await self.create_sandbox_with_capacity_wait()
+
+    async def create_sandbox_with_capacity_wait(self) -> None:
+        """Create the sandbox. A separate verifier may try again after a capacity refusal, within its original
+        startup budget."""
         verifier = VERIFIER_SESSION_MARKER in self.session_id
         started_at = time.monotonic() if self.started_at is None else self.started_at
         wait_ends_at = started_at + CAPACITY_WAIT_SHARE * self.task_env_config.build_timeout_sec
@@ -641,25 +413,25 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                 await asyncio.sleep(pause_seconds)
                 pause_seconds = min(2 * pause_seconds, VERIFIER_CAPACITY_MAX_PAUSE_SECONDS)
 
-    def agentenv_create_deadline(self) -> float:
-        """Reserve a share of the remaining startup time for attach and readiness after placement."""
-        now = time.monotonic()
-        started = now if self.started_at is None else self.started_at
-        return now + CAPACITY_WAIT_SHARE * max(0.0, started + self.task_env_config.build_timeout_sec - now)
-
     async def create_sandbox_once(self, create_deadline: float) -> None:
         """Ask the sandbox service for the sandbox once: from the prepared image when the environment has one, by the
         end of the start time limit (``build_timeout_sec``) counted from ``start``, or from now before it
-        (``start_prepared_image``); else from the environment's template (``create_from_template``). On AgentENV, each
-        create call waits for capacity and for its answer until ``create_deadline``, a ``time.monotonic()`` time. On
-        hosted E2B, a create call waits until then for an earlier call with its key that still runs."""
+        (``start_prepared``); else from the environment's template (``create_from_template``). A create call waits
+        until ``create_deadline``, a ``time.monotonic()`` time, for an earlier call with its key that still runs."""
         if self.prepared_image is None:
             await self.create_from_template(self._template_name, create_deadline)
             return
         started_at = time.monotonic() if self.started_at is None else self.started_at
         deadline = started_at + self.task_env_config.build_timeout_sec
-        await start_prepared_image(
-            self, AgentEnvTemplates.from_environ(os.environ), self.prepared_image, deadline, create_deadline
+        await self.start_prepared(self.prepared_image, deadline, create_deadline)
+
+    async def start_prepared(self, image: PreparedImage, deadline: float, create_deadline: float) -> None:
+        """Start the sandbox from the prepared image ``image`` by ``deadline``, with its create call by
+        ``create_deadline``; both are ``time.monotonic()`` times. Hosted E2B starts a sandbox only from a template,
+        so this class refuses with ``TemplateNotPreparedError``."""
+        raise TemplateNotPreparedError(
+            f"{self.environment_name} has the prepared image {image.image}, and this environment starts a sandbox "
+            "only from a template"
         )
 
     async def create_from_template(self, template: str, create_deadline: float) -> None:
@@ -667,41 +439,13 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         refused it for want of capacity, and ``SandboxRequestError`` with the service's reason when it answered that
         the request is bad (HTTP 400).
 
-        With ``creates_on_agentenv``, ``create_sandbox`` sends E2B's create call with the body that the SDK sends for
-        the call below, by ``create_deadline``, and the SDK then connects to the new sandbox. That raises what
-        ``create_sandbox`` raises, and ``SandboxCreateError`` when the connect fails, after it deleted the sandbox.
-        Else the SDK sends the call, with its own request timeout and retries. Each call carries the session's
+        The SDK sends the call, with its own request timeout and retries. Each call carries the session's
         idempotency key (``sandbox_create_key``). While E2B answers that an earlier call with the key still runs
         (HTTP 409), the call is sent again with the key after a growing pause, until ``create_deadline``. When E2B
         answers that the outcome of an earlier call with the key is unknown (HTTP 422), or still answers 409 at
         ``create_deadline``, the environment takes the running sandbox whose metadata names this session, as if the
         call had made it, or raises ``SandboxCreateError`` without one: a sandbox can still start, so the call is not
         sent again."""
-        if self.creates_on_agentenv:
-            body: dict[str, object] = {
-                "templateID": template,
-                "timeout": self._sandbox_timeout,
-                # The SDK's lifecycle {"on_timeout": "kill"}: AgentENV deletes the sandbox at its timeout.
-                "autoPause": False,
-                "secure": True,
-                "allow_internet_access": self.network_policy.network_mode != NetworkMode.NO_NETWORK,
-                "metadata": {"environment_name": self.environment_name, "session_id": self.session_id},
-                "envVars": self._startup_env(),
-            }
-            network = self._sandbox_create_network_options()
-            if network is not None:
-                body["network"] = network_body(network)
-            templates = AgentEnvTemplates.from_environ(os.environ)
-            sandbox_id = await create_sandbox(templates, "/sandboxes", body, create_deadline)
-            try:
-                await self.attach_sandbox(sandbox_id)
-            except BaseException as error:
-                # Harbor's stop deletes only a sandbox that the environment holds.
-                await self.discard_sandbox(sandbox_id)
-                if not isinstance(error, Exception):
-                    raise
-                raise SandboxCreateError(f"could not connect to the new sandbox {sandbox_id}: {error}", 201) from error
-            return
         # Keep these optional SDK imports inside sandbox creation.
         import httpx
         from e2b import (
@@ -716,11 +460,11 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
         pause_seconds = IN_PROGRESS_FIRST_PAUSE_SECONDS
         while True:
             try:
-                self._sandbox = await AsyncSandbox.create(
+                self._sandbox: AsyncSandbox | None = await AsyncSandbox.create(
                     template=template,
-                    metadata={"environment_name": self.environment_name, "session_id": self.session_id},
+                    metadata=trial_sandbox_metadata(self.environment_name, self.session_id),
                     envs=self._startup_env(),
-                    timeout=self._sandbox_timeout,
+                    timeout=self._sandbox_timeout_sec,
                     allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
                     network=self._sandbox_create_network_options(),
                     lifecycle={"on_timeout": "kill"},
@@ -772,96 +516,12 @@ class KillOnTimeoutE2BEnvironment(E2BEnvironment, ComposeHost, PreparedImageHost
                     raise
                 raise SandboxRequestError(f"the sandbox service refused the sandbox's request: {exc}") from exc
 
-    @override
-    async def start_from_template(self, template_id: str) -> bool:
-        # An environment with a prepared image creates on AgentENV (``creates_on_agentenv``).
-        create_deadline = self.agentenv_create_deadline()
-        try:
-            await self.create_from_template(template_id, create_deadline)
-        except (SandboxRequestError, SandboxCreateError) as error:
-            # create_sandbox keeps AgentENV's answer of a bad request as the cause of its error. Only the answer's
-            # status and the ``message`` of its JSON body are read.
-            answer = error.__cause__ if isinstance(error, SandboxRequestError) else error
-            if not isinstance(answer, SandboxCreateError) or not is_missing_snapshot(
-                answer.status, answer.detail, template_id
-            ):
-                raise
-            return False
-        return True
-
-    @override
-    def cold_sandbox(self, image: str) -> ColdSandbox:
-        # The values of the create call in create_from_template, and the task's CPU and memory of a template build.
-        cpus = self._effective_cpus
-        return ColdSandbox(
-            image=image,
-            timeout_seconds=self._sandbox_timeout,
-            allow_internet_access=self.network_policy.network_mode != NetworkMode.NO_NETWORK,
-            network=self._sandbox_create_network_options(),
-            metadata={"environment_name": self.environment_name, "session_id": self.session_id},
-            env_vars=self._startup_env(),
-            cpu_count=None if cpus is None else int(cpus),
-            memory_mb=self._effective_memory_mb,
-        )
-
-    @override
     async def attach_sandbox(self, sandbox_id: str) -> None:
+        """Make the running sandbox ``sandbox_id`` this environment's."""
         # Keep this optional SDK import inside sandbox creation.
         from e2b import AsyncSandbox
 
-        self._sandbox = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout)
-
-    @override
-    async def discard_sandbox(self, sandbox_id: str) -> None:
-        """Delete the sandbox ``sandbox_id``, which a start from a prepared image made and did not finish, and hold no
-        sandbox: Harbor's ``stop`` deletes only a sandbox that the environment holds. The delete waits at most
-        ``DELETE_WAIT_SECONDS``. A delete that fails is logged, and AgentENV deletes the sandbox at the end of its
-        lifetime."""
-        from reef.execution.sandbox.e2b import delete_sandbox
-
-        self._sandbox = None
-        try:
-            await asyncio.wait_for(
-                delete_sandbox(AgentEnvTemplates.from_environ(os.environ), sandbox_id), DELETE_WAIT_SECONDS
-            )
-        except (TimeoutError, aiohttp.ClientError) as error:
-            logger.warning("could not delete the sandbox %s of a failed start: %s", sandbox_id, error)
-
-    @override
-    @asynccontextmanager
-    async def start_command(self, command: str) -> AsyncIterator[asyncio.Future[None]]:
-        if self._sandbox is None:
-            raise RuntimeError("Sandbox not found. Please start the environment first.")
-        # No user, directory or variable: the command runs as the image's own. A timeout of 0 sets no limit on it.
-        handle = await self._sandbox.commands.run(cmd=command, background=True, timeout=0)
-
-        async def end() -> None:
-            await handle.wait()
-
-        ended = asyncio.ensure_future(end())
-        try:
-            yield ended
-        finally:
-            if not ended.done():
-                ended.cancel()
-            elif not ended.cancelled():
-                # The command's error, if it had one, counts as read.
-                ended.exception()
-            # This runs also when the end was never awaited. The command keeps running after the disconnect.
-            await handle.disconnect()
-
-    @override
-    async def command_passes(self, command: str, timeout_seconds: int) -> bool:
-        # Keep this optional SDK import inside sandbox creation.
-        from e2b.sandbox.commands.command_handle import CommandExitException
-
-        if self._sandbox is None:
-            raise RuntimeError("Sandbox not found. Please start the environment first.")
-        try:
-            await self._sandbox.commands.run(cmd=command, timeout=timeout_seconds)
-        except CommandExitException:
-            return False
-        return True
+        self._sandbox = await AsyncSandbox.connect(sandbox_id, timeout=self._sandbox_timeout_sec)
 
 
 def task_environments(task: Task) -> list[tuple[Path, EnvironmentConfig]]:
@@ -876,27 +536,20 @@ def task_environments(task: Task) -> list[tuple[Path, EnvironmentConfig]]:
     return environments
 
 
-async def build_task_template(task_path: Path) -> str:
-    """Build each template of the ``e2b`` trials of the task directory ``task_path`` that does not exist, and return
-    the alias of the template of the task's environment.
+async def build_task_templates(environment_class: type[E2BTrialEnvironment], task_path: Path) -> str:
+    """Build each template of the trials of the task directory ``task_path`` that does not exist, with the
+    environment class ``environment_class``, and return the alias of the template of the task's environment.
 
     The templates are the ones that a trial of the task builds: the template of the task's environment, which
-    ``KillOnTimeoutE2BEnvironment.start`` builds before the agent, and the template of each separate verifier
-    environment of the task or of its steps, which the trial builds after the agent. Each has the alias, the
-    resources and the build time limit that it has in a trial. A trial after this call finds the templates and does
-    not build them. So a caller that builds each task's templates before its trials keeps the builds out of the
-    trials' environment start limits. With ``REEF_E2B_DOCKERFILE_BUILD`` ``aenv``, a build waits for a free AgentENV
-    builder until its build time limit (``ensure_aenv_template``). Raise what a build raises, such as
-    ``TimeoutError`` at that limit.
-
-    A task environment that runs a Compose project has no template: the call builds the image of its ``main``
-    service, on every call, and still returns the alias (``build_task_main_image``).
+    ``start`` builds before the agent, and the template of each separate verifier environment of the task or of its
+    steps, which the trial builds after the agent. Each has the alias, the resources and the build time limit that it
+    has in a trial. A trial after this call finds the templates and does not build them. Raise what a build raises.
     """
     task = Task(task_path)
     aliases: list[str] = []
     with tempfile.TemporaryDirectory(prefix="reef-template-") as trial_directory:
         for environment_dir, environment_config in task_environments(task):
-            environment = KillOnTimeoutE2BEnvironment(
+            environment = environment_class(
                 environment_dir=environment_dir,
                 environment_name=task.short_name,
                 session_id=f"{task.short_name}__template",
@@ -906,45 +559,129 @@ async def build_task_template(task_path: Path) -> str:
             # A verifier environment that is the task's environment has the task environment's template.
             if environment._template_name in aliases:
                 continue
-            # Harbor's ``start`` without the sandbox: these protected methods are the template part of it.
+            # Trial startup checks the same untagged alias before it builds.
             if not await environment._does_template_exist():
                 await environment._create_template()
             aliases.append(environment._template_name)
     return aliases[0]
 
 
-async def build_task_main_image(task_path: Path) -> str | None:
-    """Build the image of the ``main`` service of the Compose project of the task directory ``task_path``, and return
-    its reference. Return None, and build nothing, when a trial of the task runs no Compose project
-    (``KillOnTimeoutE2BEnvironment.compose_ops`` is None) or runs the task's ``docker_image`` as ``main``.
+async def build_task_template(task_path: Path) -> str:
+    """Build each template of the ``e2b`` trials of the task directory ``task_path`` that does not exist, and return
+    the alias of the template of the task's environment (``build_task_templates``).
 
-    A trial of the task after this call finds the image, and does not build it. A caller that makes the task's
-    templates without ``build_task_template`` calls this for the image. The build waits for a free AgentENV builder
-    until the task's build time limit, and raises what the build raises.
+    The environment class is the one of the process's trials (``e2b_trial_environment``), so a trial after this call
+    finds the templates under its own aliases and does not build them. A caller that builds each task's templates
+    before its trials keeps the builds out of the trials' environment start limits. Raise what a build raises.
     """
-    task = Task(task_path)
-    with tempfile.TemporaryDirectory(prefix="reef-template-") as trial_directory:
-        environment = KillOnTimeoutE2BEnvironment(
-            environment_dir=task.paths.environment_dir,
-            environment_name=task.short_name,
-            session_id=f"{task.short_name}__template",
-            trial_paths=TrialPaths(Path(trial_directory)),
-            task_env_config=task.config.environment,
+    # Keep the optional Harbor import, and the import of the class, inside the call.
+    from harbor.utils.import_path import import_class
+
+    return await build_task_templates(import_class(e2b_trial_environment(os.environ)), task_path)
+
+
+#: Metadata keys separating trial sandboxes from ``ProgramExecutor`` sandboxes (``reef="sandbox"``).
+TRIAL_OWNER_METADATA_KEY = "reef_owner"
+TRIAL_ROLE_METADATA_KEY = "reef"
+TRIAL_ROLE_METADATA_VALUE = "trial"
+TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
+
+
+def trial_sandbox_metadata(environment_name: str, session_id: str, owner: str | None = None) -> dict[str, str]:
+    """Build E2B trial sandbox metadata, attaching ``reef="trial"`` and ``reef_owner`` when configured."""
+    resolved = os.environ.get(TRIAL_OWNER_ENV, "").strip() if owner is None else owner.strip()
+    metadata = {
+        "environment_name": environment_name,
+        "session_id": session_id,
+        TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+    }
+    if resolved:
+        metadata[TRIAL_OWNER_METADATA_KEY] = resolved
+    return metadata
+
+
+class TrialSandboxClient(ABC):
+    """Lists and stops trial sandboxes for orphan reaping."""
+
+    @abstractmethod
+    def list_by_owner(self, owner: str) -> list[Any]:
+        """Return running or paused sandboxes tagged with ``reef_owner == owner``."""
+
+    @abstractmethod
+    def kill(self, sandbox_id: str) -> bool:
+        """Stop the sandbox ``sandbox_id`` and return whether it existed and was stopped."""
+
+
+class _E2BTrialSandboxClient(TrialSandboxClient):
+    def list_by_owner(self, owner: str) -> list[Any]:
+        from e2b import Sandbox, SandboxQuery, SandboxState
+
+        query = SandboxQuery(
+            metadata={
+                TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE,
+                TRIAL_OWNER_METADATA_KEY: owner,
+            },
+            state=[SandboxState.RUNNING, SandboxState.PAUSED],
         )
-        if environment.compose_ops is None or environment.task_env_config.docker_image:
-            return None
-        await environment._create_template()
-        return main_image(environment._template_name)[1]
+        found: list[Any] = []
+        paginator = Sandbox.list(query=query)
+        while paginator.has_next:
+            found.extend(paginator.next_items())
+        return found
+
+    def kill(self, sandbox_id: str) -> bool:
+        from e2b import Sandbox
+
+        return bool(Sandbox.kill(sandbox_id))
+
+
+def reap_trial_sandboxes(owner: str, *, client: TrialSandboxClient | None = None) -> int:
+    """Stop leftover trial sandboxes tagged with ``reef_owner == owner``.
+
+    Logs and continues when stopping one sandbox fails so one bad item never blocks reaping the rest.
+    """
+    resolved_owner = owner.strip()
+    if not resolved_owner:
+        raise ValueError("owner must be a non-empty string")
+    active_client = _E2BTrialSandboxClient() if client is None else client
+
+    stopped = 0
+    for sandbox in active_client.list_by_owner(resolved_owner):
+        metadata = getattr(sandbox, "metadata", None)
+        if not isinstance(metadata, dict) or (
+            metadata.get(TRIAL_OWNER_METADATA_KEY) != resolved_owner
+            or metadata.get(TRIAL_ROLE_METADATA_KEY) != TRIAL_ROLE_METADATA_VALUE
+        ):
+            continue
+        sandbox_id = getattr(sandbox, "sandbox_id", None)
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            continue
+        try:
+            killed = active_client.kill(sandbox_id)
+        except Exception as exc:
+            logger.warning(
+                "could not stop leftover trial sandbox %s for owner %s: %s", sandbox_id, resolved_owner, exc
+            )
+            continue
+        if killed:
+            stopped += 1
+    if stopped:
+        logger.warning("stopped %d leftover trial sandbox(es) for owner %s", stopped, resolved_owner)
+    return stopped
 
 
 __all__ = [
-    "AENV_TEMPLATE_SUFFIX",
     "COPY_MODES_TEMPLATE_SUFFIX",
-    "KillOnTimeoutE2BEnvironment",
+    "TRIAL_OWNER_ENV",
+    "TRIAL_OWNER_METADATA_KEY",
+    "E2BTrialEnvironment",
     "TemplateNotPreparedError",
-    "build_task_main_image",
+    "TrialSandboxClient",
     "build_task_template",
+    "build_task_templates",
     "dockerfile_with_copy_modes",
+    "reap_trial_sandboxes",
     "task_environments",
     "task_template_alias",
+    "trial_sandbox_metadata",
 ]

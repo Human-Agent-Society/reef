@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import tracemalloc
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,31 +12,34 @@ from typing import Any, Self
 
 import pytest
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
-from reef.storage.data.tasks import (
-    MAX_TASK_DIRECTORY_ENTRIES,
-    MAX_TASK_FILE_BYTES,
-    MAX_TASK_FILES,
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
+from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import local_tasks
+from reef.storage.data.local_tasks import (
     FilesDigest,
-    GenerationState,
     LocalTaskFileStore,
-    StoredTask,
-    TaskCandidate,
-    TaskConflictError,
     TaskDirectoryDigest,
+    TaskLimitChecker,
     TaskLimitError,
-    TaskStoreError,
     files_digest,
     task_file_order,
     task_limit_errors,
 )
+from reef.storage.data.tasks import (
+    MAX_TASK_DIRECTORY_ENTRIES,
+    MAX_TASK_FILE_BYTES,
+    MAX_TASK_FILES,
+    GenerationState,
+    StoredTask,
+    TaskCandidate,
+    TaskConflictError,
+    TaskStoreError,
+)
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("record-1",)) -> HarborTask:
@@ -60,23 +64,6 @@ def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
     """Write each task in a directory of its own, as the samples class does."""
     staging = Path(tempfile.mkdtemp(dir=root))
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
-
-
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
-    with closing(opened):
-        yield opened
-
-
-@pytest.fixture
-def session(storage):
-    with closing(storage.open("math")) as session:
-        yield session
 
 
 def test_a_generation_records_candidates_and_outcomes(session, tmp_path):
@@ -185,13 +172,8 @@ def test_a_task_name_is_published_once(session, tmp_path):
     assert store.tasks() == (first,)
 
 
-def test_documents_are_written_once_and_trained_marks_name_published_train_tasks(session, tmp_path):
+def test_documents_are_written_once_per_store(session):
     store = session.tasks.open("tasks")
-    store.begin_generation(generation=0, source_record_ids=("record-1",))
-    store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha"), generated("beta")))
-    store.publish_task(generation=0, index=0, split="train")
-    store.publish_task(generation=0, index=1, split="eval")
-
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="delivered/0", document="")
@@ -254,21 +236,6 @@ def test_store_names_are_separate(session, tmp_path):
     assert [task.name for task in session.tasks.open("alpha").tasks()] == ["one"]
 
 
-def test_a_closed_session_opens_no_task_store(storage):
-    session = storage.open("math")
-    session.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        session.tasks.open("tasks")
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path)
-
-
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
     sources = tmp_path / "source"
     sources.mkdir()
@@ -310,6 +277,26 @@ def test_an_archived_postgres_session_writes_no_task(postgres_config, tmp_path):
         storage.archive("math")
         with pytest.raises(RuntimeError, match="archived"):
             store.begin_generation(generation=0, source_record_ids=("record-1",))
+
+
+def test_a_write_that_finds_the_same_files_in_place_keeps_them(tmp_path, monkeypatch):
+    source = tmp_path / "source" / "task-a"
+    source.mkdir(parents=True)
+    (source / "instruction.md").write_text("Do the task.")
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        sync, others = local_tasks.sync_tree, []
+
+        def write_first(staging):
+            # Another write of the files ends between this write's copy and its rename.
+            sync(staging)
+            if not others:
+                others.append(None)
+                files.write("math", source)
+
+        monkeypatch.setattr(local_tasks, "sync_tree", write_first)
+        digest = files.write("math", source)
+        assert others and (files.path("math", digest) / "instruction.md").read_text() == "Do the task."
+        assert list((tmp_path / "files" / ".staging").iterdir()) == []
 
 
 def test_the_local_file_store_keeps_binary_files_by_digest(tmp_path):
@@ -365,7 +352,7 @@ def test_files_digest_includes_executable_flags_in_file_order(tmp_path, monkeypa
     expected = "d0be57194fac620ae1c4f405668251a2e8bd410ee3a7aa02a27f05e28af7fcd3"
     legacy = "3ddb08ecfba184b01aaa63d827e7f315bcac4236af0eabc84774ef597b1b099a"
     assert files_digest(source) == expected
-    monkeypatch.setattr("reef.storage.data.tasks.DIGEST_CHUNK_BYTES", 5)
+    monkeypatch.setattr("reef.storage.data.local_tasks.DIGEST_CHUNK_BYTES", 5)
     assert files_digest(source) == expected
     # The order of rglob is the order of the path parts: "a/b" comes before "a-b".
     files = sorted(
@@ -433,11 +420,87 @@ def test_task_limits_count_files_sizes_and_the_entries_of_each_directory():
         "environment/assets has 10,001 entries. The limit is 10,000.",
         "The task has 100,001 files. The limit is 100,000.",
     ]
+    # A path given twice has its last size.
+    assert task_limit_errors([huge, ("huge", 1)]) == []
     for entries, reason in (([("../x", 1)], "not a relative path"), ([("x", -1)], "non-negative")):
         with pytest.raises(ValueError, match=reason):
             task_limit_errors(entries)
     with pytest.raises(ValueError, match="code"):
         TaskLimitError("too_big", "x", "x is too big.")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("entries", "messages"),
+    [
+        (
+            [("a", 5), ("b/c", 5), ("b/c", 5), ("d", 6)],
+            ["d has 6 bytes. The limit is 5 bytes."],
+        ),
+        (
+            # "a" is an entry that no path gives itself.
+            [("a/x", 1), ("b", None), ("c", None), ("a/y", 1), ("a", None), ("d/z", 1)],
+            ["The task directory has 4 entries. The limit is 3."],
+        ),
+        (
+            [("a/b/1", 1), ("a/b/2", 1), ("a/b/3", 1), ("a/3", 1), ("a/b/4", 7)],
+            [
+                "a/b/4 has 7 bytes. The limit is 5 bytes.",
+                "a/b has 4 entries. The limit is 3.",
+                "The task has 5 files. The limit is 4.",
+            ],
+        ),
+    ],
+    ids=["file", "entries", "every-limit"],
+)
+def test_a_limit_checker_gives_the_errors_at_the_entry_that_breaks_the_limits(monkeypatch, entries, messages) -> None:
+    for name, limit in (("MAX_TASK_FILES", 4), ("MAX_TASK_DIRECTORY_ENTRIES", 3), ("MAX_TASK_FILE_BYTES", 5)):
+        monkeypatch.setattr(local_tasks, name, limit)
+    checker = TaskLimitChecker(max_files=4, max_directory_entries=3, max_file_bytes=5)
+    assert [checker.add(*entry) for entry in entries[:-1]] == [[]] * (len(entries) - 1) and checker.errors() == []
+    for refused in (("../x", 1), ("x", -1)):
+        with pytest.raises(ValueError, match=r"relative path|non-negative"):
+            checker.add(*refused)
+    errors = checker.add(*entries[-1])
+    assert [error.message for error in errors] == messages
+    assert errors == checker.errors() == task_limit_errors(entries)
+
+
+def test_a_limit_checker_counts_the_entries_after_an_error() -> None:
+    checker = TaskLimitChecker(max_files=2, max_directory_entries=2, max_file_bytes=5)
+    added = [checker.add(*entry) for entry in (("a", 9), ("b", 1), ("c", 1), ("d", 1), ("a", 9), ("a", None))]
+    # Each error is new once; its message has the count at that time.
+    assert [[error.message for error in errors] for errors in added] == [
+        ["a has 9 bytes. The limit is 5 bytes."],
+        [],
+        ["The task directory has 3 entries. The limit is 2.", "The task has 3 files. The limit is 2."],
+        [],
+        [],
+        [],
+    ]
+    assert [error.message for error in checker.errors()] == [
+        "The task directory has 4 entries. The limit is 2.",
+        "The task has 3 files. The limit is 2.",
+    ]
+    # "b" is a directory now, so the task has two files.
+    assert checker.add("b", None) == []
+    assert [error.code for error in checker.errors()] == ["too_many_entries"]
+
+
+def test_the_task_limits_take_little_memory_for_a_path_of_many_parts() -> None:
+    tracemalloc.start()
+    try:
+        assert task_limit_errors([("/".join("a" * 4_000), 1)]) == []
+        # One tuple for each parent directory of the path took 65 MB.
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+@pytest.mark.parametrize("name", ["max_files", "max_directory_entries", "max_file_bytes"])
+def test_a_limit_checker_refuses_a_limit_that_is_not_a_positive_integer(name: str, limit: Any) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        TaskLimitChecker(**{name: limit})
 
 
 def test_the_local_file_store_contains_a_complete_directory_by_partition_digest_and_name(tmp_path):
@@ -478,7 +541,10 @@ class SubdirectoryTaskFileStore(LocalTaskFileStore):
 def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_root):
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "storage"},
+        },
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
         task_file_backend=backend,
@@ -486,7 +552,7 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     )
     dispatcher = build_dispatcher(settings)
     try:
-        store = dispatcher.get_or_create_scenario("math").store.tasks.open("tasks")
+        store = dispatcher.lifecycle.registry.get_or_create("math").store.tasks.open("tasks")
         store.begin_generation(generation=0, source_record_ids=("record-1",))
         store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha")))
         directory = store.path(store.publish_task(generation=0, index=0, split="train").files_digest)
@@ -504,5 +570,47 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     ],
 )
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
-    with pytest.raises(ValueError, match="task_file_backend"):
+    with pytest.raises(ValueError, match="task-file-backend"):
         ServiceSettings(task_file_backend=backend)
+
+
+def test_the_values_of_a_store_read_back_from_their_json() -> None:
+    candidates = (
+        TaskCandidate("task-a", "a" * 64, "train"),
+        TaskCandidate("task-b", "b" * 64, error="the checks failed"),
+        TaskCandidate("task-c", "c" * 64),
+    )
+    for state in (
+        GenerationState(0, ("r1", "r2"), candidates),
+        GenerationState(1, ()),
+        GenerationState(2, ("r3",), candidates[:2], is_complete=True),
+    ):
+        assert GenerationState.from_json(state.to_json()) == state
+    task = StoredTask("task-a", "eval", "a" * 64)
+    assert StoredTask.from_json(task.to_json()) == task
+
+
+def test_task_store_generations_uses_two_selects(tmp_path):
+    from sqlalchemy import event
+
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+
+    with (
+        closing(LocalTaskFileStore(tmp_path / "files")) as files,
+        closing(SQLiteScenarioDatabase(tmp_path / "scenario.sqlite3")) as db,
+    ):
+        store = db.task_storage(files, "math").open("gen")
+        for gen in range(10):
+            store.begin_generation(generation=gen, source_record_ids=(f"r-{gen}",))
+            store.write_candidates(generation=gen, directories=candidates(tmp_path, generated(f"t-{gen}")))
+        selects: list[str] = []
+
+        @event.listens_for(db._engine, "before_cursor_execute")
+        def count_select(conn, cursor, statement, params, ctx, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        loaded = store.generations()
+        assert len(loaded) == 10
+        assert all(len(state.candidates or ()) == 1 for state in loaded)
+        assert len(selects) == 2

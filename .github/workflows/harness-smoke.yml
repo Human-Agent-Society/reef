@@ -45,7 +45,7 @@ jobs:
           smoke=false
           while IFS= read -r file; do
             case "$file" in
-              reef/harness/*|recipes/beta/reefine/*|recipes/meta_harness/examples/terminal_bench/reef_terminus/*|reef/train/harness_backend/*|tests/smoke/*|.github/workflows/harness-smoke.yml)
+              reef/harness/*|recipes/beta/reefine/*|recipes/meta_harness/examples/terminus/*|reef/train/harness_backend/*|tests/smoke/*|.github/workflows/harness-smoke.yml)
                 smoke=true ;;
             esac
           done <<< "$files"
@@ -72,7 +72,7 @@ jobs:
             third_party/reef-client/pyproject.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24.24.0"
       - run: python -m pip install ./third_party/reef-client
       - run: python -m pip install -e . aiohttp pyyaml huggingface_hub pytest pytest-xdist==3.8.0
       # The package version is pinned, so its install directory is the same in every run.
@@ -80,12 +80,12 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/pi
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@earendil-works/pi-coding-agent@0.84.2
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node24.24.0-@earendil-works/pi-coding-agent@0.84.2-sdk1.32.3
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@0.84.2
+        run: npm install --engine-strict --global --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@0.84.2 @modelcontextprotocol/sdk@1.32.3
       - run: python -m pytest tests/smoke/test_real_pi.py tests/smoke/test_reefine_scripted_trial.py
         env:
-          REEF_REAL_PI_BINARY: ${{ runner.temp }}/pi/node_modules/.bin/pi
+          REEF_REAL_PI_BINARY: ${{ runner.temp }}/pi/bin/pi
           REEF_REAL_PI_SESSION_OUT: ${{ runner.temp }}/real-pi-session.jsonl
       # The raw session the run wrote: the refresh source for the
       # hermetic fixture at tests/harness/data/pi_session_real/.
@@ -118,7 +118,7 @@ jobs:
             third_party/reef-client/pyproject.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24.24.0"
       - run: python -m pip install ./third_party/reef-client
       - run: python -m pip install -e . aiohttp pyyaml huggingface_hub pytest pytest-xdist==3.8.0
       # The package version is pinned, so its install directory is the same in every run.
@@ -126,9 +126,9 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/codex
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@openai/codex@0.158.0
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node24.24.0-@openai/codex@0.158.0
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/codex" @openai/codex@0.158.0
+        run: npm install --engine-strict --prefix "$RUNNER_TEMP/codex" @openai/codex@0.158.0
       - run: python -m pytest tests/smoke/test_real_codex.py
         env:
           REEF_REAL_CODEX_BINARY: ${{ runner.temp }}/codex/node_modules/.bin/codex
@@ -162,7 +162,7 @@ jobs:
             third_party/reef-client/pyproject.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24.24.0"
       - run: python -m pip install ./third_party/reef-client
       - run: python -m pip install -e . aiohttp pyyaml huggingface_hub pytest pytest-xdist==3.8.0
       # The package version is pinned, so its install directory is the same in every run.
@@ -170,9 +170,9 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/claude
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@anthropic-ai/claude-code@2.1.257
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node24.24.0-@anthropic-ai/claude-code@2.1.257
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.257
+        run: npm install --engine-strict --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.257
       - run: python -m pytest tests/smoke/test_real_claude.py
         env:
           REEF_REAL_CLAUDE_BINARY: ${{ runner.temp }}/claude/node_modules/.bin/claude
@@ -199,7 +199,7 @@ jobs:
             third_party/reef-client/pyproject.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24.24.0"
       - run: python -m pip install ./third_party/reef-client
       - run: python -m pip install -e . aiohttp pyyaml huggingface_hub pytest pytest-xdist==3.8.0
       # The package version is pinned, so its install directory is the same in every run.
@@ -207,9 +207,9 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/opencode
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-opencode-ai@1.18.18
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node24.24.0-opencode-ai@1.18.18
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.18.18
+        run: npm install --engine-strict --prefix "$RUNNER_TEMP/opencode" opencode-ai@1.18.18
       - run: python -m pytest tests/smoke/test_real_opencode.py
         env:
           REEF_REAL_OPENCODE_BINARY: ${{ runner.temp }}/opencode/node_modules/.bin/opencode
@@ -236,7 +236,7 @@ jobs:
             third_party/reef-client/pyproject.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24.24.0"
       - run: python -m pip install ./third_party/reef-client
       - run: python -m pip install -e . aiohttp pyyaml huggingface_hub pytest pytest-xdist==3.8.0
       # The package version is pinned, so its install directory is the same in every run.
@@ -244,9 +244,9 @@ jobs:
         id: agent-cache
         with:
           path: ${{ runner.temp }}/dsh
-          key: agent-${{ runner.os }}-${{ runner.arch }}-node22-@deepseek-ai/dsh@0.1.2-alpha.5
+          key: agent-${{ runner.os }}-${{ runner.arch }}-node24.24.0-@deepseek-ai/dsh@0.3.0-rc.4
       - if: steps.agent-cache.outputs.cache-hit != 'true'
-        run: npm install --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh@0.1.2-alpha.5
+        run: npm install --engine-strict --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh@0.3.0-rc.4
       - run: python -m pytest tests/smoke/test_real_dsh.py
         env:
           REEF_REAL_DSH_BINARY: ${{ runner.temp }}/dsh/node_modules/.bin/dsh
@@ -290,7 +290,7 @@ jobs:
         env:
           REEF_REAL_HERMES_BINARY: ${{ runner.temp }}/hermes/venv/bin/hermes
 
-  # The same guard for the Terminal-Bench campaign's Terminus 2 adapter
+  # The same guard for the Terminus 2 adapter in recipes/meta_harness/examples/terminus
   # (tests/recipes/meta_harness/test_terminus_agent.py),
   # whose real dependency is a Python package rather than a pinned binary: that
   # harbor still accepts the trial the runner builds and resolves its skill

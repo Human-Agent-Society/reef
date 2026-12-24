@@ -47,7 +47,7 @@ import torch
 import torch.distributed as dist
 
 from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, global_log_sum_exp, native_topk_ids
+from reef.train.slime_backend.vocab_parallel import merge_topk_shards
 
 #: The actor's backup tags: Slime's own copy of the training weights, and the teacher's.
 ACTOR_TAG = "actor"
@@ -135,8 +135,8 @@ class SeparateCheckpoint(TeacherWeights):
 
     The checkpoint (Megatron, or a Hugging Face directory the training component loads)
     must fit the actor's model and parallel layout: the pass runs it through
-    the actor's own modules. Slime's tagged loader puts it into the model and
-    backs it up under ``TEACHER_TAG``; the actor's backup taken just before
+    the actor's own modules. ``load_frozen_checkpoint`` puts its newest
+    iteration into the model and backs it up under ``TEACHER_TAG``; the actor's backup taken just before
     restores the trained weights.
     """
 
@@ -149,7 +149,7 @@ class SeparateCheckpoint(TeacherWeights):
         backuper = actor.weights_backuper
         backuper.backup(ACTOR_TAG)
         if TEACHER_TAG not in backuper.backup_tags:
-            actor.load_other_checkpoint(TEACHER_TAG, self._checkpoint)
+            actor.load_frozen_checkpoint(TEACHER_TAG, self._checkpoint)
         else:
             actor._switch_model(TEACHER_TAG)
 
@@ -170,7 +170,7 @@ def teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
 #: its range while ``exp`` of it is still exactly zero in float32.
 TEACHER_LOG_PROB_FLOOR = -1.0e4
 #: The teacher of this process: ``process_teacher_weights`` builds it at its first call.
-_TEACHER: TeacherWeights | None = None
+TEACHER_CACHE: list[TeacherWeights] = []
 
 
 def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
@@ -179,10 +179,9 @@ def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeight
     The first call builds them from ``settings`` (:func:`teacher_weights`). Each later call returns the same
     object, so a copy that moves toward the policy keeps its state from one step to the next.
     """
-    global _TEACHER
-    if _TEACHER is None:
-        _TEACHER = teacher_weights(settings)
-    return _TEACHER
+    if not TEACHER_CACHE:
+        TEACHER_CACHE.append(teacher_weights(settings))
+    return TEACHER_CACHE[0]
 
 
 def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
@@ -207,22 +206,34 @@ def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
     return schedule
 
 
-def _response_rows(logits: torch.Tensor, args: Any, total_lengths: list[int], response_lengths: list[int]) -> Any:
-    """Per sample, the tempered logit rows predicting its response tokens."""
+def response_row_indices(
+    logits: torch.Tensor, total_lengths: list[int], response_lengths: list[int]
+) -> tuple[torch.Tensor, list[int]]:
+    """Flat row indices predicting each sample's response tokens across the packed micro-batch."""
     from megatron.core import mpu
 
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("the distill teacher pass supports context parallel = 1 only")
     if logits.size(0) != 1:
         raise ValueError(f"teacher logits must have batch size 1, got {logits.shape}")
-    tempered = logits.squeeze(0).float()
-    temperature = float(args.rollout_temperature)
-    if temperature != 1.0:
-        tempered = tempered / temperature
+    device = logits.device
+    segments: list[torch.Tensor] = []
+    lengths: list[int] = []
     offset = 0
     for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
-        yield tempered[offset + total_length - response_length - 1 : offset + total_length - 1]
+        if response_length > 0:
+            start = offset + total_length - response_length - 1
+            segments.append(torch.arange(start, start + response_length, dtype=torch.long, device=device))
+        lengths.append(response_length)
         offset += total_length
+    row_indices = torch.cat(segments, dim=0) if segments else torch.empty(0, dtype=torch.long, device=device)
+    return row_indices, lengths
+
+
+def _tempered(rows: torch.Tensor, args: Any) -> torch.Tensor:
+    """``rows`` in float32, divided by ``--rollout-temperature``."""
+    temperature = float(args.rollout_temperature)
+    return rows.float() if temperature == 1.0 else rows.float() / temperature
 
 
 def gather_teacher_log_probs(
@@ -236,26 +247,58 @@ def gather_teacher_log_probs(
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """``forward_only`` callback of the exact representation: per sample, the teacher's rows of this vocab shard.
 
-    Rows are normalized over the full vocabulary in chunks of
-    ``log_probs_chunk_size``. Returns Megatron's legacy 2-tuple ``(loss,
-    reduced)`` the way the runtime's own log-prob callback does: an empty
-    loss tensor, and the collected rows as the reduced dict.
+    All response rows of the micro-batch are normalized over the full vocabulary together in chunks of
+    ``log_probs_chunk_size`` rows, or of the longest response's rows when it is ``<= 0``, with 2 coalesced TP
+    collectives, then streamed into preallocated float16 CPU tensors.
+    Returns Megatron's legacy 2-tuple ``(loss, reduced)``: an empty loss tensor, and the collected rows dict.
     """
     from megatron.core import mpu
 
     tp_group = mpu.get_tensor_model_parallel_group()
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     chunk_size = int(args.log_probs_chunk_size)
-    rows_per_sample: list[torch.Tensor] = []
+    row_indices, lengths = response_row_indices(logits, total_lengths, response_lengths)
+    flat = logits.squeeze(0)
+    total_rows = row_indices.numel()
+    v_local = flat.size(-1)
+    if total_rows == 0:
+        empty = [torch.empty((0, v_local), dtype=torch.float16) for _ in lengths]
+        return torch.empty((0,), device=logits.device), {"distill_teacher_log_probs": empty}
+
+    # Without a row limit, a chunk holds at most the rows of the longest response, as one sample did before.
+    step = max(lengths) if chunk_size <= 0 else chunk_size
+    device = logits.device
     with torch.no_grad():
-        for rows in _response_rows(logits, args, total_lengths, response_lengths):
-            stored: list[torch.Tensor] = []
-            step = rows.size(0) if chunk_size <= 0 else chunk_size
-            for start in range(0, rows.size(0), step):
-                chunk = rows[start : start + step]
-                log_probs = chunk - global_log_sum_exp(chunk, tp_group, tp_world)[:, None]
-                stored.append(log_probs.clamp_min(TEACHER_LOG_PROB_FLOOR).to(torch.float16).cpu())
-            rows_per_sample.append(torch.cat(stored, dim=0))
+        row_max = torch.empty(total_rows, dtype=torch.float32, device=device)
+        for start in range(0, total_rows, step):
+            pos = slice(start, start + step)
+            chunk = _tempered(flat[row_indices[pos]], args)
+            row_max[pos] = chunk.max(dim=-1).values
+        if tp_world > 1:
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+
+        shard_sum = torch.empty(total_rows, dtype=torch.float32, device=device)
+        for start in range(0, total_rows, step):
+            pos = slice(start, start + step)
+            chunk = _tempered(flat[row_indices[pos]], args)
+            shard_sum[pos] = (chunk - row_max[pos, None]).exp().sum(dim=-1)
+        if tp_world > 1:
+            dist.all_reduce(shard_sum, op=dist.ReduceOp.SUM, group=tp_group)
+
+        lse = row_max + shard_sum.log()
+        rows_per_sample: list[torch.Tensor] = []
+        cursor = 0
+        for length in lengths:
+            target = torch.empty((length, v_local), dtype=torch.float16)
+            for local_start in range(0, length, step):
+                local_end = min(local_start + step, length)
+                pos = slice(cursor + local_start, cursor + local_end)
+                chunk = _tempered(flat[row_indices[pos]], args)
+                target[local_start:local_end].copy_(
+                    (chunk - lse[pos, None]).clamp_min(TEACHER_LOG_PROB_FLOOR).to(torch.float16).cpu()
+                )
+            rows_per_sample.append(target)
+            cursor += length
     return torch.empty((0,), device=logits.device), {"distill_teacher_log_probs": rows_per_sample}
 
 
@@ -271,42 +314,114 @@ def gather_teacher_topk(
     top_k: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Score teacher-selected or supplied top-K ids and the sampled response token; ``top_k`` is K, or
-    ``--distill-top-k`` when None."""
+    ``--distill-top-k`` when None.
+
+    All response rows of the micro-batch are processed together in chunks of ``log_probs_chunk_size`` rows, or of
+    the longest response's rows when it is ``<= 0``.
+    When ``topk_indices`` is None, the merged top-K logit values are reused so only the sampled token is gathered
+    across shards; compact tensors stay on GPU until one CPU copy after chunking.
+    """
     from megatron.core import mpu
 
     tp_group = mpu.get_tensor_model_parallel_group()
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
     top_k = int(args.distill_top_k) if top_k is None else top_k
-    topk_ids: list[torch.Tensor] = []
-    topk_log_probs: list[torch.Tensor] = []
-    sampled_log_probs: list[torch.Tensor] = []
+    chunk_size = int(args.log_probs_chunk_size)
+    row_indices, lengths = response_row_indices(logits, total_lengths, response_lengths)
+    if topk_indices is not None:
+        if len(topk_indices) != len(lengths):
+            raise ValueError("selected top-K ids must match the sample's response length and K")
+        for selected, response_length in zip(topk_indices, lengths, strict=True):
+            if selected.shape != (response_length, top_k):
+                raise ValueError("selected top-K ids must match the sample's response length and K")
+    total_rows = row_indices.numel()
+    if total_rows == 0:
+        return torch.empty((0,), device=logits.device), {
+            "distill_teacher_topk_ids": [torch.empty((0, top_k), dtype=torch.long) for _ in lengths],
+            "distill_teacher_topk_log_probs": [torch.empty((0, top_k), dtype=torch.float32) for _ in lengths],
+            "distill_teacher_sampled_log_probs": [torch.empty((0,), dtype=torch.float32) for _ in lengths],
+        }
+
+    flat = logits.squeeze(0)
+    v_local = flat.size(-1)
+    shard_start = tp_rank * v_local
+    device = logits.device
+    # Without a row limit, a chunk holds at most the rows of the longest response, as one sample did before.
+    step = max(lengths) if chunk_size <= 0 else chunk_size
     with torch.no_grad():
-        for index, (rows, tokens, response_length) in enumerate(
-            zip(
-                _response_rows(logits, args, total_lengths, response_lengths),
-                unconcat_tokens,
-                response_lengths,
-                strict=True,
-            )
-        ):
-            if topk_indices is None:
-                ids = native_topk_ids(rows, top_k, tp_group, tp_world, tp_rank)
-            else:
-                ids = topk_indices[index].to(device=rows.device, dtype=torch.long)
-                if ids.shape != (response_length, top_k):
-                    raise ValueError("selected top-K ids must match the sample's response length and K")
-            sampled = tokens[-response_length:].to(device=rows.device, dtype=torch.long)
-            at_ids = gather_log_probs_at_ids(
-                rows, torch.cat([ids, sampled[:, None]], dim=-1), tp_group, tp_world, tp_rank
-            )
-            topk_ids.append(ids.cpu())
-            topk_log_probs.append(at_ids[:, :-1].cpu())
-            sampled_log_probs.append(at_ids[:, -1].cpu())
+        all_sampled = torch.cat(
+            [
+                (
+                    tokens[-length:].to(device=device, dtype=torch.long)
+                    if length > 0
+                    else torch.empty(0, device=device, dtype=torch.long)
+                )
+                for tokens, length in zip(unconcat_tokens, lengths, strict=True)
+            ]
+        )
+        row_max = torch.empty(total_rows, dtype=torch.float32, device=device)
+        if topk_indices is None:
+            local_k = min(top_k, v_local)
+            local_vals = torch.empty((total_rows, local_k), dtype=torch.float32, device=device)
+            local_ids = torch.empty((total_rows, local_k), dtype=torch.long, device=device)
+            # Rows: 0=shard_sum, 1=raw_sampled.
+            accum = torch.empty((2, total_rows), dtype=torch.float32, device=device)
+            sampled_in_shard = (all_sampled >= shard_start) & (all_sampled < shard_start + v_local)
+            sampled_local = (all_sampled - shard_start).clamp(min=0, max=v_local - 1)
+            for start in range(0, total_rows, step):
+                pos = slice(start, start + step)
+                chunk = _tempered(flat[row_indices[pos]], args)
+                row_max[pos] = chunk.max(dim=-1).values
+                chunk_vals, chunk_idx = torch.topk(chunk, k=local_k, dim=-1)
+                local_vals[pos] = chunk_vals
+                local_ids[pos] = chunk_idx + shard_start
+                gathered = torch.gather(chunk, dim=-1, index=sampled_local[pos, None]).squeeze(-1)
+                accum[1, pos] = torch.where(sampled_in_shard[pos], gathered, torch.zeros_like(gathered))
+            if tp_world > 1:
+                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+            top_vals, out_ids = merge_topk_shards(local_vals, local_ids, top_k, tp_group, tp_world)
+            for start in range(0, total_rows, step):
+                pos = slice(start, start + step)
+                chunk = _tempered(flat[row_indices[pos]], args)
+                accum[0, pos] = (chunk - row_max[pos, None]).exp().sum(dim=-1)
+            if tp_world > 1:
+                dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
+            lse = row_max + accum[0].log()
+            top_lp = top_vals - lse[:, None]
+            sampled_lp = accum[1] - lse
+        else:
+            out_ids = torch.cat([selected.to(device=device, dtype=torch.long) for selected in topk_indices], dim=0)
+            gather_ids = torch.cat([out_ids, all_sampled[:, None]], dim=-1)
+            in_shard = (gather_ids >= shard_start) & (gather_ids < shard_start + v_local)
+            local_idx = (gather_ids - shard_start).clamp(min=0, max=v_local - 1)
+            # Columns: 0..top_k-1=raw top-K, top_k=raw sampled, top_k+1=shard_sum.
+            reduced = torch.empty((total_rows, top_k + 2), dtype=torch.float32, device=device)
+            for start in range(0, total_rows, step):
+                pos = slice(start, start + step)
+                chunk = _tempered(flat[row_indices[pos]], args)
+                row_max[pos] = chunk.max(dim=-1).values
+                gathered = torch.gather(chunk, dim=-1, index=local_idx[pos])
+                reduced[pos, :-1] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
+            if tp_world > 1:
+                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+            for start in range(0, total_rows, step):
+                pos = slice(start, start + step)
+                chunk = _tempered(flat[row_indices[pos]], args)
+                reduced[pos, -1] = (chunk - row_max[pos, None]).exp().sum(dim=-1)
+            if tp_world > 1:
+                dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=tp_group)
+            lse = row_max + reduced[:, -1].log()
+            top_lp = reduced[:, :-2] - lse[:, None]
+            sampled_lp = reduced[:, -2] - lse
+
+        ids_cpu = out_ids.cpu()
+        top_lp_cpu = top_lp.cpu()
+        sampled_lp_cpu = sampled_lp.cpu()
     return torch.empty((0,), device=logits.device), {
-        "distill_teacher_topk_ids": topk_ids,
-        "distill_teacher_topk_log_probs": topk_log_probs,
-        "distill_teacher_sampled_log_probs": sampled_log_probs,
+        "distill_teacher_topk_ids": list(ids_cpu.split(lengths)),
+        "distill_teacher_topk_log_probs": list(top_lp_cpu.split(lengths)),
+        "distill_teacher_sampled_log_probs": list(sampled_lp_cpu.split(lengths)),
     }
 
 
@@ -360,15 +475,14 @@ def student_topk_ids(actor: Any, rollout_data: dict[str, Any], budget: int) -> l
     return student_topk(actor, rollout_data, budget)[0]
 
 
-def student_topk(
+def student_topk_with_sampled(
     actor: Any, rollout_data: dict[str, Any], budget: int, top_k: int | None = None
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """The current student's top-K ids at every response position of every sample, ``[R, K]`` each, and their
-    log-probabilities; K is ``top_k``, or ``--distill-top-k`` when None.
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """The current student's top-K ids, their log-probs, and the sampled-token log-probs.
 
     One forward-only pass over the students' own sequences on the weights the
-    step starts from, packed under ``budget`` tokens per microbatch. Empty on
-    a pipeline stage that is not the last: the callback never runs there.
+    step starts from, packed under ``budget`` tokens per microbatch. Returns
+    ``([], [], [])`` on a pipeline stage that is not the last.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.data import DataIterator
@@ -394,8 +508,26 @@ def student_topk(
         [len(schedule)],
     )
     if not result:
-        return [], []
-    return list(result["distill_teacher_topk_ids"]), list(result["distill_teacher_topk_log_probs"])
+        return [], [], []
+    return (
+        list(result["distill_teacher_topk_ids"]),
+        list(result["distill_teacher_topk_log_probs"]),
+        list(result["distill_teacher_sampled_log_probs"]),
+    )
+
+
+def student_topk(
+    actor: Any, rollout_data: dict[str, Any], budget: int, top_k: int | None = None
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """The current student's top-K ids at every response position of every sample, ``[R, K]`` each, and their
+    log-probabilities; K is ``top_k``, or ``--distill-top-k`` when None.
+
+    One forward-only pass over the students' own sequences on the weights the
+    step starts from, packed under ``budget`` tokens per microbatch. Empty on
+    a pipeline stage that is not the last: the callback never runs there.
+    """
+    topk_ids, topk_log_probs, _ = student_topk_with_sampled(actor, rollout_data, budget, top_k=top_k)
+    return topk_ids, topk_log_probs
 
 
 def compute_teacher_rows(
@@ -484,6 +616,8 @@ __all__ = [
     "mix_teacher_weights",
     "pack_forward_schedule",
     "process_teacher_weights",
+    "student_topk",
     "student_topk_ids",
+    "student_topk_with_sampled",
     "teacher_weights",
 ]

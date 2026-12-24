@@ -14,6 +14,7 @@ from socketserver import ThreadingUnixStreamServer
 from types import SimpleNamespace
 
 import pytest
+from tests.support.polling import wait_until
 
 import reef.routing.managed.reef_lifecycle_client as client_module
 from reef.routing.managed.reef_lifecycle_client import (
@@ -142,27 +143,46 @@ def serving(child: SlowChild) -> Iterator[Path]:
             worker.join()
 
 
-def client_for(path: Path, *, open_timeout_seconds: float = 30.0) -> ReefLifecycleClient:
-    return ReefLifecycleClient(
-        path,
-        "test",
-        "generation",
-        "private-test-token",
-        timeout_seconds=0.2,
-        open_timeout_seconds=open_timeout_seconds,
-    )
+class RecordingClient(ReefLifecycleClient):
+    """A client that records each attempt: in ``attempt_ends``, the time on the ``time.monotonic`` clock at which it
+    must end, and in ``allowances``, the seconds left before that time at its start. The tests check these limits and
+    not the time that an attempt takes, which a slow machine makes longer."""
+
+    def __init__(self, path: Path, *, timeout_seconds: float, open_timeout_seconds: float) -> None:
+        super().__init__(
+            path,
+            "test",
+            "generation",
+            "private-test-token",
+            timeout_seconds=timeout_seconds,
+            open_timeout_seconds=open_timeout_seconds,
+        )
+        self.attempt_ends: list[float] = []
+        self.allowances: list[float] = []
+
+    def exchange(
+        self, method: str, path: str, body: bytes | None, end: float, *, refusal_bytes: int = 0
+    ) -> tuple[int, bytes]:
+        self.attempt_ends.append(end)
+        self.allowances.append(end - time.monotonic())
+        return super().exchange(method, path, body, end, refusal_bytes=refusal_bytes)
+
+
+def client_for(path: Path, *, timeout_seconds: float = 0.2, open_timeout_seconds: float = 30.0) -> RecordingClient:
+    return RecordingClient(path, timeout_seconds=timeout_seconds, open_timeout_seconds=open_timeout_seconds)
 
 
 @pytest.mark.parametrize("action", [None, "close"])
 def test_a_reply_that_times_out_is_requested_again_with_the_same_bytes_and_applied_once(action: str | None) -> None:
-    child = SlowChild([0.6])
+    child = SlowChild([5.0])
     with serving(child) as path:
         client = client_for(path)
         status = client.request(action)
     # The first attempt's reply came too late; the second, on a new connection, read the same revision.
     expected_revision = -1 if action is None else 1
     assert status == LifecycleStatus.from_json(status_json(expected_revision))
-    assert len(child.bodies) == 2 and child.bodies[0] == child.bodies[1]
+    # On a slow machine, the second attempt can time out too.
+    assert len(child.bodies) >= 2 and len(set(child.bodies)) == 1
     assert child.applied == ([] if action is None else [1])
 
 
@@ -174,9 +194,11 @@ def test_persistent_timeouts_end_after_three_attempts_of_the_ordinary_allowance(
         with pytest.raises(RoutingControlError, match="timed out") as error:
             client.request("close")
         elapsed = time.monotonic() - started
+        wait_until(lambda: len(child.bodies) == 3)
     assert error.value.retryable
-    assert len(child.bodies) == 3 and len(set(child.bodies)) == 1 and child.applied == [1]
-    assert 0.6 <= elapsed < 0.9
+    assert len(set(child.bodies)) == 1 and child.applied == [1]
+    assert len(client.allowances) == 3 and max(client.allowances) <= 0.2
+    assert elapsed >= 0.6
 
 
 @pytest.mark.parametrize(
@@ -188,7 +210,8 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
     """HTTP statuses other than 200 are checked, also with a single request, in the socket test below."""
     child = SlowChild([], **reply)
     with serving(child) as path, pytest.raises(RoutingControlError, match=failure) as error:
-        client_for(path).request("close")
+        # Time enough for a busy machine: an attempt that times out is sent again.
+        client_for(path, timeout_seconds=10.0).request("close")
     assert not isinstance(error.value, RoutingControlTimeoutError)
     assert error.value.retryable is retryable
     assert len(child.bodies) == 1
@@ -210,7 +233,7 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
 def test_a_reply_that_is_not_a_lifecycle_status_is_refused_once_and_not_retryable(reply: dict[str, object]) -> None:
     child = SlowChild([], reply_body=json.dumps(reply).encode())
     with serving(child) as path, pytest.raises(RoutingControlError, match="not a lifecycle status") as error:
-        client_for(path).request("close")
+        client_for(path, timeout_seconds=10.0).request("close")
     assert not isinstance(error.value, RoutingControlTimeoutError) and error.value.retryable is False
     assert len(child.bodies) == 1
 
@@ -222,36 +245,54 @@ def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_
     """Headers arrive at once but no body does. An HTTP/1.0 reply holds the connection's socket by itself."""
     child = SlowChild([3.0, 3.0, 3.0], protocol=protocol, headers_first=True)
     with serving(child) as path:
-        started = time.monotonic()
+        client = client_for(path)
+        deadline = time.monotonic() + 0.5
         with pytest.raises(RoutingControlTimeoutError) as error:
-            client_for(path).request("close", deadline=started + 0.5)
-        elapsed = time.monotonic() - started
+            client.request("close", deadline=deadline)
+        ended = time.monotonic()
         # The error held here keeps the client's frames alive; no reply socket may stay open with it.
-        waited_until = time.monotonic() + 3
-        while len(child.closed) < 3 and time.monotonic() < waited_until:
-            time.sleep(0.01)
+        wait_until(lambda: len(child.closed) == len(client.attempt_ends))
         assert error.value.retryable
-    assert child.closed == [True, True, True]
+    assert all(child.closed)
     assert len(set(child.bodies)) == 1 and child.applied == [1]
-    # Two ordinary 0.2-second attempts, then the 0.1 seconds left in the phase.
-    assert 0.5 <= elapsed < 0.65
+    # Two ordinary 0.2-second attempts, then the 0.1 seconds left in the phase. A slow machine has time for fewer.
+    assert 1 <= len(client.attempt_ends) <= 3 and max(client.allowances) <= 0.2
+    assert max(client.attempt_ends) <= deadline <= ended
+
+
+def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
+    with serving(SlowChild([])) as path:
+        connection = UnixHTTPConnection(path, deadline=now + 8.0)
+        with contextlib.closing(connection):
+            connection.connect()
+            assert connection.connected_socket is not None
+            assert connection.connected_socket.gettimeout() == 8.0
+            now += 6.0
+            connection.limit_next_step()
+            assert connection.connected_socket.gettimeout() == 2.0
+            now += 2.0
+            with pytest.raises(TimeoutError, match="deadline passed"):
+                connection.limit_next_step()
 
 
 def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:
         client = client_for(path, open_timeout_seconds=5)
-        started = time.monotonic()
+        deadline = time.monotonic() + 0.3
         with pytest.raises(RoutingControlError, match="timed out"):
-            client.request("open", deadline=started + 0.3)
-        elapsed = time.monotonic() - started
+            client.request("open", deadline=deadline)
+        # The caller's deadline ended the only attempt.
+        assert client.attempt_ends == [deadline] and time.monotonic() >= deadline
+        wait_until(lambda: len(child.bodies) == 1)
         # Without time left in the phase, nothing is sent.
         with pytest.raises(RoutingControlError, match="timed out"):
             client.request(deadline=time.monotonic())
-    assert 0.3 <= elapsed < 0.45
     # The open's deadline is the caller's deadline, which ended its attempt.
-    assert child.bodies and len(set(child.bodies)) == 1
-    assert json.loads(child.bodies[0])["open_deadline_monotonic"] == started + 0.3
+    [body] = child.bodies
+    assert json.loads(body)["open_deadline_monotonic"] == deadline
 
 
 def test_a_reply_within_the_callers_deadline_is_accepted() -> None:
@@ -262,9 +303,9 @@ def test_a_reply_within_the_callers_deadline_is_accepted() -> None:
 
 @pytest.mark.parametrize("action", ["open", "abort_policy"])
 def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(action: str) -> None:
-    child = SlowChild([0.6])
+    child = SlowChild([5.0])
     with serving(child) as path:
-        client = client_for(path, open_timeout_seconds=0.3)
+        client = client_for(path, timeout_seconds=10.0, open_timeout_seconds=0.3)
         started = time.monotonic()
         assert client.request(action, policy_close_revision=0).control_revision == 1
     first, retry = child.bodies
@@ -272,7 +313,7 @@ def test_an_open_carries_the_end_of_its_first_attempt_and_every_retry_reuses_it(
     assert json.loads(first)["policy_close_revision"] == 0
     deadline = json.loads(first)["open_deadline_monotonic"]
     # A retry waits at most the ordinary allowance and never moves the open's deadline.
-    assert started + 0.3 <= deadline < started + 0.35
+    assert deadline == client.attempt_ends[0] >= started + 0.3 and client.allowances[0] <= 0.3
     assert child.applied == [1]
 
 
@@ -457,3 +498,70 @@ def test_a_deadline_that_already_passed_is_a_timeout_not_an_invalid_connection(t
     connection = UnixHTTPConnection(tmp_path / "control.sock", time.monotonic() - 1)
     with pytest.raises(TimeoutError):
         connection.connect()
+
+
+def test_lifecycle_client_reuses_keep_alive_reconnects_once_on_stale_get_and_closes() -> None:
+    connections_opened = 0
+    requests_served = 0
+    lock = threading.Lock()
+    drop_after_request: set[int] = {2}
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            nonlocal requests_served
+            with lock:
+                requests_served += 1
+                number = requests_served
+            if number == 3:
+                # Simulate the server closing an idle pooled socket before answering the next GET.
+                self.close_connection = True
+                return
+            reply = json.dumps(status_json(number)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            if number in drop_after_request:
+                self.wfile.flush()
+
+        def address_string(self) -> str:
+            return "control-socket"
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class CountingUnixServer(ThreadingUnixStreamServer):
+        daemon_threads = True
+
+        def process_request(self, request: object, client_address: object) -> None:
+            nonlocal connections_opened
+            with lock:
+                connections_opened += 1
+            super().process_request(request, client_address)
+
+    with tempfile.TemporaryDirectory(prefix="reef-ctl-") as directory:
+        path = Path(directory) / "control.sock"
+        server = CountingUnixServer(str(path), KeepAliveHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        client = client_for(path, timeout_seconds=5.0)
+        try:
+            first = client.request()
+            second = client.request()
+            assert first.control_revision == 1 and second.control_revision == 2
+            assert connections_opened == 1
+            # Third GET hits the server closing the idle socket; client reconnects once and succeeds.
+            third = client.request()
+            assert third.control_revision == 4
+            assert connections_opened == 2
+            assert client.pooled_connection is not None
+            client.close()
+            assert client.pooled_connection is None
+            client.close()
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()

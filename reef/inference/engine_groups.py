@@ -5,8 +5,9 @@ model (``engine_group_name``), so a process that never starts a group still know
 
 - Full weights: a group's engines hold one checkpoint at a time, so each served checkpoint needs a group: a
   scenario's active checkpoint, and each checkpoint that a scenario serves beside it. ``EngineGroupsRuntime`` starts
-  a group of the scenario's model when a checkpoint needs one and stops it when no route names the checkpoint any
-  more, which frees its GPUs for another scenario.
+  a group of the scenario's model when a checkpoint needs one. When no route names the checkpoint any more, the
+  group's engines stay paused for the next checkpoint of that model, and stop when a group of another model needs
+  their GPUs.
 - Adapters: a group of one base model serves the adapters of every scenario of that model.
   ``AdapterGroupsRuntime`` starts the group of a model at the first activation of a scenario of that model.
 
@@ -23,20 +24,26 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from reef.artifact.artifact import Artifact
-from reef.core.errors import ReefError
-from reef.core.evaluation import ArtifactKind
-from reef.core.served_models import ServedArtifact
-from reef.core.values import JsonValue
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime, full_weight_name
+from reef.core.evaluation.policy import ArtifactKind
+from reef.core.serving import ServedArtifact
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
+from reef.inference.types import InferenceOwnerLostError, converted_apis, full_weight_name
+from reef.protocol.base import JsonValue, ReefError
 
 logger = logging.getLogger(__name__)
 
+GroupT = TypeVar("GroupT", bound=SavedWeightServingRuntime)
+
 #: The longest name of an engine group: a URL path segment of the component (``ENGINE_GROUP_NAME``).
 MAX_ENGINE_GROUP_NAME = 255
+
+#: The errors of a request to an engine group's component that failed: no answer, a refusal, or an answer that is not
+#: JSON. ``InferenceOwnerLostError`` is one of them, so a caller that must stop serving then catches it first.
+ENGINE_CONTROL_ERRORS = (ReefError, RuntimeError, OSError, ValueError)
 
 
 def engine_group_name(kind: str, number: int, model: str) -> str:
@@ -96,6 +103,12 @@ class EngineGroupLauncher(ABC):
     def capacity(self) -> int: ...
 
     @property
+    def unstarted_group_count(self) -> int:
+        """The number of groups whose start failed and whose engines may still hold GPUs, because their stop failed
+        too. No caller of ``start_group`` got them, so the launcher stops them itself."""
+        return 0
+
+    @property
     @abstractmethod
     def model_path(self) -> str: ...
 
@@ -132,11 +145,18 @@ class EngineGroupLauncher(ABC):
         Raise ``ReefError`` when no GPUs are free for one more group. A start that fails stops what it started.
         """
 
+    def stop_unstarted(self) -> None:
+        """Stop again the groups that ``unstarted_group_count`` counts, until one stopped, which is enough for one more
+        group; each other one stays counted.
+        ``InferenceOwnerLostError`` when another owner took the engines. The default has no such group."""
+        return
+
     @abstractmethod
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
         """Shut ``group``, which ``start_group(name)`` returned, down and stop its engines, which frees its GPUs.
 
-        The engines stop also when the shutdown raises; then the call raises that error after the stop.
+        The engines stop also when the shutdown raises; then the call raises that error after the stop. After a call
+        that raised, the caller can call it again, and the group's GPUs count as taken until a stop succeeds.
         """
 
 
@@ -163,62 +183,68 @@ class GroupBinding:
             raise ValueError("a group binding's route names the binding's artifact")
 
 
-class EngineGroupsRuntime(InferenceRuntime):
-    """Serve the full-weight checkpoints of every scenario, each in the engines of its own engine group.
+class LaunchedGroupsRuntime(InferenceRuntime, Generic[GroupT]):
+    """An inference runtime whose engine groups ``launcher`` starts and stops, each group with one model.
 
-    Values: ``launcher`` starts and stops the groups. ``models`` maps each scenario that names a model to that
-    model (``set_scenario_model``); any other scenario's model is ``launcher.model_path`` (``model_of``). ``groups``
-    maps the name of each running group to its ``FullWeightServingRuntime``, and ``bindings`` maps the name of each group that holds a verified checkpoint
-    to its ``GroupBinding``; no two bindings name the same checkpoint of one scenario. ``active`` maps each
-    scenario that has an active checkpoint to the name of its group, which ``bindings`` holds with that scenario.
-    ``opened`` is whether ``open`` succeeded. ``stopped`` is whether ``shutdown`` ran; from then on the runtime
-    starts no group and loads no checkpoint. ``lock`` serializes ``open``, each load, each release and
-    ``shutdown``.
+    Values: the class attributes describe the groups of a subclass. ``group_runtime_type`` is the runtime class of
+    each group, and ``served_weights`` names its weights in errors. ``group_kind`` is the kind in each group's name
+    (``engine_group_name``). ``loaded_item`` names one load in errors. ``group_label`` names the groups in errors and
+    logs: ``engine`` or ``adapter``. ``models`` maps each
+    scenario that names a model to that model (``set_scenario_model``); any other scenario's model is
+    ``launcher.model_path`` (``model_of``). ``opened`` is whether ``open`` succeeded. ``stopped`` is whether
+    ``shutdown`` ran; from then on the runtime starts no group and loads nothing. ``lock`` serializes ``open``, each
+    load, each release and ``shutdown``. ``next_group_number`` is the number of the next group's name
+    (``engine_group_name``).
 
-    Each served checkpoint has its own group of its scenario's model, on GPUs that no other group holds. A scenario's
-    first activation starts a group. A later activation of another checkpoint of the scenario loads into the group of its active
-    checkpoint, in place, as one full-weight runtime does; the other groups keep their checkpoints. A checkpoint
-    that the scenario serves beside the active one (``serve_artifact``) gets a group of its own. A group stops when
-    ``stop_serving`` releases its checkpoint, which frees its GPUs. When no GPUs are free for a new group, the load
-    raises ``ReefError`` and changes no binding.
+    Each scenario is served with its own model (``serves_scenario_models``), so the scenarios that train on the
+    runtime share it (``shared_by_training_scenarios``). A new serving owner takes over no group: ``open`` stops every
+    group of the deployment's GPUs.
 
-    The runtime binds each scenario separately (``binds_per_scenario``), with its own model
-    (``serves_scenario_models``), so scenarios that train full weights share it (``shared_by_training_scenarios``). It answers only from the checkpoints that it has loaded
-    (``serves_any_artifact`` is False). A new serving owner takes over no group: ``open`` stops every group of the
-    deployment's GPUs, and each scenario loads into new groups.
-
-    Purpose: the remote serving factory builds one for full-weight snapshots. The inference worker opens and drives
-    it. Other processes build it without opening it and read ``handler_for``. Building it touches no engine.
+    Purpose: ``EngineGroupsRuntime`` and ``AdapterGroupsRuntime`` subclass it and give the running groups
+    (``named_groups``).
     """
+
+    group_runtime_type: type[GroupT]
+    served_weights: str
+    group_kind: str
+    loaded_item: str
+    group_label: str
 
     def __init__(self, launcher: EngineGroupLauncher) -> None:
         super().__init__(base_url=launcher.base_url, inference_timeout_s=launcher.inference_timeout_s)
         self.launcher = launcher
         self.models: dict[str, str] = {}
-        self.groups: dict[str, FullWeightServingRuntime] = {}
-        self.bindings: dict[str, GroupBinding] = {}
-        self.active: dict[str, str] = {}
         self.opened = False
         self.stopped = False
         self.lock = threading.RLock()
         self.next_group_number = 1
+
+    @abstractmethod
+    def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
+        """The name and the runtime of each running group."""
+
+    def held_group_count(self) -> int:
+        """The number of groups whose engines hold GPUs or may still hold them."""
+        return len(self.named_groups()) + self.launcher.unstarted_group_count
+
+    def reclaim_failed_starts(self) -> None:
+        """Stop the launcher's failed starts again when the GPUs hold no further group. With free GPUs a load does
+        not wait for a component that may not answer."""
+        if self.held_group_count() >= self.launcher.capacity:
+            self.launcher.stop_unstarted()
 
     @property
     def inference_handler(self) -> InferenceHandler:
         return self.launcher.inference_handler
 
     @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self.launcher.inference_handler.native_apis
+        return self.apis if native is None else converted_apis(native)
+
+    @property
     def model_path(self) -> str:
         return self.launcher.model_path
-
-    @property
-    def served_artifact_capacity(self) -> int:
-        """The number of groups that the GPUs hold at once, which bounds the checkpoints of one scenario."""
-        return self.launcher.capacity
-
-    @property
-    def binds_per_scenario(self) -> bool:
-        return True
 
     @property
     def shared_by_training_scenarios(self) -> bool:
@@ -245,6 +271,33 @@ class EngineGroupsRuntime(InferenceRuntime):
     def set_owner_sequence(self, sequence: int) -> None:
         self.launcher.set_owner_sequence(sequence)
 
+    def check_loadable(self) -> None:
+        """Return when the runtime may load weights: it is open and not shut down. Else raise ``ReefError``."""
+        if self.stopped:
+            raise ReefError(f"the {self.group_label} groups shut down, so they load no {self.loaded_item} any more")
+        if not self.opened:
+            raise ReefError(
+                f"the {self.group_label} groups are not open: only the inference worker, which opens them, changes "
+                "the engines"
+            )
+
+    def start_group(self, model: str, refusal: str) -> tuple[str, GroupT]:
+        """Start a new group of ``model`` with the next group name; return the name and the group's runtime.
+
+        ``ReefError`` when ``launcher.capacity`` groups run already: the message says that each of them serves
+        another ``refusal``. ``TypeError`` when the launcher starts a runtime that is no ``group_runtime_type``.
+        """
+        if len(self.named_groups()) >= self.launcher.capacity:
+            raise ReefError(
+                f"each of the {self.launcher.capacity} engine groups that the GPUs hold serves another {refusal}"
+            )
+        name = engine_group_name(self.group_kind, self.next_group_number, model)
+        self.next_group_number += 1
+        started = self.launcher.start_group(name, model)
+        if not isinstance(started, self.group_runtime_type):
+            raise TypeError(f"engine group {name} serves no {self.served_weights}, but {type(started).__name__}")
+        return name, started
+
     def open(self) -> None:
         """Stop every group that runs on the GPUs, so that the scenarios load into groups of this owner.
 
@@ -252,11 +305,125 @@ class EngineGroupsRuntime(InferenceRuntime):
         """
         with self.lock:
             if self.stopped:
-                raise ReefError("the engine groups shut down, so they start no engines any more")
+                raise ReefError(f"the {self.group_label} groups shut down, so they start no engines any more")
             if self.opened:
                 return
             self.launcher.stop_all()
             self.opened = True
+
+    def shutdown(self) -> None:
+        """Close admission and shut every group down; the groups' engines keep running for the next owner to stop.
+
+        The call waits for an ``open``, a load or a release that runs. Each group's shutdown runs, also after
+        another one raised. The first failure is raised after the last group, and each later failure is logged.
+        A retry visits every group. Each group closes only engines whose close has not succeeded.
+        """
+        self.close_admission()
+        failure: Exception | None = None
+        with self.lock:
+            self.stopped = True
+            for name, group in self.named_groups():
+                try:
+                    group.shutdown()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        logger.exception("the %s group %s did not shut down either", self.group_label, name)
+        if failure is not None:
+            raise failure
+
+
+class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
+    """Serve the full-weight checkpoints of every scenario, each in the engines of its own engine group.
+
+    Values: as in ``LaunchedGroupsRuntime``, and: ``groups`` maps the name of each running group to its
+    ``FullWeightServingRuntime``, and ``bindings`` maps the name of each group that holds a verified checkpoint to its
+    ``GroupBinding``; no two bindings name the same checkpoint of one scenario. ``idle`` maps the name of each
+    released group to its runtime, the earliest release first: its engines run paused and serve no checkpoint.
+    ``retiring`` maps the name of each group whose stop failed to its runtime: its engines may still hold their GPUs,
+    and it serves no checkpoint again. A name is in at most one of these three, and together they are at most
+    ``launcher.capacity``. ``unconfirmed`` maps the name of each group of ``retiring`` whose engines did not pause
+    either to the route of its last checkpoint, which may still answer. ``active`` maps each scenario that has an active checkpoint to the name of its group,
+    which ``bindings`` holds with that scenario.
+
+    Each served checkpoint has its own group of its scenario's model, on GPUs that no other group holds. A scenario's
+    first activation takes a group (``take_group``): an idle one of the model, else a new one. A later activation of
+    another checkpoint of the scenario loads into the group of its active checkpoint, in place, as one full-weight
+    runtime does; the other groups keep their checkpoints. A checkpoint that the scenario serves beside the active one
+    (``serve_artifact``) gets a group of its own. A group becomes idle when ``stop_serving`` releases its checkpoint. Its GPUs stay taken until a group of another model needs them, so
+    the next checkpoint of the same model needs no engine start. When every group that the GPUs hold serves a
+    checkpoint, a load that needs one more raises ``ReefError`` and changes no binding.
+
+    The runtime binds each scenario separately (``binds_per_scenario``). It answers only from the checkpoints that it
+    has loaded (``serves_any_artifact`` is False).
+
+    Purpose: the remote serving factory builds one for full-weight snapshots. The inference worker opens and drives
+    it. Other processes build it without opening it and read ``handler_for``. Building it touches no engine.
+    """
+
+    group_runtime_type = FullWeightServingRuntime
+    served_weights = "full weights"
+    group_kind = "full"
+    loaded_item = "checkpoint"
+    group_label = "engine"
+
+    def __init__(self, launcher: EngineGroupLauncher) -> None:
+        super().__init__(launcher)
+        self.groups: dict[str, FullWeightServingRuntime] = {}
+        self.idle: dict[str, FullWeightServingRuntime] = {}
+        self.retiring: dict[str, FullWeightServingRuntime] = {}
+        self.unconfirmed: dict[str, ServedArtifact] = {}
+        self.bindings: dict[str, GroupBinding] = {}
+        self.active: dict[str, str] = {}
+
+    def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
+        return (*self.groups.items(), *self.idle.items(), *self.retiring.items())
+
+    def take_group(self, model: str, refusal: str) -> tuple[str, FullWeightServingRuntime]:
+        """An idle group of ``model``, the latest one released, else a new one (``start_group``), with its name.
+
+        When the GPUs hold no further group (``held_group_count``), groups stop until one stopped: the idle ones, the
+        earliest release first, then the ones of ``retiring``, then the launcher's failed starts. The last two failed
+        to stop before, so a component that may not answer delays the load only when no idle group gives its GPUs.
+        The result is in none of the collections. Raise as ``start_group`` does, and ``ReefError`` when the GPUs
+        hold no further group because a group of ``retiring`` did not stop.
+        """
+        for name in reversed(self.idle):
+            if self.idle[name].model_path == model:
+                return name, self.idle.pop(name)
+        for name in (*self.idle, *self.retiring):
+            if self.held_group_count() < self.launcher.capacity:
+                break
+            self.retire(name, self.idle.pop(name) if name in self.idle else self.retiring.pop(name))
+        self.reclaim_failed_starts()
+        if self.retiring and self.held_group_count() >= self.launcher.capacity:
+            raise ReefError(f"no GPUs are free: the engine groups {', '.join(self.retiring)} did not stop")
+        return self.start_group(model, refusal)
+
+    def retire(self, name: str, group: FullWeightServingRuntime) -> None:
+        """Stop ``group``, which no collection holds. When the stop raises, log the error and keep the group in
+        ``retiring``, because its engines may still hold their GPUs; ``take_group`` stops it again. An
+        ``InferenceOwnerLostError`` also reaches the caller, because this process must then serve no more."""
+        self.retiring[name] = group
+        try:
+            self.launcher.stop_group(name, group)
+        except InferenceOwnerLostError:
+            raise
+        except ENGINE_CONTROL_ERRORS:
+            logger.exception("the engine group %s did not stop; its GPUs stay reserved until a stop succeeds", name)
+        else:
+            self.retiring.pop(name)
+            self.unconfirmed.pop(name, None)
+
+    @property
+    def served_artifact_capacity(self) -> int:
+        """The number of groups that the GPUs hold at once, which bounds the checkpoints of one scenario."""
+        return self.launcher.capacity
+
+    @property
+    def binds_per_scenario(self) -> bool:
+        return True
 
     def group_of(self, scenario: str, artifact_id: str) -> str | None:
         """The name of the group that holds ``artifact_id`` of ``scenario``, or None."""
@@ -269,41 +436,31 @@ class EngineGroupsRuntime(InferenceRuntime):
         """Make a group serve ``artifact`` of ``scenario``; return the name of the group.
 
         The group is the one that holds the checkpoint already, which loads nothing while its binding holds; else
-        with ``in_active_group`` the group of the scenario's active checkpoint, which loads in place; else a new
-        group. A load that fails raises: a new group then stops, and a group that held a checkpoint keeps it as its
-        recovery target, with no new binding. ``ReefError`` when the runtime is not open or shut down, and when no
-        GPUs are free for a new group.
+        with ``in_active_group`` the group of the scenario's active checkpoint, which loads in place; else another
+        group (``take_group``). A load that fails raises: a group that held no checkpoint then stops, and a group that
+        held one keeps it as its recovery target, with no new binding. ``ReefError`` when the runtime is not open or
+        shut down, and when no GPUs are free for a new group.
         """
-        if self.stopped:
-            raise ReefError("the engine groups shut down, so they load no checkpoint any more")
-        if not self.opened:
-            raise ReefError(
-                "the engine groups are not open: only the inference worker, which opens them, changes the engines"
-            )
+        self.check_loadable()
         artifact_id = artifact.artifact_id
         name = self.group_of(scenario, artifact_id)
         if name is None and in_active_group:
             name = self.active.get(scenario)
-        started = name is None
+        taken = name is None
         if name is None:
-            if len(self.groups) >= self.launcher.capacity:
-                raise ReefError(
-                    f"each of the {self.launcher.capacity} engine groups that the GPUs hold serves another "
-                    f"checkpoint, so artifact {artifact_id!r} of scenario {scenario!r} has no group; a group stops "
-                    "when no route names its checkpoint any more"
-                )
-            name = engine_group_name("full", self.next_group_number, self.model_of(scenario))
-            self.next_group_number += 1
-            started_group = self.launcher.start_group(name, self.model_of(scenario))
-            if not isinstance(started_group, FullWeightServingRuntime):
-                raise TypeError(f"engine group {name} serves no full weights, but {type(started_group).__name__}")
-            self.groups[name] = started_group
+            name, taken_group = self.take_group(
+                self.model_of(scenario),
+                f"checkpoint, so artifact {artifact_id!r} of scenario {scenario!r} has no group; a group stops "
+                "when no route names its checkpoint any more",
+            )
+            self.groups[name] = taken_group
         group = self.groups[name]
         try:
             version = group.activate_checkpoint(artifact)
         except BaseException:
-            if started:
-                self.release(name)
+            if taken:
+                # Its engines may be the cause of the failure, so a retry gets new engines.
+                self.retire(name, self.groups.pop(name))
             raise
         self.bindings[name] = GroupBinding(
             scenario,
@@ -363,32 +520,66 @@ class EngineGroupsRuntime(InferenceRuntime):
             return self.groups[name].served_artifact(artifact_id, scenario)
 
     def release(self, name: str) -> None:
-        """Stop the group ``name`` and forget its binding, also when the stop raises; then raise that error."""
+        """Forget the binding of the group ``name`` and make the group idle, with its engines paused.
+
+        A component that lost track of a request has quarantined the group: it admits no request, and it pauses
+        nothing. The group becomes idle too. The next load into it replaces its engines first, which ends the requests
+        that still run.
+
+        A group whose engines do not pause stops instead (``retire``). ``ReefError`` when they did not stop either:
+        the group's route may still answer, so the caller must not count it as stopped. The group is then in
+        ``retiring`` and its route in ``unconfirmed``. ``InferenceOwnerLostError`` when another owner
+        took the engines: the group then goes to ``retiring``, and this process must serve no more.
+        """
         group = self.groups.pop(name)
         binding = self.bindings.pop(name, None)
         if binding is not None and self.active.get(binding.scenario) == name:
             self.active.pop(binding.scenario)
-        self.launcher.stop_group(name, group)
+        try:
+            group.release_checkpoint()
+        except InferenceOwnerLostError:
+            self.retiring[name] = group
+            raise
+        except ENGINE_CONTROL_ERRORS as error:
+            logger.exception("the engine group %s did not pause after its release, so it stops", name)
+            self.retire(name, group)
+            if name in self.retiring:
+                if binding is not None:
+                    self.unconfirmed[name] = binding.route
+                raise ReefError(
+                    f"the engine group {name} neither paused nor stopped, so its route may still answer"
+                ) from error
+        else:
+            self.idle[name] = group
 
     def stop_serving(self, served: ServedArtifact) -> None:
-        """Stop the group of ``served`` when ``served`` is the route of a group's last verified load.
+        """Release the group of ``served`` when ``served`` is the route of a group's last verified load (``release``).
+
+        For a route of ``unconfirmed``, stop its group again; ``ReefError`` when that fails too, so a caller that
+        retries gets no success while the route may still answer.
 
         Any other value changes nothing: the route of an earlier load, or of a checkpoint without a group. The
         caller knows that no published route uses ``served`` (``InferenceRuntime.stop_serving``), so the group of an
-        active checkpoint stops like any other one, and its scenario then has no active checkpoint. The group's
-        engines stop, which frees its GPUs.
+        active checkpoint is released like any other one, and its scenario then has no active checkpoint.
         """
         with self.lock:
             for name, binding in tuple(self.bindings.items()):
                 if binding.route == served:
                     self.release(name)
                     return
+            for name, route in tuple(self.unconfirmed.items()):
+                if route == served:
+                    self.retire(name, self.retiring.pop(name))
+                    if name in self.retiring:
+                        raise ReefError(f"the engine group {name} did not stop, so its route may still answer")
+                    return
 
     def release_unreferenced_artifacts(self, retained: Collection[ServedArtifact]) -> None:
-        """Stop each group whose route has a URL and model name that no route of ``retained`` has (``stop_serving``).
+        """Release each group whose route has a URL and model name that no route of ``retained`` has (``release``).
 
-        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop. A stop that
-        raises ends the call after the group is forgotten; the next call stops the groups after it.
+        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop. A group of
+        ``retiring`` is not tried again here, because a component that does not answer would delay the caller's other
+        work each time.
         """
         used = {(route.url, route.model_name) for route in retained}
         with self.lock:
@@ -396,113 +587,44 @@ class EngineGroupsRuntime(InferenceRuntime):
                 if (binding.route.url, binding.route.model_name) not in used:
                     self.release(name)
 
-    def shutdown(self) -> None:
-        """Close admission and shut every group down; the groups' engines keep running for the next owner to stop.
 
-        The call waits for an ``open``, a load or a release that runs. Each group's shutdown runs, also after
-        another one raised. The first failure is raised after the last group, and each later failure is logged. A
-        second call does nothing.
-        """
-        self.close_admission()
-        failure: Exception | None = None
-        with self.lock:
-            if self.stopped:
-                return
-            self.stopped = True
-            for name, group in self.groups.items():
-                try:
-                    group.shutdown()
-                except Exception as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        logger.exception("the engine group %s did not shut down either", name)
-        if failure is not None:
-            raise failure
-
-
-class AdapterGroupsRuntime(InferenceRuntime):
+class AdapterGroupsRuntime(LaunchedGroupsRuntime[AdapterServingRuntime]):
     """Serve each scenario's PEFT adapters in the adapter engine group of its base model.
 
-    Values: ``launcher`` starts and stops the groups. ``models`` maps each scenario that names a model to that model
-    (``set_scenario_model``); any other scenario's model is ``launcher.model_path`` (``model_of``). ``groups`` maps
-    each model with a running group to the group's name and its ``AdapterServingRuntime``. ``opened``, ``stopped``
-    and ``lock`` are as in ``EngineGroupsRuntime``.
+    Values: as in ``LaunchedGroupsRuntime``, and: ``groups`` maps each base model with a running group to the group's
+    name and its ``AdapterServingRuntime``.
 
     A scenario's first activation starts the group of its model when none runs; the group then serves the adapters
     of every scenario of that model, under the residency rules of ``AdapterServingRuntime``. A group runs until
     ``shutdown``. Every other call goes to the group of the scenario's model, and a scenario whose model has no
     group yet has no route. When no GPUs are free for a new group, the activation raises ``ReefError``.
 
-    The runtime serves each scenario its own adapter (``per_scenario_adapters``) with its own base model
-    (``serves_scenario_models``), so scenarios that train adapters share it (``shared_by_training_scenarios``). A
-    new serving owner takes over no group: ``open`` stops every group of the deployment's GPUs.
+    The runtime serves each scenario its own adapter (``per_scenario_adapters``).
 
     Purpose: the remote serving factory builds one for adapter snapshots. The inference worker opens and drives it.
     Other processes build it without opening it and read ``handler_for``. Building it touches no engine.
     """
 
+    group_runtime_type = AdapterServingRuntime
+    served_weights = "adapters"
+    group_kind = "adapter"
+    loaded_item = "adapter"
+    group_label = "adapter"
+
     def __init__(self, launcher: EngineGroupLauncher) -> None:
-        super().__init__(base_url=launcher.base_url, inference_timeout_s=launcher.inference_timeout_s)
-        self.launcher = launcher
-        self.models: dict[str, str] = {}
+        super().__init__(launcher)
         self.groups: dict[str, tuple[str, AdapterServingRuntime]] = {}
-        self.opened = False
-        self.stopped = False
-        self.lock = threading.RLock()
-        self.next_group_number = 1
 
-    @property
-    def inference_handler(self) -> InferenceHandler:
-        return self.launcher.inference_handler
-
-    @property
-    def model_path(self) -> str:
-        return self.launcher.model_path
+    def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
+        return tuple(self.groups.values())
 
     @property
     def per_scenario_adapters(self) -> bool:
         return True
 
     @property
-    def shared_by_training_scenarios(self) -> bool:
-        return True
-
-    @property
-    def serves_scenario_models(self) -> bool:
-        return True
-
-    @property
     def served_weight_kind(self) -> ArtifactKind:
         return "model_adapter"
-
-    def set_scenario_model(self, scenario: str, model: str | None) -> None:
-        with self.lock:
-            if model is None:
-                self.models.pop(scenario, None)
-            else:
-                self.models[scenario] = model
-
-    def model_of(self, scenario: str) -> str:
-        """The base model of ``scenario``: the one that it names, else the launcher's."""
-        return self.models.get(scenario, self.launcher.model_path)
-
-    def handler_for(self, url: str) -> InferenceHandler | None:
-        return self.launcher.handler_for(url)
-
-    def set_owner_sequence(self, sequence: int) -> None:
-        self.launcher.set_owner_sequence(sequence)
-
-    def open(self) -> None:
-        """Stop every group that runs on the GPUs, so that the scenarios load into groups of this owner. A second
-        call after a successful one does nothing. ``ReefError`` after ``shutdown``."""
-        with self.lock:
-            if self.stopped:
-                raise ReefError("the adapter groups shut down, so they start no engines any more")
-            if self.opened:
-                return
-            self.launcher.stop_all()
-            self.opened = True
 
     def group_of(self, scenario: str) -> AdapterServingRuntime | None:
         """The group of the base model of ``scenario``, or None while none runs."""
@@ -516,27 +638,15 @@ class AdapterGroupsRuntime(InferenceRuntime):
         if scenario is None:
             raise ReefError("per-scenario adapters are served for a named scenario")
         with self.lock:
-            if self.stopped:
-                raise ReefError("the adapter groups shut down, so they load no adapter any more")
-            if not self.opened:
-                raise ReefError(
-                    "the adapter groups are not open: only the inference worker, which opens them, changes the engines"
-                )
+            self.check_loadable()
             group = self.group_of(scenario)
             if group is None:
                 model = self.model_of(scenario)
-                if len(self.groups) >= self.launcher.capacity:
-                    raise ReefError(
-                        f"each of the {self.launcher.capacity} engine groups that the GPUs hold serves another base "
-                        f"model, so scenario {scenario!r} of {model!r} has no group"
-                    )
-                name = engine_group_name("adapter", self.next_group_number, model)
-                self.next_group_number += 1
-                started = self.launcher.start_group(name, model)
-                if not isinstance(started, AdapterServingRuntime):
-                    raise TypeError(f"engine group {name} serves no adapters, but {type(started).__name__}")
-                self.groups[model] = (name, started)
-                group = started
+                self.reclaim_failed_starts()
+                name, group = self.start_group(
+                    model, f"base model, so scenario {scenario!r} of {model!r} has no group"
+                )
+                self.groups[model] = (name, group)
             return group.activate_checkpoint(artifact, scenario=scenario)
 
     def served_model_name(self, scenario: str) -> str:
@@ -573,33 +683,13 @@ class AdapterGroupsRuntime(InferenceRuntime):
                 if group.base_url == served.url:
                     group.stop_serving(served)
 
-    def shutdown(self) -> None:
-        """Close admission and shut every group down; the groups' engines keep running for the next owner to stop.
-        Each group's shutdown runs, also after another one raised; the first failure is raised after the last
-        group. A second call does nothing."""
-        self.close_admission()
-        failure: Exception | None = None
-        with self.lock:
-            if self.stopped:
-                return
-            self.stopped = True
-            for name, group in self.groups.values():
-                try:
-                    group.shutdown()
-                except Exception as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        logger.exception("the adapter group %s did not shut down either", name)
-        if failure is not None:
-            raise failure
-
 
 __all__ = [
     "AdapterGroupsRuntime",
     "EngineGroupLauncher",
     "EngineGroupsRuntime",
     "GroupBinding",
+    "LaunchedGroupsRuntime",
     "engine_group_model",
     "engine_group_name",
 ]

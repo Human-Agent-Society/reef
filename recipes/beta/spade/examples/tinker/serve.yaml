@@ -1,33 +1,26 @@
 # SPADE on Tinker: the served model writes tasks as the Designer and trains on them as the Reasoning Agent.
-# The generated-task method hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
-# Supply TINKER_API_KEY through the shell, never here; REEF_SPADE_STATE_DIR is where this deployment keeps its state.
-# The generator runs under the same interpreter as Reef. Start it, then mount the recipe file beside it:
+# See recipes/beta/spade/README.md. Supply REEF_TOKEN and TINKER_API_KEY through the shell, never here;
+# REEF_SPADE_STATE_DIR is where this deployment keeps its state. Start it, then run the recipe directory:
 #   reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
-#   reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
+#   reef recipe run spade recipes/beta/spade/recipe --model Qwen/Qwen3-8B \
+#     --config @recipes/beta/spade/examples/tinker/config.json
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_SPADE_STATE_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: ${REEF_SPADE_STATE_DIR}/stack
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
   # An agent's rollout is many turns; a Designer call is one long reply.
   timeout-s: 1800
-# The generator: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.
-generator:
-  tasks-root: ${REEF_SPADE_STATE_DIR}/tasks
-  # The agent of the generator's own rollouts, thinking off.
-  agent:
-    name: terminus-2
-    model_name: openai/{model}
-    kwargs:
-      api_base: "{base_url}/v1"
-      llm_kwargs:
-        api_key: "{api_key}"
-        extra_body:
-          chat_template_kwargs:
-            enable_thinking: false
 training:
   backend: tinker
   ready-timeout: 1800
@@ -43,3 +36,4 @@ storage:
   artifact-work-dir: ${REEF_SPADE_STATE_DIR}/artifact-work
   artifact-cache-dir: ${REEF_SPADE_STATE_DIR}/artifact-cache
   agent-record-dir: ${REEF_SPADE_STATE_DIR}/agent-record
+  task-file-dir: ${REEF_SPADE_STATE_DIR}/task-files

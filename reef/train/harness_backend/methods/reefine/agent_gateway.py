@@ -5,7 +5,7 @@ relays the model routes to the served model on the job's budget and serves
 the agent's tools, with what a candidate harness reaches in its trials too:
 
 - the multimodal routes (images, embeddings, speech, decisions) go to the
-  recipe's multimodal provider, and the job record keeps their status only;
+  deployment's multimodal provider, and the job record keeps their status only;
 - ``GET /models?modality=`` lists the provider's models, fetched with its key.
 
 The agent and every candidate harness it tries hold its one URL and nothing
@@ -16,7 +16,6 @@ Reef, with no credential of their own.
 from __future__ import annotations
 
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,9 +23,11 @@ from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
-from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, refuse, relay
+from reef_client.serve import Exchange
+
+from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, refuse
 from reef.harness.runs.model_binding import ModelBinding
-from reef.train.harness_backend.methods.reefine.multimodal import MULTIMODAL_ROUTES, MultimodalProvider
+from reef.train.harness_backend.multimodal import MULTIMODAL_ROUTES, MultimodalProvider
 
 #: How much of a provider's refusal a trial reports back to the agent.
 MAX_ERROR_CHARS = 600
@@ -103,18 +104,24 @@ class ReefineGateway(AgentGateway):
             "Authorization": f"Bearer {self.provider.api_key}",
         }
         url = f"{self.provider.base_url}{upstream_path}"
-        started = time.monotonic()
-        status, body, _ = relay(client, url, headers, payload, timeout_s=300.0)
-        call: dict[str, Any] = {"path": route, "model": payload.get("model"), "status": status}
-        if status >= 400:
-            call["error"] = body.decode("utf-8", errors="replace")[:MAX_ERROR_CHARS]
-        with self.lock:
-            self.provider_calls.append(call)
-        seconds = round(time.monotonic() - started, 3)
-        # The job record keeps what was asked of the provider and how it answered, never the media itself.
-        self.calls.record({"source": "agent", **call, "seconds": seconds})
-        outcome = f"{status}" if status < 400 else f"{status}: {call['error'][:160]}"
-        self.calls.note("provider", f"{route} {call['model']} → {outcome} ({seconds:g} s)", failed=status >= 400)
+
+        def record(exchange: Exchange) -> None:
+            status = exchange.status
+            call: dict[str, Any] = {"path": route, "model": payload.get("model"), "status": status}
+            if status >= 400:
+                failure = exchange.error or exchange.body.decode("utf-8", errors="replace")
+                call["error"] = failure[:MAX_ERROR_CHARS]
+            with self.lock:
+                self.provider_calls.append(call)
+            seconds = round(exchange.duration_s, 3)
+            # The job record keeps what was asked of the provider and how it answered, never the media itself.
+            self.calls.record({"source": "agent", **call, "seconds": seconds})
+            outcome = f"{status}" if status < 400 else f"{status}: {call['error'][:160]}"
+            self.calls.note("provider", f"{route} {call['model']} → {outcome} ({seconds:g} s)", failed=status >= 400)
+
+        # The call is in ``provider_calls`` before the agent has its whole answer: a trial that reads the calls
+        # when its request returns finds it.
+        self.forward(client, url, headers, payload, timeout_s=300.0, answered=record)
 
 
 def relay_models_request(client: BaseHTTPRequestHandler, url: str, api_key: str) -> None:

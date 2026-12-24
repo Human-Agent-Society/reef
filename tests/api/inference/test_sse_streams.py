@@ -1,12 +1,22 @@
 from __future__ import annotations
 
-from reef_client.provider_protocol import SSEFrameDecoder
+import asyncio
+import json
+import re
+
+import pytest
+from aiohttp import web
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
-from reef.api.streaming import (
+from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.inference.api import streaming
+from reef.inference.api.streaming import (
+    SSERelay,
     aggregate_sse_text,
-    chat_completion_chunk_identity,
-    is_terminal_sse_event,
+    chat_completion_chunk_identity_from_payload,
+    is_terminal_sse_payload,
+    parse_sse_payload,
     receipt_sse_events,
     stream_record,
 )
@@ -74,8 +84,9 @@ def test_sse_frame_decoder_finds_split_openai_terminator_and_builds_receipt_chun
     frames.extend(decoder.feed(b"NE]\n\n"))
 
     assert len(frames) == 2
-    assert is_terminal_sse_event("/v1/chat/completions", frames[-1])
-    identity = chat_completion_chunk_identity(frames[0])
+    terminal_data = frame_data(frames[-1])
+    assert is_terminal_sse_payload("/v1/chat/completions", terminal_data, parse_sse_payload(terminal_data))
+    identity = chat_completion_chunk_identity_from_payload(parse_sse_payload(frame_data(frames[0])))
     metadata, terminal = receipt_sse_events("/v1/chat/completions", identity, frames[-1], "record-1")
     payload = __import__("json").loads(metadata.removeprefix(b"data: "))
     assert payload == {
@@ -128,10 +139,14 @@ def test_sse_frame_decoder_preserves_multiple_frames_and_unfinished_bytes() -> N
 def test_responses_receipt_is_attached_to_the_terminal_event() -> None:
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
-    assert not is_terminal_sse_event("/v1/responses", delta)
-    assert is_terminal_sse_event("/v1/responses", terminal)
-    assert is_terminal_sse_event("/v1/responses", b'data: {"type":"response.incomplete"}\n\n')
-    assert not is_terminal_sse_event("/v1/responses", b'data: {"type":"response.failed"}\n\n')
+    delta_data = frame_data(delta)
+    terminal_data = frame_data(terminal)
+    incomplete_data = frame_data(b'data: {"type":"response.incomplete"}\n\n')
+    failed_data = frame_data(b'data: {"type":"response.failed"}\n\n')
+    assert not is_terminal_sse_payload("/v1/responses", delta_data, parse_sse_payload(delta_data))
+    assert is_terminal_sse_payload("/v1/responses", terminal_data, parse_sse_payload(terminal_data))
+    assert is_terminal_sse_payload("/v1/responses", incomplete_data, parse_sse_payload(incomplete_data))
+    assert not is_terminal_sse_payload("/v1/responses", failed_data, parse_sse_payload(failed_data))
     (with_receipt,) = receipt_sse_events("/v1/responses", {}, terminal, "record-3")
     assert with_receipt == (
         b"event: response.completed\n"
@@ -153,7 +168,8 @@ def test_responses_stream_text_is_aggregated_unless_the_turn_calls_a_tool() -> N
 
 def test_anthropic_receipt_is_attached_to_message_stop() -> None:
     terminal = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-    assert is_terminal_sse_event("/v1/messages", terminal)
+    terminal_data = frame_data(terminal)
+    assert is_terminal_sse_payload("/v1/messages", terminal_data, parse_sse_payload(terminal_data))
     (with_receipt,) = receipt_sse_events("/v1/messages", {}, terminal, "record-2")
     assert with_receipt == (
         b'event: message_stop\ndata: {"type":"message_stop","reef":{"agent_record_id":"record-2"}}\n\n'
@@ -173,3 +189,199 @@ def test_sse_frame_decoder_gives_the_same_frames_for_every_chunking_of_a_stream(
     assert b"".join(whole[0]) + whole[1] == stream
     for size in (1, 2, 3, 7, 64, 4999):
         assert frames_of([stream[start : start + size] for start in range(0, len(stream), size)]) == whole
+
+
+def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() -> None:
+    class SinkResponse:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        async def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+    responses_sse = (
+        'data: {"type":"response.output_item.added","item":{"type":"message"}}\n\n'
+        'data: {"type":"response.output_text.delta","delta":"hel"}\n\n'
+        'data: {"type":"response.output_text.delta","delta":"lo"}\n\n'
+        'data: {"type":"response.completed"}\n\n'
+    )
+    openai_tools = (
+        'data: {"choices":[{"index":0,"delta":{"content":"Let me check."}}]}\n\n'
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    for path, body in (
+        ("/v1/chat/completions", OPENAI_SSE),
+        ("/v1/messages", ANTHROPIC_SSE),
+        ("/v1/responses", responses_sse),
+        ("/v1/chat/completions", openai_tools),
+    ):
+        relay = SSERelay(path, SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+        asyncio.run(relay.feed(body.encode("utf-8")))
+        asyncio.run(relay.finish())
+        assert relay.aggregated_text == aggregate_sse_text(body)
+
+    # A sender that leaves out the empty line between two events: each payload counts, the abort too.
+    joined = (
+        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n'
+        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    asyncio.run(relay.feed(joined.encode("utf-8")))
+    asyncio.run(relay.finish())
+    assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
+    assert relay.error == INFERENCE_ABORT_ERROR
+    # The text ends at the first [DONE], even inside a joined frame.
+    after_done = (
+        'data: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n'
+        "data: [DONE]\n"
+        'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    asyncio.run(relay.feed(after_done.encode("utf-8")))
+    asyncio.run(relay.finish())
+    assert relay.aggregated_text == aggregate_sse_text(after_done) == "A"
+
+    reused = stream_record(FakeStream(), b"not sse", complete=True, aggregated_text="precomputed")
+    assert reused["message"] == {"role": "assistant", "content": "precomputed"}
+    skipped = stream_record(FakeStream(), OPENAI_SSE.encode("utf-8"), complete=True, aggregated_text=None)
+    assert "message" not in skipped
+
+
+class WrittenFrames(web.StreamResponse):
+    """The client's stream of a relay under test: it keeps each write, and sends none."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written: list[bytes] = []
+
+    async def write(self, data: bytes | bytearray | memoryview) -> None:
+        self.written.append(bytes(data))
+
+
+def chat_chunk(**choice: object) -> bytes:
+    """One Chat Completions frame as a token-native handler writes it, with ``choice`` as its first choice."""
+    chunk = {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]}
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_nothing(monkeypatch) -> None:
+    read: list[str] = []
+    real_loads = json.loads
+
+    def counting_loads(data: str) -> object:
+        read.append(data)
+        return real_loads(data)
+
+    monkeypatch.setattr(streaming.json, "loads", counting_loads)
+    frames = [
+        chat_chunk(index=0, delta={"role": "assistant"}),
+        chat_chunk(index=0, delta={"content": "The answer"}),
+        # Text of the model that names a checked word: the relay reads the frame, and it reports no failure.
+        chat_chunk(index=0, delta={"content": " is no error."}),
+        chat_chunk(index=0, delta={}, finish_reason="stop"),
+    ]
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
+    assert asyncio.run(relay.finish()) is True
+
+    assert sink.written == frames
+    assert relay.terminal == b"data: [DONE]\n\n"
+    assert relay.chat_identity == {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    assert relay.error is None and relay.aggregated_text is None
+    # The first frame gives the identity, and one frame holds a checked word.
+    assert len(read) == 2
+
+
+@pytest.mark.parametrize(
+    ("path", "frame", "error"),
+    [
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, finish_reason="abort"), INFERENCE_ABORT_ERROR),
+        (
+            "/v1/chat/completions",
+            b'data: {"error":{"type":"server_error","message":"engine failed"}}\n\n',
+            "the provider reported a stream error",
+        ),
+        (
+            "/v1/messages",
+            b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"engine failed"}}\n\n',
+            "the provider reported a stream error",
+        ),
+        # JSON can write each letter of a checked word as an escape.
+        (
+            "/v1/chat/completions",
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"\\u0061bort"}]}\n\n',
+            INFERENCE_ABORT_ERROR,
+        ),
+        (
+            "/v1/messages",
+            b'data: {"type":"\\u0065rror","\\u0065rror":{"type":"api_\\u0065rror","message":"engine stopped"}}\n\n',
+            "the provider reported a stream error",
+        ),
+    ],
+)
+def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_event(
+    path: str, frame: bytes, error: str
+) -> None:
+    plain = (
+        chat_chunk(index=0, delta={"content": "partial"})
+        if path == "/v1/chat/completions"
+        else b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n'
+    )
+    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    asyncio.run(relay.feed(plain + plain + frame))
+    assert relay.error == error
+
+    terminal = b"data: [DONE]\n\n" if path == "/v1/chat/completions" else b'data: {"type":"message_stop"}\n\n'
+    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(plain + terminal)) is True
+    with pytest.raises(ValueError, match="after its terminal event"):
+        asyncio.run(relay.feed(plain))
+
+
+def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> None:
+    terminal = b'data: {"type":"message_\\u0073top"}\n\n'
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/messages", sink, for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(terminal)) is True
+    assert relay.terminal == terminal and sink.written == []
+
+
+@pytest.mark.parametrize(
+    ("path", "frame"),
+    [
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, finish_reason="abort")),
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, meta_info={"finish_reason": {"type": "abort"}})),
+        ("/v1/chat/completions", b'data: {"error":{"message":"engine failed"}}\n\n'),
+        ("/v1/chat/completions", b"data: [DONE]\n\n"),
+        ("/v1/messages", b'event: error\ndata: {"type":"ping"}\n\n'),
+        ("/v1/messages", b'data: {"type":"error","error":{"type":"api_error"}}\n\n'),
+        ("/v1/messages", b'data: {"type":"message_stop"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.failed"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.created","response":{"error":{"code":"x"}}}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.created","response":{"status":"failed"}}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.completed"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.incomplete"}\n\n'),
+    ],
+)
+def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
+    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes
+) -> None:
+    """A captured relay gives the values of a relay that reads every frame. A check that the relay gets later needs
+    its bytes in ``CHECKED_FRAME_BYTES``: add its frame here."""
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+
+    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes]]:
+        sink = WrittenFrames()
+        relay = SSERelay(path, sink, for_codex=False, captured_stream=True)
+        asyncio.run(relay.feed(plain + plain + frame))
+        return relay.error, relay.stream_error, relay.terminal, sink.written
+
+    with_shortcut = relayed()
+    # A pattern that matches every frame: the relay reads each one.
+    monkeypatch.setattr(streaming, "CHECKED_FRAME_BYTES", re.compile(b""))
+    assert with_shortcut == relayed()
+    assert with_shortcut[0] is not None or with_shortcut[2] is not None

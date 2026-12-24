@@ -26,8 +26,8 @@ from tests.train.harness_backend.methods.reefine.support import (
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
-from reef.harness.tree import HarnessTree
-from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.methods.reefine import answer_formatting as reefine_formatting
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
 
 CHAT = {"commands/chat.md": "# chat\n\nChat mode is on."}
@@ -83,9 +83,9 @@ def test_the_request_prompt_names_the_harness_its_rules_file_its_command_and_its
 
 def test_a_config_file_is_offered_only_where_it_enforces_a_behavior_and_keeps_to_its_keys() -> None:
     skill_rules_commands = ("skill", "rules", "command")
-    assert reefine_answer.request_parts("opencode") == (*skill_rules_commands, "config")
-    assert reefine_answer.request_parts("hermes") == skill_rules_commands
-    assert reefine_answer.request_parts("pi") == (*skill_rules_commands, "extension")
+    assert reefine_formatting.request_parts("opencode") == (*skill_rules_commands, "config")
+    assert reefine_formatting.request_parts("hermes") == skill_rules_commands
+    assert reefine_formatting.request_parts("pi") == (*skill_rules_commands, "extension")
     agent = {"chat": {"mode": "primary", "prompt": "Chat.", "permission": {"*": "deny", "websearch": "allow"}}}
     # A second config target is not the harness config: dropped, while the primary config and the command land.
     files = {"config/primary.json": json.dumps({"agent": agent}), "config/env.json": json.dumps({"agent": agent})}
@@ -201,41 +201,48 @@ def test_the_tool_lists_are_what_a_session_offers_and_claude_replaces_every_argu
     assert "replaces every $ARGUMENTS in the file" in harness_facts("claude").command
 
 
-def test_the_dsh_tools_are_the_26_a_pinned_dsh_session_offers() -> None:
-    """dsh 0.1.2-alpha.5's standard preset offers these 26 tools (read from a recorded dsh session); a version
-    bump fails here, so someone checks the list again."""
+def test_the_dsh_tools_are_the_33_a_pinned_dsh_session_offers() -> None:
+    """dsh 0.3.0-rc.4's standard preset offers these 33 tools (read from a dsh web session on macOS), and web_search
+    with a DeepSeek key; a version bump fails here, so someone checks the list again."""
     offered = [
+        "apply_patch",
         "ask_user_question",
         "bash",
+        "cordis_inspect",
         "create_goal",
+        "cua_run_code",
         "edit",
-        "exit_plan_mode",
         "get_goal",
         "glob",
         "grep",
-        "interrupt_agent",
         "job_kill",
         "job_list",
         "job_output",
         "list_agents",
-        "ralph",
+        "list_subagent_models",
+        "plugin_manager",
+        "present",
         "read",
         "read_image",
+        "schedule_create",
+        "schedule_edit",
+        "schedule_list",
+        "schedule_view",
         "send_message",
         "skill",
         "subagent",
         "subagent_fork",
         "todo_write",
         "update_goal",
+        "wait_agent",
         "web_fetch",
-        "web_search",
         "workflow",
         "write",
     ]
     install = get_adapter("dsh").install
-    assert install is not None and install.version == "0.1.2-alpha.5"
+    assert install is not None and install.version == "0.3.0-rc.4"
     listed = set(re.findall(r"[a-z_]+", harness_facts("dsh").tools))
-    assert len(offered) == 26 and set(offered) <= listed
+    assert len(offered) == 33 and {*offered, "web_search"} <= listed
 
 
 def test_opencode_enters_a_mode_by_selecting_its_agent_and_leaves_it_through_agents_and_a_leave_turn() -> None:
@@ -322,7 +329,7 @@ def test_terminus_gets_its_own_facts_and_runs_in_its_task_container() -> None:
     assert f"This harness is {facts.title}" in model.prompt and facts.tools in model.prompt
     # Its runs happen in a task's Linux container: the prompt says so instead of the person's platforms.
     assert facts.machine in model.prompt and "macOS, Linux or Windows under WSL 2" not in model.prompt
-    assert reefine_answer.request_parts("terminus") == ("skill", "rules", "command")
+    assert reefine_formatting.request_parts("terminus") == ("skill", "rules", "command")
     text = review_prompt(model)
     assert "This harness is Terminus 2" in text and "pi.registerCommand" not in text
 

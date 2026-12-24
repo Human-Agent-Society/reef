@@ -18,7 +18,7 @@ from argparse import Namespace
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.job_data import JobData
+from reef.protocol.training.job_data import JobData
 from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 

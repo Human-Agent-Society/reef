@@ -22,27 +22,28 @@ from tests.support.harness_jobs import (
     build_harness_backend,
     changed_rules,
     harness_backend,
-    harness_recipe,
+    harness_jobs,
     head_of,
     make_pi_binary,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 from tests.support.strategies import resolve_task_scorer
 
-from reef.evaluation.harness import TaskEvaluationWorker
-from reef.evaluation.harness.runner import TaskRun
+from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, run_task
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import RECORD_TEXT_CAP
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 # A harness shaped like the native loop: the root session, one delegated checker
 # turn under agents/, and the rendered rules echoed into the header for the scorer.
@@ -108,7 +109,7 @@ def native_backend(
     **fields,
 ) -> tuple[HarnessBackend, TreeArtifacts]:
     """The native backend over the fake native binary, and its in-memory history whose base is the native seed."""
-    recipe, live = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         method,
         seed=NATIVE_SEED,
@@ -117,13 +118,13 @@ def native_backend(
         binary=binary or str(make_native_binary(tmp_path)),
         **fields,
     )
-    recipe, live = rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers))
-    artifacts = TreeArtifacts(recipe.seed)
-    return build_harness_backend(recipe, live, "demo", artifacts), artifacts
+    live = rebuilt_live(live, jobs.settings, worker_executor=ExecutorSettings(workers=workers))
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, "demo", artifacts), artifacts
 
 
 def steps_dir(tmp_path: Path) -> Path:
-    """Where ``harness_recipe`` keeps the step records of the ``demo`` scenario."""
+    """Where the harness component of ``harness_jobs`` keeps the step records of the ``demo`` scenario."""
     return (tmp_path / "harness" / "demo" / COMPONENT / "steps").resolve()
 
 
@@ -186,11 +187,13 @@ def test_the_record_keeps_every_model_call_through_the_binding_seam(tmp_path: Pa
     """Without a call budget the method still sees a recording binding, and every chat lands with its model,
     request, reply and time, long text cut at the cap with a marker naming what was dropped."""
     long_prompt = "x" * (RECORD_TEXT_CAP + 5)
+    served_model["replies"] = ["ok", "y" * (RECORD_TEXT_CAP + 3)]
 
     def method(workspace, services):
         services.models.served.chat([{"role": "user", "content": "first"}], timeout_s=5.0, max_tokens=8)
         services.models.served.chat(
-            [{"role": "system", "content": long_prompt}, {"role": "user", "content": "second"}]
+            [{"role": "system", "content": long_prompt}, {"role": "user", "content": "second"}],
+            stop=["z" * (RECORD_TEXT_CAP + 2)],
         )
         return MARKER
 
@@ -208,22 +211,13 @@ def test_the_record_keeps_every_model_call_through_the_binding_seam(tmp_path: Pa
     assert calls[0]["messages"] == [{"role": "user", "content": "first"}]
     assert calls[0]["params"] == {"max_tokens": 8, "timeout_s": 5.0}
     assert calls[0]["reply"] == "ok" and calls[0]["seconds"] >= 0.0
-    assert calls[1]["params"] == {} and calls[1]["messages"][1] == {"role": "user", "content": "second"}
-    clipped = calls[1]["messages"][0]["content"]
-    assert clipped.startswith("x" * RECORD_TEXT_CAP) and clipped.endswith("... [clipped 5 chars]")
+    assert calls[1]["messages"][1] == {"role": "user", "content": "second"}
+    assert calls[1]["messages"][0]["content"] == "x" * RECORD_TEXT_CAP + "... [clipped 5 chars]"
+    assert calls[1]["params"] == {"stop": ["z" * RECORD_TEXT_CAP + "... [clipped 2 chars]"]}
+    assert calls[1]["reply"] == "y" * RECORD_TEXT_CAP + "... [clipped 3 chars]"
     # The record keeps the candidate the method left; a method that said nothing leaves output/ empty.
     assert HarnessTree.read(record / "harness") == PI_SEED.apply(MARKER)
     assert list((record / "output").iterdir()) == []
-
-    def wordy(workspace, services):
-        services.models.served.chat([{"role": "user", "content": "go"}], stop=["z" * (RECORD_TEXT_CAP + 2)])
-        return MARKER
-
-    (tmp_path / "params").mkdir()
-    backend, _ = harness_backend(tmp_path / "params", wordy)
-    step(backend)
-    stop = read_json(steps_dir(tmp_path / "params") / "1" / "calls.json")[0]["params"]["stop"][0]
-    assert stop.startswith("z" * RECORD_TEXT_CAP) and stop.endswith("... [clipped 2 chars]")
 
 
 def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_path: Path, served_model) -> None:
@@ -240,7 +234,7 @@ def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_p
     assert result.metrics["skipped"] == UNCHANGED and result.metrics["model_calls"] == 1
     calls = read_json(steps_dir(tmp_path) / "1" / "calls.json")
     assert calls[0]["error"] == "RuntimeError: endpoint down" and "reply" not in calls[0]
-    assert calls[0]["seconds"] >= 0.0
+    assert calls[0]["params"] == {} and calls[0]["seconds"] >= 0.0
 
     served_model["replies"] = ["ok"]
 
@@ -254,7 +248,8 @@ def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_p
         step(backend)
     # The stop raised out of the method, and the two calls before it are on file.
     record = steps_dir(tmp_path / "greedy") / "1"
-    assert len(read_json(record / "calls.json")) == 2 and list((record / "output").iterdir()) == []
+    assert [call["params"] for call in read_json(record / "calls.json")] == [{}, {}]
+    assert list((record / "output").iterdir()) == []
 
 
 def test_a_rejected_removal_keeps_its_null_in_the_metrics(tmp_path: Path) -> None:
@@ -294,6 +289,10 @@ def test_the_history_keeps_every_run_and_the_path_matches_the_kept_trajectory(
 
     # The path metric is what the kept file says: the root's stage/exit names and how its turn ended.
     first = history.run_dir(next(record.run_id for record in history.runs if record.tree == candidate))
+    run = read_json(first / "run.json")
+    assert run["task"] == "task one" and run["exit_code"] == 0 and run["failure"] is None
+    assert run["score"] == 1.0 and run["path"] == result.metrics["candidate_paths"][0]
+    assert run["residue"] == [] and isinstance(run["stdout"], str) and isinstance(run["stderr"], str)
     kept = [json.loads(line) for line in (first / "session.jsonl").read_text().splitlines()]
     stages = [event["data"]["stage"] for event in kept if event["type"] == "stage/exit"]
     reasons = [event["data"]["reason"]["kind"] for event in kept if event["type"] == "turn/end"]
@@ -365,6 +364,12 @@ def test_a_run_that_could_not_run_has_no_path_and_a_pi_session_has_no_stages(tmp
     result = step(missing)
     assert result.metrics["run_failures"] == 2
     assert result.metrics["candidate_paths"] == (None,) and result.metrics["current_paths"] == (None,)
+    # Each run still leaves its record: the failure, and no output to show.
+    assert len(missing.history.runs) == 2
+    for record in missing.history.runs:
+        run = read_json(missing.history.run_dir(record.run_id) / "run.json")
+        assert run["score"] == "failed" and run["failure"]["stage"] == "launch"
+        assert run["exit_code"] is None and run["stdout"] is None and run["residue"] is None
 
     (tmp_path / "pi").mkdir()
     pi, _ = harness_backend(tmp_path / "pi", lambda workspace, services: MARKER)
@@ -453,40 +458,6 @@ def test_a_methods_complete_call_shares_the_budget_and_the_record(tmp_path: Path
     # The tokens the call reported land in the record and, summed, in the step's metrics: recorded, never charged.
     assert calls[0]["usage"] == {"input_tokens": 40, "output_tokens": 6}
     assert result.metrics["model_input_tokens"] == 40 and result.metrics["model_output_tokens"] == 6
-
-
-def test_a_long_reply_is_clipped_with_the_marker(tmp_path: Path, served_model) -> None:
-    served_model["replies"] = ["y" * (RECORD_TEXT_CAP + 3)]
-
-    def method(workspace, services):
-        services.models.served.chat([{"role": "user", "content": "go"}])
-        return MARKER
-
-    backend, _ = harness_backend(tmp_path, method)
-    step(backend)
-    reply = read_json(steps_dir(tmp_path) / "1" / "calls.json")[0]["reply"]
-    assert reply.startswith("y" * RECORD_TEXT_CAP) and reply.endswith("... [clipped 3 chars]")
-
-
-def test_every_run_leaves_a_record_the_scorer_can_be_replayed_from(tmp_path: Path) -> None:
-    backend, _ = native_backend(tmp_path)
-    result = step(backend)
-    candidate = NATIVE_SEED.apply(MARKER).checksum()
-    first = next(record for record in backend.history.runs if record.tree == candidate)
-    record = read_json(backend.history.run_dir(first.run_id) / "run.json")
-    assert record["task"] == "task one" and record["exit_code"] == 0 and record["failure"] is None
-    assert record["score"] == 1.0 and result.metrics["selected"] is True
-    assert record["path"] == result.metrics["candidate_paths"][0]
-    assert record["residue"] == [] and isinstance(record["stdout"], str) and isinstance(record["stderr"], str)
-
-    # A run that could not run still leaves its record: the failure, and no output to show.
-    (tmp_path / "broken").mkdir()
-    broken, _ = native_backend(tmp_path / "broken", binary=str(tmp_path / "missing"))
-    step(broken)
-    first = next(record for record in broken.history.runs if record.tree == candidate)
-    record = read_json(broken.history.run_dir(first.run_id) / "run.json")
-    assert record["score"] == "failed" and record["failure"]["stage"] == "launch"
-    assert record["exit_code"] is None and record["stdout"] is None and record["residue"] is None
 
 
 def test_agent_work_sums_the_tokens_each_agents_steps_reported() -> None:

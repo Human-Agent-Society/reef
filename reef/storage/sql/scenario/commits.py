@@ -1,8 +1,7 @@
 """The commit history in the record database of a scenario, for each SQL backend.
 
 The commit table is in the same database as the samples. Each
-operation uses one transaction of the scenario database. An append also counts the
-samples that the commit consumed in the same transaction. The adapters build
+operation uses one transaction of the scenario database. The adapters build
 the table with :func:`commit_table` and supply their namespace.
 """
 
@@ -16,7 +15,7 @@ from threading import RLock
 from sqlalchemy import BigInteger, Column, ForeignKey, Integer, MetaData, String, Table, Text, select
 from sqlalchemy.engine import Connection
 
-from reef.storage.scenario.commit_history import CommitHistory, same_commit
+from reef.storage.scenario.commit_history import CommitHistory, commit_at, same_commit
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, encode_commit
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.tables import ScopedTable
@@ -123,7 +122,7 @@ class SQLCommitHistory(CommitHistory):
         encoded = encode_commit(record)
         with self._lock, self._transaction(write=True) as connection:
             records = self._read(connection)
-            existing = next((item for item in records if item.commit_number == record.commit_number), None)
+            existing = commit_at(records, record.commit_number)
             if existing is not None:
                 if same_commit(existing, record):
                     return

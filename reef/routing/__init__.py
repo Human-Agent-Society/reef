@@ -7,7 +7,8 @@ scenario resolution. ``selection`` defines ``TargetSelector``, which picks the t
 ``managed`` runs the Semantic Router of a managed deployment: its settings, its configuration, its containers, its
 policy updates and its controller.
 
-Nothing in this package imports ``reef.api`` or ``reef.deploy``. They import this package: the routed chat route,
+``lifecycle`` supervises admission, publication and shutdown in managed deployments.
+Neither service HTTP entry package is imported here. The routed chat route,
 the routed inference and ``reef serve`` use these modules, and ``reef.deploy.routing.cli`` holds the commands.
 
 Import each module directly; this package exports nothing, so importing it never loads the controller.

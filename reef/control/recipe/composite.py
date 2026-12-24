@@ -24,9 +24,13 @@ uses the deployment's model:
      config:
        components:
          weights:
-           implementation: recipes.tttd.recipe:TTTDRecipe
+           implementation: reef.plugins.samples:WeightTrainingRecipe
+           report: reef.plugins.samples:TeacherContextReport
            config:
-             pipeline: {jobs: {config: {job_samples: 8, buffer_size: 32}}}
+             job_parameters: {objective: sft}
+             pipeline:
+               samples: {module: reef.plugins.samples:SFTSamples}
+               jobs: {module: reef.plugins.samples:SFTJobData, config: {job_samples: 8, buffer_size: 32}}
          harness:
            implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
            config:
@@ -42,7 +46,7 @@ from typing import Any, ClassVar
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.config import recipe_config_from_section
 from reef.control.recipe.errors import RecipeConfigError
-from reef.core.components import validate_component_name
+from reef.core.artifact_selection import validate_component_name
 
 #: Metric prefixes experiment tracking keeps for itself; a component's metrics are prefixed with its name.
 RESERVED_COMPONENT_NAMES = ("train", "step", "reef", "operations")
@@ -78,7 +82,7 @@ class CompositeRecipe(Recipe):
     these conditions, which ``__post_init__`` checks; a mapping that fails one raises ``RecipeConfigError``:
 
     - It has at least two entries.
-    - Each name is a valid component name (``reef.core.components.validate_component_name``) and is none of
+    - Each name is a valid component name (``reef.core.artifact_selection.validate_component_name``) and is none of
       ``RESERVED_COMPONENT_NAMES``.
     - Each value is a ``Recipe`` and is no ``CompositeRecipe``.
     - Each value's ``training_mode`` equals the composite's.

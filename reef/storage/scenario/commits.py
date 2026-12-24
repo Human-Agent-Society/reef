@@ -12,12 +12,12 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ReefError
 from reef.core.snapshot import RootSource, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
+from reef.protocol.base import ReefError
 
 
 @dataclass(frozen=True)
@@ -118,10 +118,12 @@ class CommitRecord:
       high-water values, ``consumed_ids``, ``metrics`` and
       ``training_job_id`` are the
       trainer's state and the step's outcome. ``component`` names the
-      trainer in a scenario of several components. ``train_from`` is
+      trainer in a scenario of several components; ``None`` is the trainer of
+      the scenario's ``TrainerStores.owner``. ``train_from`` is
       ``None``, or the ID of the artifact that the step's job named as its
       start, on a step that made an artifact: that artifact then does not
-      become the trainer's training start (RFC #1324).
+      become the trainer's training start (RFC #1324). ``isolated`` is true only for candidate checkpoints.
+      They require ``train_from`` and cannot activate automatically at publication or after evaluation.
     - ``"activate"``: ``snapshot`` is the active view after selecting
       an existing artifact. One component uses its stored artifact directly,
       with ``component`` and ``components`` both None. Several components
@@ -132,8 +134,7 @@ class CommitRecord:
       lists its artifact ids. The operation creates no artifact.
     - ``"train_from"``: ``snapshot`` is the snapshot that holds the new
       training start, as the row that made it records it. ``component``
-      names the trainer as its training rows do (``None`` for a lone
-      trainer), and ``components`` is ``None``.
+      names the trainer as its training rows do, and ``components`` is ``None``.
     - ``"import"``: ``snapshot`` is a snapshot that the import published
       beside the chain: it binds the imported artifact and the active
       selection's other components. ``checkpoint`` is true. ``component`` and
@@ -142,7 +143,8 @@ class CommitRecord:
       snapshot's manifest. ``metrics`` is ``{"source": {"uri", "version"}}``,
       where the content was read from, and ``source.item`` names the
       artifact item of an import of one; it is no part of the artifact's
-      identity.
+      identity. ``metrics.parent_artifact_id`` names the artifact of the same
+      component that the content was edited from, in an import that has one.
     - ``"sync"``: ``snapshot`` is a snapshot that the sync published
       beside the chain from a person's merged tree. ``checkpoint`` is true.
       ``component`` and ``components`` are as for an ``"import"`` record.
@@ -198,16 +200,30 @@ class CommitRecord:
     training_job_id: str | None = None
     #: The artifact that the job of this training step named as its start, or None.
     train_from: str | None = None
+    isolated: bool = False
     #: The component of the trainer that committed this step or takes this training start, or the activated
-    #: component; ``None`` in a scenario of one component.
+    #: component; ``None`` in a scenario of one component, and for the trainer whose stores have no component name
+    #: (``TrainerStores``).
     component: str | None = None
     #: The artifact id of every component the published snapshot or local view binds, by
     #: name; ``None`` for a flat snapshot and for a step that published none.
     components: Mapping[str, str] | None = None
     #: Complete component selection for a locally materialized view. These IDs survive cache loss.
     selection: ArtifactSelection | None = None
+    #: A record whose fields, other than ``snapshot``, are the same objects as the ones of this record. The checks
+    #: below ran for them then, and only the ones of ``snapshot`` run again (``with_snapshot``).
+    checked_record: InitVar[CommitRecord | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, checked_record: CommitRecord | None) -> None:
+        if checked_record is not None:
+            if not isinstance(self.snapshot, SnapshotRef):
+                raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
+            if self.snapshot.selection_view and self.selection is None:
+                raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+            checked = vars(checked_record)
+            if any(value is not checked[name] for name, value in vars(self).items() if name != "snapshot"):
+                raise CommitHistoryError("a copy of a checked commit record changes only its snapshot")
+            return
         if self.selection is not None:
             if not isinstance(self.selection, ArtifactSelection):
                 raise CommitHistoryError("commit record selection must be an ArtifactSelection")
@@ -253,6 +269,8 @@ class CommitRecord:
             isinstance(self.train_from, str) and self.train_from and self.operation == "training" and self.checkpoint
         ):
             raise CommitHistoryError("only a training commit that made an artifact names train_from, an artifact ID")
+        if not isinstance(self.isolated, bool) or (self.isolated and (self.train_from is None or self.activated)):
+            raise CommitHistoryError("isolated must be a boolean and requires an inactive checkpoint with train_from")
         if self.operation != "training":
             publishes = self.operation in ("import", "sync")
             if self.checkpoint != publishes:
@@ -278,7 +296,7 @@ class CommitRecord:
             source = None if self.metrics is None else self.metrics.get("source")
             if (
                 self.metrics is None
-                or set(self.metrics) != {"source"}
+                or set(self.metrics) not in ({"source"}, {"source", "parent_artifact_id"})
                 or not isinstance(source, Mapping)
                 or set(source) not in ({"uri", "version"}, {"uri", "version", "item"})
                 or not all(isinstance(value, str) for value in source.values())
@@ -286,8 +304,12 @@ class CommitRecord:
                 or source.get("item") == ""
             ):
                 raise CommitHistoryError(
-                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item'
+                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item, '
+                    'and "parent_artifact_id" for an edited artifact'
                 )
+            parent = self.metrics.get("parent_artifact_id")
+            if "parent_artifact_id" in self.metrics and (not isinstance(parent, str) or not parent):
+                raise CommitHistoryError("an import commit's parent_artifact_id is an artifact ID")
         if self.operation == "train_from" and self.components is not None:
             raise CommitHistoryError("a train_from commit publishes no snapshot and carries no components")
         if self.operation == "restore" and (
@@ -374,6 +396,8 @@ class CommitRecord:
             value["training_job_id"] = self.training_job_id
         if self.train_from is not None:
             value["train_from"] = self.train_from
+        if self.isolated:
+            value["isolated"] = True
         if self.component is not None:
             value["component"] = self.component
         if self.components is not None:
@@ -438,15 +462,52 @@ class CommitRecord:
             metrics=value.get("metrics"),
             training_job_id=value.get("training_job_id"),
             train_from=value.get("train_from"),
+            isolated=value.get("isolated", False),
             component=value.get("component"),
             components=value.get("components"),
             selection=selection,
         )
 
+    def with_snapshot(self, snapshot: SnapshotRef) -> CommitRecord:
+        """Return a copy of this normalized record with ``snapshot`` replaced, without re-serializing JSON fields."""
+        return replace(self, snapshot=snapshot, checked_record=self)
+
+    def same_fields(self, other: CommitRecord, *, include_recorded_at: bool) -> bool:
+        """Compare canonical fields directly without sorting ``consumed_ids`` or copying ``metrics``.
+
+        Matches ``to_dict()`` semantics: ``snapshot`` is compared only when ``selection`` is None.
+        """
+        if include_recorded_at and self.recorded_at != other.recorded_at:
+            return False
+        if self.selection != other.selection:
+            return False
+        if self.selection is None and self.snapshot != other.snapshot:
+            return False
+        return (
+            self.scenario == other.scenario
+            and self.commit_number == other.commit_number
+            and self.checkpoint == other.checkpoint
+            and self.operation == other.operation
+            and self.operation_verified == other.operation_verified
+            and self.activated == other.activated
+            and self.high_water_sequence == other.high_water_sequence
+            and self.high_water_offset == other.high_water_offset
+            and self.consumed_ids == other.consumed_ids
+            and self.training_job_id == other.training_job_id
+            and self.train_from == other.train_from
+            and self.isolated == other.isolated
+            and self.component == other.component
+            and self.components == other.components
+            and self.algorithm_state == other.algorithm_state
+            and self.metrics == other.metrics
+        )
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CommitRecord):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return self.same_fields(other, include_recorded_at=True)
+
+    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         return f"CommitRecord(scenario={self.scenario!r}, commit_number={self.commit_number}, snapshot={self.snapshot.revision!r})"
@@ -488,7 +549,6 @@ def active_snapshot(records: Sequence[CommitRecord], fallback: SnapshotRef) -> S
     return fallback if record is None else record.snapshot
 
 
-SCENARIO_METADATA_KEY = "scenario_commit_record"
 SCENARIO_METADATA_KIND = "reef-scenario/8"
 
 
@@ -502,6 +562,8 @@ def scenario_metadata_for(
     record_progress: RecordProgress | None = None,
     metrics: Mapping[str, Any] | None = None,
     training_job_id: str | None = None,
+    train_from: str | None = None,
+    isolated: bool = False,
     component: str | None = None,
     active_artifact: SnapshotRef | None = None,
     active_selection: ArtifactSelection | None = None,
@@ -545,6 +607,12 @@ def scenario_metadata_for(
         }
     if training_job_id is not None:
         metadata["training_job_id"] = training_job_id
+    if train_from is not None:
+        metadata["train_from"] = train_from
+    if isolated:
+        if train_from is None or active_artifact is None:
+            raise ValueError("an isolated checkpoint must name its training start and the artifact that stays active")
+        metadata["isolated"] = True
     if metrics is not None:
         metadata["metrics"] = deepcopy(dict(metrics))
     if active_artifact is not None:
@@ -620,6 +688,8 @@ def parse_scenario_metadata(
         high_water_offset=record_progress.high_water_offset,
         consumed_ids=record_progress.consumed_ids,
         training_job_id=training_job_id,
+        train_from=value.get("train_from"),
+        isolated=value.get("isolated", False),
         metrics=metrics,
         operation_verified=operation is not None,
         component=component,
@@ -649,7 +719,6 @@ def served_snapshot(value: Mapping[str, Any], *, checkpoint_head: SnapshotRef) -
 
 __all__ = [
     "RECORD_KIND",
-    "SCENARIO_METADATA_KEY",
     "SCENARIO_METADATA_KIND",
     "UNLOCATED_SNAPSHOT",
     "CommitHistoryError",
@@ -659,8 +728,11 @@ __all__ = [
     "RecordProgress",
     "active_record",
     "active_snapshot",
+    "encode_commit",
     "parse_record_progress",
     "parse_scenario_metadata",
+    "read_consumed_ids",
     "scenario_metadata_for",
     "served_snapshot",
+    "to_json_value",
 ]

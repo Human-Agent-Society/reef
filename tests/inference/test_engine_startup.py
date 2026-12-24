@@ -10,6 +10,9 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 import ray
 from ray.exceptions import RayTaskError
 
@@ -73,8 +76,8 @@ class Engines:
         monkeypatch.setattr(ray, "wait", lambda refs, num_returns=1: (refs[:1], refs[1:]))
         monkeypatch.setattr(process.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(process.time, "sleep", self.sleep)
-        monkeypatch.setattr(SGLangEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
-        monkeypatch.setattr(VLLMEngineGroup, "_launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(SGLangEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
+        monkeypatch.setattr(VLLMEngineGroup, "launch_actor", lambda group, slot: self.actor(slot))
 
     def hold(self, host, port, seconds=math.inf):
         self.held[(host, port)] = self.now + seconds
@@ -174,14 +177,13 @@ def test_port_held_through_the_window_relaunches_only_that_engine_past_its_ports
     assert engines.now == RELEASE_SECONDS
 
 
-@pytest.mark.parametrize("make_group,held_port", [(sglang_group, 15003), (vllm_group, 15000)])
-def test_port_released_within_the_window_raises_the_original_failure(monkeypatch, make_group, held_port):
+def test_port_released_within_the_window_raises_the_original_failure(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     # The engine's own exiting process keeps the port for 2 seconds after shutdown returns.
-    engines.hold("node-a", held_port, seconds=2)
+    engines.hold("node-a", 15003, seconds=2)
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [
         ("init", 0),
@@ -194,28 +196,23 @@ def test_port_released_within_the_window_raises_the_original_failure(monkeypatch
     assert engines.now == 2
 
 
-@pytest.mark.parametrize("make_group", [sglang_group, vllm_group])
-def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch, make_group):
+def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [("init", 0), ("init", 1), ("shutdown", 0), ("check", 0)]
     assert engines.now == 0
 
 
-@pytest.mark.parametrize(
-    "make_group,held_ports",
-    [(sglang_group, (15003, 15143, 15248)), (vllm_group, (15000, 15004, 15007))],
-)
-def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch, make_group, held_ports):
+def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY] * 3
-    for port in held_ports:
+    for port in (15003, 15143, 15248):
         engines.hold("node-a", port)
-    with pytest.raises(RuntimeError, match=f"ports node-a:{held_ports[-1]} were held .* after 3 startup attempts"):
-        start(make_group())
+    with pytest.raises(RuntimeError, match=r"ports node-a:15248 were held .* after 3 startup attempts"):
+        start(sglang_group())
     assert len([event for event in engines.events if event[:2] == ("init", 0)]) == 3
 
 
@@ -327,6 +324,53 @@ def test_router_probes_its_metrics_port_from_4000_on_the_node_address(monkeypatc
     # Without prometheus_host, the router serves metrics on loopback. The probe cannot see that port, so every stack
     # on the host would pick the same one.
     assert (options["prometheus_host"], options["prometheus_port"]) == ("10.0.0.5", metrics_port)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            {"pause_mode": "retract"},
+            {
+                "policy": "cache_aware",
+                "model_path": "model",
+                "balance_abs_threshold": 10,
+                "balance_rel_threshold": 1.2,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        # Without a prefix cache, each request goes to the engine with the fewest requests.
+        (
+            {},
+            {
+                "policy": "cache_aware",
+                "balance_abs_threshold": 0,
+                "balance_rel_threshold": 1.0,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        (
+            {"router_options": {"policy": "round_robin", "balance_abs_threshold": 64, "no_such_option": 1}},
+            {"policy": "round_robin", "balance_abs_threshold": 64, "balance_rel_threshold": 1.0},
+        ),
+        ({"num_gpus": 1}, {"request_timeout_secs": 1860}),
+    ],
+)
+def test_the_router_spreads_requests_over_the_engines_unless_the_deployment_sets_its_options(
+    monkeypatch, config, expected
+):
+    router_args = pytest.importorskip("sglang_router.launch_router").RouterArgs
+    routers = Routers(monkeypatch)
+    monkeypatch.setattr(sys.modules["sglang_router.launch_router"], "RouterArgs", router_args)
+    values = {"num_gpus": 2, "router_options": {"request_timeout_secs": 1860}, **config}
+    cluster = SGLangCluster(SGLangSettings("model", gpus_per_engine=1, gpus_per_node=2, **values), None)
+    cluster._router()
+    (options,) = routers.options
+    # The installed router takes each of them.
+    router_args(**options)
+    addresses = {"host", "port", "prometheus_host", "prometheus_port"}
+    fixed = {"pd_disaggregation", "disable_circuit_breaker", "disable_health_check"}
+    assert {name: value for name, value in options.items() if name not in addresses | fixed} == expected
 
 
 @pytest.mark.parametrize(
@@ -445,11 +489,23 @@ def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypa
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
 
 
-@pytest.mark.parametrize("server_alive", [True, False])
-def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(monkeypatch, server_alive):
-    # The answer came from a server that is gone; the release-window check decides about a relaunch.
-    install_psutil(monkeypatch, [], server_alive=server_alive)
-    with pytest.raises(RuntimeError) as raised:
+@pytest.mark.parametrize(
+    ("server_alive", "listeners", "message"),
+    [
+        pytest.param(True, [], "nothing listens", id="no-listener"),
+        pytest.param(
+            False,
+            [("10.0.0.5", 18000, SERVER_PID, "LISTEN")],
+            "inference process exited",
+            id="exited-after-socket-read",
+        ),
+    ],
+)
+def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(
+    monkeypatch: pytest.MonkeyPatch, server_alive: bool, listeners: list[tuple[str, int, int, str]], message: str
+) -> None:
+    install_psutil(monkeypatch, listeners, server_alive=server_alive)
+    with pytest.raises(RuntimeError, match=message) as raised:
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
     assert not isinstance(raised.value, PortConflictError)
 

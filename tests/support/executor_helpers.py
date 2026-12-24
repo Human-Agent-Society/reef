@@ -1,6 +1,6 @@
 """In-memory actor doubles for tests of distributed coordinators, not a backend."""
 
-from reef.execution.executor import Executor, ExecutorFuture, ExecutorLaunch, resolve
+from reef.execution.executor.base import Executor, ExecutorFuture, ExecutorLaunch, resolve
 from reef.execution.executor.uniproc import UniProcExecutor
 
 

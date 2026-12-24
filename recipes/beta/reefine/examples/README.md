@@ -1,69 +1,73 @@
 # Reefine example: refine a pi harness from plain-language requests
 
 This example asks [Reefine](../README.md), a beta recipe, for a harness change over HTTP. You follow the request on
-its page, activate the new snapshot, and pull the result. Scripted demos then run the same path end to end and run a
-pi session on the new tree.
+its page, read and activate the new snapshot, and pull the result. Scripted demos then run the same path
+end to end and run a pi session on the new tree.
 
 - **You will:** turn one plain-language request into a reviewed, served pi harness change.
 - **You need:**
   - the repository environment of the [development guide](../../../../docs/contributing/development.rst). The
     `python3` on your PATH must import `reef` and `reef_client`;
+  - Docker, for the rounds of the recipe and the health task;
   - Node.js, npm, `rg` and `fd` for pi;
   - a model endpoint that supports tool calls, and port `8901` free.
 - **Time:** several minutes per request on a local model.
 
 ## 1. Start Reef
 
-Reefine is not part of the `reef-infra` wheel. Set `PYTHONPATH` to the checkout, as `run.sh` does, so that the
-service imports Reef and the recipe from this checkout. In a terminal at the repository root:
+In a terminal at the repository root:
 
 ```bash
 source .venv/bin/activate
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-url http://127.0.0.1:11434 \
   --inference.upstream-api-key dummy
 ```
 
-This uses a local Ollama endpoint; change the endpoint and key for your provider. The recipe file names the model,
-`gemma4:26b` (its `model` key); change it there. Leave the service running
-throughout the example.
+This uses a local Ollama endpoint; change the endpoint and key for your provider. On Linux, add the flags of
+[Run the example](../README.md#run-the-example). Leave the service running throughout the example.
 
 - It listens on `127.0.0.1:8901` and stores state under `~/.reef/reefine/`, outside the checkout.
 - At the first request it installs the pinned pi under `~/.local/share/reef-harness/pi`.
-- It requires no token unless `REEF_TOKEN` is set. If you use a token, export it in both terminals and add
-  `-H "Authorization: Bearer $REEF_TOKEN"` to each `curl` command below.
 
-## 2. Create a scenario
+## 2. Start the recipe
 
-Open another terminal at the repository root. Mount the Reefine recipe of [configs/recipe.yaml](configs/recipe.yaml)
-on a new scenario, which keeps this harness's snapshots and requests together. Then read its first snapshot:
+Open another terminal at the repository root. Run the recipe directory on a scenario, which keeps this harness's
+snapshots and requests together. `--model` names the model that the new scenario serves:
 
 ```bash
-reef scenario mount reefine-example recipes/beta/reefine/examples/configs/recipe.yaml \
-  --url http://127.0.0.1:8901
-
-curl -fsS -H 'x-reef-scenario: reefine-example' \
-  http://127.0.0.1:8901/reef/harness
+source .venv/bin/activate
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_URL=http://127.0.0.1:8901
+reef recipe run reefine-example recipes/beta/reefine/recipe --model gemma4:26b
 ```
 
-The first snapshot is the recipe's seed, one starter skill, rendered for pi. Note its `artifact_id`.
+The command prints the run. Note its `run_id`. The first harness tree of a new scenario is empty, and
+`GET /reef/harness` answers 404 until a change serves.
 
 ## 3. Ask for a change
 
-Send the request, with the artifact ID from the previous step:
+Send the request as a report:
 
 ```bash
-curl -fsS -H 'x-reef-scenario: reefine-example' -H 'Content-Type: application/json' \
-  -d '{"text": "When I ask you to fix a bug, reproduce it with a failing test before editing the code.", "session": "example", "artifact_id": "<artifact_id>"}' \
-  http://127.0.0.1:8901/reef/train
+curl -fsS -H "Authorization: Bearer $REEF_TOKEN" \
+  -H 'x-reef-scenario: reefine-example' -H 'Content-Type: application/json' \
+  -d '{"feedback": "When I ask you to fix a bug, reproduce it with a failing test before editing the code."}' \
+  "$REEF_URL/reef/report"
 ```
 
-The answer carries the request's `agent_record_id` and its `page_path`. Open `http://127.0.0.1:8901` followed by the
-`page_path` in a browser. While the step runs, the page names its state (queued, proposing, evaluating), lists what
-the method does, and reloads every five seconds. Local models can take several minutes per request.
+Note the `agent_record_id` of the answer. The next round files a training job for the request. The job's ID is
+`recipe:round:<run_id>:request-<agent_record_id>`, and in a path each `:` is `%3A`:
 
-For a client without a browser, `GET /reef/harness/requests/<agent_record_id>/progress` gives the same state as JSON.
+```bash
+curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'x-reef-scenario: reefine-example' \
+  "$REEF_URL/reef/harness/requests/recipe%3Around%3A<run_id>%3Arequest-<agent_record_id>/progress"
+```
+
+The answer names the state of the job (queued, proposing, running) and lists what the method does. It is 404 until the
+round filed the job: the first round also builds its image. Local models can take several minutes per request.
 
 Other requests work the same way, for example a research workflow. These are example requests, not built-in Reefine
 modes:
@@ -74,28 +78,47 @@ When I ask a research question, search for relevant papers, download and read th
 
 ## 4. Review and activate the result
 
-When the step settles, the page shows the result, the files the change wrote, the review, the design and its How to
-use section, and the next action.
-
-The default evaluation checks only that the harness can run `echo reef-ok` and return its output. Passing this health
-task does not prove that your requested behavior works: read the design and the review. Rejected or skipped requests
-leave the active selection unchanged.
-
-A snapshot that changes an extension stays inactive, because an extension runs in pi's process with your privileges.
-Inspect its files and declared requirements on the page before you serve it. Then activate it: set `served` to the
-artifact id the page names, with weight 100:
+When the job ended, a round runs the health task with the new snapshot. Then the `decision.reason` of a round says how
+the request ended:
 
 ```bash
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"served": {"<the artifact id the page names>": 100}}' \
-  http://127.0.0.1:8901/reef/scenarios/reefine-example/update
+reef recipe status reefine-example "<run_id>"
 ```
+
+Save the page of the request, and open it in a browser. It shows the files that the change wrote, the review, the
+design and its How to use section:
+
+```bash
+curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'x-reef-scenario: reefine-example' -o request.html \
+  "$REEF_URL/reef/harness/requests/recipe%3Around%3A<run_id>%3Arequest-<agent_record_id>/page"
+```
+
+The health task checks only that the harness can run `echo reef-ok` and write its output. Passing it does not prove
+that your requested behavior works: read the design and the review. A request without a new snapshot, or with one that
+fails the health task, leaves the active selection unchanged.
+
+Every new snapshot waits for you. Whoever can send a report to the scenario can ask for a change, and the snapshot that
+serves reaches all its clients. Inspect the files and the declared requirements on the page before you serve it, above
+all an extension, which runs in pi's process with your privileges. Then activate it: set `served` to the artifact ID that
+the reason names, with weight 100. This needs the service token:
+
+```bash
+curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"served": {"<artifact_id>": 100}}' \
+  "$REEF_URL/reef/scenarios/reefine-example/update"
+```
+
+When you trust everyone who can send a report to the scenario, `--config '{"review_parts": ["extension"]}'` of
+`reef recipe run` lets a snapshot that changes no extension serve by itself
+([Who can change the harness](../README.md#who-can-change-the-harness)).
+
+Put no credential in a request: Reef refuses to train on it, but its report stays stored
+([The request](../README.md#the-request)).
 
 ## 5. Pull the result
 
 ```bash
-curl -fsS -H 'x-reef-scenario: reefine-example' \
-  http://127.0.0.1:8901/reef/harness
+curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'x-reef-scenario: reefine-example' "$REEF_URL/reef/harness"
 ```
 
 The answer holds:
@@ -120,7 +143,6 @@ uv pip install -e .
 export REEF_UPSTREAM_URL=http://127.0.0.1:11434  # No /v1 suffix.
 export REEFINE_MODEL=gemma4:26b
 export REEF_UPSTREAM_API_KEY=dummy
-export REEF_TOKEN=reef-local                  # Matches configs/serve-demo.yaml.
 
 ./run.sh bugfix
 ./run.sh research
@@ -131,16 +153,17 @@ The modes:
 
 - `bugfix` asks for the test-and-fix flow with a second agent's review.
 - `research` asks for the paper-reading workflow.
-- `measure` submits up to 12 fixed skill and rule requests, one at a time. It reports accepted requests, proposed
-  changes, evaluated candidates, health passes, published snapshots and inactive artifacts. It does not install those
-  updates or run a session after each request.
+- `measure` sends up to 12 fixed skill and rule requests, one at a time. It counts the requests that Reef accepted, that
+  made a new harness, that serve, and that wait for a person. It does not install those updates or run a session after
+  each request.
 
 The exact demo requests are in [demos/bugfix.md](demos/bugfix.md) and [demos/research.md](demos/research.md). A demo
 runs these steps in `run.py`:
 
-1. Ask: it sends the request to `POST /reef/train` and prints the request's page link.
-2. Wait: it prints each new catalog row until the step for its request settles.
-3. Activate: it saves an inactive artifact's step page beside the run, then activates the snapshot.
+1. Ask: it sends the request to `POST /reef/report` and prints the ID of the report.
+2. Wait: it prints the reason of each new round until its request ended.
+3. Activate: when the snapshot waits for a person, it saves the page of the request beside the run, then activates the
+   snapshot.
 4. Install: it pulls the active selection's source tree (`GET /reef/harness?form=source`), checks each `requires` item
    on this machine, and renders the tree for pi with a model binding at this Reef into `work/harness`.
 5. Show: it runs one headless `pi -p` session on the installed tree and prints the session's tool calls in order and
@@ -159,15 +182,20 @@ the behavior is incomplete, submit a more specific request.
 ### Demo files and output
 
 - [configs/serve-demo.yaml](configs/serve-demo.yaml), the demo's deployment file, answers requests in text, with no
-  agent, and stores state under `work/`. `run.sh` mounts its recipe file,
-  [configs/recipe-demo.yaml](configs/recipe-demo.yaml), on the demo's scenario.
+  agent, and stores state under `work/`.
+- [configs/config-demo.json](configs/config-demo.json) narrows `review_parts` to `extension` for the demos, because only
+  the script sends reports there. So the bug-fix change serves by itself, and a change of an extension waits.
 - [configs/serve.yaml](configs/serve.yaml), the deployment file of steps 1-5, runs the agent where the host can
   isolate it.
-- Both recipe files use manual training and a health evaluation. The script sets model call limits of 900 seconds and
-  16,384 tokens by default.
-- Each run saves `work/<mode>-<timestamp>.json`. A demo's session and saved step pages are under
+- `run.sh` starts the [recipe directory](../recipe/) on the demo's scenario, or goes on with the run of an earlier
+  start. It makes a random service token in `work/token` unless `REEF_TOKEN` is set. On Linux it lets Reef listen on
+  every address, so that the containers reach it. `REEFINE_BRIDGE` replaces the address of Docker's bridge,
+  `172.17.0.1`.
+- The script sets model call limits of 900 seconds and 16,384 tokens by default.
+- Each run saves `work/<mode>-<timestamp>.json`. A demo's session and saved request page are under
   `work/<mode>-<timestamp>/`; service logs are in `work/reef.log`.
-- Runs reuse `work/deployment/`. Move `work/` aside before a run to start fresh.
+- Runs reuse `work/deployment/`. Move `work/` aside before a run to start fresh, for example with another model or a
+  changed recipe directory.
 
 ## Historical results
 

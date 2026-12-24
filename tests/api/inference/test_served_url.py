@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 from aiohttp import web
 
-from reef.api.assembly.server import default_served_url
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.deploy.server.startup import default_served_url
 
 
 @pytest.mark.unit
@@ -62,19 +60,18 @@ def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("tokens", [("admin",), ()])
 def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_alone(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, tokens: tuple[str, ...]
+    idle_dispatcher, monkeypatch: pytest.MonkeyPatch, tmp_path, tokens: tuple[str, ...]
 ) -> None:
     """The recipe's evaluation calls run candidate code: the service hands them a token of their own, which the app
     accepts on the evaluation routes alone, never a service token. With auth off there is none."""
-    from reef.api.assembly import server as assembly
     from reef.config.settings import ServiceSettings
+    from reef.deploy.server import startup as assembly
 
     seen: dict[str, object] = {}
 
     def build_dispatcher(settings, **kwargs):
         seen["recipe_token"] = kwargs["evaluation_token"]
-        # The artifact evaluations read the dispatcher's work queue.
-        return SimpleNamespace(queue=memory_coordination().work_queue)
+        return idle_dispatcher
 
     def create_app(dispatcher, **kwargs):
         seen["tokens"] = kwargs["tokens"]
