@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -19,12 +20,13 @@ import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
-from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, build_handler
+from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, ServeHandler, ServeState
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
@@ -33,6 +35,11 @@ from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PR
 TRIAL_ROUTE_PREFIX = "/t/"
 #: Allowed characters for trial route IDs.
 TRIAL_ID_PATTERN = re.compile(r"[A-Za-z0-9._~-]+")
+#: Inference POSTs the proxy may forward. Counting tokens does not create a captured turn.
+INFERENCE_POST_PATHS = frozenset((*MODEL_CALL_ROUTES, "/v1/messages/count_tokens"))
+#: The credential headers used by OpenAI and Anthropic clients, consumed at the proxy.
+PROXY_AUTH_HEADERS = ("authorization", "x-api-key")
+PROXY_HEALTH_PATH = "/_health"
 #: HTTP hop-by-hop headers stripped when forwarding through ``SharedCaptureProxy``.
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -58,8 +65,8 @@ def wait_for_proxy(port: int, timeout_s: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/_captures", timeout=0.5)
-            return True
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{PROXY_HEALTH_PATH}", timeout=0.5):
+                return True
         except OSError:
             time.sleep(0.05)
     return False
@@ -225,12 +232,38 @@ def forwarded_headers(
     return {**headers, **{f"{TAG_HEADER_PREFIX}{name}": value for name, value in tags.items()}}
 
 
+def refuse(client: BaseHTTPRequestHandler, status: int, message: str) -> None:
+    """Close the connection after refusing a request whose body has not been read."""
+    client.close_connection = True
+    Relay(client).reply_error(status, message)
+
+
+def allows_inference(client: BaseHTTPRequestHandler, path: str) -> bool:
+    """Check the exact method and path before forwarding."""
+    if client.command == "POST" and path in INFERENCE_POST_PATHS:
+        return True
+    refuse(client, 404, "unknown inference route")
+    return False
+
+
+def has_proxy_key(client: BaseHTTPRequestHandler, api_key: str) -> bool:
+    """Read the proxy key from the credential header used by the provider client."""
+    bearers = client.headers.get_all("Authorization", [])
+    keys = client.headers.get_all("X-Api-Key", [])
+    if len(bearers) == 1 and not keys:
+        scheme, _, credential = bearers[0].partition(" ")
+        keys = [credential] if scheme.lower() == "bearer" else []
+    elif bearers:
+        keys = []
+    return len(keys) == 1 and secrets.compare_digest(keys[0].encode(), api_key.encode())
+
+
 class BaseCaptureProxy:
     """The listening socket of a capture proxy: a free port of ``listen_host`` from ``start`` to ``stop``.
 
-    Values: ``handler`` answers the requests of the proxy, ``GET /_captures`` too, which ``start`` waits for. ``server``
-    is the running ``CaptureProxyServer``, or None while the proxy does not run. Purpose: the base of ``CaptureProxy``
-    and ``SharedCaptureProxy``.
+    Values: ``handler`` answers the requests of the proxy, including the health check that ``start`` waits for.
+    ``server`` is the running ``CaptureProxyServer``, or None while the proxy does not run.
+    Purpose: the base of ``CaptureProxy`` and ``SharedCaptureProxy``.
     """
 
     def __init__(self, handler: type[BaseHTTPRequestHandler], listen_host: str) -> None:
@@ -267,7 +300,7 @@ class CaptureProxy(BaseCaptureProxy):
     Forwards to ``upstream`` with ``x-reef-scenario`` and the token, tags every
     call with ``tags`` as ``x-reef-tag-<name>`` headers, and keeps the receipts.
 
-    Every call goes to the upstream as the agent sent it, and the agent gets the upstream's answer as it is, a
+    Only inference POSTs authenticated by the proxy key go upstream. The agent gets the upstream's answer as it is, a
     stream's bytes unchanged. The proxy captures a streamed answer as the answer that the stream adds up to
     (``SSEAccumulator``), with every field that the stream carried. With ``is_unrecorded``, every call carries
     ``ROLLOUT_HEADER``: Reef keeps no record of it.
@@ -290,6 +323,7 @@ class CaptureProxy(BaseCaptureProxy):
     ) -> None:
         self.upstream = upstream
         self.scenario = scenario
+        self.api_key = secrets.token_urlsafe(32)
         self.config = ServeConfig(upstream=upstream, listen_port=0, capture_paths=MODEL_CALL_ROUTES)
         #: The tag channel: the record keeps which snapshot (and which trial) answered, under ``metadata.tags``.
         self.tags: MutableMapping[str, str] = ProxyTags(
@@ -297,7 +331,35 @@ class CaptureProxy(BaseCaptureProxy):
         )
         self.tags.update(tags or {})
         self.store = TaggedStore(self.tags, observer, keeps_bodies=keeps_bodies)
-        super().__init__(build_handler(self.config, self.store), listen_host)
+        parsed = urlsplit(upstream)
+        relay_state = ServeState(
+            self.config, self.store, f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        )
+        api_key = self.api_key
+
+        class Handler(ServeHandler):
+            """Serve one proxy, using its relay state and key to forward authenticated model calls."""
+
+            headers: HTTPMessage
+            state = relay_state
+
+            def handle_request(self) -> None:
+                split = urlsplit(self.path)
+                if self.command == "GET" and split.path == PROXY_HEALTH_PATH:
+                    self.close_connection = True
+                    Relay(self).reply_json(200, {})
+                elif allows_inference(self, split.path):
+                    if not has_proxy_key(self, api_key):
+                        refuse(self, 401, "invalid capture proxy credentials")
+                        return
+                    headers = HTTPMessage()
+                    for name, value in self.headers.items():
+                        if name.lower() not in PROXY_AUTH_HEADERS:
+                            headers.add_header(name, value)
+                    self.headers = headers
+                    super().handle_request()
+
+        super().__init__(Handler, listen_host)
 
     def drain(self) -> list[dict[str, Any]]:
         """The captures since the last drain or publish, each with the tags in force when it landed."""
@@ -308,15 +370,16 @@ class CaptureProxy(BaseCaptureProxy):
 class TrialCaptureRoute:
     """Per-trial routing entry held by ``SharedCaptureProxy``.
 
-    Values: ``upstream_root`` is the normalized ``scheme://netloc[/prefix]`` target URL; ``override_headers`` holds
-    headers enforced on every forwarded call (lower-case names checked when replacing client headers); ``store`` is
-    the trial's isolated ``TaggedStore``; ``capture_paths`` lists paths whose JSON exchanges are captured;
-    ``timeout_s`` bounds the upstream request in seconds.
+    Values: ``route_key`` authenticates the trial client; ``upstream_root`` is the normalized
+    ``scheme://netloc[/prefix]`` target URL; ``override_headers`` holds headers enforced on every forwarded call
+    (lower-case names checked when replacing client headers); ``store`` is the trial's isolated ``TaggedStore``;
+    ``capture_paths`` lists paths whose JSON exchanges are captured; ``timeout_s`` bounds the upstream request in seconds.
     Purpose: ``SharedCaptureProxy.register_trial`` creates one entry per active rollout, and the shared HTTP handler
-    reads it to forward and capture calls under ``/t/<trial_id>/...`` without starting a server per trial.
+    reads it to forward and capture calls under ``/t/<trial_id>/<key>/...`` without starting a server per trial.
     """
 
     upstream_root: str
+    route_key: str
     override_headers: Mapping[str, str]
     store: TaggedStore
     capture_paths: tuple[str, ...]
@@ -324,7 +387,7 @@ class TrialCaptureRoute:
 
 
 class SharedCaptureProxy(BaseCaptureProxy):
-    """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/...`` routes.
+    """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/<key>/...`` routes.
 
     Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
@@ -340,6 +403,8 @@ class SharedCaptureProxy(BaseCaptureProxy):
         proxy = self
 
         class SharedHandler(BaseHTTPRequestHandler):
+            """Serve the shared proxy, looking up each request's active trial and private route key."""
+
             protocol_version = "HTTP/1.1"
 
             def log_message(self, fmt: str, *args: Any) -> None:
@@ -347,24 +412,24 @@ class SharedCaptureProxy(BaseCaptureProxy):
 
             def handle_request(self) -> None:
                 split = urlsplit(self.path)
-                if self.command == "GET" and split.path == "/_captures":
-                    with proxy.routes_lock:
-                        active_trials = len(proxy.routes)
-                    Relay(self).reply_json(200, {"trials": active_trials})
+                if self.command == "GET" and split.path == PROXY_HEALTH_PATH:
+                    self.close_connection = True
+                    Relay(self).reply_json(200, {})
                     return
                 if not split.path.startswith(TRIAL_ROUTE_PREFIX):
-                    Relay(self).reply_error(404, "unknown capture route")
+                    refuse(self, 404, "unknown capture route")
                     return
                 trial_id, _, remainder = split.path[len(TRIAL_ROUTE_PREFIX) :].partition("/")
-                if not trial_id:
-                    Relay(self).reply_error(404, "missing trial id")
-                    return
+                route_key, _, route_path = remainder.partition("/")
                 with proxy.routes_lock:
                     route = proxy.routes.get(trial_id)
-                if route is None:
-                    Relay(self).reply_error(404, f"unknown trial {trial_id!r}")
+                if route is None or not secrets.compare_digest(route_key.encode(), route.route_key.encode()):
+                    refuse(self, 404, "unknown capture route")
                     return
-                forward_path = "/" + remainder
+                request_route_path = "/" + route_path
+                if not allows_inference(self, request_route_path):
+                    return
+                forward_path = request_route_path
                 if split.query:
                     forward_path += f"?{split.query}"
                 length = int(self.headers.get("Content-Length", 0))
@@ -389,7 +454,6 @@ class SharedCaptureProxy(BaseCaptureProxy):
                 headers.update(route.override_headers)
                 if raw is not None:
                     headers["Content-Length"] = str(len(raw))
-                request_route_path = urlsplit(forward_path).path
 
                 def record_exchange(exchange: Exchange) -> None:
                     if request_route_path in route.capture_paths and body_json is not None:
@@ -445,8 +509,8 @@ class SharedCaptureProxy(BaseCaptureProxy):
         observer: CaptureObserver | None = None,
         keeps_bodies: bool = True,
         timeout_s: float = 7200.0,
-    ) -> TaggedStore:
-        """Register ``trial_id`` and return its isolated ``TaggedStore``."""
+    ) -> str:
+        """Register the trial and return its private proxy path."""
         if not TRIAL_ID_PATTERN.fullmatch(trial_id):
             raise ValueError(f"invalid trial id for shared capture proxy: {trial_id!r}")
         parsed = urlsplit(upstream)
@@ -457,6 +521,7 @@ class SharedCaptureProxy(BaseCaptureProxy):
         store = TaggedStore(tag_values, observer, keeps_bodies=keeps_bodies)
         route = TrialCaptureRoute(
             upstream_root=upstream_root,
+            route_key=secrets.token_urlsafe(32),
             override_headers=forwarded_headers(scenario, token, tag_values, is_unrecorded=is_unrecorded),
             store=store,
             capture_paths=MODEL_CALL_ROUTES,
@@ -466,7 +531,7 @@ class SharedCaptureProxy(BaseCaptureProxy):
             if trial_id in self.routes:
                 raise ValueError(f"trial {trial_id!r} is already registered")
             self.routes[trial_id] = route
-        return store
+        return f"{TRIAL_ROUTE_PREFIX}{trial_id}/{route.route_key}"
 
     def unregister_trial(self, trial_id: str) -> list[dict[str, Any]]:
         """Remove ``trial_id`` and return its captured turns."""

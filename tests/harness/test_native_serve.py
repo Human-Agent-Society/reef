@@ -43,7 +43,7 @@ from tests.support.native_serve import (
 )
 from tests.support.polling import wait_until
 
-from reef.harness.capture import CaptureProxy
+from reef.harness.capture import CaptureProxy, SharedCaptureProxy
 from reef.harness.runners.native import serve, serve_types
 from reef.harness.runners.native.__main__ import main
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
@@ -629,7 +629,7 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
             request = urllib.request.Request(
                 f"http://127.0.0.1:{proxy.port}/v1/chat/completions",
                 data=json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode(),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {proxy.api_key}"},
                 method="POST",
             )
             urllib.request.urlopen(request, timeout=5).read()
@@ -649,6 +649,52 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
     assert {r["headers"]["authorization"] for r in reef.requests} == {"Bearer tok"}
     assert first == [("r-1", {"artifact_id": "r1"}), ("r-2", {"artifact_id": "r1", "trial": "t1"})]
     assert second == [("r-3", {"artifact_id": "r1"})]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_capture_proxy_requires_its_own_key_and_forwards_only_inference(reef: FakeReef, shared: bool) -> None:
+    from http.client import HTTPConnection
+
+    reef.publish("r1", {})
+    if shared:
+        proxy = SharedCaptureProxy()
+        prefix = proxy.register_trial("trial", upstream=reef.base_url, scenario=SCENARIO, token="tok")
+        other_prefix = proxy.register_trial("other", upstream=reef.base_url, scenario=SCENARIO, token="tok")
+    else:
+        proxy = CaptureProxy(reef.base_url, SCENARIO, "tok")
+        key, wrong_key = proxy.api_key, "tok"
+        prefix = ""
+
+    def status(method: str, path: str, headers: dict[str, str]) -> int:
+        connection = HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            connection.request(method, path, '{"messages":[]}' if method == "POST" else None, headers)
+            response = connection.getresponse()
+            response.read()
+            return response.status
+        finally:
+            connection.close()
+
+    proxy.start()
+    try:
+        chat = "/v1/chat/completions"
+        headers = {} if shared else {"X-Api-Key": key}
+        if shared:
+            assert status("POST", "/t/trial" + chat, {}) == 404
+            assert status("POST", "/t/trial/" + other_prefix.rsplit("/", 1)[1] + chat, {}) == 404
+        else:
+            assert status("POST", chat, {}) == 401
+            assert status("POST", chat, {"Authorization": f"Bearer {wrong_key}"}) == 401
+        assert status("GET", prefix + chat, headers) == 404
+        assert status("POST", prefix + "/not-an-inference-route", headers) == 404
+        assert reef.requests == []
+        assert status("POST", prefix + chat, headers) == 200
+    finally:
+        proxy.stop()
+
+    (request,) = reef.requests
+    assert request["headers"]["authorization"] == "Bearer tok"
+    assert "x-api-key" not in request["headers"]
 
 
 def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp_path: Path, reef: FakeReef) -> None:
@@ -1211,7 +1257,6 @@ def test_a_turn_ends_when_the_trial_cleanup_cannot_write(
     reef.publish("r1", {**RULES, **tool_files("shout")})
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, follow="pinned") as server:
-
         write, run_graph = server._log.write, serve.run_graph
         patch = TreePatch(tool_files("whisper"))
 
