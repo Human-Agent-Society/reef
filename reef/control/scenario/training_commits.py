@@ -54,7 +54,8 @@ class TrainingCommits:
         2. The trainer prepares the commit (``Trainer.prepare_commit``). The recipe's activation decides whether
            the step's artifact serves (``activates``).
         3. A record that an earlier attempt left settles again (``recorded_retry``, ``finish_recorded_retry``).
-        4. Else, a durable store first moves the backend's head to the chain tip (``synchronize_checkpoint``).
+        4. Else, a durable store first reads the backend's head and moves it to the chain tip
+           (``synchronize_checkpoint``), so a head that moved from outside Reef stops the commit.
            A step without an artifact records the active snapshot. A step with an artifact publishes and records
            it (``commit_saved_artifact``). ``finish_commit`` then completes the commit.
 
@@ -118,7 +119,7 @@ class TrainingCommits:
             return
 
         if self.commits.store.durable:
-            self.synchronize_checkpoint()
+            self.synchronize_checkpoint(read_head=True)
         publication = result.publication
         if isinstance(publication, NoArtifactPublication):
             record = self.append_training_record(
@@ -245,12 +246,12 @@ class TrainingCommits:
             except ArtifactError:
                 logger.warning("scenario %s: could not discard the stored content %s", self.commits.name, content)
 
-    def synchronize_checkpoint(self) -> None:
-        """Move the backend's head to the chain tip (``Repository.synchronize_checkpoint``), and keep the result in
-        ``commit_status``: ``"synchronized"``, or ``"conflict"`` or ``"pending"`` with the error, which is raised
-        again."""
+    def synchronize_checkpoint(self, *, read_head: bool = False) -> None:
+        """Move the backend's head to the chain tip (``Repository.synchronize_checkpoint``, which reads the head when
+        ``read_head`` is true), and keep the result in ``commit_status``: ``"synchronized"``, or ``"conflict"`` or
+        ``"pending"`` with the error, which is raised again."""
         try:
-            self.commits.repository.synchronize_checkpoint()
+            self.commits.repository.synchronize_checkpoint(read_head=read_head)
         except ArtifactConflictError as exc:
             self.commits.record_head_sync(ArtifactHeadSync("conflict", str(exc)))
             raise

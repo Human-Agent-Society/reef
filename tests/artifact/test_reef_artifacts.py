@@ -384,6 +384,8 @@ def test_the_backend_head_is_read_again_only_when_another_process_or_a_failure_c
     reads.clear()
     repository.synchronize_checkpoint()
     assert reads == []
+    repository.synchronize_checkpoint(read_head=True)
+    assert reads == [first]
     # A follower learns of a commit whose snapshot another process published beside the chain: the head moves to it.
     second = backend.publish(trained, expected_parent=first, advance_head=False)
     repository.follow_commit(second, activates=True, trained_artifact=True)

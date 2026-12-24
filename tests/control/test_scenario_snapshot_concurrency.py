@@ -13,7 +13,7 @@ from tests.support.polling import wait_until
 from tests.support.request_training import queue_request
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
-from reef.artifact.artifact import Artifact, ArtifactPublicationError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
@@ -310,6 +310,27 @@ def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scena
         "state": "synchronized",
         "error": None,
     }
+
+
+def test_a_commit_stops_when_the_backend_head_moved_from_outside_reef(local_scenario, tmp_path):
+    scenario, _ = local_scenario
+    backend = scenario.repository.backend
+    scenario.training_commits.commit(_prepare(scenario))
+    committed = scenario.repository.require_checkpoint_artifact()
+    assert backend.current() == committed
+    foreign_path = tmp_path / "foreign"
+    foreign_path.mkdir()
+    (foreign_path / "model.txt").write_text("another writer")
+    # A writer outside Reef moves the head, so no process of Reef learns of it.
+    foreign = backend.publish(Artifact.local(foreign_path), expected_parent=committed)
+    ended = _next_commit(scenario)
+    assert ended.artifact is None
+    with pytest.raises(ArtifactConflictError):
+        scenario.training_commits.commit(ended)
+    assert scenario.commit_number == 2
+    assert len(scenario.store.history()) == 2
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "conflict"
+    assert backend.current() == foreign
 
 
 def test_pointer_conflict_preserves_the_commit_and_activation_leaves_the_backend_head(
