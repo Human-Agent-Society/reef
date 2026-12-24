@@ -318,6 +318,23 @@ def test_a_worker_whose_drain_raises_did_not_drain_and_the_others_still_drain(tm
     group.stop()
 
 
+def test_a_group_stop_raises_the_first_error_and_logs_the_later_one(monkeypatch, caplog) -> None:
+    group = ServiceWorkers()
+    workers = [PlainWorker(), PlainWorker()]
+    for number, worker in enumerate(workers):
+
+        def fail_stop(number: int = number) -> None:
+            raise RuntimeError(f"stop {number} failed")
+
+        monkeypatch.setattr(worker, "stop", fail_stop)
+        group.add(worker)
+    # The worker added last stops first.
+    with pytest.raises(RuntimeError, match="stop 1 failed"):
+        group.stop()
+    assert [str(record.exc_info[1]) for record in caplog.records if record.exc_info] == ["stop 0 failed"]
+    assert group.snapshot() == ()
+
+
 def test_an_empty_group_is_drained() -> None:
     assert ServiceWorkers().drain(0) is True
 

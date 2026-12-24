@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.queue import RUN_SCOPE, WorkItem
@@ -842,41 +843,28 @@ class ServiceWorkers:
         before it. When ``grace_seconds`` is set, the ``QueueWorker`` instances share that time to drain, and one that
         does not drain in it stays in the group for a later ``stop``, with a ``TimeoutError``. Every other worker stops
         without a limit, so that the control lease is not released while a round still runs; ``drain`` first waits a
-        limited time for those too. Raise the first error after all attempts."""
+        limited time for those too. Raise the first error after all attempts, and log each later one."""
         deadline = None if grace_seconds is None else time.monotonic() + check_grace_seconds(grace_seconds)
         with self.lock:
             workers, self.workers, self.started = list(self.workers), [], False
-        errors: list[BaseException] = []
+        errors = CloseErrors()
         incomplete: list[ServiceWorker] = []
+
+        def _drain(worker: QueueWorker, deadline: float) -> None:
+            if not worker.drain(max(0.0, deadline - time.monotonic())):
+                raise TimeoutError(f"worker {worker.worker_id} did not drain within {grace_seconds} seconds")
+
         for worker in reversed(workers):
-            try:
-                worker.begin_stop()
-            except BaseException as exc:
-                errors.append(exc)
+            errors.attempt(worker.begin_stop)
         for worker in reversed(workers):
-            try:
-                if deadline is not None and isinstance(worker, QueueWorker):
-                    try:
-                        drained = worker.drain(max(0.0, deadline - time.monotonic()))
-                    except BaseException:
-                        incomplete.append(worker)
-                        raise
-                    if drained:
-                        worker.stop()
-                    else:
-                        incomplete.append(worker)
-                        errors.append(
-                            TimeoutError(f"worker {worker.worker_id} did not drain within {grace_seconds} seconds")
-                        )
-                else:
-                    worker.stop()
-            except BaseException as exc:
-                errors.append(exc)
+            if deadline is None or not isinstance(worker, QueueWorker) or errors.attempt(_drain, worker, deadline):
+                errors.attempt(worker.stop)
+            else:
+                incomplete.append(worker)
         if incomplete:
             with self.lock:
                 self.workers = list(reversed(incomplete)) + self.workers
-        if errors:
-            raise errors[0]
+        errors.raise_first()
 
 
 __all__ = [
