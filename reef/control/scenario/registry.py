@@ -316,6 +316,11 @@ class ScenarioRegistry:
 
     def require(self, scenario: str) -> Scenario:
         """Resolve an existing scenario; raise ScenarioNotFoundError if not found."""
+        if not self.directory.has(scenario):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+        current = self.get_loaded(scenario)
+        if current is not None:
+            return current
         with self.lock_for(scenario):
             if not self.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")

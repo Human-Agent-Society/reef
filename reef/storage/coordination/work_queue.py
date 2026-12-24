@@ -25,6 +25,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
@@ -588,7 +589,8 @@ class LeaseEntry:
 
     Values: ``token`` is a unique monotonically assigned integer key inside its ``LeasePool``; ``item`` is the
     claimed ``WorkItem``; ``lease_lost`` is set when ``extend_lease`` raises ``WorkLeaseLostError``; ``next_due``
-    is the monotonic timestamp (seconds) for the next extension attempt.
+    is the monotonic timestamp (seconds) for the next extension attempt; ``in_flight`` is True while a renewal
+    call for this entry is executing.
     Purpose: ``LeasePool`` stores one entry per active item while ``extend()`` is open.
     """
 
@@ -596,27 +598,36 @@ class LeaseEntry:
     item: WorkItem
     lease_lost: threading.Event
     next_due: float
+    in_flight: bool = False
 
 
 class LeasePool:
-    """Extends the leases of all active items for one worker on a single background thread.
+    """Extends the leases of all active items for one worker with bounded concurrent renewal I/O.
 
-    Values: ``queue`` holds the items; ``worker_id`` owns the leases; ``lock`` and ``wakeup`` coordinate
-    ``entries`` (mapping ``token`` to ``LeaseEntry``) and ``closed``. On transient errors other than
-    ``WorkLeaseLostError``, an entry retries after ``min(LEASE_RETRY_MAX_SECONDS, queue.lease_seconds / 10)``
-    seconds. On ``WorkLeaseLostError``, ``entry.lease_lost`` is set and the entry leaves ``entries``.
+    Values: ``queue`` holds the items; ``worker_id`` owns the leases; ``max_concurrency`` is a positive integer
+    capping simultaneous ``extend_lease`` calls (1 runs inline on the scheduler thread; > 1 dispatches to a
+    lazily created ``ThreadPoolExecutor`` of that size). ``lock`` and ``wakeup`` coordinate ``entries``,
+    ``in_flight_count``, ``thread``, and ``executor``. On transient errors other than ``WorkLeaseLostError``, an
+    entry retries after ``min(LEASE_RETRY_MAX_SECONDS, queue.lease_seconds / 10)`` seconds. On
+    ``WorkLeaseLostError``, ``entry.lease_lost`` is set and the entry leaves ``entries``. The scheduler thread
+    exits automatically whenever no entries are registered and no renewal is in flight, and restarts lazily on
+    later reuse.
     Purpose: ``QueueWorker`` opens ``with self.lease_pool.extend(item) as lease_lost:`` for every claimed item
-    and calls ``close()`` after its item threads exit.
+    and calls ``close()`` during drain/stop.
     """
 
-    def __init__(self, queue: WorkQueue, worker_id: str) -> None:
+    def __init__(self, queue: WorkQueue, worker_id: str, *, max_concurrency: int = 1) -> None:
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be a positive integer, got {max_concurrency!r}")
         self.queue = queue
         self.worker_id = worker_id
+        self.max_concurrency = max_concurrency
         self.lock = threading.Lock()
         self.wakeup = threading.Condition(self.lock)
-        self.closed = False
         self.thread: threading.Thread | None = None
+        self.executor: ThreadPoolExecutor | None = None
         self.entries: dict[int, LeaseEntry] = {}
+        self.in_flight_count = 0
         self.next_token = 0
 
     @contextmanager
@@ -624,8 +635,6 @@ class LeasePool:
         """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost."""
         normal_wait_seconds = self.queue.lease_seconds / 3
         with self.wakeup:
-            if self.closed:
-                raise RuntimeError(f"lease pool for worker {self.worker_id!r} is closed")
             token = self.next_token
             self.next_token += 1
             entry = LeaseEntry(
@@ -636,69 +645,129 @@ class LeasePool:
             )
             self.entries[token] = entry
             if self.thread is None:
-                self.thread = threading.Thread(target=self.run, name=f"reef-leases-{self.worker_id}", daemon=True)
-                self.thread.start()
-            self.wakeup.notify()
+                thread = threading.Thread(target=self.run, name=f"reef-leases-{self.worker_id}", daemon=True)
+                self.thread = thread
+                try:
+                    thread.start()
+                except BaseException:
+                    self.entries.pop(token, None)
+                    self.thread = None
+                    raise
+            self.wakeup.notify_all()
         try:
             yield entry.lease_lost
         finally:
             with self.wakeup:
                 self.entries.pop(token, None)
-                self.wakeup.notify()
+                self.wakeup.notify_all()
 
-    def close(self) -> None:
-        """Stop the background renewal thread after active items finish."""
+    def close(self, *, timeout: float | None = None) -> bool:
+        """Wait for the scheduler thread and any in-flight renewals up to ``timeout`` seconds.
+
+        Returns True when no scheduler thread or renewal call remains active; returns False when the deadline
+        expires first while keeping state intact for a later cleanup call.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         with self.wakeup:
-            self.closed = True
             thread = self.thread
             self.wakeup.notify_all()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join()
+            if deadline is None:
+                thread.join()
+            else:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
         with self.wakeup:
             if self.thread is thread:
                 self.thread = None
+            while self.in_flight_count > 0:
+                if deadline is None:
+                    self.wakeup.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return False
+                    self.wakeup.wait(timeout=remaining)
+            executor = self.executor
+            self.executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        return True
 
-    def run(self) -> None:
+    def renew(self, entry: LeaseEntry) -> None:
+        """Execute one renewal call for ``entry`` and update its schedule or loss flag."""
         normal_wait_seconds = self.queue.lease_seconds / 3
         retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        try:
+            with self.wakeup:
+                if entry.token not in self.entries:
+                    return
+            try:
+                self.queue.extend_lease(entry.item.queue, entry.item.id, self.worker_id, claim=entry.item)
+            except WorkLeaseLostError:
+                entry.lease_lost.set()
+                with self.wakeup:
+                    self.entries.pop(entry.token, None)
+            except Exception:
+                logger.exception("could not extend the lease of %s", entry.item.id)
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + retry_wait_seconds
+            else:
+                with self.wakeup:
+                    if entry.token in self.entries:
+                        entry.next_due = time.monotonic() + normal_wait_seconds
+        finally:
+            with self.wakeup:
+                entry.in_flight = False
+                self.in_flight_count -= 1
+                self.wakeup.notify_all()
+
+    def run(self) -> None:
+        current = threading.current_thread()
         while True:
             due: list[LeaseEntry] = []
+            executor: ThreadPoolExecutor | None = None
             with self.wakeup:
-                while not self.entries and not self.closed:
+                if not self.entries and self.in_flight_count == 0:
+                    if self.thread is current:
+                        self.thread = None
+                    detached = self.executor
+                    self.executor = None
+                    break
+                if not self.entries:
                     self.wakeup.wait()
-                if self.closed and not self.entries:
-                    return
+                    continue
                 now = time.monotonic()
-                earliest = min(entry.next_due for entry in self.entries.values())
+                waiting_entries = [entry for entry in self.entries.values() if not entry.in_flight]
+                if not waiting_entries:
+                    self.wakeup.wait()
+                    continue
+                earliest = min(entry.next_due for entry in waiting_entries)
                 if earliest > now:
                     self.wakeup.wait(timeout=earliest - now)
                     continue
-                for entry in self.entries.values():
+                for entry in waiting_entries:
                     if entry.next_due <= now:
-                        # Advance temporarily so another loop cannot re-select an in-flight entry.
-                        entry.next_due = now + normal_wait_seconds
+                        entry.in_flight = True
+                        self.in_flight_count += 1
                         due.append(entry)
-            for entry in due:
-                with self.lock:
-                    if entry.token not in self.entries:
-                        continue
-                try:
-                    self.queue.extend_lease(entry.item.queue, entry.item.id, self.worker_id, claim=entry.item)
-                except WorkLeaseLostError:
-                    entry.lease_lost.set()
-                    with self.wakeup:
-                        self.entries.pop(entry.token, None)
-                except Exception:
-                    logger.exception("could not extend the lease of %s", entry.item.id)
-                    with self.wakeup:
-                        if entry.token in self.entries:
-                            entry.next_due = time.monotonic() + retry_wait_seconds
-                            self.wakeup.notify()
-                else:
-                    with self.wakeup:
-                        if entry.token in self.entries:
-                            entry.next_due = time.monotonic() + normal_wait_seconds
-                            self.wakeup.notify()
+                if self.max_concurrency > 1 and due:
+                    if self.executor is None:
+                        self.executor = ThreadPoolExecutor(
+                            max_workers=self.max_concurrency,
+                            thread_name_prefix=f"reef-lease-io-{self.worker_id}",
+                        )
+                    executor = self.executor
+            if executor is None:
+                for entry in due:
+                    self.renew(entry)
+            else:
+                for entry in due:
+                    executor.submit(self.renew, entry)
+        if detached is not None:
+            detached.shutdown(wait=False)
 
 
 __all__ = [

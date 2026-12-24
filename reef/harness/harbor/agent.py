@@ -259,11 +259,16 @@ class BridgedAgent(BaseInstalledAgent):
         with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
             secret_file = Path(staging) / "secret"
             secret_file.write_text(secrets.token_hex(16), encoding="utf-8")
-            await asyncio.gather(
+            # Wait for all uploads before removing staging so a sibling cannot lose secret_file mid-upload.
+            results = await asyncio.gather(
                 environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py"),
                 environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py"),
                 environment.upload_file(secret_file, f"{RELAY_DIR}/secret"),
+                return_exceptions=True,
             )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         python = await self.relay_python(environment)
         await self.exec_as_agent(
             environment,

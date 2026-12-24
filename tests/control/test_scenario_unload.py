@@ -364,6 +364,7 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
         dispatcher.close()
 
 
+@pytest.mark.unit
 def test_registry_skips_list_registrations_when_admission_ignores_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -406,6 +407,7 @@ def test_registry_skips_list_registrations_when_admission_ignores_count(
         dispatcher.close()
 
 
+@pytest.mark.unit
 def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

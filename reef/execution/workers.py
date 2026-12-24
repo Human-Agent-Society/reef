@@ -354,7 +354,7 @@ class QueueWorker(ServiceWorker):
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
         self.next_requeue_at: float = 0.0
-        self.lease_pool = LeasePool(self.queue, self.worker_id)
+        self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=min(4, self.slots))
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -441,10 +441,9 @@ class QueueWorker(ServiceWorker):
         with self._item_threads_lock:
             self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
             has_running_items = bool(self.item_threads)
-        drained = self.thread is None and not has_running_items
-        if drained:
-            self.lease_pool.close()
-        return drained
+        if self.thread is not None or has_running_items:
+            return False
+        return self.lease_pool.close(timeout=max(0.0, deadline - time.monotonic()))
 
     def stop(self) -> None:
         self.begin_stop()

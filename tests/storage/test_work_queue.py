@@ -2252,8 +2252,9 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordinat
             raise RuntimeError("transient error")
         if item_id == claim_list[2].id:
             raise WorkLeaseLostError("lost")
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
         extended.append(item_id)
-        return original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        return result
 
     monkeypatch.setattr(queue, "extend_lease", wrapped_extend)
     pool = LeasePool(queue, "w1")
@@ -2276,8 +2277,51 @@ def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordinat
             assert claim_list[0].id in extended
             assert claim_list[1].id in extended
     finally:
-        pool.close()
+        assert pool.close(timeout=2.0) is True
     assert pool.thread is None
+
+    # After all contexts exit and close() runs, the pool can be reused cleanly.
+    with pool.extend(claim_list[1]) as lost_again:
+        assert not lost_again.is_set()
+    assert pool.close(timeout=2.0) is True
+    assert pool.thread is None
+
+
+@pytest.mark.unit
+def test_lease_pool_concurrent_renewal_and_close_timeout(open_coordination, monkeypatch) -> None:
+    from reef.storage.coordination.work_queue import LeasePool
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.3)
+    items = queue.append_many([NewWork("jobs", f"c-{i}", "s", "job", {}) for i in range(2)])
+    claims = [queue.take("jobs", "w1", ["job"]) for _ in items]
+    claim_list = [claim for claim in claims if claim is not None]
+    assert len(claim_list) == 2
+
+    blocked_entered = threading.Event()
+    release_blocked = threading.Event()
+    sibling_renewed = threading.Event()
+    original_extend = queue.extend_lease
+
+    def slow_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
+        if item_id == claim_list[0].id:
+            blocked_entered.set()
+            release_blocked.wait(timeout=5.0)
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        if item_id == claim_list[1].id:
+            sibling_renewed.set()
+        return result
+
+    monkeypatch.setattr(queue, "extend_lease", slow_extend)
+    pool = LeasePool(queue, "w1", max_concurrency=2)
+    try:
+        with pool.extend(claim_list[0]), pool.extend(claim_list[1]):
+            assert blocked_entered.wait(timeout=2.0)
+            assert sibling_renewed.wait(timeout=2.0)
+        assert pool.close(timeout=0.05) is False
+    finally:
+        release_blocked.set()
+        assert pool.close(timeout=2.0) is True
 
 
 @pytest.mark.unit
