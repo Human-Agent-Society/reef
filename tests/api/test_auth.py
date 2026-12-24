@@ -934,8 +934,8 @@ def test_a_non_admin_custom_caller_cannot_have_reef_sign_links() -> None:
 
 
 def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
-    """A subclass with its own tokens signs links with one of them, so the middleware opens the links with the
-    digests of the subclass."""
+    """When deployment tokens are configured alongside a subclass, those tokens are the sole signing root, so links
+    issued for an admin caller are signed with ``app-token`` and redeemed through ``scoped_credential_caller``."""
 
     class DerivedBearer(BearerTokenAuthorizer):
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
@@ -961,11 +961,18 @@ def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
     app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
     add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
 
+    expected_key = page_key_for_digest(hashlib.sha256(b"app-token").digest(), "mine")
+    subclass_key = page_key_for_digest(hashlib.sha256(b"secret").digest(), "mine")
+    expires_at = int(time.time()) + 600
+    subclass_sig = download_signature(
+        hashlib.sha256(b"secret").digest(), "/reef/namespaces/team/data/item/archive", {}, expires_at
+    )
+
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
             issued = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "root"})
             query = (await issued.json())["query"]
-            assert "key=" in query
+            assert query == f"scenario=mine&key={expected_key}"
             opened = await client.get(f"/reef/harness/requests/req1/page?{query}")
             assert opened.status == 200
             assert (await opened.json())["principal"] == "page"
@@ -979,6 +986,16 @@ def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
             follow_download = await client.get(signed_url)
             assert follow_download.status == 200
             assert (await follow_download.json())["principal"] == "download"
+
+            assert (
+                await client.get("/reef/harness/requests/req1/page", params={"scenario": "mine", "key": subclass_key})
+            ).status == 401
+            assert (
+                await client.get(
+                    "/reef/namespaces/team/data/item/archive",
+                    params={"expires": str(expires_at), "signature": subclass_sig},
+                )
+            ).status == 401
 
     asyncio.run(run())
 
@@ -1016,8 +1033,9 @@ def test_a_non_admin_caller_of_a_bearer_authorizer_subclass_signs_nothing() -> N
 
 
 def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> None:
-    """A subclass with different tokens still admits worker round tokens and startup evaluation tokens, while
-    rejecting the raw worker token and opening links signed with its own token via ``TOKEN_DIGEST``."""
+    """When deployment tokens are configured alongside a subclass, those tokens are the sole signing root for scoped
+    credentials: worker round tokens, client tokens, evaluation tokens, and admin-signed links succeed, while tokens
+    only in the subclass cannot mint valid page keys, download signatures, round tokens, or client tokens."""
 
     class DerivedBearer(BearerTokenAuthorizer):
         pass
@@ -1050,14 +1068,22 @@ def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> Non
 
     app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", inspect_caller)
     app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", inspect_caller)
+    add_public_route(app, "scenarios.get_record_list", inspect_caller)
     app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
     add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
     app.router.add_get("/protected", inspect_caller)
 
     expires_at = int(time.time()) + 600
     worker_round_token = round_token_for("worker-token", RoundCredential("mine", "run-1", 5, 1, "src", expires_at))
-    assert worker_round_token is not None
-    expected_key = page_key_for_digest(hashlib.sha256(b"custom-token").digest(), "mine")
+    worker_client_token = client_token_for("worker-token", ClientCredential("mine", expires_at))
+    custom_round_token = round_token_for("custom-token", RoundCredential("mine", "run-1", 5, 1, "src", expires_at))
+    custom_client_token = client_token_for("custom-token", ClientCredential("mine", expires_at))
+    assert worker_round_token is not None and custom_round_token is not None
+    expected_key = page_key_for_digest(hashlib.sha256(b"worker-token").digest(), "mine")
+    custom_key = page_key_for_digest(hashlib.sha256(b"custom-token").digest(), "mine")
+    custom_signature = download_signature(
+        hashlib.sha256(b"custom-token").digest(), "/reef/namespaces/team/data/item/archive", {}, expires_at
+    )
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -1067,6 +1093,13 @@ def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> Non
             )
             assert round_ok.status == 200
             assert await round_ok.json() == {"principal": "round:mine:run-1", "admin": False}
+
+            client_ok = await client.get(
+                "/reef/scenarios/mine/records",
+                headers={"Authorization": f"Bearer {worker_client_token}"},
+            )
+            assert client_ok.status == 200
+            assert await client_ok.json() == {"principal": "client:mine", "admin": False}
 
             eval_ok = await client.post(
                 "/reef/scenarios/mine/evaluation/v1/chat/completions",
@@ -1101,6 +1134,28 @@ def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> Non
             opened_download = await client.get(signed_url)
             assert opened_download.status == 200
             assert (await opened_download.json())["principal"] == "download"
+
+            # Subclass tokens outside deployment tokens are never scoped signing roots.
+            for method, path, kwargs in (
+                ("GET", "/reef/harness/requests/req1/page", {"params": {"scenario": "mine", "key": custom_key}}),
+                (
+                    "GET",
+                    "/reef/namespaces/team/data/item/archive",
+                    {"params": {"expires": str(expires_at), "signature": custom_signature}},
+                ),
+                (
+                    "GET",
+                    "/reef/scenarios/mine/rounds/v1/round",
+                    {"headers": {"Authorization": f"Bearer {custom_round_token}"}},
+                ),
+                (
+                    "GET",
+                    "/reef/scenarios/mine/records",
+                    {"headers": {"Authorization": f"Bearer {custom_client_token}"}},
+                ),
+            ):
+                refused = await client.request(method, path, **kwargs)
+                assert refused.status == 401, (method, path, kwargs)
 
     asyncio.run(run())
 

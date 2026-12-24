@@ -13,7 +13,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import download_seconds
 from reef.control.operations.scenario_files import artifact_file, artifact_files
 from reef.core.errors import MissingResourceError, ScenarioNotFoundError
-from reef.core.http.auth import holds_service_token, signed_download_url
+from reef.core.http.auth import holds_download_signature, holds_service_token, signed_download_url
 from reef.core.http.web import add_public_route
 from reef.train.service.job_queue import scenario_job, scenario_jobs, scenario_requests
 
@@ -38,9 +38,9 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
                 artifact_id,
                 component,
                 download_seconds(request),
-                sign_urls=holds_service_token(request),
+                sign_urls=holds_service_token(request) or holds_download_signature(request),
             )
-            return web.json_response(listing)
+            return web.json_response(listing, headers={"Cache-Control": "no-store"})
         file = await asyncio.to_thread(artifact_file, dispatcher, scenario, artifact_id, component, path)
         return web.FileResponse(file, headers={"Content-Disposition": f'attachment; filename="{file.name}"'})
 

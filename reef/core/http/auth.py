@@ -69,6 +69,10 @@ SIGNING_DIGEST = web.RequestKey("reef_signing_digest", bytes)
 #: Where the middleware keeps whether authentication is enabled (service tokens or a custom ``RequestAuthorizer``).
 AUTH_ENABLED = web.RequestKey("reef_auth_enabled", bool)
 
+#: Set by the middleware before calling an explicit authorizer when deployment service tokens are configured,
+#: so ``BearerTokenAuthorizer`` and its subclasses do not treat their own bearer tokens as scoped signing roots.
+DEPLOYMENT_SCOPED_ROOT = web.RequestKey("reef_deployment_scoped_root", bool)
+
 
 @dataclass(frozen=True)
 class Caller:
@@ -101,6 +105,10 @@ CALLER = web.RequestKey("reef_caller", Caller)
 #: the service has no tokens. ``holds_service_token`` reads it.
 SERVICE_CREDENTIAL = web.RequestKey("reef_service_credential", bool)
 
+#: Where the middleware keeps whether a request was authorized by a signed download URL query signature.
+#: ``holds_download_signature`` reads it.
+SIGNED_DOWNLOAD_REQUEST = web.RequestKey("reef_signed_download", bool)
+
 
 def authorized_caller(request: web.Request) -> Caller | None:
     """The ``Caller`` stored on ``request`` by the authentication middleware, or None when none was stored."""
@@ -118,6 +126,11 @@ def holds_service_token(request: web.Request) -> bool:
     if caller is not None:
         return caller.admin
     return request.get(SERVICE_CREDENTIAL, False)
+
+
+def holds_download_signature(request: web.Request) -> bool:
+    """Whether ``request`` was authorized by a valid signed download URL query signature."""
+    return bool(request.get(SIGNED_DOWNLOAD_REQUEST, False))
 
 
 def page_key_for_digest(digest: bytes, scenario: str) -> str:
@@ -541,10 +554,11 @@ class RequestAuthorizer(ABC):
     custom subclass to enforce per-user or external authorization in place of the default ``BearerTokenAuthorizer``.
 
     When service ``tokens`` are configured alongside a custom authorizer, Reef still verifies its own HMAC-signed
-    scoped credentials (``reef-round.*`` round tokens, evaluation tokens, page keys, and signed downloads) before
-    delegating external caller requests to ``authorize``, and signs page links and download URLs with those tokens
-    for an admin ``Caller`` alone. Any ``reef-round.*`` credential that fails verification is rejected with 401 without calling
-    ``authorize``.
+    scoped credentials (``reef-round.*`` round tokens, ``reef-client.*`` client tokens, evaluation tokens, page keys,
+    and signed downloads) before delegating external caller requests to ``authorize``, and signs page links and
+    download URLs with those tokens for an admin ``Caller`` alone. Any ``reef-round.*`` or ``reef-client.*``
+    credential that fails verification is rejected with 401 (or 403 for a valid client token outside its scope)
+    without calling ``authorize``.
     """
 
     @abstractmethod
@@ -621,8 +635,9 @@ def scoped_credential_caller(
     path, or client token that opens the request (``client_token_caller``, setting ``CLIENT_CREDENTIAL``); else
     None. When the presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the route with
     ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom authorizer
-    can never bypass round token checks. A valid client token that is expired or does not open the request raises
-    as ``client_token_caller`` says, so a custom authorizer can never widen a client token either.
+    can never bypass round token checks. When the presented header credential starts with ``CLIENT_TOKEN_PREFIX``,
+    raises 401 when invalid or expired and 403 with code ``forbidden`` when ``client_refusal`` rejects the request,
+    so a custom authorizer can never bypass or widen a client token either.
     """
     presented = presented_credential(request)
     if (
@@ -639,14 +654,18 @@ def scoped_credential_caller(
             round_cred = request[ROUND_CREDENTIAL]
             return Caller(principal=f"round:{round_cred.scenario}:{round_cred.run_id}", admin=False)
         raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
+    if presented is not None and presented.startswith(CLIENT_TOKEN_PREFIX):
+        client_caller = client_token_caller(request, presented, accepted) if accepted else None
+        if client_caller is None:
+            raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
+        return client_caller
     if not accepted:
         return None
     if page_key_opens(request, accepted):
         return Caller(principal="page", admin=False)
     if download_signature_opens(request, accepted):
+        request[SIGNED_DOWNLOAD_REQUEST] = True
         return Caller(principal="download", admin=False)
-    if presented is not None:
-        return client_token_caller(request, presented, accepted)
     return None
 
 
@@ -658,10 +677,13 @@ def request_authorized(
     Input: a request, the digests of the accepted service tokens and the digests of the evaluation tokens. Output:
     a ``Caller`` when a page key or a download signature in the query opens the request, or when the header
     credential (``presented_credential``) is a service token, an evaluation token on a POST of an
-    ``EVALUATION_ROUTES`` path, or a round token that ``round_token_opens`` accepts; else None. For a service token,
-    the function stores the token's digest in the request under ``TOKEN_DIGEST``. For a round token, it stores the
-    claims under ``ROUND_CREDENTIAL``. Raises ``RequestStatusError`` with status 401 and code ``unauthenticated``
-    when the presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the request.
+    ``EVALUATION_ROUTES`` path, a round token that ``round_token_opens`` accepts, or a client token that
+    ``client_refusal`` accepts; else None. For a service token, the function stores the token's digest in the request
+    under ``TOKEN_DIGEST``. For a round token, it stores the claims under ``ROUND_CREDENTIAL``. For a client token,
+    it stores the claims under ``CLIENT_CREDENTIAL``. For a download signature, it sets ``SIGNED_DOWNLOAD_REQUEST``.
+    Raises ``RequestStatusError`` with status 401 when a ``ROUND_TOKEN_PREFIX`` credential fails verification or a
+    ``CLIENT_TOKEN_PREFIX`` credential is invalid or expired, and status 403 when a valid client token is refused by
+    ``client_refusal``.
     """
     credential = presented_credential(request)
     if credential is not None and accepted:
@@ -670,6 +692,7 @@ def request_authorized(
             if page_key_opens(request, accepted):
                 return Caller(principal="page", admin=False)
             if download_signature_opens(request, accepted):
+                request[SIGNED_DOWNLOAD_REQUEST] = True
                 return Caller(principal="download", admin=False)
             # A service token, not an evaluation one: the routes that hand out page links derive their key from it.
             request[TOKEN_DIGEST] = presented
@@ -678,13 +701,19 @@ def request_authorized(
 
 
 class BearerTokenAuthorizer(RequestAuthorizer):
-    """Authorize requests against service tokens, evaluation tokens, round tokens, page keys, and signed downloads.
+    """Authorize requests against service tokens, evaluation tokens, round tokens, client tokens, page keys, and
+    signed downloads.
 
     Values: ``accepted`` is a tuple of SHA-256 digests of the accepted service tokens, in the order of the sorted
-    tokens. ``evaluation_accepted`` is a
-    tuple of SHA-256 digests of the accepted evaluation tokens. No plaintext token is stored. When ``accepted`` is
-    empty, every request is authorized as ``Caller(principal="service", admin=True)`` and ``evaluation_accepted`` has
-    no effect.
+    tokens. ``evaluation_accepted`` is a tuple of SHA-256 digests of the accepted evaluation tokens. No plaintext
+    token is stored. When ``accepted`` is empty, every request is authorized as
+    ``Caller(principal="service", admin=True)`` and ``evaluation_accepted`` has no effect.
+
+    Never pass restricted end-user credentials to ``BearerTokenAuthorizer(tokens)``: its ``tokens`` are
+    service-token signing roots. Authenticate user credentials in a custom ``RequestAuthorizer`` subclass instead.
+    When deployment ``tokens`` are configured alongside ``BearerTokenAuthorizer`` or a subclass, those deployment
+    tokens are the sole signing root for Reef's scoped credentials (``reef-round.*``, ``reef-client.*``, evaluation
+    tokens, page keys, and signed downloads). Subclass bearer tokens outside ``tokens`` are never signing roots.
 
     Purpose: the default ``RequestAuthorizer`` used by ``create_authentication_middleware`` when a caller supplies no
     custom authorizer.
@@ -706,11 +735,22 @@ class BearerTokenAuthorizer(RequestAuthorizer):
         """Authorize ``request`` using the configured token digests and return the matching ``Caller``.
 
         Raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` when no credential opens the
-        request. ``route`` and ``target`` are accepted to satisfy ``RequestAuthorizer``; this authorizer checks each
-        scoped credential directly against the request.
+        request or a round or client token is invalid or expired, and status 403 with code ``forbidden`` when a valid
+        client token is refused by ``client_refusal``. ``route`` and ``target`` are accepted to satisfy
+        ``RequestAuthorizer``; this authorizer checks each scoped credential directly against the request unless
+        deployment service tokens are already the sole signing root (``DEPLOYMENT_SCOPED_ROOT``).
         """
         if not self.accepted:
             return Caller(principal="service", admin=True)
+        if request.get(DEPLOYMENT_SCOPED_ROOT, False):
+            # Deployment tokens are the sole signing root; match only raw bearer tokens here.
+            credential = presented_credential(request)
+            if credential is not None:
+                presented = token_digest(credential)
+                if constant_time_match(presented, self.accepted):
+                    request[TOKEN_DIGEST] = presented
+                    return Caller(principal="service", admin=True)
+            raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
         caller = request_authorized(request, self.accepted, self.evaluation_accepted)
         if caller is None:
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
@@ -731,21 +771,28 @@ def create_authentication_middleware(
     in :mod:`reef.core.http.errors`. With no ``tokens`` and no ``authorizer``,
     authentication is off and ``evaluation_tokens`` change nothing.
 
-    When an explicit ``authorizer`` is supplied (including
-    ``BearerTokenAuthorizer`` itself or a subclass), Reef verifies its own
-    HMAC-signed scoped credentials (``reef-round.*`` round tokens, evaluation
-    tokens, page keys, and signed downloads) before delegating other requests
-    to ``authorizer``. For ``BearerTokenAuthorizer`` (and subclasses), the
-    scoped check combines the middleware's configured digests with the
-    authorizer's own digests. Raw ``Authorization: Bearer <token>`` requests
-    for a configured token still fail ``authorizer.authorize`` if
-    ``authorizer`` excludes that token; only Reef HMAC-signed scoped
-    credentials pass ``scoped_credential_caller``. Reef signs page links and
-    download URLs for an admin ``Caller`` alone, with the first digest of
-    ``scoped_accepted`` (when ``TOKEN_DIGEST`` is unset). For a non-admin
-    ``Caller``, it removes ``TOKEN_DIGEST``, so the caller signs nothing.
+    When deployment ``tokens`` are configured alongside any custom
+    ``authorizer`` (including ``BearerTokenAuthorizer`` or a subclass), those
+    deployment tokens are the sole signing root for Reef's scoped credentials
+    (``reef-round.*``, ``reef-client.*``, evaluation tokens, page keys, and
+    signed downloads). Subclass bearer tokens outside ``tokens`` are never
+    signing roots. Never pass restricted end-user credentials to
+    ``BearerTokenAuthorizer(tokens)`` because its ``tokens`` are service-token
+    signing roots; authenticate user credentials in a custom
+    ``RequestAuthorizer`` subclass instead.
 
-    The middleware judges a request in this order:
+    Raw ``Authorization: Bearer <token>`` requests for a configured token still
+    fail ``authorizer.authorize`` if ``authorizer`` excludes that token; only
+    Reef HMAC-signed scoped credentials pass ``scoped_credential_caller``. Reef
+    signs page links and download URLs for an admin ``Caller`` alone, with the
+    first digest of ``tokens`` (when ``TOKEN_DIGEST`` is unset or outside
+    ``tokens``). For a non-admin ``Caller``, it removes ``TOKEN_DIGEST``, so
+    the caller signs nothing.
+
+    The middleware judges a request in this order. The first check that opens
+    the request lets it through; a request that no check opens gets 401
+    ``invalid service token``, or 403 when it presented a valid client token
+    outside its scope:
 
     1. A queue route (``QUEUE_ROUTES``) skips this middleware: its handler
        authenticates the deployment's queue credentials itself.
@@ -754,27 +801,31 @@ def create_authentication_middleware(
        receives ``Caller(principal="anonymous", admin=True)`` only when the
        default bearer authorizer runs with no tokens; otherwise ``admin=False``.
     3. For every other request, the middleware records ``AUTH_ENABLED`` on the
-       request. When an explicit ``authorizer`` is supplied (including
-       ``BearerTokenAuthorizer`` itself or a subclass), it calls
-       ``scoped_credential_caller`` first. For ``BearerTokenAuthorizer`` (and
-       subclasses), ``scoped_accepted`` and ``scoped_eval_accepted`` combine
-       the middleware's configured digests with the authorizer's own digests,
-       and ``signing_digest`` is the first digest of ``scoped_accepted``.
-       Otherwise, it uses the middleware's configured digests. A valid scoped
-       credential returns its non-admin ``Caller`` without calling
-       ``authorizer.authorize`` and without setting ``SIGNING_DIGEST``. An
-       invalid or expired ``reef-round.*`` token raises 401
-       ``unauthenticated`` without calling ``authorizer.authorize``.
+       request. When an explicit ``authorizer`` is supplied together with
+       deployment ``tokens``, or when ``authorizer`` is not a
+       ``BearerTokenAuthorizer``, the middleware calls
+       ``scoped_credential_caller`` first using the deployment tokens and
+       ``evaluation_tokens``. A valid scoped credential returns its non-admin
+       ``Caller`` without calling ``authorizer.authorize`` and without setting
+       ``SIGNING_DIGEST``. An invalid or expired ``reef-round.*`` token raises
+       401 ``unauthenticated`` without calling ``authorizer.authorize``. An
+       invalid or expired ``reef-client.*`` token raises 401, and a valid
+       client token refused by ``client_refusal`` raises 403 ``forbidden``.
+       When deployment ``tokens`` are configured, the middleware also sets
+       ``DEPLOYMENT_SCOPED_ROOT`` so ``BearerTokenAuthorizer`` and its
+       subclasses never treat their own tokens as scoped signing roots.
     4. Otherwise, it calls ``await authorizer.authorize(request, route, target)``.
        ``route`` is looked up from ``REGISTERED_ROUTES`` by resource and HTTP
        method (None for custom routes), and ``target`` comes from
        ``route.target`` (``RouteTarget(None, None)`` when ``route`` is None).
-       When an explicit ``authorizer`` is supplied, if a signing digest is
-       configured and ``authorize`` returns an admin ``Caller``, the middleware
-       records ``SIGNING_DIGEST`` on the request. For a non-admin ``Caller``,
-       it removes ``TOKEN_DIGEST``. A raised ``RequestStatusError`` is
-       translated with ``translate_model_error`` on model routes and
-       ``translate_error`` elsewhere.
+       When ``check_scoped_in_middleware`` runs, if ``caller`` is not admin or
+       ``TOKEN_DIGEST`` is not in the deployment digests, the middleware
+       removes ``TOKEN_DIGEST``. If deployment tokens are configured and
+       ``caller.admin`` is True, it records the first deployment digest under
+       ``SIGNING_DIGEST``. On the default path, it removes ``TOKEN_DIGEST`` for
+       any non-admin ``Caller``. A raised ``RequestStatusError`` is translated
+       with ``translate_model_error`` on model routes and ``translate_error``
+       elsewhere.
     5. The returned ``Caller`` is stored under ``CALLER``, and ``caller.admin``
        is mirrored under ``SERVICE_CREDENTIAL`` (``holds_service_token``).
 
@@ -800,22 +851,14 @@ def create_authentication_middleware(
         active: RequestAuthorizer = BearerTokenAuthorizer(sorted_tokens, evaluation_tokens=eval_tokens)
         unauthenticated_default = not accepted
         check_scoped_in_middleware = False
-        scoped_accepted: tuple[bytes, ...] = ()
-        scoped_eval_accepted: tuple[bytes, ...] = ()
         signing_digest: bytes | None = None
     else:
         active = authorizer
         unauthenticated_default = False
-        check_scoped_in_middleware = True
-        if isinstance(active, BearerTokenAuthorizer):
-            # Keep both deployment tokens (which workers and startup use for round and evaluation tokens)
-            # and the authorizer's own tokens (which it may sign links with via TOKEN_DIGEST).
-            scoped_accepted = tuple(dict.fromkeys((*accepted, *active.accepted)))
-            scoped_eval_accepted = tuple(dict.fromkeys((*evaluation_accepted, *active.evaluation_accepted)))
-        else:
-            scoped_accepted = accepted
-            scoped_eval_accepted = evaluation_accepted
-        signing_digest = scoped_accepted[0] if scoped_accepted else None
+        # Deployment service tokens (`accepted`) are the sole signing root for scoped credentials when configured.
+        # Subclass bearer tokens outside `accepted` are never promoted into scoped signing roots.
+        check_scoped_in_middleware = bool(accepted) or not isinstance(active, BearerTokenAuthorizer)
+        signing_digest = accepted[0] if accepted else None
 
     @web.middleware
     async def authenticate(request: web.Request, handler):
@@ -841,20 +884,23 @@ def create_authentication_middleware(
         )
         try:
             if check_scoped_in_middleware:
-                scoped = scoped_credential_caller(request, scoped_accepted, scoped_eval_accepted)
+                scoped = scoped_credential_caller(request, accepted, evaluation_accepted)
                 if scoped is not None:
                     caller = scoped
                 else:
+                    if signing_digest is not None:
+                        request[DEPLOYMENT_SCOPED_ROOT] = True
                     caller = await active.authorize(request, route, target)
+                    if not caller.admin or request.get(TOKEN_DIGEST) not in accepted:
+                        request.pop(TOKEN_DIGEST, None)
                     # A page key opens a whole scenario's pages and does not expire, and a signed URL skips the
                     # authorizer: sign them for an admin caller alone, as only a service token could before.
                     if signing_digest is not None and caller.admin:
                         request[SIGNING_DIGEST] = signing_digest
-                    if not caller.admin:
-                        # A subclass can accept a service token through the base class and then reduce the caller.
-                        request.pop(TOKEN_DIGEST, None)
             else:
                 caller = await active.authorize(request, route, target)
+                if not caller.admin:
+                    request.pop(TOKEN_DIGEST, None)
         except RequestStatusError as exc:
             # This middleware runs outside error translation, so it answers in the same form.
             answer = translate_model_error(exc) if model_route(request) else translate_error(exc)
@@ -892,6 +938,7 @@ __all__ = [
     "create_authentication_middleware",
     "download_signature",
     "evaluation_token_for",
+    "holds_download_signature",
     "holds_service_token",
     "is_signed_download",
     "normalize_tokens",

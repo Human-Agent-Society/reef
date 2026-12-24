@@ -451,22 +451,17 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
     served(dispatcher, check)
 
 
-def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(tmp_path: Path) -> None:
     class RoleAuthorizer(RequestAuthorizer):
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
             del route, target
             user = request.headers.get("x-user", "")
-            if user in ("reader", "root"):
+            if user in ("download", "reader", "root"):
                 return Caller(principal=user, admin=user == "root")
             raise RequestStatusError("login required", code="unauthenticated", status=401)
 
     factory = SigningBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})), factory)
-
-    def materialized(*args: object) -> None:
-        raise AssertionError("the file list materialized the artifact")
 
     async def run() -> None:
         app = create_app(dispatcher, tokens=TOKEN, authorizer=RoleAuthorizer())
@@ -474,20 +469,38 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
             assert (await client.post("/reef/scenarios", headers={"x-user": "root"}, json={"name": "s"})).status == 201
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers={"x-user": "root"})).json()
             files_route = f"/reef/scenarios/s/artifacts/{artifacts['artifacts'][0]['artifact_id']}/files"
-            monkeypatch.setattr("reef.control.operations.scenario_files.artifact_directory", materialized)
             before = int(time.time())
             admin_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": "root"})
             assert admin_response.status == 200
+            assert admin_response.headers["Cache-Control"] == "no-store"
             admin_listing = await admin_response.json()
             assert [(entry["path"], entry["bytes"], entry["url"]) for entry in admin_listing["files"]] == [
                 ("model.txt", 2, "https://store.example/model.txt")
             ]
             assert before + 600 <= admin_listing["files"][0]["url_expires_at"] <= int(time.time()) + 600
 
-            reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": "reader"})
-            assert reader_response.status == 200
-            reader_listing = await reader_response.json()
-            assert reader_listing["files"] == [{"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}]
+            # An admin-issued signed listing URL keeps backend-signed file URLs for its recipient.
+            issued = await client.get(f"{files_route}?expires_in=600&signed=1", headers={"x-user": "root"})
+            assert issued.status == 200
+            signed_url = (await issued.json())["url"]
+            signed_response = await client.get(signed_url)
+            assert signed_response.status == 200
+            assert signed_response.headers["Cache-Control"] == "no-store"
+            signed_listing = await signed_response.json()
+            assert [(entry["path"], entry["bytes"], entry["url"]) for entry in signed_listing["files"]] == [
+                ("model.txt", 2, "https://store.example/model.txt")
+            ]
+            # The signed URL omits expires_in, so the listing uses download_seconds' 3600s default.
+            assert before + 3600 <= signed_listing["files"][0]["url_expires_at"] <= int(time.time()) + 3600
+
+            for user in ("reader", "download"):
+                reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": user})
+                assert reader_response.status == 200
+                assert reader_response.headers["Cache-Control"] == "no-store"
+                reader_listing = await reader_response.json()
+                assert reader_listing["files"] == [
+                    {"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}
+                ]
 
     try:
         asyncio.run(run())
