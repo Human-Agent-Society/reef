@@ -43,8 +43,8 @@ from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
+from reef.deploy.server.startup import build_app as build_combined_app
 from reef.deploy.server.startup import (
-    build_app,
     build_artifact_backend,
     build_data_store,
     build_dispatcher,
@@ -59,13 +59,15 @@ from reef.deploy.server.startup_recipes import (
     deployment_objects,
     harness_components,
 )
-from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
+from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import KnownScenarios, RegisteredScenarios
+from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
 from reef.observability.factory import build_record_observer
+from reef.routing.lifecycle import LifecycleSettings
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -99,7 +101,7 @@ class ControlApp(ServiceApp):
         *,
         authorizer: RequestAuthorizer | None = None,
     ) -> web.Application:
-        return build_app(settings, environ=environ, components=frozenset({"control"}), authorizer=authorizer)
+        return build_combined_app(settings, environ=environ, components=frozenset({"control"}), authorizer=authorizer)
 
 
 class LazyRegisteredScenarios(KnownScenarios):
@@ -452,4 +454,36 @@ def build_service_app(
     return builder.build(settings, os.environ if environ is None else environ, authorizer=authorizer)
 
 
-__all__ = ["SERVICE_APPS", "ServiceApp", "build_service_app"]
+def build_app(
+    settings: ServiceSettings,
+    *,
+    service: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    inference_handler: InferenceHandler | None = None,
+    lifecycle: LifecycleSettings | None = None,
+    components: frozenset[str] | None = None,
+    authorizer: RequestAuthorizer | None = None,
+) -> web.Application:
+    """Build the combined Reef app or the app for one named service.
+
+    Pass the same service name as in ``reef serve --service``. Only a combined app
+    accepts a component selection, a borrowed inference handler or managed routing.
+    ``authorizer`` replaces the default bearer-token authorizer when given.
+    Add routes and middleware before startup. The app closes the resources it
+    opens when its runner cleans up, including after a failed startup.
+    """
+    if service is not None:
+        if components is not None or inference_handler is not None or lifecycle is not None:
+            raise ValueError("components, inference_handler and lifecycle require the combined app")
+        return build_service_app(service, settings, environ=environ, authorizer=authorizer)
+    return build_combined_app(
+        settings,
+        environ=environ,
+        inference_handler=inference_handler,
+        lifecycle=lifecycle,
+        components=ServiceSet.every().names if components is None else components,
+        authorizer=authorizer,
+    )
+
+
+__all__ = ["SERVICE_APPS", "ServiceApp", "build_app", "build_service_app"]
