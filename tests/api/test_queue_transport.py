@@ -8,6 +8,7 @@ import time
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from urllib.parse import quote
 
 import httpx
@@ -936,6 +937,38 @@ def test_cancel_allows_progress_but_still_validates_the_revision_and_allocation(
             assert response.status == 200, await response.text()
             assert (await response.json())["terminal_reason"] == "cancelled"
             assert local.read("jobs", "race").cancelled
+
+    asyncio.run(run())
+
+
+def test_a_replayed_claim_gives_no_lease_that_ended_while_the_item_was_read(tmp_path, monkeypatch):
+    async def run() -> None:
+        async with (
+            queue_server(tmp_path / "coordination", lease_seconds=60) as (server, local),
+            TestClient(server) as client,
+        ):
+            local.append(job())
+            claim = partial(
+                client.post,
+                "/internal/v1/training/jobs/claim",
+                headers=headers("training", "claim-once"),
+                json={"worker_id": "w", "backends": ["tinker"]},
+            )
+            async with claim() as first:
+                (assignment,) = (await first.json())["assignments"]
+            async with claim() as again:
+                (replayed,) = (await again.json())["assignments"]
+                assert replayed["lease"] == assignment["lease"]
+            read = local.read
+
+            def slow_read(queue: str, item_id: str):
+                item = read(queue, item_id)
+                monkeypatch.setattr(local.database, "current_time", lambda: time.time() + 61)
+                return item
+
+            monkeypatch.setattr(local, "read", slow_read)
+            async with claim() as late:
+                assert late.status == 409, await late.text()
 
     asyncio.run(run())
 

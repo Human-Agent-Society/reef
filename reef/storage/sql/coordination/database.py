@@ -13,16 +13,18 @@ of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 
 import sqlalchemy
 from sqlalchemy import URL, ColumnElement, MetaData, create_engine, func, insert, select, update
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
@@ -31,6 +33,11 @@ from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
 from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
+
+logger = logging.getLogger(__name__)
+
+#: How long the earlier sample of the server's time serves after a sample that failed.
+SAMPLE_RETRY_SECONDS = 5.0
 
 
 #: The counter row that numbers the changes of the work queues.
@@ -335,18 +342,24 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema.
 
     ``clock`` estimates the database server's clock, so the services on every host use the same time for the work items
-    (``current_time``). A transaction samples it when the last sample is due, with one more query.
+    (``current_time``). ``clock_engine`` gives the connection of each sample: a new one, outside the pool of
+    ``engine``, so a sample inside a transaction does not wait for a connection that another transaction holds.
+    ``clock_lock`` lets one thread sample while the others wait. ``next_sample_at`` is the earliest time of this
+    process's monotonic clock for the next sample, which a failed sample moves by ``SAMPLE_RETRY_SECONDS``.
     """
 
     def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
         validate_postgres_schema(schema)
         self.clock = HostClock()
+        self.clock_lock = Lock()
+        self.next_sample_at = 0.0
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
             self.engine: Engine | None = create_engine(
                 postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
             )
+            self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
         key = int.from_bytes(
@@ -368,6 +381,20 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         return True
 
     def current_time(self) -> float:
+        """The database server's time. The call samples it first when the last sample is due, so every thread compares
+        with a sample of the last ``SAMPLE_SECONDS``. A sample that fails, or that says too little (``HostClock.record``),
+        leaves the earlier one in use."""
+        if self.clock.due:
+            with self.clock_lock:
+                # Another thread can have sampled while this one waited.
+                if self.engine is not None and self.clock.due and time.monotonic() >= self.next_sample_at:
+                    try:
+                        with self.clock_engine.connect() as connection:
+                            self.sample_clock(connection)
+                    except SQLAlchemyError as error:
+                        logger.warning("could not read the time of the coordination database: %s", error)
+                    if self.clock.due:
+                        self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
         return self.clock.current_time()
 
     def sample_clock(self, connection: Connection) -> None:
@@ -389,8 +416,6 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 yield conn
             return
         with self.engine.begin() as connection:
-            if self.clock.due:
-                self.sample_clock(connection)
             yield connection
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:

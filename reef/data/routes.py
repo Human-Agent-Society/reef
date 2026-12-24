@@ -119,12 +119,12 @@ def read_task(
     }
 
 
-def attach_lease(value: dict[str, JsonValue], secret: str, *, now: float, replay_queue: WorkQueue | None) -> None:
+def attach_lease(value: dict[str, JsonValue], secret: str, queue: WorkQueue, *, replayed: bool) -> None:
     """Reconstruct a private credential from the token-free receipt only for its original principal. The lease must
-    hold at ``now``, a time of the queue."""
+    hold at the time of ``queue``. For a ``replayed`` receipt, that is the lease that ``queue`` stores now."""
     item = work_item(value)
-    if replay_queue is not None:
-        current = replay_queue.read(item.queue, item.id)
+    if replayed:
+        current = queue.read(item.queue, item.id)
         if current is None or (current.created_sequence, current.attempt_count, current.worker_id) != (
             item.created_sequence,
             item.attempt_count,
@@ -132,7 +132,7 @@ def attach_lease(value: dict[str, JsonValue], secret: str, *, now: float, replay
         ):
             raise WorkLeaseLostError("the original assignment no longer exists")
         item = current
-    if item.lease_expires_at is None or item.lease_expires_at <= now:
+    if item.lease_expires_at is None or item.lease_expires_at <= queue.current_time():
         raise WorkLeaseLostError("the original lease expired")
     value["lease"] = {**claim_for(item, secret), "expires_at": utc_time(item.lease_expires_at)}
 
@@ -145,23 +145,23 @@ def encode_response(value: dict[str, JsonValue]) -> bytes:
 
 
 def with_leases(
-    reply: dict[str, JsonValue], action: str, secret: str, *, now: float, replay_queue: WorkQueue | None
+    reply: dict[str, JsonValue], action: str, secret: str, queue: WorkQueue, *, replayed: bool
 ) -> dict[str, JsonValue]:
     """A copy of ``reply`` with the private lease of each assignment of a claim, or of a heartbeat.
 
-    Input: the token-free reply of ``action``, the caller's ``secret``, the queue's time ``now`` and, for a replayed receipt, the queue that
-    ``attach_lease`` checks the original assignment against. Output: a copy of ``reply``; for ``claims`` each
-    assignment, and for ``heartbeat`` the reply itself, carries its ``lease``. Other actions give an unchanged copy.
+    Input: the token-free reply of ``action``, the caller's ``secret``, the ``queue`` that holds the
+    assignments, and whether the reply is of a replayed receipt, whose assignments ``attach_lease`` checks again.
+    Output: a copy of ``reply``; for ``claims`` each assignment, and for ``heartbeat`` the reply itself, carries its ``lease``. Other actions give an unchanged copy.
     Failure: ``WorkLeaseLostError`` from ``attach_lease`` when an assignment or its lease is no longer current.
     """
     result = dict(reply)
     if action == "claims":
         assignments = [dict(entry) for entry in cast(list[dict[str, JsonValue]], reply["assignments"])]
         for assignment in assignments:
-            attach_lease(assignment, secret, now=now, replay_queue=replay_queue)
+            attach_lease(assignment, secret, queue, replayed=replayed)
         result["assignments"] = cast(list[JsonValue], assignments)
     elif action == "heartbeat":
-        attach_lease(result, secret, now=now, replay_queue=replay_queue)
+        attach_lease(result, secret, queue, replayed=replayed)
     return result
 
 
@@ -268,7 +268,7 @@ def mutation_receipt(
         reply = producer_operation(bound, name, item_id, action, role, body)
     # Budget the actual wire body, including private lease fields, while rollback is still possible.
     try:
-        encode_response(with_leases(reply, action, secret, now=bound.current_time(), replay_queue=None))
+        encode_response(with_leases(reply, action, secret, bound, replayed=False))
     except QueueResponseTooLargeError:
         assignments = cast(list[dict[str, JsonValue]], reply["assignments"]) if action == "claims" else []
         if len(assignments) == 1:
@@ -323,7 +323,7 @@ def queue_request(
         # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts. A heartbeat that
         # names a revision runs in the request transaction below, which keeps its check and its write together.
         reply = worker_operation(queue, name, item_id, action, body, secret)
-        result = with_leases(reply, action, secret, now=queue.current_time(), replay_queue=None)
+        result = with_leases(reply, action, secret, queue, replayed=False)
         return 200, encode_response(result)
 
     fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
@@ -370,7 +370,7 @@ def queue_request(
             else:
                 raise
     reply = cast(dict[str, JsonValue], receipt["body"])
-    result = with_leases(reply, action, secret, now=queue.current_time(), replay_queue=queue if replayed else None)
+    result = with_leases(reply, action, secret, queue, replayed=replayed)
     return cast(int, receipt["status"]), encode_response(result)
 
 

@@ -2,9 +2,11 @@
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from tests.support.queue_transport import queue_server, remote
 
 from reef.core.work.data import DATA_IMPORT_KIND
@@ -74,6 +76,36 @@ def test_a_claim_that_samples_the_clock_again_gets_a_whole_lease(postgres_config
         taken = queue.take("jobs", "w", ["job"])
         assert taken is not None and taken.lease_expires_at > queue.current_time()
         assert queue.start("jobs", "a", "w").state == "running"
+
+
+def test_a_due_clock_is_sampled_once_and_a_failed_sample_waits(postgres_config, monkeypatch):
+    url, schema = postgres_config
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
+        samples: list[float] = []
+        sample_clock = database.sample_clock
+
+        def counted(connection) -> None:
+            samples.append(time.monotonic())
+            sample_clock(connection)
+
+        def refused(connection) -> None:
+            samples.append(time.monotonic())
+            raise OperationalError("SELECT", {}, Exception("the server went away"))
+
+        started = time.monotonic() - 120
+        database.clock.record(started, started, time.time() - 3600)
+        monkeypatch.setattr(database, "sample_clock", refused)
+        # The earlier sample stays in use, and the next calls do not wait for a server that does not answer.
+        for _ in range(3):
+            assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
+        assert len(samples) == 1
+        monkeypatch.setattr(database, "sample_clock", counted)
+        database.next_sample_at = 0.0
+        # A thread that asks while a transaction of its own holds a connection does not need a second one of the pool.
+        with database.read(), ThreadPoolExecutor(8) as threads:
+            times = list(threads.map(lambda _: database.current_time(), range(8)))
+        assert times == pytest.approx([time.time()] * 8, abs=30)
+        assert len(samples) == 2
 
 
 def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):

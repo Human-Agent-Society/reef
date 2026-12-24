@@ -641,7 +641,13 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
         # The queue's clock is an hour ahead of this process's clock, which gives an evaluation its end.
         with monkeypatch.context() as patched:
             patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
-            patched.setattr(queue.database, "current_time", lambda: now + 3600)
+            # Only the sweep sees that time: a worker would find its lease expired.
+            sweeping = threading.get_ident()
+            patched.setattr(
+                queue.database,
+                "current_time",
+                lambda: now + 3600 if threading.get_ident() == sweeping else time.time(),
+            )
             sweeper.sweep()
         return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
 
