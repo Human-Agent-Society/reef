@@ -139,6 +139,7 @@ def test_a_new_scenario_has_its_activation_rule_from_the_first_write(start: Star
         (OWN_RULE, "one of always, never, evaluated"),
         ("never", "must be an object"),
         ({"module": "always", "config": {"kinds": []}}, "takes only review_kinds"),
+        ({"module": "always", "config": {"review_kinds": [[]]}}, "must be a list of node kind names"),
         (EVALUATED, "set artifact_evaluation"),
     ],
 )
@@ -183,7 +184,7 @@ def test_a_removal_stores_the_recipes_rule_and_clears_its_samples_settings_in_on
         changes = stored_changes(dispatcher, monkeypatch)
         assert update(dispatcher, {"recipe": None}) == (200, {"scenario": "math", "recipe": None})
         # One write: a stop before it leaves the recipe, and a stop after it leaves the rule.
-        assert changes == [ScenarioSettings(owner="math", activation=expected)]
+        assert changes == [ScenarioSettings(owner="math", activation=expected, activation_from_recipe=True)]
         assert dispatcher.settings.scenario_settings("math")["served"] == served
     with closing(start()) as restarted:
         settings = restarted.settings.scenario_settings("math")
@@ -206,7 +207,9 @@ def test_a_stop_after_the_stored_removal_leaves_the_rule(start: Start, monkeypat
         first.settings.set_recipe("math", None)
     first.close()
     with closing(start()) as restarted:
-        assert restarted.storage.read_settings("math") == ScenarioSettings(owner="math", activation=NEVER)
+        assert restarted.storage.read_settings("math") == ScenarioSettings(
+            owner="math", activation=NEVER, activation_from_recipe=True
+        )
         assert isinstance(restarted.lifecycle.registry.require("math").activation_rule, NeverActivate)
 
 
@@ -294,3 +297,22 @@ def test_a_removal_without_a_mounted_recipe_changes_nothing(start: Start, monkey
         status, answer = update(dispatcher, {"recipe": None, "activation": NEVER})
         assert (status, answer) == (200, {"scenario": "math", "recipe": None, "activation": NEVER})
         assert post(dispatcher, "/reef/scenarios/other/update", {"recipe": None})[0] == 404
+
+
+def test_a_later_recipe_replaces_the_rule_of_the_removed_one_and_not_the_rule_of_a_client(start: Start) -> None:
+    with closing(start()) as dispatcher:
+        mount(dispatcher, None)
+        assert update(dispatcher, {"recipe": None})[0] == 200
+        # Another setting leaves the kept rule what it is.
+        assert update(dispatcher, {"artifact_evaluation": None})[0] == 200
+    recipe = {"implementation": POLICY, "activation": {"module": "never"}}
+    with closing(start()) as restarted:
+        assert restarted.settings.scenario_settings("math")["effective_activation"] == ALWAYS
+        assert update(restarted, {"recipe": recipe})[0] == 200
+        settings = restarted.settings.scenario_settings("math")
+        assert (settings["activation"], settings["effective_activation"]) == (None, NEVER)
+        # A client that gives the kept rule makes it the scenario's own.
+        assert update(restarted, {"recipe": None})[0] == 200
+        assert update(restarted, {"activation": NEVER})[0] == 200
+        assert update(restarted, {"recipe": {"implementation": POLICY}})[0] == 200
+        assert restarted.settings.scenario_settings("math")["effective_activation"] == NEVER

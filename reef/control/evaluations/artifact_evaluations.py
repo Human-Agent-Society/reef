@@ -433,6 +433,7 @@ class ArtifactEvaluations:
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),
+                from_recipe=stored.activation_from_recipe and "activation" not in changes,
             )
         changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
         return {key: changed[key] for key in changed if key in changes}

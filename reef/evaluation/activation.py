@@ -58,7 +58,7 @@ class AlwaysActivate(ActivationRule):
         if unknown:
             raise PluginConfigError(f"the always activation takes only review_kinds, not {unknown}")
         kinds = config.get("review_kinds", [])
-        if isinstance(kinds, str) or not isinstance(kinds, list):
+        if not isinstance(kinds, list) or not all(isinstance(kind, str) for kind in kinds):
             raise PluginConfigError("activation.config.review_kinds must be a list of node kind names")
         try:
             return cls(frozenset(kinds))

@@ -154,12 +154,14 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         *,
         artifact_evaluation: Mapping[str, object] | None,
         activation: object,
+        from_recipe: bool = False,
     ) -> Mapping[str, object] | None:
         """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
 
         ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
         ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
-        deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
+        deployment's rule. ``from_recipe`` is ``ScenarioSettings.activation_from_recipe``: true only when a caller
+        repeats a stored rule that has it. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
         no built-in rule, and for a changed ``activation`` that ``check_rule_can_activate`` refuses, such as None
         over such a rule of the recipe. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
         ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
@@ -174,6 +176,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 stored,
                 artifact_evaluation=artifact_evaluation,
                 activation=stored_activation,
+                activation_from_recipe=from_recipe,
             )
             rule = self.changed_rule(scenario, stored, settings)
             registry.storage.write_settings(scenario, settings)
@@ -258,7 +261,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         - no ``recipe``, and no ``samples_config``, which sets the samples class of the recipe;
         - the ``activation`` of ``changes``, checked as ``set_evaluation_and_activation`` does; without one, the
           scenario's own rule, else the rule of the recipe (``ScenarioRegistry.activation_without_recipe``), so the
-          scenario goes on with the rule that it had;
+          scenario goes on with the rule that it had, until it mounts another recipe;
         - the ``artifact_evaluation`` of ``changes``, the checked settings as JSON or None, when it holds one.
 
         A scenario that mounts no recipe only gets ``changes`` (``set_evaluation_and_activation``). Return ``recipe``
@@ -278,6 +281,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                         scenario,
                         artifact_evaluation=changes.get("artifact_evaluation", stored.artifact_evaluation),
                         activation=changes.get("activation", stored.activation),
+                        from_recipe=stored.activation_from_recipe and "activation" not in changes,
                     )
             else:
                 settings = replace(
@@ -290,6 +294,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                         if "activation" in changes
                         else registry.activation_without_recipe(scenario, stored)
                     ),
+                    activation_from_recipe="activation" not in changes and stored.activation is None,
                 )
                 if changes:
                     self.changed_rule(scenario, stored, settings)

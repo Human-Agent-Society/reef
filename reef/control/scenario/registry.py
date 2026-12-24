@@ -597,7 +597,8 @@ class ScenarioRegistry:
 
     def set_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Scenario:
         """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
-        so that it runs that recipe. ``DispatcherSettings.remove_recipe`` unmounts it.
+        so that it runs that recipe. ``DispatcherSettings.remove_recipe`` unmounts it. The activation rule of the
+        recipe applies unless a client gave the scenario its own (``ScenarioSettings.activation_from_recipe``).
 
         The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
         goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the
@@ -618,7 +619,11 @@ class ScenarioRegistry:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             self.check_recipe(scenario, recipe)
             settings = self.storage.read_settings(scenario)
-            return self.replace_recipe(scenario, settings, replace(settings, recipe=recipe))
+            changed = replace(settings, recipe=recipe)
+            if settings.activation_from_recipe:
+                # The rule of the recipe that the scenario mounted before gives way to the rule of this one.
+                changed = replace(changed, activation=None, activation_from_recipe=False)
+            return self.replace_recipe(scenario, settings, changed)
 
     def replace_recipe(self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings) -> Scenario:
         """Store ``changed`` in place of ``settings``, the stored settings of an existing scenario, in one write, and
