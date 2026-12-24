@@ -23,7 +23,7 @@ from sqlalchemy import (
     Integer,
     MetaData,
     PrimaryKeyConstraint,
-    Select,
+    SelectBase,
     String,
     Table,
     Text,
@@ -102,7 +102,7 @@ def ready_item(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]
     )
 
 
-def backlog_view_query(item: Table) -> Select[tuple[str, int, int, int, float | None]]:
+def backlog_view_query(item: Table) -> SelectBase:
     """The query of ``BACKLOG_VIEW``: one row for each queue of ``item`` that has an open item.
 
     The columns are ``queue`` and the fields of ``WorkBacklog`` for all scenarios and kinds of the queue, at the time
