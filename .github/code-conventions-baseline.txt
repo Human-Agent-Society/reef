@@ -208,7 +208,7 @@ broad-except|reef/harness/runners/native/graph_loop.py|1
 broad-except|reef/harness/runners/native/sandboxed.py|1
 broad-except|reef/harness/runners/native/serve.py|2
 broad-except|reef/harness/runs/model_binding.py|1
-broad-except|reef/inference/api/service.py|1
+broad-except|reef/inference/api/stream_relay.py|1
 broad-except|reef/inference/dialects.py|1
 broad-except|reef/inference/engine_groups.py|1
 broad-except|reef/inference/engines/control.py|1
