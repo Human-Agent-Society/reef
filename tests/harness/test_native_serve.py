@@ -1035,6 +1035,56 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
         with pytest.raises(ServeError, match="predates this process"):
             server.turn("two", "abc123", dest)
 
+        def full_log(type_: str, data: Any) -> None:
+            raise OSError("No space left on device")
+
+        # So does a log that cannot take the failure of the drain.
+        server._log.write = full_log  # type: ignore[method-assign]
+        with pytest.raises(ServeError, match="predates this process"):
+            server.turn("three", "abc123", dest)
+
+
+@pytest.mark.parametrize("failing", ["install", "log"])
+def test_a_mount_that_landed_answers_so_when_a_later_write_fails(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        events: list[tuple[str, Any]] = []
+
+        def full_disk(*args: Any) -> None:
+            raise OSError("No space left on device")
+
+        if failing == "install":
+            monkeypatch.setattr(server, "_install", full_disk)
+            monkeypatch.setattr(server._log, "write", lambda type_, data: events.append((type_, data)))
+        else:
+            monkeypatch.setattr(server._log, "write", full_disk)
+        assert server.mount("r2") == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert server.artifact_id == "r2"
+        if failing == "install":
+            [mounted] = [data for type_, data in events if type_ == "harness/mount"]
+            assert mounted["install_error"] == "No space left on device"
+
+
+def test_a_turn_ends_when_the_trial_cleanup_cannot_write(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    dest = pulled_tree(tmp_path, reef, "r1")
+    with running(dest, follow="pinned") as server:
+
+        def full_disk() -> None:
+            raise OSError("No space left on device")
+
+        with monkeypatch.context() as failing:
+            failing.setattr(server, "_unmount_trial", full_disk)
+            with pytest.raises(OSError, match="No space left"):
+                server.turn("one", None, dest)
+        assert server._current is None
+        assert server.turn("two", None, dest)["exit"] == 0
+
 
 def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
     tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch

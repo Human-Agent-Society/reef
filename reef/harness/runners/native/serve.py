@@ -410,8 +410,9 @@ class Server(ServeState, ArtifactUpdateListener):
             lost_head = None
             if self._failed_generation == self._next_generation:
                 lost_head, self._replaced_head = self._replaced_head, None
-        if lost_head is not None:
-            self._watch.forget(lost_head)
+            if lost_head is not None:
+                # Under the lock, so that no newer mount lands before the watch forgets the head.
+                self._watch.forget(lost_head)
         pending.settle(result)
 
     def _log_mount_failure(self, artifact_id: str | None, source: str, error: Exception) -> None:
@@ -653,6 +654,13 @@ class Server(ServeState, ArtifactUpdateListener):
         extra: Mapping[str, Any] | None = None,
         generation: int | None = None,
     ) -> None:
+        """Make ``host`` the current host, with ``tree`` built into ``directory``; the other values are those of
+        ``_mount``.
+
+        The mount holds as soon as the host is replaced, so an ``OSError`` of the later writes does not fail it.
+        When the tree is not stored for the next start, the mount event has the error as ``install_error``.
+        """
+        install_error: str | None = None
         if source == "try":
             self.mounts.enter_trial(host, directory, tree)
         else:
@@ -670,17 +678,22 @@ class Server(ServeState, ArtifactUpdateListener):
                 self._proxy.tags.pop("artifact_id", None)
             self._watch.mounted(artifact_id)
             if manifest is not None:
-                self._install(tree, manifest)
-        self._log.write(
-            "harness/mount",
-            {
-                "artifact_id": artifact_id,
-                "parent_artifact_id": parent_artifact_id,
-                "source": source,
-                "files": len(tree.files),
-                **(extra or {}),
-            },
-        )
+                try:
+                    self._install(tree, manifest)
+                except OSError as exc:
+                    install_error = str(exc)
+        with contextlib.suppress(OSError):
+            self._log.write(
+                "harness/mount",
+                {
+                    "artifact_id": artifact_id,
+                    "parent_artifact_id": parent_artifact_id,
+                    "source": source,
+                    "files": len(tree.files),
+                    **({} if install_error is None else {"install_error": install_error}),
+                    **(extra or {}),
+                },
+            )
 
     def build_host(self, tree: HarnessTree) -> tuple[NativeHost, Path]:
         """Build a candidate host without replacing the current mount."""
@@ -821,13 +834,15 @@ class Server(ServeState, ArtifactUpdateListener):
                     session.write("turn/end", {"turn": turn_number, "reason": {"kind": "error", "error": failure}})
                     result = {"exit": 1, "session": conversation.id, "turn": turn_number, "text": ""}
                 finally:
-                    self._unmount_trial()
-                    if conversation.loop is not None:
-                        conversation.loop.open.clear()
-                    self._log.bind(None)
-                    self._current = None
-                    session.close()
-                    self._drain_pending()
+                    try:
+                        self._unmount_trial()
+                    finally:
+                        if conversation.loop is not None:
+                            conversation.loop.open.clear()
+                        self._log.bind(None)
+                        self._current = None
+                        session.close()
+                        self._drain_pending()
                 # The receipts of the model calls this turn made on the served tree, so its caller reports feedback
                 # against them; a trial's calls answered another tree and carry the trial tag.
                 result["receipts"] = [
@@ -841,7 +856,10 @@ class Server(ServeState, ArtifactUpdateListener):
             try:
                 self._drain_if_idle()
             except Exception as exc:
-                self._log.write("harness/mount-failed", {"source": "release", "error": f"{type(exc).__name__}: {exc}"})
+                with contextlib.suppress(OSError):
+                    self._log.write(
+                        "harness/mount-failed", {"source": "release", "error": f"{type(exc).__name__}: {exc}"}
+                    )
             raise
         self._drain_if_idle()
         return result
