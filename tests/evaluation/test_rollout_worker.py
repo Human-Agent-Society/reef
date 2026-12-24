@@ -418,6 +418,25 @@ def test_a_preparer_that_changes_more_than_the_harness_fails_the_rollout_for_goo
 
 
 @pytest.mark.unit
+def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_good(tmp_path):
+    class SelectionEditor(RolloutPreparer):
+        @contextmanager
+        def prepare(self, rollout, attempt):
+            rollout.selection["weights"]["model"] = "other"
+            yield PreparedRollout(rollout)
+
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=SelectionEditor(),
+    )
+    with pytest.raises(ItemFailedError, match="changed more than the harness"):
+        worker.score(replace(rollout(), selection={"weights": {"model": "a"}}), threading.Event(), 1)
+
+
+@pytest.mark.unit
 def test_a_prepared_harness_keeps_the_calls_and_the_payload_on_the_queued_rollout(tmp_path):
     preparer = RecordingPreparer({"agent": {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}})
     with scripted_provider([ANSWER]) as (url, _):

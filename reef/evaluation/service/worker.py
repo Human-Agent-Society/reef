@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import errno
 import json
 import logging
@@ -554,9 +555,11 @@ class EvaluationRolloutWorker(QueueWorker):
             if self.rollout_preparer is None:
                 prepared = PreparedRollout(rollout)
             else:
-                prepared = resources.enter_context(self.rollout_preparer.prepare(rollout, attempt))
                 no_harness = {"agent": None, "tree": None}
-                if {**prepared.rollout.to_json(), **no_harness} != {**rollout.to_json(), **no_harness}:
+                # A copy: the preparer can change the values of the rollout's mappings in place.
+                queued_fields = copy.deepcopy({**rollout.to_json(), **no_harness})
+                prepared = resources.enter_context(self.rollout_preparer.prepare(rollout, attempt))
+                if {**prepared.rollout.to_json(), **no_harness} != queued_fields:
                     raise ItemFailedError("the rollout preparer changed more than the harness of the rollout")
             rollout = prepared.rollout
             # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
