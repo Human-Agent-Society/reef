@@ -290,8 +290,8 @@ class RecordLink:
 class IndexedCall:
     """One call of a ``TrajectoryIndex``: its arrival order, parent, entry count, list hash and reply, whether a later
     call continued it (a child with more entries), whether a later call retried it (a child with as many), and the
-    first child that did either (``next_call``). ``child_count`` is the number of calls that the index holds with this
-    call as their parent."""
+    first child that did either (``next_call``). ``child_count``, zero or more, is the number of calls that the index
+    holds with this call as their parent."""
 
     sequence: int
     parent: str | None
@@ -303,6 +303,10 @@ class IndexedCall:
     retried: bool = False
     next_call: str | None = None
     child_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.child_count < 0:
+            raise ValueError("an indexed call's child_count is a non-negative int")
 
 
 @dataclass
