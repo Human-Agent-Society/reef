@@ -451,38 +451,52 @@ def set_trajectories(
     (``ValueError``) leaves no trace.
 
     It holds the calls of ``SET_READ_RECORDS`` records at a time: each call holds its whole conversation, so the calls
-    of a full request can be larger than memory. It takes the scenario's lock only for the reads of each group."""
+    of a full request can be larger than memory. ``group_trajectories`` reads each group, so the calls of one group
+    are no longer referenced when the next group is read."""
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
     skipped: list[str] = []
     for group in batched(record_ids, SET_READ_RECORDS):
-        with dispatcher.lifecycle.access.locked(scenario) as current:
-            available, paths = set_calls(current.records, scenario, group, chosen)
-        for record_id in group:
-            if record_id not in paths:
-                # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
-                skipped.append(record_id)
-                continue
-            record = available[record_id]
-            choice = chosen.get(record_id, RecordChoice())
-            given: list[Mapping[str, Any]] = []
-            if choice.calls is not None:
-                called = called_trajectory(available, record, choice.calls)
-                if called is not None:
-                    given.append(called)
-            # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
-            elif all(calls and all(call in available for call in calls) for calls in paths[record_id]):
-                for calls in paths[record_id]:
-                    inferences = tuple(available[call] for call in calls)
-                    if record.request_type is RequestType.REPORT:
-                        given.append(reported_trajectory(record, inferences))
-                        continue
-                    sample = make_trajectory(inferences, None)
-                    given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
-            if not given:
-                skipped.append(record_id)
-                continue
-            for index, trajectory in enumerate(given):
-                trajectories.append((f"{record_id}.{index}", choice.applied(trajectory), choice.group))
+        given, group_skipped = group_trajectories(dispatcher, scenario, group, chosen)
+        trajectories.extend(given)
+        skipped.extend(group_skipped)
+    return trajectories, skipped
+
+
+def group_trajectories(
+    dispatcher: Dispatcher, scenario: str, group: Sequence[str], chosen: Mapping[str, RecordChoice]
+) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
+    """``set_trajectories`` for the records ``group``, in their order. It takes the scenario's lock only for the
+    reads."""
+    trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
+    skipped: list[str] = []
+    with dispatcher.lifecycle.access.locked(scenario) as current:
+        available, paths = set_calls(current.records, scenario, group, chosen)
+    for record_id in group:
+        if record_id not in paths:
+            # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
+            skipped.append(record_id)
+            continue
+        record = available[record_id]
+        choice = chosen.get(record_id, RecordChoice())
+        given: list[Mapping[str, Any]] = []
+        if choice.calls is not None:
+            called = called_trajectory(available, record, choice.calls)
+            if called is not None:
+                given.append(called)
+        # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
+        elif all(calls and all(call in available for call in calls) for calls in paths[record_id]):
+            for calls in paths[record_id]:
+                inferences = tuple(available[call] for call in calls)
+                if record.request_type is RequestType.REPORT:
+                    given.append(reported_trajectory(record, inferences))
+                    continue
+                sample = make_trajectory(inferences, None)
+                given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
+        if not given:
+            skipped.append(record_id)
+            continue
+        for index, trajectory in enumerate(given):
+            trajectories.append((f"{record_id}.{index}", choice.applied(trajectory), choice.group))
     return trajectories, skipped
 
 

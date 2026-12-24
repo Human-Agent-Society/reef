@@ -57,6 +57,7 @@ from reef.storage.data.sets import (
     SetRevisionConflictError,
     StoredSet,
 )
+from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
@@ -3573,6 +3574,24 @@ def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monke
         store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
         assert store.benchmark_counts("acme", ["b1", "b2", "missing"]) == {"b1": 1, "b2": 2, "missing": 0}
         assert store.collection_task_counts("acme", {"all": ["b1", "b2"], "empty": []}) == {"all": 2, "empty": 0}
+        # The counts of a collection's benchmarks and its distinct task count come from one read, so they agree.
+        transaction = store.holds.database.transaction
+        reads = 0
+
+        def counted_transaction(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            return transaction(*args, **kwargs)
+
+        monkeypatch.setattr(store.holds.database, "transaction", counted_transaction)
+        assert store.collection_counts("acme", ["b1", "b2", "missing"]) == ({"b1": 1, "b2": 2, "missing": 0}, 2)
+        assert store.collection_counts("acme", []) == ({}, 0)
+        assert reads == 2
+        monkeypatch.setattr(store.holds.database, "transaction", transaction)
+        assert DataStore.collection_counts(store, "acme", ["b1", "b2", "missing"]) == (
+            {"b1": 1, "b2": 2, "missing": 0},
+            2,
+        )
         store.task_collections.write("acme", TaskCollection("col", ("b1",), (), "task"), allow_new_benchmarks=True)
         store.holds.hold("acme", "s-eval", "collection", "col", "eval")
         store.holds.hold("acme", "s-train", "collection", "col", "train")

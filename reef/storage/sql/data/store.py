@@ -228,6 +228,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
         return self.holds.collection_task_counts(owner, collections)
 
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        return self.holds.collection_counts(owner, benchmarks)
+
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
 

@@ -255,6 +255,14 @@ class ItemSets(ScenarioHolds):
         with self.database.transaction(read_only=True) as connection:
             return {name: self.collection_count(connection, owner, names) for name, names in collections.items()}
 
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        """``DataStore.collection_counts``: ``set_counts`` and ``collection_count`` in one read-only snapshot."""
+        check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            counts = self.set_counts(connection, owner, "benchmark", benchmarks)
+            total = self.collection_count(connection, owner, benchmarks)
+        return {benchmark: counts.get(benchmark, 0) for benchmark in benchmarks}, total
+
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""
         return self.set_counts(connection, owner, kind, [name]).get(name, 0)

@@ -105,8 +105,7 @@ def read_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]:
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     benchmarks = collection_benchmarks(stored, name)
-    benchmark_counts = store.benchmark_counts(owner, benchmarks)
-    total = store.collection_task_counts(owner, {name: benchmarks})[name]
+    benchmark_counts, total = store.collection_counts(owner, benchmarks)
     return {
         "owner": owner,
         **stored[name].to_json(),

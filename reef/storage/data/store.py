@@ -385,6 +385,16 @@ class DataStore(ABC):
             for name, names in collections.items()
         }
 
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        """The task count of each benchmark of ``benchmarks`` (0 for a benchmark without tasks), and the number of
+        distinct tasks across them, read from one state of the store, so that the two agree."""
+        check_owner(owner)
+        found = self.benchmark_item_ids(owner, benchmarks)
+        return (
+            {benchmark: len(found[benchmark]) for benchmark in benchmarks},
+            len({item_id for item_ids in found.values() for item_id in item_ids}),
+        )
+
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         """Map each requested benchmark to the IDs of its current task items, in the order of their sequences.
 
