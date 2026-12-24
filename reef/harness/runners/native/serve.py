@@ -192,7 +192,7 @@ class Server(ServeState, ArtifactUpdateListener):
         self._deadline = 0.0
         self._turn_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self.preparations_ended = threading.Condition(self._state_lock)
+        self.prepare_cond = threading.Condition(self._state_lock)
         self._stopped = threading.Event()
         self._started = False
         self._log: EventLog
@@ -329,8 +329,8 @@ class Server(ServeState, ArtifactUpdateListener):
             self.socket_path.unlink(missing_ok=True)
         if hasattr(self, "_watch"):
             self._watch.stop()
-        with self.preparations_ended:
-            self.preparations_ended.wait_for(lambda: self.preparing_count == 0)
+        with self.prepare_cond:
+            self.prepare_cond.wait_for(lambda: self.preparing_count == 0)
         with self._turn_lock:
             self.mounts.clear()
         if hasattr(self, "_proxy"):
@@ -556,10 +556,10 @@ class Server(ServeState, ArtifactUpdateListener):
                     finally:
                         self._turn_lock.release()
             finally:
-                with self.preparations_ended:
+                with self.prepare_cond:
                     self.preparing_count -= 1
                     if self.preparing_count == 0:
-                        self.preparations_ended.notify_all()
+                        self.prepare_cond.notify_all()
             if not drain_again:
                 return
 
@@ -735,7 +735,7 @@ class Server(ServeState, ArtifactUpdateListener):
         if installed and installed.get("tree_checksum") is None:
             installed_tree = read_source(self.dest)
             if installed_tree is not None:
-                self.write_mount_record({**installed, "tree_checksum": installed_tree.checksum()}).replace(
+                self.write_record({**installed, "tree_checksum": installed_tree.checksum()}).replace(
                     self.dest / HARNESS_SNAPSHOT_FILE
                 )
         record = {
@@ -745,12 +745,12 @@ class Server(ServeState, ArtifactUpdateListener):
             "tree_checksum": tree.checksum(),
         }
         # Both are written in full first, so a full disk does not leave a new source under the name of the old artifact.
-        staged_record = self.write_mount_record(record)
+        staged_record = self.write_record(record)
         shutil.rmtree(self.dest / SOURCE_DIR, ignore_errors=True)
         staging.rename(self.dest / SOURCE_DIR)
         staged_record.replace(self.dest / HARNESS_SNAPSHOT_FILE)
 
-    def write_mount_record(self, record: Mapping[str, Any]) -> Path:
+    def write_record(self, record: Mapping[str, Any]) -> Path:
         """Write ``record`` in full beside the snapshot file, and return the path that the caller renames onto it."""
         staged_record = self.dest / f"{HARNESS_SNAPSHOT_FILE}.part"
         staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -903,7 +903,7 @@ class Server(ServeState, ArtifactUpdateListener):
                     self._log.write(
                         "harness/mount-failed", {"source": "release", "error": f"{type(exc).__name__}: {exc}"}
                     )
-                raise turn_error from turn_error.__cause__
+                raise turn_error from None
             raise
         self._drain_if_idle()
         return result

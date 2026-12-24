@@ -755,3 +755,15 @@ def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:
     tags.append("changed")
     assert created.metadata == {"tags": ["math"]}
     assert created.digest == original_digest
+
+
+def test_a_change_to_the_document_of_a_task_does_not_change_the_task(tmp_path: Path) -> None:
+    created = task(config={"verifier": {"timeout_sec": 60}}, metadata={"tags": ["math"]})
+    document = created.document()
+    metadata, config = document["metadata"], document["config"]
+    assert isinstance(metadata, dict) and isinstance(config, dict)
+    metadata["tags"].append("changed")
+    config["verifier"]["timeout_sec"] = 1
+    assert created.metadata == {"tags": ["math"]} and created.config == {"verifier": {"timeout_sec": 60}}
+    write_harbor_task(created, tmp_path)
+    assert read_harbor_task(tmp_path / created.name).digest == created.digest
