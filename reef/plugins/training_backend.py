@@ -7,10 +7,12 @@ reads the options of the backend and says which component and which serving the 
 the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``,
 ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory
 holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the
-task file store by ``job_tasks``. These reads need no data store.
+task file store by ``job_tasks``. These reads need no data store. ``rendered_job_data`` renders the trajectories of a
+job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders one trajectory.
+``TokenizerChatTemplate`` is the template of a Hugging Face tokenizer.
 
-The base classes of this kind: ``TrainingComponent``, ``TrainingComponentFactory``, ``TrainingBackendFacts``,
-``TrainingDeployment``.
+The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``TrainingComponentFactory``,
+``TrainingBackendFacts``, ``TrainingDeployment``.
 """
 
 from reef.artifact.artifact import (
@@ -39,11 +41,14 @@ from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchan
 from reef.core.trajectory.index import trajectory_calls
 from reef.core.trajectory.payloads import atif_agent
 from reef.core.trajectory.rendering import (
+    ChatTemplate,
+    RenderedTrajectory,
     TeacherRequest,
     TokenizerChatTemplate,
     flatten_content,
     normalize_tool_call,
     recorded_template_arguments,
+    render_trajectory,
     rendered_job_data,
     trained_turns,
     trajectory_tools,
@@ -119,6 +124,7 @@ __all__ = [
     "ArtifactRepository",
     "ArtifactSourceError",
     "ArtifactValidator",
+    "ChatTemplate",
     "ComponentEntry",
     "ComponentSpec",
     "ConfiguredFactory",
@@ -138,6 +144,7 @@ __all__ = [
     "JobStatus",
     "JobTask",
     "Message",
+    "RenderedTrajectory",
     "RootSource",
     "SaveRoot",
     "SavedCheckpoint",
@@ -175,6 +182,7 @@ __all__ = [
     "primary_reward",
     "read_job_data",
     "recorded_template_arguments",
+    "render_trajectory",
     "rendered_job_data",
     "saved_rollout_id",
     "single_job_arguments",
