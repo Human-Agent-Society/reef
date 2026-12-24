@@ -544,7 +544,8 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     items = touched_items(store, owner, [item_id])
     check_deletes(data, owner, items)
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    store.delete(owner, item_id)
+    if not store.delete(owner, item_id):
+        raise ItemNotFoundError(f"another write deleted or replaced item {item_id!r} of {owner!r}")
     synced = sync_touched(data, owner, touched)
     return {"owner": owner, "id": item_id, "deleted": True, "synced": synced}
 

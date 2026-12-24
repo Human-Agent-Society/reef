@@ -8,7 +8,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from concurrent.futures import wait
 from contextlib import closing
 from dataclasses import asdict, replace
 
@@ -288,8 +287,9 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
 
             def delete_after_successor(connection, owner, rows):
                 jobs.append(pool.submit(successor))
-                # On PostgreSQL, the other writer ends here. SQLite makes it wait for this transaction.
-                wait([jobs[0]], timeout=1)
+                # SQLite makes the other writer wait for this transaction.
+                if not isinstance(writer, SQLiteDataStore):
+                    jobs[0].result(timeout=30)
                 delete_rows(connection, owner, rows)
 
             monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
@@ -297,6 +297,32 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
             jobs[0].result(timeout=30)
         assert other.read("acme", "old").metadata["kind"] == "task"
         assert other.read("acme", "new") is not None
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_delete_reports_an_item_that_another_write_replaced(open_durable_store, monkeypatch, bulk):
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
+        if isinstance(writer, SQLiteDataStore):
+            pytest.skip("SQLite runs one write transaction at a time")
+        writer.create("acme", [trajectory("a"), trajectory("b")])
+        deletes = writer.item_writes.item_deletes
+        delete_rows = deletes.delete_rows
+
+        def delete_after_successor(connection, owner, rows):
+            monkeypatch.undo()
+            other.delete("acme", "a")
+            other.create("acme", [trajectory("a", "successor")])
+            return delete_rows(connection, owner, rows)
+
+        monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
+        if bulk:
+            with pytest.raises(ItemNotFoundError, match="replaced item 'a'"):
+                writer.delete_many("acme", ["a", "b"])
+        else:
+            assert writer.delete("acme", "a") is False
+        # The successor stays, and a refused request deletes nothing.
+        assert other.read("acme", "a").content["steps"][0]["message"] == "successor"
+        assert other.read("acme", "b") is not None
 
 
 def test_concurrent_deletes_of_the_same_items_both_end(open_durable_store):
