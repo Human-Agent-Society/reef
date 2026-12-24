@@ -3431,7 +3431,8 @@ def test_a_sqlite_read_gets_a_connection_beside_threads_that_read_without_a_paus
 
 
 def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
-    # The read takes its snapshot while it holds ``read_start``, so no read gets one while a write empties the WAL.
+    # The block of a read starts with its snapshot, so a write that commits in the block is not visible to it. This
+    # test does not observe ``read_start``: ``read_connection`` takes the snapshot while it holds that lock.
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
         count = select(func.count()).select_from(store.items_table)
         with store.transaction(read_only=True) as connection:
