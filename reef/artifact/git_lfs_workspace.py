@@ -109,10 +109,14 @@ class LocalLFSObjects:
         """Hold the lock shared and add one byte to the write log, for a write that makes a ref reference LFS
         objects: a push that uploads them or finds them uploaded, or a commit of trees that another ref holds."""
         # Reef imports on platforms without fcntl; a local repository needs it.
-        import fcntl
+        try:
+            import fcntl
+        except ImportError:  # Windows: no flock; the write-count log below is the guard.
+            fcntl = None
 
         with open(self.repository / OBJECTS_LOCK_FILE, "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_SH)
             with open(self.repository / OBJECTS_WRITES_FILE, "ab") as writes:
                 writes.write(b".")
             yield
@@ -120,7 +124,11 @@ class LocalLFSObjects:
     @contextmanager
     def exclusive(self) -> Iterator[bool]:
         """Hold the lock exclusive and yield True when no write holds it now; else yield False at once."""
-        import fcntl
+        try:
+            import fcntl
+        except ImportError:  # Windows: no flock; report not-idle so reclaim no-ops instead of risking a delete.
+            yield False
+            return
 
         with open(self.repository / OBJECTS_LOCK_FILE, "a") as lock:
             try:

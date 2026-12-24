@@ -85,6 +85,11 @@ def mkdir_durable(path: Path) -> None:
 
 def fsync_dir(path: Path) -> None:
     """Flush the directory ``path`` itself, so the entries created or renamed in it survive a crash."""
+    if not hasattr(os, "O_DIRECTORY"):
+        # Windows: a directory handle cannot be fsynced (no O_DIRECTORY). The file-level
+        # fsync in write_text still holds; directory-entry crash durability is not
+        # available here (Windows is local-development support only).
+        return
     descriptor = os.open(path, os.O_DIRECTORY)
     try:
         os.fsync(descriptor)

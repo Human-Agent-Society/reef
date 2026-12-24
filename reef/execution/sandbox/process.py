@@ -24,7 +24,10 @@ the sandbox refuses to start when the sandbox runtime is unavailable, through
 from __future__ import annotations
 
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows: POSIX resource limits do not exist
+    resource = None
 import shutil
 import sys
 from abc import ABC, abstractmethod
@@ -361,6 +364,8 @@ class SandboxLimits(ProcessSetup):
 
     def apply(self) -> None:
         """Apply configured limits before the child executes its command."""
+        if resource is None:  # Windows: no POSIX rlimits; limits stay unset
+            return
         for kind, value in (
             (resource.RLIMIT_CPU, self.cpu_seconds),
             (resource.RLIMIT_AS, self.memory_bytes),

@@ -62,17 +62,24 @@ class GitClient:
             **(environment or {}),
         }
         error = ArtifactSourceError if source_error else ArtifactPublicationError
+        # Feed standard input as raw bytes. With text=True, Python translates "\n" in the
+        # input to os.linesep (CRLF on Windows), so git sees a trailing "\r" on every path it
+        # reads from stdin -- for example the "<mode> <sha>\t<path>" lines of "update-index
+        # --index-info". Git rejects those entries ("Ignoring path ...") and drops them
+        # silently, which publishes a commit carrying the parent's stale tree. Bytes pass
+        # through untouched on every platform.
+        data = input_text.encode("utf-8") if input_text is not None else None
         try:
             return subprocess.run(
                 list(command),
                 cwd=cwd,
                 check=True,
                 capture_output=True,
-                text=True,
-                input=input_text,
+                input=data,
                 env=git_environment,
-            ).stdout.strip()
+            ).stdout.decode("utf-8", "replace").strip()
         except subprocess.CalledProcessError as exc:
-            raise error(f"command failed: {' '.join(command)}: {(exc.stderr or str(exc)).strip()}") from exc
+            stderr = exc.stderr.decode("utf-8", "replace") if exc.stderr else str(exc)
+            raise error(f"command failed: {' '.join(command)}: {stderr.strip()}") from exc
         except OSError as exc:
             raise error(f"command failed: {' '.join(command)}: {exc}") from exc
