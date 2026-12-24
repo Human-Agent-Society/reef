@@ -64,6 +64,12 @@ def nothing_written(dispatcher, run_id: str, key: str) -> bool:
     )
 
 
+def remove_records(dispatcher: Dispatcher, *record_ids: str) -> None:
+    """Remove the records of ``s`` from the data store, as retention does."""
+    for record_id in record_ids:
+        assert dispatcher.data.store.delete("s", f"s/{record_id}")
+
+
 def call(record_id: str, question: str):
     return inference(record_id, scenario="s", messages=[{"role": "user", "content": question}], response=REPLY)
 
@@ -234,21 +240,18 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
     dispatcher = dispatcher_for(tmp_path, Recipe())
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
-        for record_id in ("i1", "i2", "i3"):
+        for record_id in ("i1", "i2", "i3", "i4", "i5"):
             dispatcher.records.accept_record(call(record_id, record_id))
         with dispatcher.lifecycle.access.locked("s") as current:
             rounds = scenario_recipe_rounds(current, run_id)
-        records = dispatcher.lifecycle.registry.require("s").records
-        kept = records.read_for_audit
 
         # A completed set answers again after retention removed its records.
         done = await (
-            await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i4", "i5"]})
         ).json()
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
-        again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+        remove_records(dispatcher, "i4", "i5")
+        again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i4", "i5"]})
         assert again.status == 200 and await again.json() == done == {**done, "trajectory_count": 2, "skipped": []}
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A call stopped after its items, before its set: a later call makes the set without a record.
         sets = dispatcher.data.store.stored_sets
@@ -269,14 +272,13 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         # Another request may not take the key, although its set does not exist yet.
         other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
         assert other.status == 409
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+        remove_records(dispatcher, "i3")
         # The items are written, so the key alone makes the set that the stopped call did not make.
         read = await client.get(f"{ROUND}/sets/k2", headers=src)
         assert read.status == 200 and (await read.json())["set"] == plan.set_name
         assert dispatcher.data.store.stored_sets.read("s", "trajectory_set", names=[plan.set_name])
         finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
         assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A call stopped after its plan, before its items; retention then removed a record. The retry writes the
         # items of the records that the scenario keeps, and its plan, and its answer, say so.
@@ -286,14 +288,13 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
         monkeypatch.setattr(dispatcher.data.store, "create", data_create)
         assert (await client.get(f"{ROUND}/sets/k4", headers=src)).status == 404
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i2" else kept(s, r))
+        remove_records(dispatcher, "i2")
         retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert retried.status == 200, await retried.text()
         result = await retried.json()
         assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
         assert len(dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))) == 1
         assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A title that the set refuses writes neither a plan nor an item.
         refused = await client.post(
@@ -473,7 +474,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
 
 
 @pytest.mark.integration
-def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path, monkeypatch) -> None:
+def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
@@ -482,9 +483,7 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
             metadata = {"teacher_context": "Answer: 4"}
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
         # Retention removed the call of r1 since the script read r1.
-        records = dispatcher.lifecycle.registry.require("s").records
-        trajectory = records.trajectory
-        monkeypatch.setattr(records, "trajectory", lambda s, end: () if end == "i1" else trajectory(s, end))
+        remove_records(dispatcher, "i1")
         # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
         made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "gone"]})
         assert made.status == 200, await made.text()
@@ -502,8 +501,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
         dispatcher.records.accept_record(call("i1", "2+2?"))
         dispatcher.records.accept_record(report("r1", "i1", scenario="s"))
         # Retention removed the call of r1: the record gives no trajectory.
-        records = dispatcher.lifecycle.registry.require("s").records
-        monkeypatch.setattr(records, "trajectory", lambda s, end: ())
+        remove_records(dispatcher, "i1")
         body = {"key": "k", "records": ["r1"]}
         sets = dispatcher.data.store.stored_sets
         create = sets.create
@@ -515,7 +513,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
         monkeypatch.setattr(sets, "create", stopped)
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
         monkeypatch.setattr(sets, "create", create)
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+        remove_records(dispatcher, "r1")
         finished = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert finished.status == 200, await finished.text()
         result = await finished.json()
