@@ -101,8 +101,8 @@ The last column says what the recipe needs beside Docker, or another sandbox pro
      - Tinker
    * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
      - Each request in plain language starts one job, which changes the harness. A person activates a version that
-       changes an extension. Its README says how to run it.
-     - Its own
+       changes an extension.
+     - ``reefine``
      - A harness
 
 Beta recipes have no complete learning results yet.

@@ -37,8 +37,7 @@ A recipe with one small example puts the files of the example directly in `examp
 that runs on the side of the agent, such as CORAL TTT's adapter: Reef uploads `recipe/` alone.
 
 A recipe is a [recipe directory](../docs/user-guide/recipes/recipe-directory.rst): a manifest, an image and a script,
-which Reef runs in rounds. It can also have `tests/`, a script that decides which candidate serves. Reefine has no
-`recipe/`: its method runs inside Reef, and [its README](beta/reefine/README.md) says how to start it.
+which Reef runs in rounds. It can also have `tests/`, a script that decides which candidate serves.
 
 ## Run an example
 

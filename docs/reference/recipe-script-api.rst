@@ -669,6 +669,10 @@ Start a training job. It returns at once, and the job goes on when the round end
 
    queued
 
+A job whose text is its input, such as one of the harness method ``reefine``, needs no sets. File it with
+``reef.request("POST", "/train", body)``, which calls a round route by its path, and leave ``sets`` out of the body
+(`Train <http-api-recipe-runs.rst#train>`__). `training`_ then reads the job by its key.
+
 .. list-table::
    :header-rows: 1
    :widths: 34 66

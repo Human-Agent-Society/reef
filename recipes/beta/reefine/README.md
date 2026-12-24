@@ -1,16 +1,17 @@
 # Reefine
 
 Reefine changes a coding harness from plain-language requests, such as "reproduce a bug with a failing test first".
-Each request becomes a new harness tree with a design and a review that a person reads, and a person activates each
-tree that changes an extension.
+Each request becomes a new harness tree with a design and a review that a person can read. A tree that changes an
+extension does not serve until a person activates it.
 
 The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible results ([RFC
-#938](https://github.com/Human-Agent-Society/reef/issues/938)). The method is Reef's built-in harness method
-`reefine`; this directory holds the recipe, which is Reefine's control, and the example.
+#938](https://github.com/Human-Agent-Society/reef/issues/938)). It is a recipe directory, [`recipe/`](recipe/), whose
+script runs in rounds. The jobs that it files run Reef's built-in harness method `reefine`.
 
-- **You will:** send a request over HTTP, read its result on the request's page, and serve the new tree.
+- **You will:** send a request over HTTP, read its result on the request's page, and use the new tree.
 - **You need:**
-  - a Reef checkout, with `PYTHONPATH` set to it: the recipe is not in the `reef-infra` wheel, the method is;
+  - a Reef checkout: `recipes/` is not in the `reef-infra` wheel, the method is;
+  - Docker on the host of Reef, for the rounds and the health task;
   - Node.js, npm, `rg` and `fd` for pi. Reef installs its pinned pi at the first job when `harness.binary` is unset;
   - a model endpoint with tool calls: Chat Completions, Responses or Anthropic. No GPU;
   - to isolate the agent: `bwrap` and `pasta` (the `passt` package) for a non-root service with user namespaces, or
@@ -21,65 +22,121 @@ The recipe is beta: it stays in `recipes/beta/` until it has complete, reproduci
 
 ## Run the example
 
-From the repository root, start Reef:
+From the repository root, start Reef with a token:
 
 ```bash
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
-  --inference.upstream-url http://127.0.0.1:11434 \
-  --inference.upstream-api-key dummy
+  --inference.upstream-url http://127.0.0.1:11434 --inference.upstream-api-key dummy \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8901 --evaluation.agent-host 172.17.0.1
 ```
 
-In another terminal, create a scenario with the recipe and send a request:
+The last line is for Linux ([Run the example](../../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave it out. With it, other machines may reach Reef, so the first lines make a random token, in a file that
+only you can read.
+
+In another terminal, run the recipe directory on a scenario, here `my-harness`, and send a request:
 
 ```bash
-reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
-curl -sS -H "x-reef-scenario: my-harness" -H "Content-Type: application/json" \
-  -d '{"text": "when I ask you to fix a bug, reproduce it with a failing test first", "session": "me", "artifact_id": ""}' \
-  http://127.0.0.1:8901/reef/train
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_URL=http://127.0.0.1:8901
+reef recipe run my-harness recipes/beta/reefine/recipe --model gemma4:26b
+curl -sS -H "Authorization: Bearer $REEF_TOKEN" \
+  -H "x-reef-scenario: my-harness" -H "Content-Type: application/json" \
+  -d '{"feedback": "when I ask you to fix a bug, reproduce it with a failing test first"}' \
+  "$REEF_URL/reef/report"
 ```
 
-The body holds what a person asks for ([the request](#the-request)). The reply's `page_path` is the request's page. It
-shows the job's state, then the result with the design, how to use the change, and the review. A tree that changes an
-extension stays inactive until you set it as `served` with `POST /reef/scenarios/my-harness/update`. The
-[example](examples/README.md) walks through these steps, and its `run.sh` runs scripted demos.
+`reef recipe run` prints the `run_id`, and the answer of the request has its `agent_record_id`.
+`reef recipe status my-harness RUN_ID` shows how each request went. [Read the result](#read-the-result) explains it,
+the [example](examples/README.md) walks through each step, and its `run.sh` runs scripted demos.
 
 ## What it trains
 
-The harness: skills, rules, agent commands and, on pi, extensions. Each request (`POST /reef/train`) starts one job.
+The harness: skills, rules, agent commands and, on pi, extensions. The rounds answer one request after another, oldest
+first. For each request:
 
-- **On pi, where the host can isolate it:** a pi coding agent edits the job's tree, checks it, runs the changed
-  harness in trials, and stops.
-- **Otherwise:** the served model writes a design and the files, and a second call reviews them against the request,
-  up to three answers.
-- **A job without a request** learns one skill from its reports. The method reads each report as a failure.
+1. A round files a training job of the method `reefine` with the text of the request. The job starts from the tree
+   that serves.
+   - **On pi, where the host can isolate it:** a pi coding agent edits the job's tree, checks it, runs the changed
+     harness in trials, and stops.
+   - **Otherwise:** the served model writes a design and the files, and a second call reviews them against the request,
+     up to three answers.
+2. When the job ended, a round runs the [health task](recipe/src/health/) with the new tree in a container. It checks that
+   the harness still works, not that the change does what was asked: the design and the review say that.
+3. When the health task passed, the new tree serves, unless it [waits for a person](#a-tree-that-waits-for-a-person).
+
+A job that fails, a job that changes nothing and a tree that fails the health task leave the version that serves as it
+is, and the run goes on with the next request.
 
 ### The request
 
-`POST /reef/train`, with the header `x-reef-scenario`:
+A request is a report: `POST /reef/report`, with the header `x-reef-scenario`:
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| `text` | string | yes | What the person asks for, 1 to 4000 characters |
-| `session` | string | yes | Where the request comes from; it can be empty |
-| `artifact_id` | string | yes | The version that the person used; it can be empty. The job starts from the current state in any case |
+| `feedback` | string | yes | What the harness should do differently, 1 to 4000 characters |
+| `references` | list of strings | no | The receipts of model calls that show the problem. The method reads their conversations |
 
-A request needs no report. The [route](../../../docs/reference/http-api-training.rst) has more fields.
+```json
+{"feedback": "Run the tests before you say that a change is done.", "references": ["<receipt>"]}
+```
 
-### The evaluation
+While the recipe runs, each report of the scenario is a request, and Reef refuses a report without `feedback`.
+[Report feedback](../../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
 
-The evaluation runs a health task: it checks that the tree still works, not that the change does what was asked. The
-job page shows the design and the review.
+### Read the result
 
-The job is in
-[`algorithm.py`](../../../reef/train/harness_backend/methods/reefine/algorithm.py),
-[`agent.py`](../../../reef/train/harness_backend/methods/reefine/agent.py) and
-[`answer.py`](../../../reef/train/harness_backend/methods/reefine/answer.py).
+`reef recipe status my-harness RUN_ID` prints the newest 20 rounds. The `decision.reason` of a round says how a request
+ended:
+
+| The reason says | Meaning |
+|---|---|
+| `ARTIFACT passed the health task` | The tree serves |
+| `ARTIFACT waits for a person` | The tree changes an extension. [Activate it](#a-tree-that-waits-for-a-person) or leave it |
+| `ARTIFACT does not serve, the health task failed` | The tree is kept, but do not activate it |
+| `the job failed`, `no new version` | The job made no tree |
+| `Reef refused the request` | The text did not pass a check, such as a text of more than 4000 characters |
+
+The reason starts with the ID of the training request, `recipe:round:RUN_ID:request-REPORT_ID`. `REPORT_ID` is the
+`agent_record_id` of your request, so you know the ID before the request ends.
+`GET /reef/scenarios/my-harness/requests` lists these requests with their texts.
+
+The page of a training request shows its state, then the design, the files, the review and how to use the change. In a
+path, write each `:` of the ID as `%3A`:
+
+```bash
+curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: my-harness" -o request.html \
+  "$REEF_URL/reef/harness/requests/recipe%3Around%3A<run_id>%3Arequest-<agent_record_id>/page"
+```
+
+For a browser, the `page_path` of the job's row in `GET /reef/harness/artifacts` opens the page of the ended job without
+a header. `/progress` in place of `/page` gives the state as JSON. Both answer 404 until a round filed the job. The page calls a
+tree that failed the health task `inactive`, as one that waits for a person, so read the reason of the round too.
+
+### A tree that waits for a person
+
+An extension runs in the process of the harness with your privileges. So a tree that adds, changes or removes a file of
+a part in `review_parts` does not serve by itself. Nothing else activates it. Read the page of the request, then set the
+artifact that the reason names as served:
+
+```bash
+curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+  -d '{"served": {"<artifact_id>": 100}}' "$REEF_URL/reef/scenarios/my-harness/update"
+```
+
+A waiting tree does not stop the next requests, and they do not contain its change: each job starts from the tree that
+serves. So activate a tree before you send the next request. When you activate it later, it replaces the changes that
+served since. Then send those requests again.
+
+When you activate a tree while a request is under way, the request starts again from that tree. Its request ID then
+starts with `again-2-` in place of `request-`.
 
 ## When to use it
 
-- To turn a person's instructions into harness changes that the person reviews.
-- On pi for extensions; on claude, codex, opencode, hermes, dsh and terminus for rules, skills, commands and config.
+- To turn a person's instructions into harness changes that the person can review.
+- On pi for extensions; on claude, codex, opencode, hermes and dsh for rules, skills, commands and config.
 
 To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.md) or
 [Meta-Harness](../../meta_harness/README.md). To learn from sessions without requests, use
@@ -87,24 +144,20 @@ To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.
 
 ## Configuration
 
-The recipe's settings are in [`configs/recipe.yaml`](examples/configs/recipe.yaml):
+`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by key:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `recipe.implementation` | string | required | `recipes.beta.reefine.recipe:ReefineRecipe`, the recipe in [`recipe.py`](recipe.py) |
-| `recipe.config.training-mode` | string | `manual` | `manual` runs one job per request. `auto` also runs one job per report, which learns one skill from it. The method reads every report as a failure, so report failures only |
-| `recipe.config.evolution.method.config.trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
-| `recipe.config.evolution.evaluation.tasks` | list of strings | required | The tasks of the evaluation; the example names the health task |
-| `recipe.config.evolution.evaluation.policy` | string | `floor` | With your own `tasks` and a `scorer`, set `compare` to require a better score |
-| `recipe.config.evolution.evaluation.scorer` | string | the health task's | The class that scores a task |
-| `recipe.config.evolution.max_model_calls_per_step` | integer | 0 | The most model calls of one request; the agent makes one per turn. 0 sets no limit |
-| `activation` | object | review of `extension` | By default, a person activates each tree that changes an `extension` file |
+| `trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
+| `review_parts` | list of strings | `[extension]` | A person activates each tree that changes a file of these parts of the adapter. The parts that Reef always reviews need no entry. `[]` lets a tree with a new extension serve by itself |
+| `first_request_age_s` | number | 300 | The first round of a run leaves out older requests, so that a new run does not answer the requests of an earlier one again |
 
 Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 [the deployment file](../../../docs/reference/configuration.rst)):
 
+- `reef.recipe-sources` and `reef.recipe-api-url` run recipe directories, and need a token in `reef.tokens`.
 - `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
-  `responses`. `terminus` needs `pip install -e recipes/meta_harness/terminus`.
+  `responses`. The health task needs an adapter that runs in a task's container: `native` and `terminus` do not.
   [`harness_facts/`](../../../reef/train/harness_backend/methods/reefine/harness_facts/) holds what the prompts say
   about each adapter other than pi.
 - `harness.agent`: the `timeout_s` (1800 s) of the agent, as
@@ -118,8 +171,8 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 - `harness.state_dir`: with `sandbox.harness-agent.provider: none`, keep it outside every directory with an `AGENTS.md`
   or `CLAUDE.md` above it, because pi reads them.
 
-Two environment variables set the time and the reply tokens of each model call that the method makes itself:
-`REEF_REEFINE_CALL_TIMEOUT_S` and `REEF_REEFINE_CALL_MAX_TOKENS`.
+Two environment variables of `reef serve` set the time and the reply tokens of each model call that the method makes
+itself: `REEF_REEFINE_CALL_TIMEOUT_S` and `REEF_REEFINE_CALL_MAX_TOKENS`.
 
 ## Results
 
@@ -129,12 +182,14 @@ No measured results. The example's [historical runs](examples/README.md#historic
 
 ```text
 beta/reefine/
-  __init__.py          exports ReefineRecipe and AnswerScorer
-  recipe.py            ReefineRecipe: the recipe and its defaults
-  scorer.py            evaluation: AnswerScorer, the health task's scorer
-  seed/                the first tree of a new scenario: one starter skill
-  health/              the health task as a Harbor task directory, for terminus
-  examples/            the example: configs, scripted demos, run.sh and run.py
+  recipe/                the recipe directory that reef recipe run uploads
+    recipe.yml           the manifest: the scripts, the config and what the scripts may do
+    report.schema.json   the fields of a request
+    environment/         the image of each round
+    src/run.py           the script of each round
+    src/health/          the health task, a Harbor task directory
+    tests/run.py         serves what src/run.py proposed, and keeps its reason
+  examples/              the example: deployment files, scripted demos, run.sh and run.py
 ```
 
 The method is in [`reef/train/harness_backend/methods/reefine/`](../../../reef/train/harness_backend/methods/reefine/):
