@@ -370,31 +370,93 @@ def full_vocabulary_divergences(
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     chunk_size = int(args.log_probs_chunk_size)
     lengths: list[int] = []
-    student_chunks: list[torch.Tensor] = []
-    teacher_chunks: list[torch.Tensor] = []
+    student_samples: list[torch.Tensor] = []
+    teacher_samples: list[torch.Tensor] = []
     for index, ((rows, _), teacher) in enumerate(zip(student_rows, teacher_rows, strict=True)):
         if teacher.size(0) != rows.size(0):
             raise ValueError(
                 f"distill sample {index} has {teacher.size(0)} teacher rows for a {rows.size(0)}-token response"
             )
         lengths.append(rows.size(0))
-        student_chunks.append(rows)
-        teacher_chunks.append(teacher.to(device=rows.device, non_blocking=True))
-    if not student_chunks:
+        student_samples.append(rows)
+        teacher_samples.append(teacher.to(device=rows.device, non_blocking=True))
+    if not student_samples:
         return []
-    total_rows = sum(lengths)
-    if total_rows == 0:
-        return [rows.new_zeros((0,), dtype=torch.promote_types(rows.dtype, torch.float32)) for rows in student_chunks]
-    all_divergences = chunked_token_divergence(
-        torch.cat(student_chunks, dim=0),
-        torch.cat(teacher_chunks, dim=0),
-        divergence=divergence,
-        jsd_beta=jsd_beta,
-        chunk_size=chunk_size,
-        tp_group=tp_group,
-        tp_world=tp_world,
-    )
-    return list(all_divergences.split(lengths, dim=0))
+    if sum(lengths) == 0:
+        return [rows.new_zeros((0,), dtype=torch.promote_types(rows.dtype, torch.float32)) for rows in student_samples]
+    if chunk_size <= 0:
+        # No row limit: ``chunked_token_divergence`` computes the whole micro-batch in one piece.
+        whole = chunked_token_divergence(
+            torch.cat(student_samples, dim=0),
+            torch.cat(teacher_samples, dim=0),
+            divergence=divergence,
+            jsd_beta=jsd_beta,
+            chunk_size=chunk_size,
+            tp_group=tp_group,
+            tp_world=tp_world,
+        )
+        return list(whole.split(lengths, dim=0))
+    pieces = [
+        cross_sample_chunk_divergence(
+            chunk, divergence=divergence, jsd_beta=jsd_beta, tp_group=tp_group, tp_world=tp_world
+        )
+        for chunk in row_chunks_across_samples(student_samples, teacher_samples, chunk_size)
+    ]
+    return list(torch.cat(pieces, dim=0).split(lengths, dim=0))
+
+
+def row_chunks_across_samples(
+    student_samples: list[torch.Tensor], teacher_samples: list[torch.Tensor], chunk_size: int
+) -> list[list[tuple[torch.Tensor, torch.Tensor]]]:
+    """The response rows of all samples, in order, cut into chunks of at most ``chunk_size`` rows.
+
+    Each chunk is a list of ``(student_rows, teacher_rows)`` views, one for each sample that the chunk touches; a
+    sample longer than a chunk spans several chunks. The views copy nothing. ``ValueError``: ``chunk_size`` is not
+    positive. The chunks hold the rows of the samples in order, so their divergences, concatenated, split back into
+    the samples by the samples' lengths.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"the row chunk size must be positive, got {chunk_size}")
+    chunks: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
+    current: list[tuple[torch.Tensor, torch.Tensor]] = []
+    room = chunk_size
+    for student, teacher in zip(student_samples, teacher_samples, strict=True):
+        start = 0
+        while start < student.size(0):
+            taken = min(room, student.size(0) - start)
+            current.append((student[start : start + taken], teacher[start : start + taken]))
+            start += taken
+            room -= taken
+            if room == 0:
+                chunks.append(current)
+                current, room = [], chunk_size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def cross_sample_chunk_divergence(
+    chunk: list[tuple[torch.Tensor, torch.Tensor]], *, divergence: str, jsd_beta: float, tp_group: Any, tp_world: int
+) -> torch.Tensor:
+    """:func:`token_divergence` of one chunk of :func:`row_chunks_across_samples`, recomputed in backward.
+
+    The chunk's views are joined inside the recomputed function, so backward keeps only the views, not a joined
+    copy: the extra memory is one chunk of rows at a time, whatever the size of the micro-batch. Each chunk costs
+    one set of tensor-parallel reductions, so a micro-batch of ``N`` rows costs ``ceil(N / chunk_size)`` sets, not
+    one set for each sample.
+    """
+
+    def _chunk(*views: torch.Tensor) -> torch.Tensor:
+        half = len(views) // 2
+        student_rows = views[0] if half == 1 else torch.cat(views[:half], dim=0)
+        teacher_rows = views[half] if half == 1 else torch.cat(views[half:], dim=0)
+        return token_divergence(
+            student_rows, teacher_rows, divergence=divergence, jsd_beta=jsd_beta, tp_group=tp_group, tp_world=tp_world
+        )
+
+    students = [student for student, _ in chunk]
+    teachers = [teacher for _, teacher in chunk]
+    return checkpoint(_chunk, *students, *teachers, use_reentrant=False)
 
 
 def top_k_divergences_with_stats(
@@ -815,12 +877,14 @@ __all__ = [
     "batch_sample_weights",
     "check_teacher_engine_columns",
     "chunked_token_divergence",
+    "cross_sample_chunk_divergence",
     "distill_actor_pre_train",
     "distill_loss",
     "full_vocabulary_divergences",
     "leave_out_first_response_tokens",
     "loss_metrics",
     "restricted_divergence",
+    "row_chunks_across_samples",
     "sampled_reverse_kl",
     "score_centering_correction",
     "sequence_importance_weight",

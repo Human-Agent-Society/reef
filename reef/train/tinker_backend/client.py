@@ -386,17 +386,12 @@ class TinkerSDKClient(TinkerClient):
         trainer = None
         try:
             trainer = self._open_trainer(service, start)
-            all_steps = [rows for slice_steps in slices for rows in slice_steps]
-            if loss.uses_rollout_log_probs and any(not row.logprobs for rows in all_steps for row in rows):
-                hydrated = self._with_start_logprobs(trainer, all_steps)
-                offset = 0
-                hydrated_slices: list[tuple[Sequence[TokenRow], ...]] = []
-                for slice_steps in slices:
-                    hydrated_slices.append(tuple(hydrated[offset : offset + len(slice_steps)]))
-                    offset += len(slice_steps)
-            else:
-                hydrated_slices = [tuple(slice_steps) for slice_steps in slices]
-            for slice_steps, slice_rates in zip(hydrated_slices, slice_learning_rates, strict=True):
+            for slice_steps, slice_rates in zip(slices, slice_learning_rates, strict=True):
+                # A slice's missing log probabilities come from the weights at the slice's start, as a separate
+                # ``train`` of the slice reads them, and as a recovery that resumes at that slice reads them. Scoring
+                # every slice at the job's start would give a slice other inputs after a restart.
+                if loss.uses_rollout_log_probs and any(not row.logprobs for rows in slice_steps for row in rows):
+                    slice_steps = self._with_start_logprobs(trainer, slice_steps)
                 step_metrics = self._run_steps(trainer, slice_steps, loss, slice_rates, kl_coef=kl_coef)
                 checkpoint = self._save(trainer)
                 yield checkpoint, combined_step_metrics(step_metrics)

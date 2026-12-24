@@ -234,6 +234,25 @@ def test_training_restores_optimizer_then_saves_both_durable_snapshots(client):
     assert events[-1] == ("close", "success")
 
 
+def test_each_slice_scores_its_missing_log_probabilities_at_its_own_start(client):
+    """A slice reads the log probabilities of the weights at its start, so a recovery that resumes at the second
+    slice gives it the same inputs as a job that ran without a stop."""
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    first = TokenRow((10, 11, 20), (1,), (), 1.0)
+    second = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(base, [[[first]], [[second]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    )
+    assert len(slices) == 2
+    kinds = [event[0] for event in client._sdk.events]
+    # The second slice is scored after the first slice's optimizer step and save, on the same live client.
+    assert kinds.count("restore_with_optimizer") == 1
+    second_score = [index for index, kind in enumerate(kinds) if kind == "forward"][1]
+    assert kinds.index("optim_step") < kinds.index("save_state") < second_score
+    (scored,) = client._sdk.events[second_score][1]
+    assert scored.loss_fn_inputs["target_tokens"].data == [12, 21]
+
+
 def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client):
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     rendered = TokenRow((10, 11, 20, 21), (1, 1), (), 2)
