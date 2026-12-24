@@ -17,7 +17,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import replace
 from enum import Enum
 from threading import Lock, RLock
@@ -46,6 +46,9 @@ logger = logging.getLogger(__name__)
 #: The longest time, in seconds, that one read of a scenario's deletion mark lets the deletes queue answer for it
 #: (``ScenarioRegistry.was_deleted``).
 MARK_READ_SECONDS = 60.0
+#: How long, in seconds, ``ScenarioRegistry.was_deleted`` reads the artifact store alone after a read of the deletes
+#: queue failed. A failed read can take its client's retries, so each check would wait for them again.
+QUEUE_RETRY_SECONDS = 10.0
 
 
 class ScenarioLifecycle(ABC):
@@ -200,6 +203,9 @@ class ScenarioRegistry:
         #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``. Half of the retention stays for the
         #: time between a delete's cleanup item and its mark, and for clocks that differ between hosts.
         self.queue_answer_seconds = min(MARK_READ_SECONDS, work_retention_seconds / 2)
+        #: The ``time.monotonic()`` value before which ``was_deleted`` does not read the deletes queue, after a read of
+        #: it failed.
+        self.queue_retry_at = 0.0
         #: The scenarios that admission let load and that are not loaded yet. Each one holds a load slot.
         self.loading: set[str] = set()
 
@@ -485,16 +491,22 @@ class ScenarioRegistry:
         archives the registration, and control keeps an ended item for the work retention. So a scenario has no mark
         while two conditions hold: the artifact store had none at most ``queue_answer_seconds`` ago, and the queue
         holds no item of the scenario. In every other case, and when the queue is not available, this method reads the
-        artifact store. A failed read of the artifact store raises, so no caller takes a failure for a scenario that
-        exists. A mark without an item, such as one that a person made in the repository, is found
+        artifact store, and after a failed read of the queue it reads the artifact store alone for
+        ``QUEUE_RETRY_SECONDS``. A failed read of the artifact store raises, so no caller takes a failure for a scenario
+        that exists. A mark without an item, such as one that a person made in the repository, is found
         ``queue_answer_seconds`` after the last read at the latest.
         """
         with self._lock:
             unmarked_at = self.unmarked_at.get(scenario)
-        if unmarked_at is not None:
+            queue_readable = time.monotonic() >= self.queue_retry_at
+        if unmarked_at is not None and queue_readable:
             # The queue only saves a read of the artifact store, which still answers without it.
-            with suppress(*self.queue.unavailable_errors):
+            try:
                 cleanups = self.queue.items(DELETES_QUEUE, scenario=scenario, payload=False)
+            except self.queue.unavailable_errors:
+                with self._lock:
+                    self.queue_retry_at = time.monotonic() + QUEUE_RETRY_SECONDS
+            else:
                 # The clocks come after the queue: a process that slept through the retention before its read must not
                 # trust the empty queue. The wall clock counts a sleep of the host, and the monotonic clock counts the
                 # time of a wall clock that steps back. The answer is recent only when both say so.
@@ -513,10 +525,13 @@ class ScenarioRegistry:
         return deleted
 
     def drop_deleted(self, scenario: str) -> bool:
-        """When ``was_deleted(scenario)``, close its loaded instance, if any, drop its backend and its local state
-        (``ArtifactBackend.forget_scenario``), and return True; else change nothing and return False. A
-        process that does not run control calls it."""
-        if not self.was_deleted(scenario):
+        """When the artifact store marks ``scenario`` deleted (``ArtifactBackend.has_archived_registration``), close
+        its loaded instance, if any, drop its backend and its local state (``ArtifactBackend.forget_scenario``), and
+        return True; else change nothing and return False. A process that does not run control calls it.
+
+        It reads the artifact store and not the deletes queue (``was_deleted``): a caller learns of a delete from
+        the queue, and the item of that delete can leave the queue before this read."""
+        if not self.factory.backend_factory.has_archived_registration(scenario):
             return False
         with self.lock_for(scenario):
             dropped = self.remove(scenario)

@@ -20,7 +20,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations.activations import EvaluationActivations
 from reef.control.scenario import registry as registry_module
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.scenario.registry import QUEUE_RETRY_SECONDS, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers import training
 from reef.control.workers.scenario_deletes import request_cleanup
@@ -426,20 +426,43 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
         assert len(reads.scenarios) == 4, "the queue answered after a wall clock that stepped back"
 
         with monkeypatch.context() as patch:
+            failed_reads: list[str] = []
 
             def failed_read(*args, **kwargs):
+                failed_reads.append("items")
                 raise OSError("the queue is not reachable")
 
             patch.setattr(queue, "items", failed_read)
+            assert not registry.was_deleted("math") and not registry.was_deleted("math")
+            assert len(reads.scenarios) == 6, "the artifact store did not answer for the queue"
+            # A failed read of the queue costs its retries, so the next checks read the artifact store alone.
+            assert failed_reads == ["items"]
+            reads.elapsed += QUEUE_RETRY_SECONDS
             assert not registry.was_deleted("math")
-            assert len(reads.scenarios) == 5, "the artifact store did not answer for the queue"
+            assert failed_reads == ["items", "items"] and len(reads.scenarios) == 7
+        reads.elapsed += QUEUE_RETRY_SECONDS
 
         # The delete of another process stops between its cleanup item and its mark, then goes on.
         request_cleanup(queue, "math")
         assert not registry.was_deleted("math") and not registry.was_deleted("math")
-        assert len(reads.scenarios) == 7
+        assert len(reads.scenarios) == 9
         reads.backends.archive_registration("math")
         assert registry.was_deleted("math")
+
+
+@pytest.mark.unit
+def test_a_follower_drops_a_scenario_whose_mark_the_cached_answer_does_not_show_yet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with make_dispatcher(tmp_path) as dispatcher:
+        registry = dispatcher.lifecycle.registry
+        reads = MarkReads(registry, monkeypatch)
+        assert registry.get_or_create("math") is not None
+        assert not registry.was_deleted("math")
+        # The cleanup item of the delete already left the queue, so the queue still answers for the scenario.
+        reads.backends.archive_registration("math")
+        assert not registry.was_deleted("math")
+        assert registry.drop_deleted("math") and registry.get_optional("math") is None
 
 
 @pytest.mark.unit
