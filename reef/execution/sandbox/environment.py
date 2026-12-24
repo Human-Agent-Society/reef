@@ -108,7 +108,14 @@ class ExecutorEnvironment(BaseEnvironment):
             return
         if force_build:
             raise ValueError("Reef executors do not support forced template rebuilding")
-        await asyncio.to_thread(self.executor.preflight)
+        checking = asyncio.create_task(asyncio.to_thread(self.executor.preflight))
+        try:
+            await asyncio.shield(checking)
+        except asyncio.CancelledError:
+            # A preflight can open a sandbox of its own, which it closes at its end.
+            await wait_ended(checking)
+            checking.exception()
+            raise
         executor = self.executor
         opening = asyncio.create_task(asyncio.to_thread(executor.open_session, timeout_s=self.timeout_seconds))
         try:
@@ -193,9 +200,11 @@ class ExecutorEnvironment(BaseEnvironment):
                 closing = asyncio.create_task(asyncio.to_thread(self.executor.close))
                 await wait_ended(closing)
                 await wait_ended(pending)
-                with contextlib.suppress(ProgramLaunchError, ProgramTimeoutError):
-                    pending.result()
-                closing.result()
+                try:
+                    with contextlib.suppress(ProgramLaunchError, ProgramTimeoutError):
+                        pending.result()
+                finally:
+                    closing.result()
                 self.closed = True
                 raise
         finally:
