@@ -26,7 +26,7 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     StoredCheckpoint,
 )
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import FINAL_STATES, WORK_STATES, WorkItem
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -176,6 +176,10 @@ def status_from_item(item: WorkItem) -> JobStatus:
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 
 
+#: The states of a job that has not ended.
+OPEN_STATES = frozenset(WORK_STATES) - FINAL_STATES
+
+
 def job_json(item: WorkItem) -> dict[str, JsonValue]:
     """The jobs-queue ``item`` as the JSON object that the job listing gives; ``ValueError`` for an item whose
     payload is not a ``JobPayload``.
@@ -283,8 +287,7 @@ def unended_jobs(queue: WorkQueue, scenario: str) -> list[tuple[WorkItem, JobPay
     """The training jobs of ``scenario`` in ``queue`` that have not ended, oldest first, each with its payload."""
     return [
         (item, JOB_KIND_CONTRACT.payload_of(item))
-        for item in queue.items(JOBS_QUEUE, scenario=scenario)
-        if not item.final
+        for item in queue.items(JOBS_QUEUE, scenario=scenario, states=OPEN_STATES)
     ]
 
 
@@ -299,12 +302,8 @@ def cancel_scenario_jobs(queue: WorkQueue, scenario: str) -> int:
     and whose submission no commit recorded yet; return how many. Control's cleanup of a deleted scenario calls it
     (``DeletedScenarioCleanup``), so that no job of the scenario keeps running and stores a checkpoint or its record
     files after the scenario is gone."""
-    cancelled = 0
-    for item in queue.items(JOBS_QUEUE, scenario=scenario):
-        if not item.final:
-            queue.cancel(JOBS_QUEUE, item.id, SCENARIO_DELETED_ERROR)
-            cancelled += 1
-    return cancelled
+    unended = queue.items(JOBS_QUEUE, scenario=scenario, states=OPEN_STATES, payload=False)
+    return queue.cancel_items(JOBS_QUEUE, [item.id for item in unended], SCENARIO_DELETED_ERROR)
 
 
 def cancel_request_jobs(queue: WorkQueue, scenario: str, request_id: str) -> dict[str, JsonValue] | None:

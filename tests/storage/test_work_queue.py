@@ -594,6 +594,42 @@ def test_extending_a_lease_refreshes_expiry_without_taking_the_sequence_counter(
     assert queue.read_changes("jobs", taken.changed_sequence) == ()
 
 
+def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination):
+    queue = open_coordination(max_attempts={"checks": 1}).queue
+    # Both queues have an item "a": the queue and the ID together name an item.
+    queue.append_many([job(item_id, serial_key=None) for item_id in ("a", "b", "live")], now=0)
+    queue.append(NewWork("checks", "a", "s", "check", {"text": "input"}), now=0)
+    for name, kind in (("jobs", "training_job:tinker"), ("jobs", "training_job:tinker"), ("checks", "check")):
+        queue.take(name, "w1", [kind], now=0, run_scope="scope")
+    queue.append_progress("jobs", "a", "w1", {"step": 1}, number=0, now=1)
+    live = queue.take("jobs", "w2", ["training_job:tinker"], now=10)
+    updates: list[str] = []
+
+    def record_update(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE") and "work_item" in statement:
+            updates.append(statement)
+
+    engine = queue.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", record_update)
+    try:
+        requeued = queue.maintenance.requeue_expired(now=16)
+        assert queue.maintenance.requeue_expired(now=16) == ()
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", record_update)
+
+    assert len(updates) == 1
+    assert {(item.queue, item.id): (item.state, item.ended_at) for item in requeued} == {
+        ("jobs", "a"): ("queued", None),
+        ("jobs", "b"): ("queued", None),
+        ("checks", "a"): ("failed", 16),
+    }
+    # Each returned item is the stored one, and the changes have consecutive numbers.
+    assert all(queue.read(item.queue, item.id) == item for item in requeued)
+    first = live.changed_sequence + 1
+    assert [item.changed_sequence for item in requeued] == [first, first + 1, first + 2]
+    assert queue.read("jobs", "live") == live
+
+
 @pytest.mark.unit
 def test_extending_a_lease_rejects_reassigned_ownership_without_mutating_the_item(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
@@ -1546,6 +1582,8 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
 
     queue.finish("jobs", "a", "w", {}, now=2)
     assert queue.maintenance.delete_final(finished_before=3) == 1
+    # Lines without an item are not kept: no later deletion would remove them.
+    queue.logs.append("jobs", "a", 1, first)
     queue.append(job("a"), now=4)
     queue.logs.append("jobs", "a", 1, first, created_sequence=claim.created_sequence)
     assert queue.logs.read("jobs", "a", 1) == ()
@@ -2195,6 +2233,77 @@ def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
     assert deleted == 1
     assert queue.read("jobs", "drop-me") is None
     assert queue.read("jobs", "kept-1049") is not None
+
+
+def end_with_log_lines(queue: SQLWorkQueue, item_ids: list[str], logged_ids: list[str]) -> None:
+    """Add a job for each ID and end them all, with one log line for each of ``logged_ids``."""
+    queue.append_many([job(item_id, serial_key=None) for item_id in item_ids])
+    for item_id in logged_ids:
+        queue.logs.append("jobs", item_id, 1, [WorkLogLine(0, 1.0, "INFO", "reef.test", "line")])
+    queue.cancel_items("jobs", item_ids, "cancelled")
+
+
+def test_delete_final_deletes_the_items_and_their_log_lines_together(open_coordination):
+    queue = open_coordination().queue
+    # More items than one batch of the store.
+    ids = [f"item-{index:04d}" for index in range(IN_LIST_SIZE + 3)]
+    kept = [ids[0], ids[-1]]
+    logged = [*ids[:3], *ids[-3:]]
+    end_with_log_lines(queue, ids, logged)
+    log = queue.database.tables.work_log
+    deletes: list[str] = []
+
+    def stored_ids() -> tuple[list[str], list[str]]:
+        with queue.database.read() as connection:
+            logged_items = sorted(connection.execute(sqlalchemy.select(log.c.item_id)).scalars())
+        return [item.id for item in queue.items("jobs")], logged_items
+
+    def fail_second_batch(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("DELETE") and "work_item" in statement:
+            deletes.append(statement)
+            if len(deletes) == 2:
+                raise RuntimeError("the store failed")
+
+    engine = queue.database.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", fail_second_batch)
+    try:
+        # A resume of an evaluation runs its missing rollouts, so a failed sweep must not leave some of them.
+        with pytest.raises(RuntimeError, match="the store failed"):
+            queue.maintenance.delete_final(finished_before=time.time() + 1, keep={"jobs": kept})
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", fail_second_batch)
+    assert stored_ids() == (ids, logged)
+
+    assert queue.maintenance.delete_final(finished_before=time.time() + 1, keep={"jobs": kept}) == len(ids) - 2
+    assert stored_ids() == (kept, kept)
+
+
+def test_delete_final_takes_no_write_lock_when_no_item_can_go(open_coordination, monkeypatch):
+    queue = open_coordination().queue
+    end_with_log_lines(queue, ["a"], ["a"])
+
+    def refuse_write(sequence):
+        raise AssertionError("delete_final must not take the write lock when no item can go")
+
+    monkeypatch.setattr(queue.database, "write", refuse_write)
+    assert queue.maintenance.delete_final(finished_before=2) == 0
+    assert queue.maintenance.delete_final(finished_before=time.time() + 1, keep={"jobs": ["a"]}) == 0
+
+
+def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coordination, monkeypatch):
+    queue = open_coordination().queue
+    end_with_log_lines(queue, ["a", "b"], ["a", "b"])
+    write = queue.database.write
+
+    def retry_first(sequence):
+        monkeypatch.setattr(queue.database, "write", write)
+        queue.retry("jobs", "a")
+        return write(sequence)
+
+    monkeypatch.setattr(queue.database, "write", retry_first)
+    assert queue.maintenance.delete_final(finished_before=time.time() + 1) == 1
+    assert [(item.id, item.state) for item in queue.items("jobs")] == [("a", "queued")]
+    assert len(queue.logs.read("jobs", "a", 1)) == 1 and queue.logs.read("jobs", "b", 1) == ()
 
 
 def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
