@@ -1,7 +1,6 @@
 """A report class and a samples class of a recipe class: the runs that pass a check train.
 
-The tests of the samples service use them as the classes of a recipe that a deployment names, and the page "Write a
-recipe" (``docs/developer-guide/write-a-recipe.rst``) shows them as the example of a report class and a samples class.
+The tests of the samples service use them as the classes of a recipe that a deployment names.
 A sample worker imports them by their reference, so they live in a module of their own.
 """
 

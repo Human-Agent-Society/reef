@@ -65,9 +65,9 @@ from reef.train.harness_backend.methods.reefine.answer_formatting import (
     screened_requires,
     undeclared_env,
 )
-from reef.train.harness_backend.methods.reefine.multimodal import MultimodalProvider
 from reef.train.harness_backend.methods.reefine.prompts import prompt
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.multimodal import MultimodalProvider
 from reef.train.harness_backend.workspace import Workspace
 
 AGENT_RULES = Path(__file__).with_name("agent_rules.md")
@@ -102,8 +102,8 @@ class ReefineAgent:
     the agent and its trials run under, pi's binary there, and the time limit
     of the whole agent run. ``trial_timeout_s`` > 0 bounds each trial.
     ``provider`` is the deployment's multimodal gateway, ``None`` for none.
-    Purpose: ``ReefineMethod`` makes one for a request job, from the agent that the job's services hold
-    (``Services.agent``) and its own config, and runs the agent with it.
+    Purpose: ``ReefineMethod`` makes one for a request job, from the agent and the gateway that the job's services
+    hold (``Services.agent``, ``Services.multimodal``) and its own config, and runs the agent with it.
     """
 
     execution: AgentExecution

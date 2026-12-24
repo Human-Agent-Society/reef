@@ -2,29 +2,45 @@
 #
 # One stage: Qwen2.5-7B-Instruct, or the previous stage's export, fully
 # fine-tuned with the settings of the reference implementation's Figure 3
-# runs (idanshen/Self-Distillation, issue 9), which recipe.yaml beside this
-# file holds: learning rate 1e-5 with a cosine schedule over the stage's
-# steps and 10 warmup steps, 32 prompts per step for two epochs, one
-# on-policy sample per prompt in a 2048-token window, the truncated
-# importance-sampling cap of 2, three skipped leading tokens, a frozen
-# teacher copy of the stage's starting weights, no weight decay, clipping
-# at 1. The KL is the forward one, the reference's default and what the
-# paper's results used (that issue's run switched to reverse).
+# runs (idanshen/Self-Distillation, issue 9). config.json beside this file
+# holds them, as the config of the recipe's run: TRL's AdamW without weight
+# decay at learning rate 1e-5, with a cosine schedule over the stage's steps
+# and 10 warmup steps, 32 prompts per step for two epochs, one on-policy
+# sample per prompt in a 2048-token window, the truncated importance-sampling
+# cap of 2, three skipped leading tokens, a frozen teacher copy of the
+# stage's starting weights, and clipping at 1. The KL is the forward one,
+# the reference's default and what the paper's results used (that issue's
+# run switched to reverse).
 #
-# run.py sets SDFT_MODEL_PATH (the stage's starting weights) and
-# SDFT_LR_DECAY_ITERS (its step count) per stage; docker-compose.yaml hands
-# them to the container. GPU budget: eight GPUs, four for the actor (tensor
+# The teacher is frozen (teacher-update-rate 0). A teacher that follows the
+# policy (the reference's ref_model_mixup_alpha, 0.02 in these runs) drifts
+# with it: in both runs that used it Tool Use collapsed after step 170 (66%
+# to 23% by step 252) while the loss stayed small and the responses grew
+# longer. The copy lives in the training workers, which go on from one job
+# to the next while the stack runs.
+#
+# run.py starts this file with docker-compose.yaml, once per stage, and sets
+# SDFT_STAGE_DIR (the stage's state) and SDFT_RECIPE_API_URL. It then runs
+# the recipe directory recipes/sdft/recipe on the stage's scenario (reef
+# recipe run), with the stage's starting weights as the model and its step
+# count as lr-decay-iters. GPU budget: eight GPUs, four for the actor (tensor
 # parallel 4) and four for the four rollout engines. The teacher pass is a
-# forward of the actor with the teacher copy swapped in from the host. Paths
-# are the container's. run.py starts it (reef serve -c serve.yaml in docker-compose.yaml), and then mounts the recipe
-# file beside it on the stage's scenario (reef scenario mount <scenario> recipe.yaml).
+# forward of the actor with the teacher copy swapped in from the host.
 
 reef:
   ready-timeout: 3600
   host: 0.0.0.0
   port: 28902
-  run-dir: /var/lib/reef/run             # the stage's own logs and runtime config, beside its state
+  run-dir: ${SDFT_STAGE_DIR:?}/run          # the stage's own logs and runtime config, beside its state
   tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run directory
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${SDFT_STAGE_DIR:?}/recipe-sources
+  # Each round of the recipe runs in a container on the host's Docker and reaches Reef here, at the host port that
+  # docker-compose.yaml publishes.
+  recipe-api-url: ${SDFT_RECIPE_API_URL:?}
 inference:
   timeout-s: 1800
   # Four single-GPU engines on their own four GPUs.
@@ -50,7 +66,7 @@ training:
   ray-namespace: reef
   timeout-s: 3600
   config:
-    checkpoint_dir: /var/lib/reef/checkpoints
+    checkpoint_dir: ${SDFT_STAGE_DIR:?}/checkpoints
     checkpoint_retention:
       # A step saves the HF export and the Megatron checkpoint with its
       # optimizer state (fp32 master weights and Adam moments), about 120 GB;
@@ -92,10 +108,10 @@ training:
     log-probs-chunk-size: "1024"
     ckpt-fully-parallel-save: true
 storage:
-  artifact-repository: /var/lib/reef/artifacts.git
-  artifact-work-dir: /var/lib/reef/artifact-work
-  artifact-cache-dir: /var/lib/reef/artifact-cache
-  agent-record-dir: /var/lib/reef/agent-record
+  artifact-repository: ${SDFT_STAGE_DIR:?}/artifacts.git
+  artifact-work-dir: ${SDFT_STAGE_DIR:?}/artifact-work
+  artifact-cache-dir: ${SDFT_STAGE_DIR:?}/artifact-cache
+  agent-record-dir: ${SDFT_STAGE_DIR:?}/agent-record
 
 execution:
   training: ray
@@ -107,5 +123,5 @@ observability:
     project: reef
     tags: []
     mode: online
-    directory: /var/lib/reef/wandb
+    directory: ${SDFT_STAGE_DIR:?}/wandb
     upload_checkpoints: false

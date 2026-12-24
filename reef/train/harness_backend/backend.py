@@ -63,6 +63,7 @@ from reef.protocol.training.requirements import MAX_REQUIRES
 from reef.train.harness_backend.calls import JobCalls, call_tokens
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.job_values import ArtifactTextFiles, PreparedHarnessJob
+from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import JobLimits
@@ -142,7 +143,8 @@ class HarnessBackend(HarnessCandidateEvaluator):
     Values: ``method`` is the deployment's ``HarnessAlgorithm``, the one part of a job that is not Reef's; methods never
     subclass the backend. ``models`` are the scenario's model bindings for every job. ``agent`` is the
     deployment's coding agent, ``None`` when it configured none or the method
-    does not run it. ``evaluator`` is ``None`` when the deployment configured
+    does not run it. ``multimodal`` is the deployment's multimodal gateway
+    settings, ``None`` for none. ``evaluator`` is ``None`` when the deployment configured
     no scorer; then no task runs. ``task_directories`` says
     that the tasks are Harbor task directories.
     Purpose: ``HarnessTrainingComponent.build_backend`` makes one per scenario
@@ -162,10 +164,12 @@ class HarnessBackend(HarnessCandidateEvaluator):
         limits: JobLimits,
         records: JobRecord,
         task_directories: bool,
+        multimodal: MultimodalSettings | None = None,
     ) -> None:
         self.descriptor = descriptor
         self.method = method
         self.agent = agent
+        self.multimodal = multimodal
         self.evaluator = evaluator
         self.tasks = tasks
         self.history = history
@@ -305,6 +309,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             job_calls=calls,
             max_runs=self.limits.max_runs_per_step,
             agent=self.agent,
+            multimodal=self.multimodal,
         )
         try:
             self.method.run(HarnessJob(workspace, services))

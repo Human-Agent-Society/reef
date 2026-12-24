@@ -2,8 +2,8 @@
 
 The script links each turn to its next state, asks the PRM, and registers each judged turn with its reward and
 teacher candidates. The first test feeds it one stream with every case of linking, and a stub PRM server that votes as
-the test says. Its expectations were recorded from the recipe class that the directory replaced. A fake tokenizer
-(``tests.recipes.openclawrl.support.FAKE_TRANSFORMERS``) renders each reply: a real tokenizer is not available offline.
+the test says. A fake tokenizer (``tests.recipes.openclawrl.support.FAKE_TRANSFORMERS``) renders each reply: a real
+tokenizer is not available offline.
 """
 
 from __future__ import annotations

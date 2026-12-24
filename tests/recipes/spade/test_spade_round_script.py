@@ -1,5 +1,5 @@
 """The round script of the SPADE recipe directory, run as Reef runs it: the Designer's prompts and the tasks of its
-replies, the checks, the jobs, the plays with the hint and the reports, as the recipe classes make them."""
+replies, the checks, the jobs, the plays with the hint and the reports."""
 
 from __future__ import annotations
 
@@ -26,28 +26,18 @@ from tests.support.polling import wait_until
 from tests.support.script_stops import Stop
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import StandInGenerator, generator_state
 
-from recipes.beta.spade import SpadeTaskGenerator
 from reef.control.operations import recipe_evaluations, recipe_tasks
 from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.inference.startup import StartupFailedError
-from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
-from reef.samples.generated_tasks import generation as generation_module
-from reef.samples.generated_tasks.generation import (
-    GenerationJob,
-    GenerationRunner,
-    generation_receipt,
-    rollout_results,
-)
-from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
 from reef.samples.generator import designer as reef_designer
 from reef.samples.generator import harbor
-from reef.samples.generator.client import ProposedTask
 from reef.samples.generator.designer import Designer, DesignerAnswer
 from reef.samples.generator.server import ProposalJob
 from reef.samples.generator.wire import task_from_document
@@ -97,199 +87,43 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
         importlib.sys.modules.pop(name, None)
 
 
-# ------------------------------------------------------------------------------------------------ the recipe classes
+# --------------------------------------------------------------------------------------------- the prompts and replies
 
 
 class ScriptedDesigner(Designer):
-    """Answers with ``replies`` in turn, and keeps the prompt of each call."""
+    """The Designer of Reef's generator, which answers each call with ``text``."""
 
-    def __init__(self, replies: Sequence[str]) -> None:
-        self.replies = list(replies)
-        self.prompts: list[str] = []
+    def __init__(self, text: str) -> None:
+        self.text = text
 
     def answer(self, messages, *, scenario, model, tags) -> DesignerAnswer:
-        self.prompts.append(messages[1]["content"])
-        return DesignerAnswer(self.replies.pop(0), f"designer-{len(self.prompts)}")
+        return DesignerAnswer(self.text, "designer-1")
 
     def report(self, record_id, *, scenario, score, metadata) -> str:
-        raise AssertionError("the generator reports in memory")
-
-
-class ClassesGenerator(StandInGenerator):
-    """The generator process of the recipe classes: its proposals and checks are Reef's own, over a scripted Designer
-    and the scores of ``lab``."""
-
-    def __init__(self, root: Path, designer: ScriptedDesigner, lab: ScoringLab) -> None:
-        super().__init__(root)
-        self.designer, self.lab = designer, lab
-
-    async def propose(self, request: DesignerRequest, *, scenario, generation, index, tags, model=None):
-        job = ProposalJob(
-            self.designer, request, scenario=scenario, model="active", generation=generation, index=index, tags=tags
-        )
-        made = await job.run()
-        task = None if made["task"] is None else task_from_document(made["task"])
-        return ProposedTask(record_id=str(made["record_id"]), task=task, refusal=str(made["refusal"]))
-
-    async def check(self, task_path: Path) -> OracleResult:
-        return harbor.oracle_check(task_path, harbor="harbor")
-
-    async def run_rollouts(self, task_path, **arguments):
-        self.rewards["hint"] = list(self.lab.scores.get(("hint", task_path.name)) or (1.0,))
-        return await super().run_rollouts(task_path, **arguments)
-
-
-class ClassesRun:
-    """The generations of the recipe classes, with the replies, the scores and the rewards of a run of the script."""
-
-    def __init__(
-        self,
-        root: Path,
-        replies: Sequence[str],
-        lab: ScoringLab,
-        monkeypatch: pytest.MonkeyPatch,
-        **generator: Any,
-    ) -> None:
-        def agent(task_path: Path, name: str, jobs_path: Path, **_: Any) -> harbor.TrialOutcome:
-            scores = lab.scores.get((name, task_path.name)) or (1.0 if name == "oracle" else 0.0,)
-            return harbor.TrialOutcome(reward=scores[0], exception=None)
-
-        monkeypatch.setattr(harbor, "run_harbor_agent", agent)
-        self.designer = ScriptedDesigner(replies)
-        self.service = ClassesGenerator(root / "tasks", self.designer, lab)
-        self.state = generator_state(root / "state", SCENARIO)
-        self.runner = GenerationRunner(
-            SCENARIO,
-            self.state.store,
-            SpadeTaskGenerator(
-                scenario=SCENARIO, generator_client=self.service, state=self.state, served_model="active", **generator
-            ),
-            description=DESCRIPTION,
-            generation_attempts=1,
-            generation_failure_limit=1,
-            generation_deadline_seconds=60,
-            eval_fraction=0.0,
-            split_seed=0,
-            validation_concurrency=1,
-        )
-
-    def play(self, generation: int, rewards: Mapping[str, Sequence[float]]) -> tuple[list[str], dict[str, Any]]:
-        """Run a generation: the names of its train tasks in order, and its report."""
-        outcome = asyncio.run(self.runner.run(GenerationJob(generation_receipt(generation), generation)))
-        assert outcome.is_complete, outcome.error  # type: ignore[union-attr]
-        names = [task.metadata["task"]["name"] for task in outcome.tasks]  # type: ignore[union-attr]
-        for name in names:
-            own = tuple(rewards.get(name, (0.0, 1.0)))
-            failed = {} if own else {"error": "no rollout of the task ran", "infrastructure_failure": True}
-            self.runner.save_result(TaskRolloutResult(name, own, **failed))
-        assert asyncio.run(self.runner.deliver_results()) == "" and set(names) <= set(
-            rollout_results(self.state.store)
-        )
-        document = self.state.read(f"report/{generation:05d}")
-        assert document is not None
-        return names, json.loads(document)
+        raise AssertionError("no test reports a proposal")
 
 
 def without_nonces(prompt: str) -> str:
     return re.sub(r"\[(BEGIN|END) (.*?) [0-9a-f]{8}", r"[\1 \2", prompt)
 
 
-@pytest.mark.integration
-def test_the_generations_are_those_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.unit
+@pytest.mark.parametrize("skill", [None, "repair"])
+@pytest.mark.parametrize("grounding", ["", "how a cron table works", "how a cron table works " * 300])
+def test_a_prompt_is_the_one_of_reefs_generator_with_the_experience(
+    skill: str | None, grounding: str, designer_module: ModuleType
 ) -> None:
-    generations = 3
-    skills = ("inspection", "repair")
-    replies = [
-        *(reply(1), "no json here", reply(2), reply(3, hint=False), reply(4), reply(5)),
-        *(reply(1), reply(6), reply(7), reply(8, instruction="too short"), reply(9), reply(10)),
-        *(reply(port) for port in range(11, 17)),
-    ]
-    names = [f"harbor-{g:05d}-{i:03d}-{skills[i % 2]}" for g in range(generations) for i in range(6)]
-    lab = ScoringLab(
-        {
-            ("oracle", names[2]): (0.0,),
-            ("nop", names[4]): (1.0,),
-            ("hint", names[0]): (1.0, 0.5),
-            ("hint", names[5]): (0.0, 0.25),
-            ("hint", names[7]): (1.0, 1.0),
-        }
+    fields = {"skill": skill, "difficulty": "hard", "turn_limit": 9}
+    prompt = designer_module.designer_prompt(DESCRIPTION, experience="LAST TIME: ok", grounding=grounding, **fields)
+    request = DesignerRequest(
+        TaskGenerationRequest((), DESCRIPTION),
+        experience_text="LAST TIME: ok",
+        grounding=grounding or None,
+        **fields,
     )
-    rewards = {
-        names[0]: (0.0, 1.0, 0.0, 0.0),
-        names[3]: (1.0, 0.0),
-        names[5]: (0.5, 0.25),
-        names[7]: (1.0, 1.0),
-        names[8]: (0.0, 0.0),
-        names[10]: (),
-    }
-    settings = {"count": 6, "hint_plays": 2, "difficulty": "hard", "turn_limit": 9}
-    grounding = "how a cron table works " * 300
-
-    rounds = start(
-        replies,
-        lab,
-        generations=generations,
-        skills=list(skills),
-        grounding=grounding,
-        eval_fraction=0.2,
-        split_seed=74,
-        **settings,
-    )
-    rounds.play(rewards, generations=generations, most=60)
-    splits = {
-        entry["name"]: entry["split"]
-        for g in range(generations)
-        for entry in rounds.report(g)["proposals"]
-        if entry["split"]
-    }
-    assert [names.index(name) for name, split in splits.items() if split == "eval"] == [11, 13]
-    # The classes draw the split from the ID of the Designer's record, which a round does not leave.
-    monkeypatch.setattr(generation_module, "assigned_split", lambda _store, task, **_: splits[task.name])
-    classes = ClassesRun(
-        tmp_path / "classes", replies, lab, monkeypatch, grounding=grounding, skills=skills, **settings
-    )
-    old = [classes.play(generation, rewards) for generation in range(generations)]
-
-    assert list(map(without_nonces, rounds.designer.prompts)) == list(map(without_nonces, classes.designer.prompts))
-    assert "Mastered without any hint" in classes.designer.prompts[-1], "the comparison covers each band"
-    jobs = [[task_name(task) for task in job] for job in rounds.component.tasks]
-    expected = [trained[at : at + 2] for trained, _ in old for at in range(0, len(trained), 2)]
-    assert [sorted(job) for job in jobs] == [sorted(job) for job in expected]
-    reported = iter(classes.service.reports)
-    for generation, (_, document) in enumerate(old):
-        report = rounds.report(generation)
-        assert report["error"] == document["error"] == ""
-        renamed = {"without_hint": "return_without_hint", "with_hint": "return_with_hint"}
-        assert report["experience"] == [
-            {
-                "name": record["name"],
-                "skill": record["skill"],
-                **{new: pytest.approx(record[former]) for new, former in renamed.items()},
-                "instruction": record["instruction_excerpt"],
-            }
-            for record in document["experience"]
-        ]
-        measures = {measure["name"]: measure for measure in document["tasks"]}
-        for new, former in zip(report["proposals"], document["proposals"], strict=True):
-            copied = "duplicate of a task" in former["refusal"]
-            assert new["refusal"] == (
-                "reply refused: its task is a copy of an earlier one" if copied else former["refusal"]
-            )
-            assert new["skill"] == former["skill"] and new["could_not_run"] == former["infrastructure_failure"]
-            if new["split"] is not None:
-                assert new["split"] == former["split"]
-            if former["designer_report_id"]:
-                sent = next(reported)
-                assert new["score"] == pytest.approx(sent["score"])
-                assert sent["record_id"] == former["designer_record_id"]
-            else:
-                assert new["score"] is None
-            if former["task_name"] in measures:
-                measure = measures[former["task_name"]]
-                assert (new["regret"], new["outcome"]) == (pytest.approx(measure["regret"]), measure["outcome"])
-                assert new["rollouts"] == [len(measure["plain_rewards"]), len(measure["hint_rewards"])]
-    assert next(reported, None) is None
+    system, user = reef_designer.designer_messages(request)
+    assert system["content"] == designer_module.SYSTEM_PROMPT
+    assert without_nonces(prompt) == without_nonces(user["content"])
 
 
 SOUND = json.loads(reply(1).split("```json\n")[1].split("\n```")[0])
@@ -350,7 +184,7 @@ def test_a_reply_becomes_the_task_or_the_refusal_of_reefs_generator(
     text: str, designer_module: ModuleType, tmp_path: Path
 ) -> None:
     request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION), skill="repair", difficulty="easy")
-    job = ProposalJob(ScriptedDesigner([text]), request, scenario="s", model="active", generation=3, index=7, tags={})
+    job = ProposalJob(ScriptedDesigner(text), request, scenario="s", model="active", generation=3, index=7, tags={})
     former = asyncio.run(job.run())
     try:
         files = designer_module.task_files(text)
@@ -489,7 +323,7 @@ def test_paths_that_one_file_system_folds_together_are_refused(
 ) -> None:
     text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
     request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION))
-    job = ProposalJob(ScriptedDesigner([text]), request, scenario="s", model="active", generation=0, index=0, tags={})
+    job = ProposalJob(ScriptedDesigner(text), request, scenario="s", model="active", generation=0, index=0, tags={})
     assert asyncio.run(job.run())["task"] is None
     with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
         designer_module.task_files(text)
@@ -498,10 +332,124 @@ def test_paths_that_one_file_system_folds_together_are_refused(
 # ---------------------------------------------------------------------------------------------------- the round flow
 
 
+def last_time(prompt: str) -> str:
+    """The section of a Designer prompt about the generation before."""
+    return next(part for part in prompt.split("\n\n") if part.startswith("WHAT THE AGENT DID LAST TIME"))
+
+
+@pytest.mark.integration
+def test_each_proposal_gets_its_fate_and_each_generation_reads_the_one_before(start: Callable[..., Rounds]) -> None:
+    generations = 3
+    skills = ("inspection", "repair")
+    replies = [
+        *(reply(1), "no json here", reply(2), reply(3, hint=False), reply(4), reply(5)),
+        *(reply(1), reply(6), reply(7), reply(8, instruction="too short"), reply(9), reply(10)),
+        # Its one task is held out: it neither trains nor plays.
+        *("no json here", reply(11), *["no json here"] * 4),
+    ]
+    names = [f"harbor-{g:05d}-{i:03d}-{skills[i % 2]}" for g in range(generations) for i in range(6)]
+    lab = ScoringLab(
+        {
+            ("oracle", names[2]): (0.0,),
+            ("nop", names[4]): (1.0,),
+            ("hint", names[0]): (1.0, 0.5),
+            ("hint", names[5]): (0.0, 0.25),
+            ("hint", names[7]): (1.0, 1.0),
+        }
+    )
+    rewards = {
+        names[0]: (0.0, 1.0, 0.0, 0.0),
+        names[3]: (1.0, 0.0),
+        names[5]: (0.5, 0.25),
+        names[7]: (1.0, 1.0),
+        names[8]: (0.0, 0.0),
+        names[10]: (),
+    }
+    rounds = start(
+        replies,
+        lab,
+        generations=generations,
+        count=6,
+        skills=list(skills),
+        hint_plays=2,
+        difficulty="hard",
+        turn_limit=9,
+        grounding="how a cron table works",
+        eval_fraction=0.2,
+        split_seed=74,
+    )
+    rounds.play(rewards, generations=generations, most=60)
+
+    trained = [[names.index(task_name(task)) for task in job] for job in rounds.component.tasks]
+    assert trained == [[0, 3], [5], [7, 8], [10]]
+    assert ("hint", names[3]) not in rounds.lab.rollouts, "a task without a hint played with one"
+    reports = [rounds.report(generation) for generation in range(generations)]
+    assert [report["error"] for report in reports] == [""] * generations
+    fates = [entry for report in reports for entry in report["proposals"]]
+    assert [entry["skill"] for entry in fates] == [*skills] * 9
+    no_json = "reply refused: the reply holds no ```json block with an object"
+    # The split, the score, the regret, the plain and the hint rollouts, and the refusal of each proposal.
+    assert [
+        (entry["split"], entry["score"], entry.get("regret"), entry["rollouts"], entry["refusal"]) for entry in fates
+    ] == [
+        ("train", 0.5, 0.5, [4, 2], ""),
+        (None, 0.0, None, [0, 0], no_json),
+        (None, 0.0, None, [0, 0], "oracle check refused: the reference solution scored 0.0, not 1"),
+        ("train", 0.0, 0.0, [2, 0], ""),
+        (None, 0.0, None, [0, 0], "oracle check refused: doing nothing scored 1.0, not below 1"),
+        ("train", 0.0, -0.25, [2, 2], ""),
+        (None, 0.0, None, [0, 0], "reply refused: its task is a copy of an earlier one"),
+        ("train", 0.0, 0.0, [2, 2], ""),
+        ("train", 1.0, 1.0, [2, 2], ""),
+        (
+            None,
+            0.0,
+            None,
+            [0, 0],
+            "reply refused: the reply is not a substantive task: the instruction has fewer than 80 characters",
+        ),
+        # It could not run, which says nothing about the Designer.
+        ("train", None, None, [0, 0], "no rollout of the task ran"),
+        ("eval", None, None, [0, 0], ""),
+        (None, 0.0, None, [0, 0], no_json),
+        ("eval", None, None, [0, 0], ""),
+        *[(None, 0.0, None, [0, 0], no_json)] * 4,
+    ]
+    assert [index for index, entry in enumerate(fates) if entry["could_not_run"]] == [10]
+    assert [(names.index(entry["name"]), entry["outcome"]) for entry in fates if "outcome" in entry] == [
+        (0, "frontier"),
+        (3, "frontier"),
+        (5, "frontier"),
+        (7, "mastered"),
+        (8, "out_of_reach"),
+    ]
+    prompts = rounds.designer.prompts
+    assert len(prompts) == 18 and all("nothing recorded yet" in last_time(prompt) for prompt in prompts[:6])
+    # Every prompt of a generation holds each trained task of the one before, the highest regret first.
+    for prompt in prompts[6:12]:
+        section = last_time(prompt)
+        places = [
+            section.index(line)
+            for line in (
+                f"{names[0]} (inspection): without hint +0.25, with hint +0.75",
+                f"{names[3]} (repair): without hint +0.50, with hint +0.50",
+                f"{names[5]} (repair): without hint +0.38, with hint +0.12",
+            )
+        ]
+        assert places == sorted(places) and section.count(SOUND["instruction"][:40]) == 3
+    for prompt in prompts[12:]:
+        section = last_time(prompt)
+        mastered, out_of_reach = section.index("- Mastered without any hint"), section.index("- Won fewer than one")
+        assert mastered < section.index(names[7]) < out_of_reach < section.index(names[8])
+        assert names[0] not in section and "Within reach" not in section
+
+
 @pytest.mark.integration
 def test_a_generation_trains_serves_and_plays_its_tasks_with_their_hints(start: Callable[..., Rounds]) -> None:
     parameters = {"rollout": {"rollouts_per_task": 4}}
-    rounds = start(count=3, generations=2, job_parameters=parameters)
+    options = {"max_turns": 7, "temperature": 0.5, "enable_summarize": False}
+    calls = {"enable_thinking": False, "max_reply_tokens": 900, "score_full_context": True}
+    rounds = start(count=3, generations=2, job_parameters=parameters, hint_agent_options={**options, **calls})
     first = rounds.serving()
     rounds.play({FIRST: (0.0, 0.5)}, generations=2)
     assert rounds.run_state() == ("finished", "2 generations ended")
@@ -513,44 +461,42 @@ def test_a_generation_trains_serves_and_plays_its_tasks_with_their_hints(start: 
     writers = rounds.designer.writers
     assert set(writers[:3]) == {first} and first not in writers[3:] and rounds.serving() not in writers
     assert rounds.lab.instructions[FIRST] == [SOUND["hint"] + "\n"]
-    assert len([arm for arm, _ in rounds.lab.rollouts if arm == "hint"]) == 6
+    # Each play runs the agent with its options, on the version that the last job of its generation made.
+    assert [{name: agent[name] for name in options} for agent in rounds.lab.agents] == [options] * 6
+    fields = rounds.lab.agents[0]["llm_kwargs"]
+    assert fields["max_tokens"] == 900
+    assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert rounds.designer.artifact_ids[-3:] == [rounds.serving()] * 3
     assert "harbor-00000-000: without hint +0.25, with hint +1.00" in rounds.designer.prompts[3]
     # The state keeps the reports and no reply of a closed generation.
     assert rounds.state_keys() == ["progress", "report-00000", "report-00001"]
 
 
 @pytest.mark.integration
-def test_a_play_with_the_hint_runs_on_the_served_model_with_the_options_of_the_agent(
-    start: Callable[..., Rounds],
-) -> None:
-    options = {"max_turns": 7, "temperature": 0.5, "enable_summarize": False}
-    calls = {"enable_thinking": False, "max_reply_tokens": 900, "score_full_context": True}
-    rounds = start(hint_agent_options={**options, **calls})
-    first = rounds.serving()
-    rounds.play()
-    # The version that the last job made serves then, and answers.
-    assert rounds.designer.artifact_ids[-2:] == [rounds.serving()] * 2 and rounds.serving() != first
-    assert [{name: agent[name] for name in options} for agent in rounds.lab.agents] == [options] * 2
-    fields = rounds.lab.agents[0]["llm_kwargs"]
-    assert fields["max_tokens"] == 900
-    assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
-
-
-@pytest.mark.integration
-def test_the_report_names_the_version_of_each_side_of_a_regret(start: Callable[..., Rounds]) -> None:
-    rounds = start(job_tasks=1)
+def test_a_generation_goes_on_after_a_job_that_fails_or_makes_no_version(start: Callable[..., Rounds]) -> None:
+    rounds = start(count=3, job_tasks=1)
     while rounds.job() is None:
         rounds.step()
     first = rounds.serving()
-    rounds.end_job({FIRST: (0.0, 1.0)})
+    rounds.end_job({}, error="too many rollouts failed")
+    assert "too many rollouts failed" in rounds.step().stdout
+    assert rounds.serving() == first and rounds.job() == [SECOND]
+    rounds.end_job({SECOND: (0.0, 1.0)})
     rounds.step()
     second = rounds.serving()
-    # The second job ends without a version, so the first job's one serves on.
-    rounds.end_job({SECOND: (0.0, 1.0)}, saves_artifact=False)
-    assert "job 1 finished without an artifact" in rounds.step().stdout
+    # The third job ends without a version, so the second job's one serves on.
+    rounds.end_job({THIRD: (0.0, 1.0)}, saves_artifact=False)
+    assert "job 2 finished without an artifact" in rounds.step().stdout
     rounds.play()
     assert first != second == rounds.serving()
-    assert [entry["artifacts"] for entry in rounds.report(0)["proposals"]] == [[first, second], [second, second]]
+    report = rounds.report(0)
+    failed, *played = report["proposals"]
+    # A job that failed gives the Designer no score.
+    assert (failed["could_not_run"], failed["score"], failed["refusal"]) == (True, None, "too many rollouts failed")
+    assert [entry["score"] for entry in played] == [0.5, 0.5]
+    assert [record["name"] for record in report["experience"]] == [SECOND, THIRD]
+    # The report names the version of each side of a regret.
+    assert [entry["artifacts"] for entry in played] == [[first, second], [second, second]]
 
 
 @pytest.mark.integration
@@ -589,21 +535,6 @@ def test_a_version_serves_when_the_trainer_commits_the_next_job_slowly(
 
 
 @pytest.mark.integration
-def test_the_tasks_of_a_failed_job_give_the_designer_no_score(start: Callable[..., Rounds]) -> None:
-    rounds = start(count=2, job_tasks=1)
-    while rounds.job() is None:
-        rounds.step()
-    first = rounds.serving()
-    rounds.end_job({}, error="too many rollouts failed")
-    assert "too many rollouts failed" in rounds.step().stdout
-    assert rounds.serving() == first and rounds.job() == [SECOND]
-    rounds.play()
-    failed, played = rounds.report(0)["proposals"]
-    assert (failed["could_not_run"], failed["score"], failed["refusal"]) == (True, None, "too many rollouts failed")
-    assert played["score"] == 0.5 and [record["name"] for record in rounds.report(0)["experience"]] == [SECOND]
-
-
-@pytest.mark.integration
 def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) -> None:
     rounds = start(eval_fraction=1.0, generations=2)
     rounds.play(generations=2)
@@ -617,33 +548,27 @@ def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("hint_plays", [0, 1])
-def test_a_task_whose_reply_has_no_hint_has_no_regret(start: Callable[..., Rounds], hint_plays: int) -> None:
-    rounds = start([reply(1, hint=False), reply(2, hint=False)], hint_plays=hint_plays)
-    rounds.play()
-    assert [(entry["score"], entry["regret"]) for entry in rounds.report(0)["proposals"]] == [(0.0, 0.0)] * 2
-    assert rounds.lab.agents == []
+def test_without_plays_only_a_task_that_has_a_hint_is_not_measured(start: Callable[..., Rounds]) -> None:
+    rounds = start([reply(1), reply(2, hint=False), reply(3), reply(4)], hint_plays=0, generations=2)
+    rounds.play(generations=2)
+    report = rounds.report(0)
+    # The regret of a task whose reply has no hint is 0.
+    assert [(entry["score"], entry["regret"]) for entry in report["proposals"]] == [(None, None), (0.0, 0.0)]
+    assert [entry["outcome"] for entry in report["proposals"]] == ["frontier"] * 2
+    assert report["error"] == "" and rounds.lab.agents == []
+    assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("scores", "config", "error"),
-    [
-        ({}, {"hint_plays": 0}, ""),
-        ({("hint", FIRST): None, ("hint", SECOND): None}, {}, f"the plays of {FIRST} with its hint gave no reward: "),
-    ],
-    ids=["no plays", "plays that fail"],
-)
-def test_a_task_without_a_reward_with_its_hint_is_not_measured(
-    start: Callable[..., Rounds], scores: dict, config: dict[str, Any], error: str
-) -> None:
-    rounds = start(lab=ScoringLab(scores), generations=2, **config)
-    rounds.play(generations=2)
+def test_a_task_whose_plays_with_the_hint_fail_is_not_measured(start: Callable[..., Rounds]) -> None:
+    rounds = start(lab=ScoringLab({("hint", FIRST): None, ("hint", SECOND): None}))
+    rounds.play()
     report = rounds.report(0)
     assert [(entry["score"], entry["regret"]) for entry in report["proposals"]] == [(None, None)] * 2
     assert [entry["outcome"] for entry in report["proposals"]] == ["frontier"] * 2
-    assert report["error"].startswith(error) and bool(report["error"]) == bool(error)
-    assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
+    assert report["error"].startswith(f"the plays of {FIRST} with its hint gave no reward: ")
+    # The prompts of the next generation are made from this.
+    assert [(record["without_hint"], record["with_hint"]) for record in report["experience"]] == [(0.5, None)] * 2
 
 
 @pytest.mark.integration
@@ -836,18 +761,7 @@ def test_a_task_without_a_score_is_checked_again_and_then_refused(start: Callabl
 
 
 @pytest.mark.integration
-def test_a_score_outside_the_range_of_a_verifier_refuses_the_task(start: Callable[..., Rounds]) -> None:
-    rounds = start(lab=ScoringLab({("oracle", FIRST): (2.0,), ("nop", SECOND): (-1.0,)}), count=3)
-    rounds.play()
-    assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == [
-        "oracle check refused: the reference solution scored 2.0, not 1",
-        "oracle check refused: doing nothing scored -1.0, below 0",
-        "",
-    ]
-
-
-@pytest.mark.integration
-def test_a_task_that_reef_does_not_take_and_a_copy_are_refused(
+def test_a_task_that_reef_does_not_take_a_copy_and_a_score_out_of_range_are_refused(
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     register = recipe_tasks.register_tasks
@@ -858,11 +772,17 @@ def test_a_task_that_reef_does_not_take_and_a_copy_are_refused(
         return register(dispatcher, credential, body, *args, **options)
 
     monkeypatch.setattr(recipe_tasks, "register_tasks", refusing)
-    rounds = start([reply(1), reply(2), reply(2)], count=3)
+    lab = ScoringLab({("oracle", "harbor-00000-003"): (2.0,), ("nop", "harbor-00000-004"): (-1.0,)})
+    rounds = start([reply(1), reply(2), reply(2), reply(3), reply(4)], lab, count=5)
     rounds.play()
-    refused, sound, copy = rounds.report(0)["proposals"]
+    refused, sound, *others = rounds.report(0)["proposals"]
     assert "Harbor cannot load the task" in refused["refusal"] and refused["score"] == 0.0
-    assert sound["score"] == 0.5 and copy["refusal"] == "reply refused: its task is a copy of an earlier one"
+    assert (sound["refusal"], sound["score"]) == ("", 0.5)
+    assert [entry["refusal"] for entry in others] == [
+        "reply refused: its task is a copy of an earlier one",
+        "oracle check refused: the reference solution scored 2.0, not 1",
+        "oracle check refused: doing nothing scored -1.0, below 0",
+    ]
 
 
 # --------------------------------------------------------------------------------------------- a Designer outside Reef
@@ -925,8 +845,8 @@ def test_a_designer_outside_reef_that_is_down_or_answers_garbage(start: Callable
         for _ in range(2):
             rounds.step()
             assert set(rounds.resume() or {}) == {"at"}
-        rounds.play()
-        assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == [
+        rounds.step()
+        assert [proposal["refusal"] for proposal in rounds.progress()["proposals"]] == [
             *["reply refused: the reply is empty"] * 3,
             "reply refused: the answer has more than 16777216 bytes",
             "",
@@ -950,8 +870,9 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
         assert set(rounds.resume() or {}) == {"at"}
         assert (len(rounds.progress()["proposals"]), rounds.progress()["failures"]) == (1, 1)
-        rounds.play()
-        assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == ["", ""] and len(model.bodies) == 3
+        rounds.step()
+        proposals = rounds.progress()["proposals"]
+        assert [proposal["refusal"] for proposal in proposals] == ["", ""] and len(model.bodies) == 3
 
 
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
@@ -1023,10 +944,12 @@ def test_a_model_that_stops_answering_ends_the_proposals_of_the_generation(
         if status == 503:
             assert set(rounds.resume() or {}) == {"at"} and rounds.progress()["failures"] == 1
             rounds.change_progress(failures=29)
-        rounds.play()
-        report = rounds.report(0)
-        assert len(report["proposals"]) == 1 and report["proposals"][0]["score"] == 0.5
-        assert f"HTTP {status}: the test says so" in report["error"]
+            rounds.step()
+        progress = rounds.progress()
+        # The generation goes on with the task that it has.
+        (proposal,) = progress["proposals"]
+        assert (progress["step"], progress["check"]["tasks"]) == ("check", [proposal["item"]])
+        assert f"HTTP {status}: the test says so" in progress["error"]
 
 
 @pytest.mark.integration
@@ -1037,8 +960,10 @@ def test_a_model_that_stops_answering_is_waited_for_without_a_usable_task(start:
         rounds.change_progress(failures=40)
         rounds.step()
         assert set(rounds.resume() or {}) == {"at"} and rounds.progress()["failures"] == 41
-        rounds.play()
-        assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [0.0, 0.5]
+        rounds.step()
+        refused, sound = rounds.progress()["proposals"]
+        assert refused["refusal"] == "reply refused: the reply is empty" and sound["refusal"] == ""
+        assert rounds.progress()["error"] == ""
 
 
 # --------------------------------------------------------------------------------------------- attempts after a stop
@@ -1146,36 +1071,38 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
 # ------------------------------------------------------------------------------------------------------- the config
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("config", "error"),
-    [
-        ({"skills": "inspection"}, "skills lists names"),
-        ({"skills": ["Repair"]}, "skills lists names"),
-        ({"difficulty": "extreme"}, "difficulty is one of"),
-        ({"generations": 0}, "generations is at least 1"),
-        ({"count": 65}, "count is from 1 to 64"),
-        ({"hint_concurrency": 0}, "hint_concurrency are at least 1"),
-        ({"hint_agent_options": {"max_turns": 0}}, "max_turns of hint_agent_options is int from 1 to 1000"),
-        ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
-        ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
-        ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
-        ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
-        ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
-        ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
-        ({"model_timeout_s": 7200}, "at most 3000"),
-        ({"model_options": ["max_tokens"]}, "model_options is an object"),
-        # Empty, not absent: the developer may have exported the variable.
-        (
-            {"environ": {"REEF_MODELS_URL": ""}, "model": "writer"},
-            "'writer' names a model of inference.models in the deployment file",
-        ),
-    ],
+REFUSED_CONFIGS: tuple[tuple[dict[str, Any], str], ...] = (
+    ({"skills": "inspection"}, "skills lists names"),
+    ({"skills": ["Repair"]}, "skills lists names"),
+    ({"difficulty": "extreme"}, "difficulty is one of"),
+    ({"generations": 0}, "generations is at least 1"),
+    ({"count": 65}, "count is from 1 to 64"),
+    ({"hint_concurrency": 0}, "hint_concurrency are at least 1"),
+    ({"hint_agent_options": {"max_turns": 0}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+    ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+    ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
+    ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
+    ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
+    ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
+    ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
+    ({"model_timeout_s": 7200}, "at most 3000"),
+    ({"model_options": ["max_tokens"]}, "model_options is an object"),
 )
-def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
-    start: Callable[..., Rounds], config: dict[str, Any], error: str
-) -> None:
-    start(**config).step(error=error)
+
+
+@pytest.mark.integration
+def test_a_config_that_cannot_run_fails_the_round_with_its_reason(start: Callable[..., Rounds]) -> None:
+    rounds = start()
+    work = RECIPE_ROUND_KIND_CONTRACT.payload_of(rounds.take())
+    for config, error in REFUSED_CONFIGS:
+        failed = rounds.run_attempt(work, config)
+        assert failed.returncode != 0 and error in failed.stderr, (config, failed.stderr)
+    # Empty, not absent: the developer may have exported the variable.
+    rounds.environ["REEF_MODELS_URL"] = ""
+    failed = rounds.run_attempt(work, {"model": "writer"})
+    assert failed.returncode != 0, "a model of the deployment file needs its URL"
+    assert "'writer' names a model of inference.models in the deployment file" in failed.stderr
+    assert rounds.progress() == {}
 
 
 @pytest.mark.integration
@@ -1192,18 +1119,12 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
 
 
 @pytest.mark.unit
-def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
+def test_the_example_trains_and_plays_with_one_agent() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
-    file = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
-    samples, generator = file["samples"], file["samples"]["generator"]["config"]
-    parameters = dict(file["config"]["job_parameters"])
-    parameters.pop("objective")
-    assert config["job_parameters"] == parameters
-    assert set(config) <= set(yaml.safe_load((RECIPE / "recipe.yml").read_text())["config"])
-    assert (config["description"], config["generations"]) == (samples["description"], samples["rounds"])
-    assert config["job_tasks"] == file["jobs"]["buffer-size"]
-    # The plays with the hint run as the training agent does.
-    fields = config["job_parameters"]["rollout"]["agent"]["kwargs"]["llm_kwargs"]["extra_body"]
+    rollout = config["job_parameters"]["rollout"]
+    assert rollout["agent"]["name"] == "terminus-2"
+    fields = rollout["agent"]["kwargs"]["llm_kwargs"]["extra_body"]
     assert fields == {"chat_template_kwargs": config["hint_agent_options"]}
-    for name in ("count", "hint_plays", "skills"):
-        assert config[name] == generator[name]
+    # One optimizer step takes the rollouts of whole tasks, and a job fills it.
+    options = yaml.safe_load((EXAMPLE / "serve.yaml").read_text())["training"]["options"]
+    assert options["batch-size"] == config["job_tasks"] * rollout["rollouts_per_task"]

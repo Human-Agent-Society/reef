@@ -41,6 +41,8 @@ def example_paths():
         "REEF_AUTOENVSCALING_SEEDS_PATH": os.environ.get("REEF_AUTOENVSCALING_SEEDS_PATH") or "/tmp/reef-seeds",
         # The paths that the continual-environments Slime example reads from the shell.
         "REEF_CONTINUAL_ENVS_MODEL_PATH": os.environ.get("REEF_CONTINUAL_ENVS_MODEL_PATH") or "/tmp/reef-model",
+        # The address at which the rounds' containers of the SAO IMO-AnswerBench example reach Reef.
+        "SAO_RECIPE_API_URL": os.environ.get("SAO_RECIPE_API_URL") or "http://172.17.0.1:8900",
         "REEF_CONTINUAL_ENVS_STATE_DIR": os.environ.get("REEF_CONTINUAL_ENVS_STATE_DIR") or "/tmp/reef-ce",
     }
 

@@ -81,6 +81,7 @@ from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.job_values import ArtifactTextFiles
 from reef.train.harness_backend.methods import build_method, method_reference
+from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.settings import (
     HarnessDeploymentSettings,
@@ -152,7 +153,8 @@ class HarnessTrainingComponent(LocalJobComponent):
 
     Values: ``settings`` is the deployment's ``harness`` section, and ``models`` its models. ``executor`` runs the
     runs, not yet bound to the adapter's program. ``agent`` is ``harness.agent`` read, ``None`` when no coding agent
-    runs; a job whose method ``runs_agent`` needs one unless the method ``runs_without_agent``. ``worker_executor``
+    runs; a job whose method ``runs_agent`` needs one unless the method ``runs_without_agent``. ``multimodal`` is
+    ``harness.multimodal`` read, ``None`` for no gateway. ``worker_executor``
     places the run workers (``execution.evolution``). ``facts`` are the ``HarnessFacts`` of ``settings``; the
     component answers the tree checks from them. ``descriptor`` is
     ``facts.descriptor``, the adapter that ``settings.adapter`` names. The component's root is
@@ -180,6 +182,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         executor: ProgramExecutor,
         agent: AgentSettings | None = None,
         worker_executor: ExecutorSettings | None = None,
+        multimodal: MultimodalSettings | None = None,
     ) -> None:
         facts = HarnessFacts.from_settings(settings)
         root = settings.training_dir()
@@ -188,6 +191,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         self.models = models
         self.executor = executor
         self.agent = agent
+        self.multimodal = multimodal
         self.worker_executor = worker_executor or ExecutorSettings()
         self.descriptor = facts.descriptor
         self.starts_root = root / "starts"
@@ -210,8 +214,10 @@ class HarnessTrainingComponent(LocalJobComponent):
         """The component of the deployment whose ``harness`` section is ``settings``, on ``models``.
 
         Build the run executor of ``sandbox.harness-runs`` (``settings.run_sandbox``), and the agent settings of
-        ``harness.agent`` and ``sandbox.harness-agent`` (``settings.agent_sandbox``): an agent on the harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a sandbox and the agent's isolation read. Raise
-        ``ConfigError`` for a setting that names no usable executor or agent.
+        ``harness.agent`` and ``sandbox.harness-agent`` (``settings.agent_sandbox``): an agent on the
+        harness's own adapter that names no binary runs on ``harness.binary``. ``environ`` holds the variables that a
+        sandbox and the agent's isolation read, and the one that ``harness.multimodal.api-key-env`` names. Raise
+        ``ConfigError`` for a setting that names no usable executor, agent or multimodal gateway.
         """
         try:
             executor = build_executor(settings.run_sandbox, environ=environ)
@@ -227,7 +233,17 @@ class HarnessTrainingComponent(LocalJobComponent):
             agent = agent_settings(
                 section, settings.agent_sandbox, environ, state_dir=Path(settings.state_dir).expanduser()
             )
-            return cls(settings, models, executor=executor, agent=agent, worker_executor=worker_executor)
+            multimodal = (
+                None if settings.multimodal is None else MultimodalSettings.from_config(settings.multimodal, environ)
+            )
+            return cls(
+                settings,
+                models,
+                executor=executor,
+                agent=agent,
+                worker_executor=worker_executor,
+                multimodal=multimodal,
+            )
         except (InternalError, ConfigError):
             raise
         except (TypeError, ValueError, ReefError) as exc:
@@ -472,6 +488,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             limits=settings.limits,
             records=JobRecord(root / JOB_RECORDS_DIR),
             task_directories=settings.task_directories(self.descriptor),
+            multimodal=self.multimodal,
         )
 
     def build_evaluator(

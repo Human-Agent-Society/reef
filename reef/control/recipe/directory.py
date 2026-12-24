@@ -21,7 +21,7 @@ from reef.control.recipe.sources import (
     check_source_digest,
     unpack_source,
 )
-from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.manifest import NO_TARGET, RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.values import deep_merge
 from reef.protocol.base import JsonValue, object_copy
@@ -52,8 +52,8 @@ def read_recipe_directory(
     ``recipe.yml`` at its top (``read_recipe_manifest``) and a report schema that Reef can check
     (``read_report_schema``); the manifest's ``config`` has each top-level key of ``config``
     (``check_config_keys``); ``components``, the components that the deployment declares, holds the manifest's
-    ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
-    backend that trains the target: ``components`` maps each component to its backend's names
+    ``target``, or the recipe changes none (``NO_TARGET``); and each objective of ``permissions.objectives`` is a
+    built-in name of the backend that trains the target: ``components`` maps each component to its backend's names
     (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
     Raise ``RecipeConfigError`` for a failed check.
     """
@@ -77,12 +77,13 @@ def read_recipe_directory(
         except (RecipeSourceError, RecipeManifestError) as exc:
             raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
     check_config_keys(manifest, config)
-    if manifest.target not in components:
+    # A recipe that changes no component runs on every deployment.
+    if manifest.target != NO_TARGET and manifest.target not in components:
         raise RecipeConfigError(
             f"the recipe trains the {manifest.target} component, which the deployment does not declare: it declares "
             f"{sorted(components)}"
         )
-    builtin_objectives = components[manifest.target]
+    builtin_objectives = components.get(manifest.target)
     if builtin_objectives is not None:
         missing = sorted(set(manifest.permissions.objectives) - builtin_objectives)
         if missing:

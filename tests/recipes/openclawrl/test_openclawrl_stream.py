@@ -477,7 +477,7 @@ class TestHarness:
         assert read == [f"/reef/scenarios/{scenario}/{route}" for route in ("inference/status", "recipe-runs")] * 2
         # The recipe reads each key of the config.
         assert set(config) <= set(read_recipe_manifest(recipe).config)
-        # One position, one tagged conversation: the processor correlates on
+        # One position, one tagged conversation: the recipe correlates on
         # this rather than on whatever transcript hermes resends.
         assert stamped == [f"{context.metadata['openclawrl']['scenario']}-s0"]
         hermes_calls = [c for c in environment.commands if "hermes chat" in c]

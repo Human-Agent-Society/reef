@@ -6,7 +6,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
-from reef.core.http.auth import page_query
+from reef.core.http.auth import client_credential, page_query
 from reef.core.http.payload import read_object
 from reef.core.http.public import ROUTES
 from reef.core.http.records import MAX_RECORD_IMPORT_BYTES, record_receipt, request_identifier
@@ -37,6 +37,7 @@ def register_record_routes(app: web.Application, *, request_handling: RequestHan
                 payload,
                 request_type=RequestType.REPORT,
                 agent_record_id=agent_record_id,
+                create=client_credential(request) is None,
             )
         )
         ignored = ReportPayload.ignored_fields(payload)

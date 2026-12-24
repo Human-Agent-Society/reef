@@ -1,10 +1,14 @@
-"""A recipe and where it runs: the algorithm of one scenario, and the process or Pod that holds it.
+"""The recipe directories of a deployment: where Reef keeps each one that a client uploads.
 
-Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the
-decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a
-``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``.
-``RecipeSources`` keeps the source of each mounted recipe and each recipe directory that a recipe run names; the
-built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe-sources``).
+``RecipeSources`` keeps the source of each uploaded recipe directory by its digest, and a recipe run names that digest.
+The deployment setting ``reef.recipe-sources`` names the class. The built-in ``DirectorySources`` keeps the sources as
+files of a directory.
+
+The other classes run recipe classes. Control gives each event of a scenario (``RecipeEvent``) to its recipe
+(``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the
+scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child
+process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a
+``RecipeConnection``.
 
 The base classes of this kind: ``RecipeAlgorithm``, ``RecipeHost``, ``ProcessHost``, ``RecipeConnection``,
 ``RecipeSources``.

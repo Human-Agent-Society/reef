@@ -35,7 +35,7 @@ from reef.control.scenario.registry import ScenarioDirectory
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
-from reef.core.http.web import service_application
+from reef.core.http.web import add_public_route, service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
@@ -259,7 +259,7 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
         )
 
     # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
-    app.setdefault(MODEL_ROUTES, set()).add(app.router.add_post("/v1/chat/completions", chat))
+    app.setdefault(MODEL_ROUTES, set()).add(add_public_route(app, "inference.post_chat_completions", chat))
 
 
 def check_routing_settings(

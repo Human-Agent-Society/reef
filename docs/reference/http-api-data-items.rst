@@ -23,7 +23,8 @@ Reef reads these keys. Other keys are the caller's.
        ``trajectory``, ``task``, ``record`` or ``artifact``, and the owner. Neither can change.
 
    ``scenarios`` : object
-       Scenario name to ``train`` or ``eval``. An assignment must fit the recipe of the scenario. Trajectories and
+       Scenario name to ``train`` or ``eval``. A scenario takes trajectories only when the
+       deployment trains weights. Trajectories and
        records take only ``train``. An artifact takes none.
 
    ``benchmarks`` : list
@@ -351,7 +352,7 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
 
    400
        A change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the origin
-       scenario, or an assignment that the recipe refuses.
+       scenario, or an assignment that the scenario cannot train on.
    404
        An unknown ID.
 
@@ -641,62 +642,59 @@ List sets
 
    **Served by:** `data <services.rst#data>`__
 
-Lists the sets of a kind that have items, newest first. ``kind`` is ``benchmark`` or ``trajectory_set``.
+Lists the sets of a kind, ``benchmark`` or ``trajectory_set``: each set that has an item, and each
+`stored set <#create-a-stored-set>`__, also one without an item.
 
 **Request:** no body. Query parameters:
 
 .. container:: config
 
+   ``name`` : string, repeated
+       Keeps only the sets of these names, at most 1000. Repeat the parameter for each name.
+
+   ``source_key`` : string
+       Keeps only the stored set with this source key.
+
    ``scenario`` : string
-       Count only the items that this scenario uses.
+       Count only the items that this scenario uses, and leave out each set without one, also a stored set.
 
-   ``before`` : integer
-       The ``next`` of the page before.
-
-   ``before_name`` : string
-       The ``next_name`` of the page before. It needs ``before``. Send both: several sets can have the same
-       ``first_sequence``, and ``before`` alone leaves out every set with it.
+   ``after_name`` : string
+       The ``next_name`` of the page before.
 
    ``limit`` : integer : 1000
        1 to 1000 sets.
 
-   ``source_key`` : string
-       Answer only the stored set with this source key.
-
-   ``name`` : string, repeated
-       Answer only the stored sets of these names, at most 1000. Not used with ``source_key``.
-
-**Response:** 200 with ``owner``, ``sets``, ``next`` and ``next_name``; the last two are null when the page has fewer
-than ``limit`` sets. A full page can be the last one: the page after it is then empty. A set has:
+**Response:** 200 with ``owner``, ``sets`` and ``next_name``. ``next_name`` is null when the page has fewer than
+``limit`` sets. A full page can be the last one: the page after it is then empty. The sets are in order of ``name`` by
+code point. A set has:
 
 .. container:: config
 
-   ``kind``, ``name`` : string
-       The kind and the name of the set.
+   ``kind`` : string
+       ``benchmark`` or ``trajectory_set``.
+
+   ``name`` : string
+       The name of the set.
 
    ``item_count`` : integer
-       Its items.
+       Its items. 0 for a stored set without an item.
 
-   ``first_sequence``, ``last_sequence`` : integer
-       The sequences of its first and last item. The list is in the order of ``first_sequence``, then of ``name`` by
-       code point.
+   ``first_sequence``, ``last_sequence`` : integer or null
+       The smallest and the largest sequence of the set's items; null for a stored set without an item.
 
-   ``metadata`` : object
-       The metadata of its first item.
+   ``metadata`` : object or null
+       The metadata of its first item; null for a stored set without an item.
 
-   ``source_key``, ``attributes``, ``created_at`` : string, object, number
-       Those of its `stored set <#create-a-stored-set>`__; null without one.
-
-With ``source_key`` or ``name``, the response has the same four keys. ``next`` and ``next_name`` are null: one response
-has all the sets. ``sets`` then has stored sets, also those without items, each with ``kind``, ``name``, ``source_key``,
-``attributes`` and ``created_at`` only. A name or a key without a stored set gives no entry.
+   ``source_key``, ``attributes``, ``created_at`` : string, object, number or null
+       Those of its `stored set <#create-a-stored-set>`__; null for a set that only the metadata of its items names.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Another ``kind``, ``before_name`` without ``before``, more than 1000 names, or a ``limit`` out of range.
+       Another ``kind``, a ``before`` or ``before_name`` parameter, more than 1000 names, or a ``limit`` out of
+       range.
 
 **Example:**
 
@@ -713,7 +711,7 @@ has all the sets. ``sets`` then has stored sets, also those without items, each 
        "sets": [{"kind": "benchmark", "name": "math-hard", "item_count": 1, "first_sequence": 1, "last_sequence": 1,
                  "metadata": {"kind": "task", "owner": "my-agent", "benchmarks": ["math-hard"]},
                  "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}],
-       "next": null, "next_name": null}
+       "next_name": null}
 
 Create a stored set
 ~~~~~~~~~~~~~~~~~~~
@@ -871,7 +869,7 @@ List a scenario's tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists the task items that a scenario uses, in the order of use. Generated tasks are not in it.
+Lists the task items that a scenario uses, in the order of use.
 
 **Request:** no body.
 
@@ -967,8 +965,8 @@ Read a scenario's task store
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads one task store of a scenario: the generations and the published tasks that a generated-task trainer saved. The
-route does not load the scenario.
+Reads one task store of a scenario: the groups of tasks that a trainer saved, each a **generation**, and the tasks that
+it published from them. The route does not load the scenario.
 
 **Request:** no body. Query parameter:
 
@@ -1071,7 +1069,7 @@ Read a task store's state documents
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads the documents of a task store that can change, such as the state of the task generator.
+Reads the documents of a task store that can change.
 
 **Request:** no body; the query parameters of `Read a task store's documents`_.
 
@@ -1236,7 +1234,7 @@ Removes a deleted item for good, before its 30 days end. It cannot be restored.
 Collections
 -----------
 
-A collection names benchmarks and other collections of one owner, for an assignment or an
+A collection names benchmarks and other collections of one owner, for a scenario that holds it or an
 `evaluation <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__.
 
 List collections
@@ -1279,7 +1277,9 @@ Create or replace a collection
 
    **Served by:** `data <services.rst#data>`__
 
-Creates a collection, or replaces it whole.
+Creates a collection, or replaces it whole. A scenario that holds this collection, or a collection that contains it,
+then holds the benchmarks that the collection has now. It starts to use the tasks of a new benchmark, and stops to use
+the tasks of a removed benchmark. Reef syncs each of these scenarios before it answers.
 
 **Request:** JSON body:
 
@@ -1295,7 +1295,8 @@ Creates a collection, or replaces it whole.
        How an evaluation of the collection averages: ``task`` averages all rollouts, ``benchmark`` averages the means of
        the benchmarks.
 
-**Response:** 200 with ``owner``, ``name`` and the fields of the request.
+**Response:** 200 with ``owner``, ``name``, the fields of the request and ``synced``. ``synced`` is false when a sync
+of a scenario that holds the collection did not end in time; the sync then runs later.
 
 **Errors:**
 
@@ -1316,7 +1317,8 @@ Creates a collection, or replaces it whole.
 
    .. code:: json
 
-      {"owner": "my-agent", "name": "nightly", "benchmarks": ["math-hard"], "collections": [], "average": "task"}
+      {"owner": "my-agent", "name": "nightly", "benchmarks": ["math-hard"], "collections": [], "average": "task",
+       "synced": true}
 
 Read a collection
 ~~~~~~~~~~~~~~~~~
@@ -1382,7 +1384,8 @@ Deletes a collection. Its benchmarks and tasks stay.
 .. container:: errors
 
    400
-       Another collection names it.
+       Another collection names it, or a scenario holds it. End the
+       `collection hold <#delete-reef-namespaces-owner-scenarios-scenario-collections-name>`__ first.
    404
        An unknown collection.
 
@@ -1399,7 +1402,7 @@ Deletes a collection. Its benchmarks and tasks stay.
 
       {"owner": "my-agent", "name": "nightly", "deleted": true}
 
-Hold a collection's benchmarks
+Add a collection to a scenario
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. container:: endpoint
@@ -1408,8 +1411,13 @@ Hold a collection's benchmarks
 
    **Served by:** `data <services.rst#data>`__
 
-Makes a scenario hold each benchmark that the collection has now. The scenario does not hold a benchmark that joins
-later.
+Makes a scenario hold the collection in one split, as
+`Hold a collection <#put-reef-namespaces-owner-scenarios-scenario-collections-name>`__ does. A second call changes
+nothing.
+
+An earlier Reef made a direct hold of each benchmark of the collection here instead. Those holds stay direct holds
+after the upgrade, and a call here does not end them. `List held benchmarks`_ shows them, and
+`End a benchmark hold`_ ends each one that the collection gives now.
 
 **Request:** JSON body:
 
@@ -1429,7 +1437,8 @@ later.
        The owner, the collection and the request.
 
    ``holds`` : list
-       The new holds, each ``{scenario, kind, name, split, item_count}``.
+       The benchmarks that the collection gives the scenario now, each ``{scenario, kind, name, split, item_count,
+       via}`` with ``kind`` ``benchmark`` and the collection as ``via``.
 
    ``task_count`` : integer
        The distinct tasks of the collection.
@@ -1442,7 +1451,7 @@ later.
 .. container:: errors
 
    400
-       An invalid split or scenario, or a collection without benchmarks.
+       An invalid split or scenario.
    404
        An unknown collection.
 
@@ -1459,17 +1468,22 @@ later.
    .. code:: json
 
       {"owner": "my-agent", "name": "nightly", "scenario": "my-agent", "split": "eval",
-       "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "eval", "item_count": 1}],
+       "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "eval",
+                  "item_count": 1, "via": "nightly"}],
        "task_count": 1, "synced": true}
 
 Sets that a scenario holds
 --------------------------
 
 A scenario that holds a benchmark or a trajectory set uses its items without a change to their metadata. An item that
-joins or leaves the set later changes what the scenario uses. An item that is held and assigned directly counts once. A
-task in both splits is in both.
+joins or leaves the set later changes what the scenario uses. A scenario that holds a collection holds each benchmark
+of the collection and of the collections that it contains. A benchmark that joins or leaves the collection later
+changes what the scenario uses.
 
-Each of these routes returns 400 for a scenario of another owner, and for a hold that the recipe cannot train on.
+An item that is held and assigned directly counts once. A task in both splits is in both. A benchmark that the
+scenario holds directly and through a collection is held once; when one hold ends, the other hold stays.
+
+Each of these routes returns 400 for a scenario of another owner, and for a hold that the scenario cannot train on.
 
 List held benchmarks
 ~~~~~~~~~~~~~~~~~~~~
@@ -1480,12 +1494,12 @@ List held benchmarks
 
    **Served by:** `data <services.rst#data>`__
 
-Lists the benchmarks that a scenario holds.
+Lists the benchmarks that the scenario holds directly. The benchmarks of a held collection are not in this list.
 
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count}``.
+``{scenario, kind, name, split, item_count, via}``; ``via`` is null for a hold that the scenario has itself.
 
 **Example:**
 
@@ -1499,7 +1513,8 @@ Lists the benchmarks that a scenario holds.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark",
-       "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train", "item_count": 1}]}
+       "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
+                  "item_count": 1, "via": null}]}
 
 Hold a benchmark
 ~~~~~~~~~~~~~~~~
@@ -1529,6 +1544,9 @@ Makes a scenario use the tasks of a benchmark in one split.
    ``item_count`` : integer
        The items of the set.
 
+   ``via`` : string or null
+       Always null for a direct hold.
+
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
 
@@ -1552,10 +1570,10 @@ Makes a scenario use the tasks of a benchmark in one split.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
-       "item_count": 1, "synced": true}
+       "item_count": 1, "via": null, "synced": true}
 
-When the scenario mounts a recipe file, a ``train`` hold needs a recipe that trains on imported tasks. A scenario that
-mounts none can hold any benchmark in ``train``, for the ``src`` script of a `recipe run <http-api-recipe-runs.rst>`__.
+A scenario can hold any benchmark in ``train`` or ``eval``. The ``src`` script of a `recipe run
+<http-api-recipe-runs.rst>`__ trains on the ``train`` tasks.
 
 End a benchmark hold
 ~~~~~~~~~~~~~~~~~~~~
@@ -1623,7 +1641,7 @@ Lists the trajectory sets that a scenario holds.
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count}``.
+``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
 
 **Example:**
 
@@ -1637,7 +1655,8 @@ Lists the trajectory sets that a scenario holds.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set",
-       "holds": [{"scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train", "item_count": 1}]}
+       "holds": [{"scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
+                  "item_count": 1, "via": null}]}
 
 Hold a trajectory set
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1648,7 +1667,7 @@ Hold a trajectory set
 
    **Served by:** `data <services.rst#data>`__
 
-Makes a scenario train on the trajectories of a set. It needs a recipe that trains on uploaded trajectories.
+Makes a scenario train on the trajectories of a set. The deployment must train weights.
 
 **Request:** JSON body, ``{}`` or:
 
@@ -1666,6 +1685,9 @@ Makes a scenario train on the trajectories of a set. It needs a recipe that trai
 
    ``item_count`` : integer
        The items of the set.
+
+   ``via`` : string or null
+       Always null.
 
    ``synced`` : boolean
        Whether every sync ended. False when one is still pending.
@@ -1690,7 +1712,7 @@ Makes a scenario train on the trajectories of a set. It needs a recipe that trai
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
-       "item_count": 1, "synced": true}
+       "item_count": 1, "via": null, "synced": true}
 
 End a trajectory set hold
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1743,3 +1765,206 @@ Ends the hold of a trajectory set.
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
        "released": true, "synced": true}
+
+List held collections
+~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/scenarios/{scenario}/collections``
+
+   **Served by:** `data <services.rst#data>`__
+
+Lists the collections that a scenario holds. ``item_count`` counts each task of the collection's benchmarks once.
+
+**Request:** no body.
+
+**Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
+``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/scenarios/my-agent/collections \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"owner": "my-agent", "scenario": "my-agent", "kind": "collection",
+       "holds": [{"scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
+                  "item_count": 1, "via": null}]}
+
+Hold a collection
+~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Holds a collection in one split. The scenario then holds each benchmark of the collection, also after a later change
+to the collection or to a collection that it contains.
+
+**Request:** JSON body:
+
+.. container:: config
+
+   ``split`` : string : required
+       ``train`` or ``eval``.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``owner``, ``scenario``, ``kind``, ``name``, ``split`` : string
+       What names the hold.
+
+   ``item_count`` : integer
+       The distinct tasks of the collection's benchmarks.
+
+   ``via`` : string or null
+       Always null.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Another ``split``, or a hold that the scenario cannot take.
+   404
+       An unknown collection.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/scenarios/my-agent/collections/nightly \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"split": "eval"}'
+
+   .. code:: json
+
+      {"owner": "my-agent", "scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
+       "item_count": 1, "via": null, "synced": true}
+
+End a collection hold
+~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``DELETE /reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Ends a collection's hold in one split. The scenario keeps a benchmark that it also holds directly or through another
+collection.
+
+**Request:** no body. Query parameter:
+
+.. container:: config
+
+   ``split`` : string : required
+       ``train`` or ``eval``.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``owner``, ``scenario``, ``kind``, ``name``, ``split`` : string
+       What names the hold.
+
+   ``released`` : boolean
+       False when the scenario held no such collection.
+
+   ``synced`` : boolean
+       Whether every sync ended. False when one is still pending.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       No ``split``, or another one.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X DELETE "http://127.0.0.1:8900/reef/namespaces/my-agent/scenarios/my-agent/collections/nightly?split=eval" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"owner": "my-agent", "scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
+       "released": true, "synced": true}
+
+List the holds of a set
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/holds``
+
+   **Served by:** `data <services.rst#data>`__
+
+Lists the scenarios of the owner that hold one benchmark, trajectory set or collection. Use it to find which
+scenarios a change to the set reaches, or whether a scenario still uses it.
+
+**Request:** no body. Query parameters:
+
+.. container:: config
+
+   ``kind`` : string : required
+       ``benchmark``, ``trajectory_set`` or ``collection``.
+
+   ``name`` : string : required
+       The name of the set or collection.
+
+**Response:** 200 with ``owner``, ``kind``, ``name`` and ``holds``, in the order of ``scenario``, ``split`` and
+``via``. A set that no scenario holds, or that the owner does not have, gives an empty ``holds``. A hold has:
+
+.. container:: config
+
+   ``scenario``, ``kind``, ``name``, ``split`` : string
+       What names the hold.
+
+   ``item_count`` : integer
+       The items of the set.
+
+   ``via`` : string or null
+       Null for a direct hold. For a benchmark, each collection hold that gives the benchmark is one more hold with
+       the held collection as ``via``, including a benchmark of a nested collection. A scenario that holds a benchmark
+       in two ways has two holds. A collection lists only its own holds, not holds of a collection that contains it.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A missing or unknown ``kind``, or a missing ``name``.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/namespaces/my-agent/holds?kind=benchmark&name=math-hard" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"owner": "my-agent", "kind": "benchmark", "name": "math-hard",
+       "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "eval",
+                  "item_count": 1, "via": "nightly"}]}

@@ -163,8 +163,8 @@ class DataExport(DataJob):
     """Write an archive for each data export item.
 
     Deployment assembly supplies the data access of the exporting service and its archive writers.
-    The worker passes a claimed export item to ``run``. The request selects items by owner and IDs
-    or query. The writer for the destination URI stores the archive. Return the result of ``run_export``.
+    The worker passes a claimed export item to ``run``. The request selects items by owner and IDs,
+    set, or query. The writer for the destination URI stores the archive. Return the result of ``run_export``.
     """
 
     kind = DATA_EXPORT_KIND

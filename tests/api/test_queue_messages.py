@@ -18,7 +18,7 @@ from tests.support.queue_transport import headers, queue_server
 from reef.core.http.data import log_line, parse_log_line, parse_time, task_incarnation, task_response, work_item
 from reef.core.http.resources import RESOURCES
 from reef.core.work.catalog import QUEUES
-from reef.core.work.data import DataExportRequest, DataImportRequest
+from reef.core.work.data import DataExportRequest, DataImportRequest, ExportSet
 from reef.core.work.queue import WorkItem, WorkLogLine
 from reef.data.wire import claim_for, verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
@@ -174,6 +174,12 @@ MESSAGES: list[dict[str, JsonValue]] = [
         "kind": "data_export",
         "payload": DataExportRequest(
             "example", "s3://reef-example/export.tar.gz", scenario="filtered-scenario"
+        ).to_json(),
+    },
+    {
+        "kind": "data_export",
+        "payload": DataExportRequest(
+            "example", "s3://reef-example/export.tar.gz", set=ExportSet("benchmark", "bench-a")
         ).to_json(),
     },
     {"kind": "data_sync", "payload": {"owner": "example"}},

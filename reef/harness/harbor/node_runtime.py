@@ -37,6 +37,9 @@ OFFICIAL_GLIBC = (2, 28)
 OLD_GLIBC = (2, 17)
 #: The shell command that prints a container's machine and, on its last line, its glibc version.
 PLATFORM_COMMAND = "uname -m; getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 | head -n 1"
+#: The shell test that passes on a musl image, such as Alpine, as Harbor's own npm agents test it. musl's ldd
+#: prints its version and exits 1, so its exit code is dropped: with pipefail it would fail the pipe.
+MUSL_CHECK = "{ ldd --version 2>&1 || true; } | grep -qi musl || [ -f /etc/alpine-release ]"
 #: How long one read of the download may wait.
 DOWNLOAD_TIMEOUT_SECONDS = 120.0
 

@@ -189,6 +189,7 @@ def test_a_manifest_reads_every_section(tmp_path):
     [
         (("schema: reef.recipe/1", "schema: reef.recipe/2"), "schema is 'reef.recipe/1'"),
         (("target: weights", "target: weights\nplan: []"), "unknown keys ['plan']"),
+        (("target: weights", "target: none"), "a recipe with target none only reads"),
         (('version: "0.4.0"', "version: 1"), "version"),
         (("entry: src/run.sh", "entry: tests/test.sh"), "src.entry is a file below src/"),
         (("egress: [prm.internal]", "egress: [prm.internal:30000]"), "src.egress"),

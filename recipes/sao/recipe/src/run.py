@@ -11,8 +11,8 @@ Each round does two things, in this order:
    versions before the serving one; an older rollout, or one of an unknown version, is left. Take the next
    ``job_samples`` rollouts that train and register them, each one sample: the reply of its last call, with the
    messages before it as context and its score as its reward. Train the built-in ``sao`` objective on them, and move
-   the cursor past the last of them. The next round opens when the job ends; without a job, it opens when a report came after the last
-   one read for each rollout that the job is missing, and reads again from the cursor.
+   the cursor past the last of them. The next round opens when the job ends; without a job, it opens when a report came
+   after the last one read for each rollout that the job is missing, and reads again from the cursor.
 
 The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
 remove records, and the next round reads what the scenario still keeps. A round that fails runs again as its next

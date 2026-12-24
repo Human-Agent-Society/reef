@@ -1,7 +1,7 @@
-"""Every recipe of the repository is in the standard form: its class names the four classes of a recipe.
+"""Every recipe of the repository is in its standard form.
 
-The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) gives the form. A recipe that goes back to an
-overridden hook, a table of references or a file named after an internal concept fails here.
+A recipe class names the four classes of a recipe: one that goes back to an overridden hook, a table of references or a
+file named after an internal concept fails here. A recipe directory names its config keys and the models that it calls.
 """
 
 from __future__ import annotations

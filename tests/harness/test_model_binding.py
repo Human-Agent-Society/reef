@@ -549,7 +549,7 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
     assert models.served("code", "org/coder").model == "org/coder"
     assert models.bindings("code", "org/coder").served.model == "org/coder"
-    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+    with pytest.raises(ConfigError, match="create the scenario with a model"):
         models.served("plain")
     # The scenario's model also comes before the deployment's.
     named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")

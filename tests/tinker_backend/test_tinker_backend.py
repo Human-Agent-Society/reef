@@ -298,7 +298,7 @@ def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenari
         ({"lora_rank": 8}, r"accept no parameters \['lora_rank'\]"),
         ({"method": "sft"}, r"accept no parameters \['method'\]"),
         ({"harbor": {"rollouts_per_task": 2}}, r"accept no parameters \['harbor'\]"),
-        ({"algorithm_options": {"beta": 0.1}}, r"take no algorithm_options: .* remove recipe\.algorithm"),
+        ({"algorithm_options": {"beta": 0.1}}, r"take no algorithm_options: .* remove them from the job"),
         ({"objective": ""}, "needs the objective parameter"),
         ({"objective": "slime_dataset"}, "unknown Tinker objective"),
         ({"learning_rate_schedule": {"name": "s"}}, "unknown or missing fields"),

@@ -137,10 +137,8 @@ The client prints a line for each step, with the artifact that serves and the lo
 also prints the model's answer to one question before the first step and after the last one. ``SDFT_STEPS`` sets the
 number of steps.
 
-The values below come from a run on two H100 GPUs with the recipe file of the same built-in classes, before the
-recipe became a recipe directory. A round makes the same samples and the same job as that recipe file
-(`Test it without a GPU`_). The losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and
-after:
+The values below were measured on two H100 GPUs, in an earlier run that trained the same samples with the same jobs. The
+losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and after:
 
 .. code:: text
 
@@ -591,10 +589,10 @@ Test it without a GPU
 ---------------------
 
 The tests run the classes in memory, with no model. One reports four answers, has a round register them through the
-round API, and checks the student's calls and the teacher's requests against those of the recipe file of the same
-built-in classes. It also checks the job: the ``sdft`` objective, the options of ``config.json`` and four samples
-(`test_sdft_quickstart.py <../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small
-tensors on a CPU (`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
+round API, and checks the student's calls and the teacher's requests. It also checks the job: the ``sdft`` objective,
+the options of ``config.json`` and four samples (`test_sdft_quickstart.py
+<../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small tensors on a CPU
+(`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
 
 .. code:: bash
 
@@ -620,8 +618,7 @@ Start from the quickstart's ``serve.yaml`` and ``config.json``. Keep their GPU l
   `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
-For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config, or the recipe
-file, of its example.
+For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config of its example.
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its

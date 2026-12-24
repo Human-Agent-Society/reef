@@ -34,7 +34,6 @@ from reef.harness.harbor.rollouts import (
     bound_agent,
     call_aborted,
     main,
-    rewards_of,
     rollout_line,
     rollout_reward,
     task_identity,
@@ -936,14 +935,6 @@ def test_main_refuses_a_manifest_beside_task_directories(reef: StandInReef, tmp_
     with pytest.raises(SystemExit):
         main([str(tmp_path), "--manifest", str(tmp_path / "m.json"), *command_options(reef, tmp_path / "w")])
     assert "--manifest goes with --tasks-root and no task directories" in capsys.readouterr().err
-
-
-def test_rewards_of_counts_an_unscored_run_as_a_loss_and_skips_a_rollout_that_never_ran() -> None:
-    assert rewards_of((rollout(1.0), rollout(None), rollout(None, "the trial raised"))) == (1.0, 0.0)
-    assert rewards_of((rollout(0.5, "a late error"),)) == (0.5,)
-    assert (
-        rollout(None, "the sandbox is gone").is_infrastructure_failure and not rollout(0.0).is_infrastructure_failure
-    )
 
 
 def test_a_rollout_that_could_not_run_fails_and_one_without_a_reward_scores_zero(

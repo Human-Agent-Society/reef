@@ -81,7 +81,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         if model is None:
             raise StartupFailedError(
                 f"scenario {scenario!r} names no model, and this deployment's local engine starts with the model of "
-                "its first scenario: create the scenario with a model (reef scenario mount --model)"
+                "its first scenario: create the scenario with a model (reef recipe run --model, or the model "
+                "of POST /reef/scenarios)"
             )
         with self.start_lock:
             if self.serving_model is None:

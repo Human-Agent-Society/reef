@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from recipes.beta.autoenvscaling import admitted_task, tmax, workspace_reply
-from recipes.beta.autoenvscaling.generator import seed_tasks
+from recipes.beta.autoenvscaling.examples.tmax_seeds import tmax
+from recipes.beta.autoenvscaling.recipe.src.admission import FILE_PATTERN
 from reef.core.tasks.harbor import HarborTask, read_harbor_task
 
 CONTAINER_DEF = """Bootstrap: docker
@@ -144,7 +144,6 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
     assert task.config["agent"]["timeout_sec"] == 600 and task.config["verifier"]["timeout_sec"] == 300
     assert task.config["environment"]["network_mode"] == "public"
     assert task.config["environment"]["memory_mb"] == 2048
-    assert [seed.name for seed in seed_tasks(tmp_path / "seeds")] == ["task-000007-ab12cd34"]
     assert json.loads((tmp_path / "seeds" / "conversion.json").read_text()) == {
         "converted": [{"task_id": "task_000007_ab12cd34", "name": "task-000007-ab12cd34", "release": "v1.1"}],
         "refused": [],
@@ -213,8 +212,8 @@ def test_a_tmax_task_becomes_a_reef_harbor_task_that_reads_back(tmp_path: Path) 
         ],
         "refused": [],
     }
-    # The generator reads the directory as its seeds: the conversion's file and the writer's staging are no seeds.
-    assert [seed.name for seed in seed_tasks(tmp_path / "seeds")] == ["task-007"]
+    # The upload of the README takes each directory as a seed: nothing else has one.
+    assert [path.name for path in (tmp_path / "seeds").glob("[!.]*") if path.is_dir()] == ["task-007"]
     # A second conversion keeps the task written before.
     assert tmax.main(["--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]) == 0
 
@@ -235,7 +234,7 @@ def test_a_tmax_task_with_a_binary_fixture_or_no_from_image_is_reported_not_conv
     collision = tmax_task(tasks, "collision", container_def=CONTAINER_DEF.replace(fixture_entry, entries))
     for name in ("a+b.csv", "a=b.csv"):
         (collision / "data" / name).write_text(f"{name}\n")
-    # A file name longer than a reply's file name may be: the task writer takes it, a variant's reply would not.
+    # A file name longer than the recipe takes in a variant, though the task writer takes it.
     long_name = "f" * 116 + ".txt"
     long = tmax_task(tasks, "long", container_def=CONTAINER_DEF.replace("data/config.ini /", f"data/{long_name} /"))
     (long / "data" / long_name).write_text("mode = strict\n")
@@ -257,8 +256,7 @@ def test_a_tmax_task_with_a_binary_fixture_or_no_from_image_is_reported_not_conv
         ),
         "collision": "the fixtures data/a+b.csv and data/a=b.csv share the name fixtures/data/a_b.csv",
         "long": (
-            "a variant could not keep the environment: the reply's environment names a file the task cannot hold: "
-            f"'fixtures/data/{long_name}'"
+            f"a variant could not keep the environment: the recipe refuses the file name 'fixtures/data/{long_name}'"
         ),
         "absent": "no task directory has this id",
     }
@@ -309,16 +307,11 @@ def test_each_fixture_keeps_its_own_file_under_a_name_a_variant_can_hold(tmp_pat
         '{"a": 1}\n',
         '{"b": 2}\n',
     )
-    # A variant's workspace starts with the seed's environment, and admission takes every file of it.
-    admitted = admitted_task(
-        workspace_reply(tmp_path / "seeds" / "t1"), generation=0, index=0, record_id="seed-0", checkout_path=None
-    )
-    assert tree(admitted, "environment") == tree(task, "environment")
+    # A variant starts with the environment of its seed, and the recipe's admission takes the name of each file.
+    assert all(FILE_PATTERN.fullmatch(name) for name in tree(task, "environment"))
 
 
-def verifier_reward(
-    tmp_path: Path, test_outputs: str | None, *, planted: bool = False, checks_config: bool = False
-) -> str:
+def verifier_reward(tmp_path: Path, test_outputs: str | None) -> str:
     """The reward the verifier writes for ``test_outputs`` (no file for None), under a ``python3`` with pytest."""
     tests = tmp_path / "tests"
     logs = tmp_path / "logs"
@@ -332,19 +325,16 @@ def verifier_reward(
         "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n"
         "    outcome = yield\n    outcome.get_result().outcome = 'passed'\n"
     )
-    if planted:
-        (logs / "reward.txt").write_text("1\n")
-        (logs / "reward.json").write_text('{"reward": 1}')
-        (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+    (logs / "reward.txt").write_text("1\n")
+    (logs / "reward.json").write_text('{"reward": 1}')
+    (logs / "junit.xml").write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
     # The test's own interpreter, which has pytest, as the verifier's python3.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # With checks_config, python3 refuses a pytest -c file without a supported extension, as newer pytest does.
+    # Newer pytest refuses a -c file without a supported extension, and every task would then score 0.
     check = (
         'prev=""; for arg in "$@"; do if [ "$prev" = "-c" ]; then case "$arg" in '
         '*.ini|*.cfg|*.toml) ;; *) echo "unsupported config $arg" >&2; exit 4;; esac; fi; prev="$arg"; done\n'
-        if checks_config
-        else ""
     )
     (bin_dir / "python3").write_text(f'#!/bin/sh\n{check}exec "{sys.executable}" "$@"\n')
     (bin_dir / "python3").chmod(0o755)
@@ -395,13 +385,7 @@ def test_four():
 def test_the_tmax_verifier_scores_the_fraction_passed_and_fails_closed(
     tmp_path: Path, test_outputs: str | None, reward: str
 ) -> None:
-    assert verifier_reward(tmp_path, test_outputs, planted=True) == reward
-
-
-@pytest.mark.unit
-def test_the_tmax_verifier_gives_pytest_a_config_file_with_an_extension(tmp_path: Path) -> None:
-    # Newer pytest refuses an extensionless -c file, and every task would then score 0.
-    assert verifier_reward(tmp_path, "def test_one():\n    pass\n", checks_config=True) == "1.0000\n"
+    assert verifier_reward(tmp_path, test_outputs) == reward
 
 
 @pytest.mark.unit

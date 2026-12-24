@@ -61,10 +61,6 @@ Lists the artifacts of a scenario, newest first.
    ``record_progress`` : object
        ``high_water_sequence`` and ``high_water_offset`` of the records that a training step used.
 
-   ``isolated`` : boolean
-       Present and true for a candidate checkpoint of an isolated recipe run. You can evaluate it, but Reef never
-       activates it: a person can select it.
-
 **Example:**
 
 .. container:: example

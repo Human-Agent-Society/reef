@@ -288,15 +288,6 @@ def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
     return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
 
 
-def rewards_of(rollouts: tuple[TaskRollout, ...]) -> tuple[float, ...]:
-    """The rewards of the rollouts that ran, in order. A rollout that ran without a reward counts as 0."""
-    return tuple(
-        rollout.reward if rollout.reward is not None else 0.0
-        for rollout in rollouts
-        if not rollout.is_infrastructure_failure
-    )
-
-
 def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | None:
     """Sorted ``(relative_path, mtime_ns, size)`` entries for all files and directories in ``task_path``, or ``None`` if unreadable."""
     if not (task_path / "task.toml").is_file():
