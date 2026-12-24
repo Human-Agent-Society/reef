@@ -751,6 +751,7 @@ def native_service(run: Run, component_url: str, *, artifact_serving: bool) -> R
         prefix_sharing=artifact_serving,
         executor="auto",
         executor_options={},
+        inference_timeout_s=INFERENCE_TIMEOUT_S,
         environ=os.environ,
     )
     config["startup_timeout"] = ENGINE_START_TIMEOUT_S

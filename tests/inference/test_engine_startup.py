@@ -327,6 +327,53 @@ def test_router_probes_its_metrics_port_from_4000_on_the_node_address(monkeypatc
 
 
 @pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            {"pause_mode": "retract"},
+            {
+                "policy": "cache_aware",
+                "model_path": "model",
+                "balance_abs_threshold": 10,
+                "balance_rel_threshold": 1.2,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        # Without a prefix cache, each request goes to the engine with the fewest requests.
+        (
+            {},
+            {
+                "policy": "cache_aware",
+                "balance_abs_threshold": 0,
+                "balance_rel_threshold": 1.0,
+                "request_timeout_secs": 1860,
+            },
+        ),
+        (
+            {"router_options": {"policy": "round_robin", "balance_abs_threshold": 64, "no_such_option": 1}},
+            {"policy": "round_robin", "balance_abs_threshold": 64, "balance_rel_threshold": 1.0},
+        ),
+        ({"num_gpus": 1}, {"request_timeout_secs": 1860}),
+    ],
+)
+def test_the_router_spreads_requests_over_the_engines_unless_the_deployment_sets_its_options(
+    monkeypatch, config, expected
+):
+    router_args = pytest.importorskip("sglang_router.launch_router").RouterArgs
+    routers = Routers(monkeypatch)
+    monkeypatch.setattr(sys.modules["sglang_router.launch_router"], "RouterArgs", router_args)
+    values = {"num_gpus": 2, "router_options": {"request_timeout_secs": 1860}, **config}
+    cluster = SGLangCluster(SGLangSettings("model", gpus_per_engine=1, gpus_per_node=2, **values), None)
+    cluster._router()
+    (options,) = routers.options
+    # The installed router takes each of them.
+    router_args(**options)
+    addresses = {"host", "port", "prometheus_host", "prometheus_port"}
+    fixed = {"pd_disaggregation", "disable_circuit_breaker", "disable_health_check"}
+    assert {name: value for name, value in options.items() if name not in addresses | fixed} == expected
+
+
+@pytest.mark.parametrize(
     "router_port, failure, held_ports",
     [
         (None, NOT_READY, [3000]),
