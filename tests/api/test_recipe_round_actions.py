@@ -23,7 +23,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext
+from reef.samples.report_context import ReportContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.queries import ItemFilter
 
