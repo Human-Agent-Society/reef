@@ -145,7 +145,8 @@ def skill_name(name: str) -> str:
     names apart."""
     if SKILL_NAME.fullmatch(name):
         return name
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    # A YAML escape can hold half of a surrogate pair, which UTF-8 alone refuses.
+    digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
     words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return f"{words or 'skill'}-{digest}"
 
