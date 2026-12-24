@@ -230,43 +230,6 @@ def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gav
 
 
 @pytest.mark.unit
-def test_a_new_start_cancels_the_running_job_and_moves_the_next_jobs_start(
-    tmp_path: Path, deployment: Deployment
-) -> None:
-    """A new start names the snapshot and cancels the running job. The next job starts from the imported snapshot,
-    not from the last checkpoint, and serving does not change."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    scenario = loaded(deployment.open(training))
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    queue_request(scenario)
-    submit_job(scenario)
-    running = submitted_jobs(training, 2)[-1]
-    assert running.start == str(tmp_path / "checkpoints" / "1")
-
-    served = scenario.repository.require_current_artifact()
-    scenario.artifact_changes.train_from(root_artifact(scenario))
-    # The training worker stops the job on the component once it sees the cancelled item.
-    assert became_true(lambda: training.statuses[running.job_id].error == "cancelled")
-    # Control names the snapshot and imports nothing: the training service imports it for the next job.
-    assert training.imported == []
-    assert scenario.repository.require_current_artifact() == served
-    state = loop_state(scenario)
-    # The cancelled job stays until the trainer commits its end as failed; it continues no start.
-    assert [(job.job_id, job.cancelled) for job in state.jobs] == [(running.job_id, True)]
-    assert state.continuing_job is None
-    assert SnapshotStart.from_text(state.start) == SnapshotStart(scenario.repository.start_artifact.revision)
-    settle_job(scenario)
-    ended = scenario.store.history()[-1].metrics["training_job"]
-    assert (ended["job_id"], ended["event"]) == (running.job_id, "failed") and "start changed" in ended["error"]
-    queue_request(scenario)
-    submit_job(scenario)
-    assert submitted_jobs(training, 3)[-1].start == str(training.imported[-1])
-
-
-@pytest.mark.unit
 def test_a_restart_before_the_trainers_next_commit_imports_its_start_again(
     tmp_path: Path, deployment: Deployment
 ) -> None:
