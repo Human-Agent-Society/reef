@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -21,12 +22,12 @@ from slime.utils.reloadable_process_group import monkey_patch_torch_dist
 monkey_patch_torch_dist()
 
 # isort: split
+from megatron.core import mpu
 from slime.backends.megatron_utils.actor import MegatronTrainRayActor
 from slime.observability.timer import Timer
 from torch_memory_saver import torch_memory_saver
 
-from reef.train.slime_backend.distill.teacher import TEACHER_TAG
-from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
+from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
     collect_lora_train_metrics,
@@ -40,13 +41,20 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
 from reef.train.slime_backend.reef_adapters.worker_hooks import (
+    APPLIED_LEARNING_RATE,
+    OPTIMIZER_UPDATES_METRIC,
     _loss_family_spec,
     drain_worker_metrics,
     record_worker_metrics,
     reef_node_ip_and_free_port,
     resolve_tensor_dtype,
-    switch_loss_family,
 )
+
+logger = logging.getLogger(__name__)
+
+#: The rollout field that holds the converted samples that Slime's step plan drops. Slime's rollout logger reports
+#: it as ``rollout/dropped_samples``.
+DROPPED_SAMPLES_KEY = "dropped_samples"
 
 
 def _loss_family_hook(args: Any, arg_name: str) -> Any:
@@ -65,7 +73,17 @@ def _loss_family_hook(args: Any, arg_name: str) -> Any:
 
 
 class ReefMegatronTrainRayActor(MegatronTrainRayActor):
-    """Add what the training component calls on each worker beyond Slime's own actor."""
+    """Expose Reef training operations on one Slime actor or critic rank.
+
+    ``optimizer_updates`` counts this rollout's successful actor updates under a recipe schedule.
+    It is None before an actor reports a count or after ``pop_metrics`` consumes it.
+    ``training_rollout_id`` is the rollout that the rank trains, None before its first ``train_actor``. An
+    algorithm's function that runs before the step reads it.
+    """
+
+    optimizer_updates: int | None = None
+    training_rollout_id: int | None = None
+    precomputed_actor_log_probs: dict[str, list[torch.Tensor]] | None = None
 
     _get_current_node_ip_and_free_port = staticmethod(reef_node_ip_and_free_port)
 
@@ -79,31 +97,53 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         self.lora_weight_iterator: MegatronToHfWeightIterator | None = None
         if role == "actor" and megatron_lora_enabled(args):
             self.lora_weight_iterator = MegatronToHfWeightIterator(args, self.model, None, None)
-        # The loss families whose actor init hook ran; a family runs its hook on its first job.
-        self.initialized_loss_families = {args.loss_family}
         if role == "actor":
             init_hook = _loss_family_hook(args, "reef_actor_init_hook_path")
             if init_hook is not None:
                 init_hook(self)
         return result
 
-    def switch_training_method(self, worker_switch: Mapping[str, Any]) -> None:
-        """Switch this actor to a job's loss family and learning-rate schedule.
+    def set_learning_rate_schedule(self, worker_switch: Mapping[str, Any]) -> None:
+        """Set the job's learning-rate schedule state on this actor.
 
-        ``loss_family_args`` are the family's job arguments, which the component
-        derived from the startup arguments. ``learning_rate_schedule_state`` is
-        the job's schedule state, or ``None`` for Slime's configured scheduler.
+        ``learning_rate_schedule_state`` is the job's schedule state, or ``None`` for Slime's configured scheduler.
         """
-        for name, value in worker_switch["loss_family_args"].items():
-            setattr(self.args, name, value)
-        switch_loss_family(self.args)
-        loss_family = self.args.loss_family
-        if loss_family not in self.initialized_loss_families:
-            init_hook = _loss_family_hook(self.args, "reef_actor_init_hook_path")
-            if init_hook is not None:
-                init_hook(self)
-            self.initialized_loss_families.add(loss_family)
         self.args.reef_learning_rate_schedule_state = worker_switch["learning_rate_schedule_state"]
+
+    def check_step_plan(self, rollout_data: dict[str, Any]) -> None:
+        """Raise ``RuntimeError`` on every rank before a rollout trains if one of its steps trains no token.
+
+        Each data-parallel rank holds a part of each step, so the ranks sum their counts first. ``raw_reward`` holds
+        one entry per sample that Slime converted; Reef's own data carries none. For converted samples, the method
+        sets ``rollout_data[DROPPED_SAMPLES_KEY]`` to a scalar tensor of the samples that the plan leaves out, which
+        Slime's rollout logger reports as ``rollout/dropped_samples``. Rank 0 also logs a warning when that count is
+        not zero. Startup refuses such a plan for Slime's built-in rollout function (``check_rollout_fills_steps``),
+        so only another rollout function, whose sample count Reef cannot know before the rollout, drops samples.
+        """
+        loss_masks = rollout_data["loss_masks"]
+        loss_token_counts = torch.stack([mask.sum() for mask in loss_masks]).tolist()
+        counts = rank_step_counts(
+            loss_token_counts, rollout_data["micro_batch_indices"], rollout_data["num_microbatches"]
+        )
+        summed = torch.tensor(counts, dtype=torch.long, device=loss_masks[0].device)
+        torch.distributed.all_reduce(summed, group=mpu.get_data_parallel_group())
+        step_counts = summed.tolist()
+        check_step_counts(step_counts, rollout_data["global_batch_sizes"])
+        # The first of each step's three counts is its samples.
+        planned = sum(step_counts[0::3])
+        if "raw_reward" not in rollout_data:
+            return
+        converted = len(rollout_data["raw_reward"])
+        rollout_data[DROPPED_SAMPLES_KEY] = torch.tensor(float(converted - planned))
+        if planned < converted and torch.distributed.get_rank() == 0:
+            logger.warning(
+                "Slime's step plan of the rollout trains %d of its %d samples, in steps of %s rollouts: Slime drops "
+                "the rollouts after the last full step. Make the rollout function return a multiple of "
+                "--global-batch-size samples",
+                planned,
+                converted,
+                list(rollout_data["global_batch_sizes"]),
+            )
 
     def parallel_layout(self) -> dict[str, Any]:
         """Return this rank's training parallel layout, which the component's batch split reads.
@@ -113,25 +153,61 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         """
         return dict(self.train_parallel_config)
 
+    def compute_log_prob(
+        self,
+        data_iterator: Any,
+        num_microbatches: Any,
+        store_prefix: str = "",
+        use_rollout_top_p_replay: bool = True,
+    ) -> dict[str, list[torch.Tensor]]:
+        """Reuse actor log-probs computed by ``before_train`` when available, avoiding a second forward pass."""
+        if store_prefix == "" and self.precomputed_actor_log_probs is not None:
+            cached = self.precomputed_actor_log_probs
+            self.precomputed_actor_log_probs = None
+            return cached
+        return super().compute_log_prob(
+            data_iterator,
+            num_microbatches,
+            store_prefix=store_prefix,
+            use_rollout_top_p_replay=use_rollout_top_p_replay,
+        )
+
     def train_actor(self, rollout_id, rollout_data, external_data=None):
-        pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
-        if pre_train_hook is not None:
-            pre_train_hook(self, rollout_data)
-        result = super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        self.optimizer_updates = None
+        self.training_rollout_id = rollout_id
+        self.precomputed_actor_log_probs = None
+        try:
+            pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
+            if pre_train_hook is not None:
+                pre_train_hook(self, rollout_data)
+            if self.args.reef_learning_rate_schedule_state is not None:
+                APPLIED_LEARNING_RATE.begin_rollout()
+                start_samples = self.opt_param_scheduler.num_steps
+            else:
+                start_samples = None
+            result = super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        finally:
+            self.precomputed_actor_log_probs = None
+        if start_samples is not None:
+            samples = self.opt_param_scheduler.num_steps
+            if APPLIED_LEARNING_RATE.step_start_samples is None and samples != start_samples:
+                raise RuntimeError("The actor updated its scheduler without running the recipe schedule hook.")
+            APPLIED_LEARNING_RATE.observe(samples)
+            self.optimizer_updates = APPLIED_LEARNING_RATE.completed_updates
         if megatron_lora_enabled(self.args):
             record_worker_metrics(collect_lora_train_metrics(self.model))
         return result
 
     def _get_rollout_data(self, rollout_data_ref):
         rollout_data = super()._get_rollout_data(rollout_data_ref)
+        self.check_step_plan(rollout_data)
         from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
-        # A job whose family or schedule state differs from the workers' current
-        # one carries a worker switch; the actor switches before its family's
-        # keys are sliced. The critic keeps the startup family.
+        # A job whose schedule state differs from the workers' current one carries a worker switch. The critic
+        # follows no schedule of a recipe.
         worker_switch = rollout_data.pop(WORKER_SWITCH_KEY, None)
         if worker_switch is not None and self.role == "actor":
-            self.switch_training_method(worker_switch)
+            self.set_learning_rate_schedule(worker_switch)
 
         device = torch.cuda.current_device()
         # Slime's own per-response-token tensors, plus the ones the loss
@@ -160,8 +236,14 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             ]
         return rollout_data
 
-    def pop_metrics(self) -> dict[str, float]:
-        return drain_worker_metrics()
+    def pop_metrics(self) -> dict[str, int | float | list[dict[str, float]]]:
+        """Drain worker metrics and the actor's own update count, if available."""
+        metrics = drain_worker_metrics()
+        metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
+        if self.optimizer_updates is not None:
+            metrics[OPTIMIZER_UPDATES_METRIC] = self.optimizer_updates
+            self.optimizer_updates = None
+        return metrics
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         # Not ``@timer``: Slime's own ``save_model`` carries that decorator, and
@@ -210,9 +292,28 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         super().load_other_checkpoint(model_tag, path)
-        if model_tag in ("ref", TEACHER_TAG) and megatron_lora_enabled(self.args):
+        if model_tag == "ref" and megatron_lora_enabled(self.args):
             zero_megatron_lora_adapters(self.model)
             self.weights_backuper.backup(model_tag)
 
+    def load_frozen_checkpoint(self, model_tag: str, path: str) -> None:
+        """Load the checkpoint ``path`` into the backups under ``model_tag``, as weights that the job does not train.
 
-__all__ = ["ReefMegatronTrainRayActor"]
+        The caller has backed up the actor's weights: the load writes into the model.
+
+        - The checkpoint's own tracker selects its iteration. The step that the actor resumed (``--ckpt-step``)
+          names an iteration of the actor's checkpoint, not of this one.
+        - With LoRA, the adapters are zero before the load. A checkpoint that holds adapters loads its own. A
+          base model, whose load leaves the adapter tensors out, stays without the adapters that the job trained.
+        """
+        resume_step = self.args.ckpt_step
+        self.args.ckpt_step = None
+        if megatron_lora_enabled(self.args):
+            zero_megatron_lora_adapters(self.model)
+        try:
+            self.load_other_checkpoint(model_tag, path)
+        finally:
+            self.args.ckpt_step = resume_step
+
+
+__all__ = ["DROPPED_SAMPLES_KEY", "ReefMegatronTrainRayActor"]

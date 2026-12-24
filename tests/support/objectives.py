@@ -1,33 +1,17 @@
-"""The objectives and loss families that tests name, as one recipe declaration for each backend.
+"""The algorithms that tests name, by the algorithm's name.
 
-``SLIME_OBJECTIVES`` holds the Slime declarations of the cookbook recipes and the test family ``pg``
-(``tests.support.grouped_pg.PgAlgorithm``): Slime's ``policy_loss`` with one advantage for each sample.
-``TINKER_OBJECTIVES`` holds the Tinker declarations of the cookbook recipes.
+A job names a built-in algorithm by its name and another algorithm class by its ``package.module:Name`` reference
+(``reef.train.objectives.job_objective``); Slime's workers import a loss family by the same name or reference.
+``SLIME_ALGORITHMS`` maps the name of each built-in Slime algorithm (``BUILTIN_ALGORITHMS``) to its built-in
+reference, and the test family ``pg`` (``tests.support.grouped_pg.PgAlgorithm``: Slime's ``policy_loss`` with one
+advantage for each sample) to its class reference. Every cookbook recipe names a built-in algorithm, so a test names
+a cookbook algorithm by its built-in name.
 """
 
 from __future__ import annotations
 
 from tests.support.grouped_pg import PG_FAMILY
 
-from recipes.opd.recipe import OPDRecipe
-from recipes.openclawrl.recipe import OpenClawRLRecipe
-from recipes.sao.recipe import SAORecipe
-from recipes.sdft.recipe import SDFTRecipe
-from recipes.sdpo.recipe import SDPORecipe
-from recipes.tttd.recipe import TTTDRecipe
-from reef.train.objectives import RecipeObjectives
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
 
-COOKBOOK_RECIPES = (OPDRecipe, OpenClawRLRecipe, SAORecipe, SDFTRecipe, SDPORecipe, TTTDRecipe)
-
-
-def merged(backend: str, **loss_families: str) -> RecipeObjectives:
-    """The declarations of ``backend`` of every cookbook recipe, with ``loss_families`` added."""
-    declared = [recipe.objectives[backend] for recipe in COOKBOOK_RECIPES if backend in recipe.objectives]
-    return RecipeObjectives(
-        {name: reference for one in declared for name, reference in one.objectives.items()},
-        {**{name: reference for one in declared for name, reference in one.loss_families.items()}, **loss_families},
-    )
-
-
-SLIME_OBJECTIVES = merged("slime", pg=PG_FAMILY)
-TINKER_OBJECTIVES = merged("tinker")
+SLIME_ALGORITHMS = {**BUILTIN_ALGORITHMS, "pg": PG_FAMILY}

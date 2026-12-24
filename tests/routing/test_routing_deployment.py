@@ -8,18 +8,19 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.service_config import normalize_service_config, service_config_from_mapping
-from reef.routing.deployment_controller import RoutingDeploymentController
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external, router_configuration
+from reef.routing.managed.settings import RoutingDeploymentSettings, routing_deployment_settings
 from reef.routing.manifest import RoutingSnapshot
-from reef.routing.renderer import ManagedRoutingRender, generate, render_external
-from reef.routing.settings import RoutingDeploymentSettings, routing_deployment_settings
 
 pytestmark = pytest.mark.unit
 LABELS = {
@@ -118,7 +119,7 @@ def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     assert "x-reef-sr-decision" not in (output / "router.yaml").read_text()
 
 
-def test_keyword_rules_outrank_the_catch_all_at_any_rule_count(tmp_path: Path) -> None:
+def test_keyword_rules_outrank_the_catch_all_at_any_rule_count() -> None:
     rules = [{"name": f"rule-{index}", "keywords": [f"keyword-{index}"], "target": "teacher"} for index in range(1200)]
     manifest = {
         "schema_version": 2,
@@ -130,10 +131,7 @@ def test_keyword_rules_outrank_the_catch_all_at_any_rule_count(tmp_path: Path) -
         },
         "scenarios": {"coding": {"default_target": "student", "targets": ["student", "teacher"], "rules": rules}},
     }
-    path = tmp_path / "manifest.json"
-    path.write_text(json.dumps(manifest))
-    render(path, tmp_path / "out")
-    router = yaml.safe_load((tmp_path / "out" / "router.yaml").read_text())
+    router = router_configuration(RoutingSnapshot.from_mapping(manifest), RoutingDeploymentSettings())
     *keyword, catch_all = router["recipes"][0]["routing"]["decisions"]
     priorities = [decision["priority"] for decision in keyword]
     assert priorities == sorted(priorities, reverse=True) and len(set(priorities)) == len(priorities)
@@ -156,7 +154,14 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
     deployment_manifest: Path, tmp_path: Path
 ) -> None:
     output = tmp_path / "managed"
-    snapshot = render(deployment_manifest, output, sr_management_port=15053, sr_cpus=2.5)
+    snapshot = render(
+        deployment_manifest,
+        output,
+        sr_management_port=15053,
+        sr_cpus=2.5,
+        selection_timeout_seconds=7,
+        preview_max_concurrency=48,
+    )
     compose = yaml.safe_load((output / "compose.yaml").read_text())
     assert set(compose["services"]) == {"semantic-router"}
     router = compose["services"]["semantic-router"]
@@ -187,14 +192,8 @@ def test_one_container_publishes_only_the_router_http_api_on_loopback(
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
     with pytest.raises(ValueError, match="new or empty"):
         render(deployment_manifest, output)
-
-
-def test_selection_and_configuration_use_separate_least_privilege_roles(
-    deployment_manifest: Path, tmp_path: Path
-) -> None:
-    output = tmp_path / "managed"
-    render(deployment_manifest, output, selection_timeout_seconds=7, preview_max_concurrency=48)
-    services = yaml.safe_load((output / "router.yaml").read_text())["global"]["services"]
+    # Selection and configuration use separate tokens, each with the least privilege.
+    services = mounted["global"]["services"]
     assert services["management_api"] == {
         "bind_address": "0.0.0.0",
         "port": 8080,
@@ -569,12 +568,11 @@ def test_domain_labels_must_agree_between_the_classifier_files_and_the_rules(
 
 
 def test_managed_settings_parse_at_the_service_boundary() -> None:
-    default = service_config_from_mapping({"reef": {"recipe": "recipe"}})
+    default = service_config_from_mapping({"reef": {}})
     # Non-routing deployments construct default settings and need no identity.
     assert default.routing_deployment == RoutingDeploymentSettings()
     config = {
         "reef": {
-            "recipe": "recipe",
             "routing_deployment": {
                 "deployment-id": "test-routing",
                 "restart_policy": "bounded",
@@ -588,12 +586,12 @@ def test_managed_settings_parse_at_the_service_boundary() -> None:
     assert settings.require_identity() == "test-routing"
     assert settings.restart_backoff_seconds == (0.1, 0.2)
     assert (settings.sr_management_port, settings.preview_max_concurrency) == (19000, 64)
-    with pytest.raises(ValueError, match="deployment_id"):
+    with pytest.raises(ValueError, match="deployment-id"):
         RoutingDeploymentSettings().require_identity()
 
 
 def test_routed_retry_deadline_follows_inference_timeout_unless_supplied() -> None:
-    config = {"reef": {"recipe": "recipe", "inference_timeout_s": 42}}
+    config = {"reef": {"inference_timeout_s": 42}}
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 42
     config["reef"]["inference_retry_timeout_s"] = 12
     assert service_config_from_mapping(normalize_service_config(config)).inference_retry_timeout_s == 12
@@ -677,8 +675,7 @@ def test_the_documented_validate_command_reads_a_public_configuration_without_do
                     "routing_manifest": str(deployment_manifest),
                     "routing_deployment": {"deployment_id": "validate-test"},
                 },
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "provider-student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -700,13 +697,69 @@ def test_the_documented_validate_command_reads_a_public_configuration_without_do
     assert not (tmp_path / "state").exists()
 
 
+TUTORIALS = Path(__file__).resolve().parents[2] / "tutorials/semantic-router"
+
+
+def routed_reef_yaml(script: Path) -> str:
+    """The commands of ``script`` that write the routed Reef's ``reef.yaml``: its ``cat`` heredoc."""
+    lines = script.read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("cat >") and '"$run_dir/reef.yaml" <<YAML' in line
+    )
+    return "\n".join(lines[start : lines.index("YAML", start) + 1]) + "\n"
+
+
+@pytest.mark.parametrize("script", ["qwen2.5/run.sh", "opd/run.sh"])
+def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
+    deployment_manifest: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+) -> None:
+    from reef.deploy.routing import cli
+
+    def no_docker(*args: object, **kwargs: object) -> None:
+        pytest.fail("validate must not use Docker")
+
+    for method in ("ensure_available", "run", "resolve_image", "build_image"):
+        monkeypatch.setattr(cli.DockerComposeRuntime, method, no_docker)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "manifest.yaml").write_bytes(deployment_manifest.read_bytes())
+    # The environment that each script exports before it starts reef serve.
+    for name in ("QWEN_RUN_DIR", "OPD_ROUTING_RUN_DIR"):
+        monkeypatch.setenv(name, str(run_dir))
+    for name in ("REEF_TOKEN", "ROUTER_TOKEN"):
+        monkeypatch.setenv(name, "tutorial-test-token")
+    monkeypatch.setenv("ROUTER_RECORD_DIR", str(run_dir / "records"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # The script's own heredoc, with the values that its earlier steps compute; set -u refuses any other variable.
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
+                'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"'
+            ),
+            "render",
+            str(run_dir),
+        ],
+        input=routed_reef_yaml(TUTORIALS / script),
+        text=True,
+        check=True,
+    )
+    cli.main(["validate", "--config", str(run_dir / "reef.yaml")])
+    assert json.loads(capsys.readouterr().out)["valid"] is True
+
+
 def test_validate_checks_a_source_without_an_image_as_fully_as_a_render(tmp_path: Path) -> None:
     classifier = write_domain_classifier(tmp_path / "vela-domain")
     manifest = policy_manifest(tmp_path / "manifest.json", classifier)
     without_image(manifest)
     (tmp_path / "vela-domain" / "model.safetensors").write_text("other weights")
     settings = ServiceSettings(
-        recipe="base",
         host="127.0.0.1",
         tokens=("unit-token",),
         routing_manifest=str(manifest),

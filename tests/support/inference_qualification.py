@@ -19,14 +19,18 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, web
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
 
-from reef.api.inference_service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
-from reef.artifact import Artifact
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.core.values import JsonValue
-from reef.inference.interfaces import EngineClients, InferenceRuntime, RuntimeContractError
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.artifact.artifact import Artifact
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.engine_contracts import EngineClients
+from reef.inference.types import RuntimeContractError
+from reef.protocol.base import JsonValue
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 class OutputOracle(ABC):
@@ -101,7 +105,7 @@ async def qualify_inference(
     storage = SQLiteScenarioStorage(directory / "records")
     table = coordination.served_models
     app = build_inference_app(
-        table, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
+        coordination, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
     )
     runner = web.AppRunner(app)
     completed = 0

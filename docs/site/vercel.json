@@ -591,16 +591,6 @@
       "permanent": true
     },
     {
-      "source": "/docs/getting-started/quickstart",
-      "destination": "/docs/user-guide/connect-an-agent",
-      "permanent": true
-    },
-    {
-      "source": "/docs/getting-started/quickstart/",
-      "destination": "/docs/user-guide/connect-an-agent/",
-      "permanent": true
-    },
-    {
       "source": "/docs/getting-started/harness-tutorial",
       "destination": "/docs/user-guide/evolve-your-harness",
       "permanent": true
@@ -772,12 +762,102 @@
     },
     {
       "source": "/docs/developer-guide/example-reasoning-bank",
-      "destination": "/docs/user-guide/evolve-your-harness-memory",
+      "destination": "/docs/user-guide/recipes/reasoning-bank",
       "permanent": true
     },
     {
       "source": "/docs/developer-guide/example-reasoning-bank/",
-      "destination": "/docs/user-guide/evolve-your-harness-memory/",
+      "destination": "/docs/user-guide/recipes/reasoning-bank/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/evolve-your-harness-memory",
+      "destination": "/docs/user-guide/recipes/reasoning-bank",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/evolve-your-harness-memory/",
+      "destination": "/docs/user-guide/recipes/reasoning-bank/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/proposal",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/proposal/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/walkthrough",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/walkthrough/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/messages",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/messages/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/resources",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/resources/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-file",
+      "destination": "/docs/user-guide/recipes/recipe-directory",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-file/",
+      "destination": "/docs/user-guide/recipes/recipe-directory/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-classes",
+      "destination": "/docs/user-guide/recipes/recipe-directory",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/recipe-classes/",
+      "destination": "/docs/user-guide/recipes/recipe-directory/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/sft",
+      "destination": "/docs/user-guide/recipes/minimal",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/sft/",
+      "destination": "/docs/user-guide/recipes/minimal/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/generated-tasks",
+      "destination": "/docs/user-guide/recipes",
+      "permanent": true
+    },
+    {
+      "source": "/docs/user-guide/recipes/generated-tasks/",
+      "destination": "/docs/user-guide/recipes/",
       "permanent": true
     }
   ]

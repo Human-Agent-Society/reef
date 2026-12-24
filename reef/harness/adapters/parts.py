@@ -24,7 +24,7 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Any
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 
 class Format(StrEnum):

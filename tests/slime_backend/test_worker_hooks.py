@@ -6,18 +6,19 @@ import types
 from types import SimpleNamespace
 
 import pytest
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.objectives import SLIME_ALGORITHMS
 
 torch = pytest.importorskip("torch")
 
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
 from reef.train.slime_backend.reef_adapters import worker_hooks
 
 
 def family_args(loss_family: str, **values: object) -> SimpleNamespace:
-    """A worker's arguments for a recipe family: its name and the reference that the driver stamps."""
-    return SimpleNamespace(
-        loss_family=loss_family, loss_family_ref=SLIME_OBJECTIVES.loss_families[loss_family], **values
-    )
+    """A worker's arguments for a family, a built-in or a recipe's: its name and the reference that the driver
+    stamps."""
+    reference = SLIME_ALGORITHMS.get(loss_family) or BUILTIN_LOSS_FAMILIES[loss_family]
+    return SimpleNamespace(loss_family=loss_family, loss_family_ref=reference, **values)
 
 
 def _stub_module(monkeypatch: pytest.MonkeyPatch, name: str, **attributes):
@@ -42,28 +43,6 @@ def test_node_address_honors_deployment_override(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
-def test_rollout_ray_environment_preserves_host_and_local_proxy_bypass() -> None:
-    values = worker_hooks.reef_rollout_env_vars(
-        {
-            "SLIME_HOST_IP": "[2001:db8::1]",
-            "NO_PROXY": "metadata.internal,localhost",
-            "no_proxy": "metadata.internal",
-        }
-    )
-
-    assert values["SLIME_HOST_IP"] == "[2001:db8::1]"
-    assert values["NO_PROXY"].split(",") == [
-        "metadata.internal",
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "2001:db8::1",
-    ]
-    assert values["no_proxy"] == values["NO_PROXY"]
-    assert worker_hooks.reef_rollout_env_vars({}) == {}
-
-
-@pytest.mark.unit
 def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
@@ -78,14 +57,14 @@ def test_external_batch_and_step_size_hooks_are_idempotent(monkeypatch: pytest.M
         loss_function=lambda _args, batch, _count, step_size, _logits: (batch, step_size),
     )
 
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     # The forwarded keys come from the family's declaration alone: the spec
     # resolved from the stamped reference unioned with the driver-stamped
     # reef_external_batch_keys.
     args = family_args(
         "openclawrl",
-        reef_external_batch_keys=resolve_loss_family("openclawrl", SLIME_OBJECTIVES).external_batch_keys,
+        reef_external_batch_keys=resolve_loss_family("openclawrl").external_batch_keys,
     )
     worker_hooks._install_external_batch_keys(args)
     wrapped_get_batch = model.get_batch
@@ -146,11 +125,11 @@ def test_metric_and_rollout_logging_hooks_keep_reef_fields_local(monkeypatch: py
         "topk_log_probs": [torch.tensor([[-0.2]])],
         "producing_artifact_ids": ["artifact-4"],
     }
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     log_args = family_args(
         "openclawrl",
-        reef_rollout_log_skip_keys=resolve_loss_family("openclawrl", SLIME_OBJECTIVES).rollout_log_skip_keys,
+        reef_rollout_log_skip_keys=resolve_loss_family("openclawrl").rollout_log_skip_keys,
     )
     assert data.log_rollout_data(3, log_args, values) == "stored"
     assert "topk_log_probs" not in captured[0]
@@ -344,7 +323,7 @@ def test_policy_gradient_hook_replaces_only_worker_globals(monkeypatch: pytest.M
 
 @pytest.mark.unit
 def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.train.slime_backend.score_centering import term
+    from reef.train.slime_backend.objectives.score_centering import term
 
     monkeypatch.setattr(
         term,
@@ -377,11 +356,11 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
         "sdft",
         score_centering=True,
         loss_type="custom_loss",
-        custom_loss_function_path="recipes.sdft.slime.worker.sdft_loss",
+        custom_loss_function_path="reef.train.slime_backend.objectives.sdft.worker.sdft_loss",
     )
     worker_hooks._install_score_centering(distill)
     worker_hooks._install_score_centering(distill)
-    assert distill.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
+    assert distill.custom_loss_function_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_loss"
 
     # The critic derives its namespace from the actor's: nothing to center.
     critic = SimpleNamespace(score_centering=True, loss_type="value_loss", custom_loss_function_path=None)
@@ -396,7 +375,7 @@ def test_score_centering_adds_to_the_family_loss_and_skips_the_critic(monkeypatc
 
 @pytest.mark.unit
 def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
+    calls: list[object] = []
     misc = importlib.import_module("slime.utils.misc")
     monkeypatch.setattr(misc, "load_function", lambda path: lambda _args: calls.append(path))
     monkeypatch.setattr(worker_hooks, "resolve_objective_paths", lambda _args: calls.append("resolve"))
@@ -423,16 +402,14 @@ def test_objective_initializers_chain_user_hooks(monkeypatch: pytest.MonkeyPatch
     # Score centering wraps the loss last, after the pg primitive is routed.
     assert calls[-2:] == ["pg", "score_centering"]
 
-    configured: list[object] = []
     monkeypatch.setattr(
         worker_hooks,
         "resolve_args_loss_family",
-        lambda args: SimpleNamespace(configure_critic_args=lambda value: configured.append((args.loss_family, value))),
+        lambda args: SimpleNamespace(configure_critic_args=lambda value: calls.append((args.loss_family, value))),
     )
     critic = SimpleNamespace(loss_family="sao", reef_chained_critic_args_hook_path="custom.critic")
     worker_hooks.configure_critic_objective(critic)
-    assert calls[-1] == "custom.critic"
-    assert configured == [("sao", critic)]
+    assert calls[-2:] == ["custom.critic", ("sao", critic)]
 
 
 @pytest.mark.unit
@@ -442,8 +419,16 @@ def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hoo
     from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 
     chained: list[tuple[object, ...]] = []
+
+    def load_hook(path):
+        def chained_hook(args, rollout_id, step_id, model, optimizer, scheduler):
+            chained.append((path, rollout_id, step_id))
+            scheduler.num_steps += 1
+
+        return chained_hook
+
     misc = importlib.import_module("slime.utils.misc")
-    monkeypatch.setattr(misc, "load_function", lambda path: lambda *call: chained.append((path, *call[1:3])))
+    monkeypatch.setattr(misc, "load_function", load_hook)
     groups = [{"lr": 9.0, "lr_mult": 1.0}, {"lr": 9.0, "lr_mult": 0.5}, {"lr": 9.0}]
     optimizer = SimpleNamespace(param_groups=groups)
     schedule_state = LearningRateScheduleState(LearningRateSchedule("warmup", 1e-4, warmup_steps=4), completed_steps=2)
@@ -452,16 +437,22 @@ def test_learning_rate_schedule_sets_each_optimizer_step_and_chains_the_user_hoo
         reef_learning_rate_schedule_state=schedule_state.to_dict(),
     )
 
-    worker_hooks.apply_learning_rate_schedule(args, 7, 1, "model", optimizer, "scheduler")
+    scheduler = SimpleNamespace(num_steps=100)
+    worker_hooks.apply_learning_rate_schedule(args, 7, 0, "model", optimizer, scheduler)
+    # Slime leaves the native sample counter alone after a rejected update.
+    worker_hooks.apply_learning_rate_schedule(args, 7, 1, "model", optimizer, scheduler)
+    assert [group["lr"] for group in groups] == pytest.approx([5e-5, 2.5e-5, 5e-5])
+    scheduler.num_steps += 16
+    worker_hooks.apply_learning_rate_schedule(args, 7, 2, "model", optimizer, scheduler)
 
-    # The job's second step is the schedule's step 3; each group keeps its multiplier.
+    # One successful update advances the recipe to step 3.
     assert [group["lr"] for group in groups] == pytest.approx([7.5e-5, 3.75e-5, 7.5e-5])
-    assert chained == [("user.before_step", 7, 1)]
+    assert chained == [("user.before_step", 7, step) for step in range(3)]
     assert worker_hooks.APPLIED_LEARNING_RATE.value == pytest.approx(7.5e-5)
 
     # Without a schedule Slime's scheduler keeps the rate it set.
     args.reef_learning_rate_schedule_state = None
-    worker_hooks.apply_learning_rate_schedule(args, 7, 2, "model", optimizer, "scheduler")
+    worker_hooks.apply_learning_rate_schedule(args, 7, 3, "model", optimizer, scheduler)
     assert [group["lr"] for group in groups] == pytest.approx([7.5e-5, 3.75e-5, 7.5e-5])
     assert worker_hooks.APPLIED_LEARNING_RATE.value is None
 
@@ -487,35 +478,3 @@ def test_logged_step_rates_follow_the_recipe_schedule(monkeypatch: pytest.Monkey
     assert worker_hooks.drain_worker_metrics()["train/lr-pg_0"] == 2e-5
     logging_utils.log("args", step, "train/step")
     assert logged[-1] == step
-
-
-@pytest.mark.unit
-def test_switching_a_loss_family_replaces_the_previous_familys_hooks() -> None:
-    args = family_args("tttd", score_centering=False)
-    worker_hooks.resolve_objective_paths(args)
-    assert args.custom_loss_function_path == "recipes.tttd.slime.worker.tttd_loss"
-    assert args.custom_advantage_function_path == "recipes.tttd.slime.worker.tttd_advantages"
-
-    # The suite's sft family registers no hooks: nothing of TTTD's stays behind.
-    # A job's switch sends the family's name and reference.
-    args.loss_family, args.loss_family_ref = "sft", None
-    worker_hooks.switch_loss_family(args)
-    assert args.custom_loss_function_path is None
-    assert args.custom_advantage_function_path is None
-
-    args.loss_family, args.loss_family_ref = "tttd", SLIME_OBJECTIVES.loss_families["tttd"]
-    args.loss_type = "custom_loss"
-    args.score_centering = True
-    worker_hooks.switch_loss_family(args)
-    assert args.custom_loss_function_path == worker_hooks.SCORE_CENTERED_CUSTOM_LOSS_PATH
-    assert args.reef_score_centering_base_loss_path == "recipes.tttd.slime.worker.tttd_loss"
-
-    # SDFT's class names its two functions, and no decorator registers them: the switch clears them too.
-    args = family_args("sdft", score_centering=False)
-    worker_hooks.resolve_objective_paths(args)
-    assert args.custom_loss_function_path == "recipes.sdft.slime.worker.sdft_loss"
-    assert args.reef_actor_pre_train_hook_path == "recipes.sdft.slime.worker.sdft_actor_pre_train"
-    args.loss_family, args.loss_family_ref = "sft", None
-    worker_hooks.switch_loss_family(args)
-    assert args.custom_loss_function_path is None
-    assert args.reef_actor_pre_train_hook_path is None

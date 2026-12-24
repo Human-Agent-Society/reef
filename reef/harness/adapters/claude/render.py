@@ -22,8 +22,7 @@ from typing import Any
 
 import yaml
 
-from reef.harness.adapters.descriptor import AdapterRenderer
-from reef.harness.tree.render import RenderError
+from reef.harness.adapters.descriptor import AdapterRenderer, RenderError
 
 RULES = "plugin/rules.md"
 HOOKS = "plugin/hooks/hooks.json"

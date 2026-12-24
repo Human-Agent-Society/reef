@@ -7,16 +7,17 @@ from typing import Any
 
 from tests.support.stored_checkpoints import store_checkpoints
 
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import read_trainer_spec
 from reef.control.scenario.live_objects import LiveObjects
-from reef.recipe import Recipe
+from reef.control.trainers.builder import build_trainer
+from reef.control.trainers.trainer import Trainer
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainerSamples
-from reef.train import Trainer
-from reef.train.backend import ComponentArtifacts
 from reef.train.component import ScenarioRoot
-from reef.train.trainer_builder import build_trainer
+from reef.train.harness_backend.job_values import ComponentArtifacts
 
 
 def recipe_trainer(
@@ -47,3 +48,13 @@ def recipe_trainer(
         samples=samples,
         root=root,
     )
+
+
+def give_requests(training_requests: ScenarioTrainingRequests, trainer: Trainer) -> None:
+    """Give ``trainer`` the queued requests that it did not consume, and finish the items of those that it consumed,
+    as ``Scenario.refresh_requests`` does for the trainers of a scenario."""
+    queued = training_requests.queued()
+    consumed = trainer.consumed_among(request.id for request in queued)
+    training_requests.settle(consumed)
+    pending = tuple(request for request in queued if request.id not in consumed)
+    trainer.queue_requests(pending, training_requests.failures())

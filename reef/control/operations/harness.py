@@ -3,41 +3,42 @@
 ``harness_manifest`` answers ``GET /reef/harness``, ``harness_import`` commits ``POST /reef/harness/import``,
 ``harness_artifacts`` lists the harness artifacts, ``harness_step_records`` reads the files that a step kept, and
 ``harness_request_progress`` says where a filed request stands. Each one takes the dispatcher and the name of the
-scenario, and reads the scenario at its newest commit (``file_scenario``). None creates a scenario.
+scenario, and reads the scenario at its newest commit. None creates a scenario.
 
 The row readers (``result_of``, ``before_artifact_id``, ``settled_step``, ``request_state``) read one row of the
-harness artifacts or one request. The harness pages in ``reef.api`` use them too, so a page and the JSON answer name
+harness artifacts or one request. The harness pages in ``reef.control.api.pages`` use them too, so a page and the JSON answer name
 one result the same way.
 """
 
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.harness_parts import harness_descriptor
 from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
-from reef.core.errors import ReefError
-from reef.core.messages import Message, MessageError, read_bool, read_text, read_texts
+from reef.control.trainers.job_loop import TRAINING_JOB_KEY, JobLoopState
+from reef.control.trainers.trainer import Trainer
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
-from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.core.work.harness import HarnessImportAnswer
+from reef.core.work.training_requests import request_of
+from reef.harness.sync import import_files, layer_install, merge_trees
 from reef.harness.tree.checks import clip_record_value
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records
-from reef.train.job_queue import job_records_content
-from reef.train.jobs import TRAINING_JOB_KEY, JobLoopState
-from reef.train.trainer import Trainer
-from reef.train.training_requests import request_of
+from reef.train.service.job_queue import job_records_content
 
 #: What each state means, in the words the page prints beside it.
 STATE_WORDS = {
@@ -85,90 +86,36 @@ def harness_manifest(
             "form=client needs service_url, the address the client reaches Reef at, and root, the directory "
             "the client installs the files in"
         )
-    scenario = file_scenario(dispatcher, scenario_name)
-    selected = harness_artifact(scenario, artifact_id)
-    manifest = harness_manifest_for_artifact(scenario, selected, source=form != "rendered")
-    if form == "client" and service_url is not None and root is not None:
-        descriptor = harness_descriptor(scenario)
-        served = harness_served_model(
-            dispatcher.recipe,
-            dispatcher.live,
-            scenario.name,
-            str(scenario.components.files_component),
-        )
-        if served is None:
-            raise ArtifactNotFoundError(f"scenario {scenario.name!r} evolves no harness that calls a model")
-        # The layer's model calls go to the inference service when the deployment names its address.
-        model_url = (service_url if inference_url is None else inference_url).rstrip("/")
-        scenario_url = f"{model_url}/reef/scenarios/{scenario.name}"
-        layer = layer_install(HarnessTree(manifest["files"]), descriptor, served, scenario_url, root)
-        manifest["files"] = dict(layer.files)
-        install = descriptor.install
-        manifest["run"] = {
-            "binary": descriptor.binary,
-            "args": list(layer.args),
-            "env": dict(layer.env),
-            "register": [list(command) for command in layer.register],
-            "unregister": [list(command) for command in layer.unregister],
-            # The pinned vendor install, so a client can install the agent the rollouts run when it has none.
-            "install": None if install is None else asdict(install),
-        }
-        manifest["synced"] = list(layer.synced)
-    return manifest
-
-
-@dataclass(frozen=True)
-class HarnessImportAnswer(Message):
-    """The answer of a harness sync: the ``answer`` object of a ``HarnessSyncResult``, and the body of a
-    ``POST /reef/harness/import`` response.
-
-    JSON keys:
-
-    - ``parent_artifact_id`` (string): the non-empty ID of the active artifact that the sync merged the files onto.
-    - ``merged`` (boolean): whether the active tree differs from the tree of the artifact that the client installed,
-      so that the sync merged the client's changes onto a newer tree.
-    - ``files`` (list of string): the non-empty paths of the tree after the sync, sorted.
-    - ``ignored`` (list of string): the client's paths that no part of the harness takes, sorted; a path can be empty.
-    - ``artifact_id`` (string): the non-empty ID of the active harness artifact after the sync.
-    - ``changed`` (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
-      ``parent_artifact_id``.
-
-    Purpose: control makes it in ``harness_import``, and its ``HarnessSyncWorker`` stores it in a
-    ``HarnessSyncResult``; the harness service's ``import_answer`` reads it, and the harness routes send it to the
-    client.
-    """
-
-    artifact_id: str
-    parent_artifact_id: str
-    changed: bool
-    merged: bool
-    files: tuple[str, ...]
-    ignored: tuple[str, ...]
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "parent_artifact_id": self.parent_artifact_id,
-            "merged": self.merged,
-            "files": list(self.files),
-            "ignored": list(self.ignored),
-            "artifact_id": self.artifact_id,
-            "changed": self.changed,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        ignored = value.get("ignored")
-        # A client can send a file at the empty path, which no part takes.
-        if not isinstance(ignored, list) or not all(isinstance(path, str) for path in ignored):
-            raise MessageError("ignored must be a list of strings")
-        return cls(
-            read_text(value, "artifact_id"),
-            read_text(value, "parent_artifact_id"),
-            read_bool(value, "changed"),
-            read_bool(value, "merged"),
-            read_texts(value, "files"),
-            tuple(str(path) for path in ignored),
-        )
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        selected = harness_artifact(scenario, artifact_id)
+        manifest = harness_manifest_for_artifact(scenario, selected, source=form != "rendered")
+        if form == "client" and service_url is not None and root is not None:
+            descriptor = harness_descriptor(scenario)
+            served = harness_served_model(
+                dispatcher.live,
+                scenario.name,
+                str(scenario.components.files_component),
+                scenario.model,
+            )
+            if served is None:
+                raise ArtifactNotFoundError(f"scenario {scenario.name!r} evolves no harness that calls a model")
+            # The layer's model calls go to the inference service when the deployment names its address.
+            model_url = (service_url if inference_url is None else inference_url).rstrip("/")
+            scenario_url = f"{model_url}/reef/scenarios/{scenario.name}"
+            layer = layer_install(HarnessTree(manifest["files"]), descriptor, served, scenario_url, root)
+            manifest["files"] = dict(layer.files)
+            install = descriptor.install
+            manifest["run"] = {
+                "binary": descriptor.binary,
+                "args": list(layer.args),
+                "env": dict(layer.env),
+                "register": [list(command) for command in layer.register],
+                "unregister": [list(command) for command in layer.unregister],
+                # The pinned vendor install, so a client can install the agent the rollouts run when it has none.
+                "install": None if install is None else asdict(install),
+            }
+            manifest["synced"] = list(layer.synced)
+        return manifest
 
 
 def harness_import(
@@ -189,59 +136,60 @@ def harness_import(
     validation raises ``ValueError`` naming every problem. A sync that
     changes nothing publishes nothing. Otherwise the merged tree becomes
     the active selection and the harness trainer's training start in one
-    ``"sync"`` commit (``ScenarioCommitter.sync_artifact``). The answer
+    ``"sync"`` commit (``ArtifactChanges.sync_artifact``). The answer
     names the active selection after the sync, the snapshot it was merged
     onto, whether it changed, whether it merged onto a newer snapshot than
     the base, the tree's paths, and the client's paths no part takes.
     """
-    scenario = file_scenario(dispatcher, scenario_name)
-    component = scenario.components.files_component
-    if component is None:
-        raise ArtifactNotFoundError(f"scenario {scenario.name!r} serves no harness component")
-    if base_artifact_id is None:
-        raise ValueError("base_artifact_id must be the artifact the client installed")
-    base_artifact = harness_artifact(scenario, base_artifact_id)
-    base_artifact_id = scenario.components.component_artifact(base_artifact, component).artifact_id
-    descriptor = harness_descriptor(scenario)
-    expected_selection = scenario.artifact_selection()
-    active_id = expected_selection.components[component]
-    _, active_artifact = scenario.resolve_artifact(active_id, component)
-    active_manifest = harness_manifest_for_artifact(scenario, active_artifact, source=True)
-    active = HarnessTree(active_manifest["files"])
-    if base_artifact_id == active_id:
-        base_tree = active
-    else:
-        base_manifest = harness_manifest_for_artifact(scenario, base_artifact, source=True)
-        base_tree = HarnessTree(base_manifest["files"])
-    imported = import_files(files, base_tree, descriptor)
-    merge = merge_trees(base_tree, active, imported.tree, descriptor.layout)
-    if merge.tree is None:
-        located = [(path, descriptor.layout.locate(path)) for path in merge.conflicts]
-        # The person knows each file at its render path, such as plugin/rules.md for rules.md.
-        named = [
-            path if location is None or location.part.renders is None else location.part.render_path(location.name)
-            for path, location in located
-        ]
-        raise ArtifactConflictError(
-            f"artifact {active_id} and your files both changed {', '.join(named)} since artifact {base_artifact_id}: "
-            "make each one match one side, or drop yours with sync --discard, then sync again"
-        )
-    tree = merge.tree
-    parent_artifact_id = active_manifest["artifact_id"]
-    merged = base_tree != active
-    paths = tuple(sorted(tree.files))
-    if tree == active:
-        return HarnessImportAnswer(parent_artifact_id, parent_artifact_id, False, merged, paths, imported.ignored)
-    validation = validate_tree(tree, descriptor)
-    if not validation.passed:
-        raise ValueError(f"the synced harness fails validation: {validation.message()}")
-    patch = active.diff(tree)
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        component = scenario.components.files_component
+        if component is None:
+            raise ArtifactNotFoundError(f"scenario {scenario.name!r} serves no harness component")
+        if base_artifact_id is None:
+            raise ValueError("base_artifact_id must be the artifact the client installed")
+        base_artifact = harness_artifact(scenario, base_artifact_id)
+        base_artifact_id = scenario.components.component_artifact(base_artifact, component).artifact_id
+        descriptor = harness_descriptor(scenario)
+        expected_selection = scenario.artifact_selection()
+        active_id = expected_selection.components[component]
+        _, active_artifact = scenario.resolve_artifact(active_id, component)
+        active_manifest = harness_manifest_for_artifact(scenario, active_artifact, source=True)
+        active = HarnessTree(active_manifest["files"])
+        if base_artifact_id == active_id:
+            base_tree = active
+        else:
+            base_manifest = harness_manifest_for_artifact(scenario, base_artifact, source=True)
+            base_tree = HarnessTree(base_manifest["files"])
+        imported = import_files(files, base_tree, descriptor)
+        merge = merge_trees(base_tree, active, imported.tree, descriptor.layout)
+        if merge.tree is None:
+            located = [(path, descriptor.layout.locate(path)) for path in merge.conflicts]
+            # The person knows each file at its render path, such as plugin/rules.md for rules.md.
+            named = [
+                path if location is None or location.part.renders is None else location.part.render_path(location.name)
+                for path, location in located
+            ]
+            raise ArtifactConflictError(
+                f"artifact {active_id} and your files both changed {', '.join(named)} since artifact {base_artifact_id}: "
+                "make each one match one side, or drop yours with sync --discard, then sync again"
+            )
+        tree = merge.tree
+        parent_artifact_id = active_manifest["artifact_id"]
+        merged = base_tree != active
+        paths = tuple(sorted(tree.files))
+        if tree == active:
+            return HarnessImportAnswer(parent_artifact_id, parent_artifact_id, False, merged, paths, imported.ignored)
+        validation = validate_tree(tree, descriptor)
+        if not validation.passed:
+            raise ValueError(f"the synced harness fails validation: {validation.message()}")
+        patch = active.diff(tree)
+        sync_scenario_name = scenario.name
     directory = Path(tempfile.mkdtemp(prefix="reef-harness-sync-"))
     tree.write(directory)
     artifact = Artifact.local(directory)
     try:
-        published = dispatcher.sync_artifact(
-            scenario.name,
+        published = dispatcher.artifacts.sync_artifact(
+            sync_scenario_name,
             artifact,
             component=component,
             expected_selection=expected_selection,
@@ -257,8 +205,9 @@ def harness_import(
         )
     finally:
         artifact.discard()
-    _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
-    manifest = harness_manifest_for_artifact(scenario, selected, source=True)
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        _, selected = scenario.resolve_artifact(published.artifact_id, published.component)
+        manifest = harness_manifest_for_artifact(scenario, selected, source=True)
     return HarnessImportAnswer(manifest["artifact_id"], parent_artifact_id, True, merged, paths, imported.ignored)
 
 
@@ -266,31 +215,31 @@ def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, A
     """The harness artifacts, oldest first, addressed by artifact ID, with the metrics of the step that published
     each one, so an update is a decision over numbers. A scenario with several components lists the artifacts of
     its harness component. Same read-only rules as ``harness_manifest``."""
-    scenario = file_scenario(dispatcher, scenario_name)
-    return {"scenario": scenario.name, "artifacts": list(reversed(scenario.harness_rows()))}
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        return {"scenario": scenario.name, "artifacts": list(reversed(scenario.artifact_catalog.harness_rows()))}
 
 
 def harness_step_records(
     dispatcher: Dispatcher, scenario_name: str, step: int, relative: str | None
 ) -> dict[str, Any]:
     """Raw retained files for a catalog row; presentation belongs to the caller."""
-    scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.harness_rows()))
-    if not 0 <= step < len(rows):
-        raise ArtifactNotFoundError(f"scenario {scenario.name!r} has no step {step}")
-    metrics = rows[step].get("metrics") or {}
-    job = metrics.get(TRAINING_JOB_KEY)
-    if not metrics.get("step_record") or not isinstance(job, Mapping):
-        return {"status": "not_recorded", "files": []}
-    # The training service stored the job's record directory in the artifact store when the job ended.
-    try:
-        directory = scenario.repository.backend.materialize_content(job_records_content(str(job["job_id"])))
-    except ArtifactNotFoundError:
-        return {"status": "missing", "files": []}
-    try:
-        return read_job_records(directory.parent, str(directory), relative)
-    except FileNotFoundError as error:
-        raise ArtifactNotFoundError("record file is not retained") from error
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        rows = list(reversed(scenario.artifact_catalog.harness_rows()))
+        if not 0 <= step < len(rows):
+            raise ArtifactNotFoundError(f"scenario {scenario.name!r} has no step {step}")
+        metrics = rows[step].get("metrics") or {}
+        job = metrics.get(TRAINING_JOB_KEY)
+        if not metrics.get("step_record") or not isinstance(job, Mapping):
+            return {"status": "not_recorded", "files": []}
+        # The training service stored the job's record directory in the artifact store when the job ended.
+        try:
+            directory = scenario.repository.backend.contents.materialize(job_records_content(str(job["job_id"])))
+        except ArtifactNotFoundError:
+            return {"status": "missing", "files": []}
+        try:
+            return read_job_records(directory.parent, str(directory), relative)
+        except FileNotFoundError as error:
+            raise ArtifactNotFoundError("record file is not retained") from error
 
 
 def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_id: str) -> dict[str, Any]:
@@ -304,70 +253,58 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
     An unknown id, or one that is not a training request, raises
     ArtifactNotFoundError naming it.
     """
-    scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.harness_rows()))
-    view = request_view(scenario, record_id, rows)
-    step = settled_step(rows, record_id)
-    if step is not None:
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        rows = list(reversed(scenario.artifact_catalog.harness_rows()))
+        view = request_view(scenario, record_id, rows)
+        step = settled_step(rows, record_id)
+        if step is not None:
+            return {
+                "request_id": record_id,
+                "settled": True,
+                "step": step,
+                "state": result_of(rows[step]),
+                "meaning": None,
+                "started_at": None,
+                "runs_total": None,
+                "step_record": None,
+                "activity": [],
+            }
+        progress = step_progress(scenario)
+        reserved = files_trainer(scenario).pending_job_data
+        consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+        state = request_state(view, progress, consumed)
+        mine = progress if progress is not None and progress.request_id == record_id else None
         return {
             "request_id": record_id,
-            "settled": True,
-            "step": step,
-            "state": result_of(rows[step]),
-            "meaning": None,
-            "started_at": None,
-            "runs_total": None,
-            "step_record": None,
-            "activity": [],
+            "settled": False,
+            "step": None,
+            "state": state,
+            "meaning": STATE_WORDS.get(state),
+            # The step's own clock, so a client shows the time in the step and not the time since it asked.
+            "started_at": None if mine is None else mine.started_at,
+            "runs_total": None if mine is None else mine.runs_total,
+            "step_record": None if mine is None else mine.job_record,
+            # What the method has done so far, oldest first: {at, kind, text, failed?}.
+            "activity": [] if mine is None else [dict(line) for line in mine.activity],
         }
-    progress = step_progress(scenario)
-    reserved = files_trainer(scenario).pending_job_data
-    consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
-    state = request_state(view, progress, consumed)
-    mine = progress if progress is not None and progress.request_id == record_id else None
-    return {
-        "request_id": record_id,
-        "settled": False,
-        "step": None,
-        "state": state,
-        "meaning": STATE_WORDS.get(state),
-        # The step's own clock, so a client shows the time in the step and not the time since it asked.
-        "started_at": None if mine is None else mine.started_at,
-        "runs_total": None if mine is None else mine.runs_total,
-        "step_record": None if mine is None else mine.job_record,
-        # What the method has done so far, oldest first: {at, kind, text, failed?}.
-        "activity": [] if mine is None else [dict(line) for line in mine.activity],
-    }
 
 
-def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
-    """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ArtifactNotFoundError`` for an
-    unknown one or one without files. It never creates a scenario."""
-    if not dispatcher.has_scenario(scenario_name):
-        raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
-    scenario = dispatcher.get_or_create_scenario(scenario_name)
-    if scenario is None:
-        raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
-    if scenario.components.files_component is None:
-        raise ArtifactNotFoundError(
-            f"scenario {scenario_name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
-        )
-    return dispatcher.at_newest_commit(scenario)
+@contextmanager
+def locked_file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Iterator[Scenario]:
+    """Hold the existing file-serving scenario ``scenario_name`` at its newest commit under its scenario lock.
 
-
-def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:
-    """The adapter of the harness a client pulls. Raise ``ArtifactNotFoundError`` when the scenario serves no
-    harness tree."""
-    component = scenario.components.files_component
-    files = None if component is None else scenario.components.components[component].files
-    if not isinstance(files, HarnessFiles):
-        raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} evolves no harness: the deployment's recipe is not a harness "
-            "evolution recipe"
-        )
-    return files.descriptor
+    Raise ``ScenarioNotFoundError`` for an unknown scenario, and ``ArtifactNotFoundError`` for one that serves no
+    files. Never creates a scenario.
+    """
+    if not dispatcher.scenarios.has(scenario_name):
+        raise ScenarioNotFoundError(f"unknown scenario {scenario_name!r}")
+    with dispatcher.lifecycle.access.locked(scenario_name) as scenario:
+        if scenario.components.files_component is None:
+            raise ArtifactNotFoundError(
+                f"scenario {scenario_name!r} serves no files: its recipe trains no harness. Mount a harness "
+                "evolution recipe on a deployment with a harness section."
+            )
+        yield scenario
 
 
 def files_trainer(scenario: Scenario) -> Trainer:
@@ -394,9 +331,8 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
     component = scenario.components.files_component
     if component is None:
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} serves no files: the deployment's recipe "
-            "declares no harness component (record-only or weight-training recipes have "
-            "no file tree). Point 'recipe.implementation' at a harness evolution recipe."
+            f"scenario {scenario.name!r} serves no files: its recipe trains no harness. Mount a harness evolution recipe "
+            "on a deployment with a harness section."
         )
     files = (
         component_files(scenario.components, artifact, component)
@@ -410,7 +346,7 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
             "nothing until a step publishes a tree."
         )
     artifact_id = scenario.components.component_artifact(artifact, component).artifact_id
-    catalog = scenario.artifacts()
+    catalog = scenario.artifact_catalog.artifacts()
     row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
     manifest = {
         "artifact_id": artifact_id,
@@ -460,7 +396,7 @@ class RequestView:
     Values: ``request`` is the request, with its ID; ``created_at`` is when control queued it, in seconds since the
     epoch, or None when only the catalog row that settled it still records the request.
 
-    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.api.request_page`` read it.
+    Purpose: ``request_view`` makes it; ``harness_request_progress`` and ``reef.control.api.pages.request`` read it.
     """
 
     request: TrainingRequest

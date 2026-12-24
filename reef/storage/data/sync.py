@@ -2,7 +2,7 @@
 
 A scenario's trainers read its training samples, and the record items of other scenarios that it uses, from the data
 store (``reef.storage.scenario.samples``), so a write needs no copy of them. Control still runs a sync of each scenario that a
-write touched: it wakes the scenario's trainers and its samples service, which read the new and changed items. The data service writes the data store;
+write touched: it wakes the scenario's trainers, whose record selections read the new and changed items. The data service writes the data store;
 after each write it asks control for the sync with a ``data_sync`` item in control's sync queue
 (``request_data_sync``).
 """
@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class ScenarioUses(ABC):
@@ -20,9 +21,10 @@ class ScenarioUses(ABC):
 
     ``scenario_owner(scenario)`` is the owner of ``scenario`` in the data store, or None when the scenario does not
     exist. ``check_use(scenario, trajectories, train_tasks)`` raises ``ValueError`` unless ``scenario`` can train
-    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``.
+    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``. A scenario that mounts no recipe
+    takes any train task.
 
-    Purpose: the dispatcher implements it; the data writes (``reef.control.operations.data``) call it before they store.
+    Purpose: DispatcherSettings implements it; the data writes (``reef.control.operations.data``) call it before they store.
     """
 
     @abstractmethod

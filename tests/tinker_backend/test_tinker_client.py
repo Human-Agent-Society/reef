@@ -1,16 +1,28 @@
 """SDK call-order tests without credentials, model downloads, or GPU dependencies."""
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from reef_client.provider_protocol import fold_stream, stream_events
+from tests.support.tokenizers import TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError
-from reef.tinker.sampling import DEFAULT_MAX_TOKENS, SampleResult, TinkerSampler, TinkerSDKSampler, sample_chat
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.core.reasoning import ClosingTagWarning
+from reef.inference.tinker import chat_stream
+from reef.integration.tinker.sampling import (
+    DEFAULT_MAX_TOKENS,
+    SampleResult,
+    TinkerSampler,
+    TinkerSDKSampler,
+    sample_chat,
+)
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
-from reef.train.tinker_backend.config import TinkerSettings
-from reef.train.tinker_backend.losses import ImportanceSamplingLoss, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.base import TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from reef.train.tinker_backend.settings import TinkerSettings
 
 
 class Future:
@@ -220,6 +232,25 @@ def test_training_restores_optimizer_then_saves_both_durable_snapshots(client):
     # Every optimizer step takes its own rate: a schedule advances inside one job.
     assert [event[1].learning_rate for event in events if event[0] == "optim_step"] == [1e-4, 5e-5]
     assert events[-1] == ("close", "success")
+
+
+def test_each_slice_scores_its_missing_log_probabilities_at_its_own_start(client):
+    """A slice reads the log probabilities of the weights at its start, so a recovery that resumes at the second
+    slice gives it the same inputs as a job that ran without a stop."""
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    first = TokenRow((10, 11, 20), (1,), (), 1.0)
+    second = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(base, [[[first]], [[second]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0)
+    )
+    assert len(slices) == 2
+    kinds = [event[0] for event in client._sdk.events]
+    # The second slice is scored after the first slice's optimizer step and save, on the same live client.
+    assert kinds.count("restore_with_optimizer") == 1
+    second_score = [index for index, kind in enumerate(kinds) if kind == "forward"][1]
+    assert kinds.index("optim_step") < kinds.index("save_state") < second_score
+    (scored,) = client._sdk.events[second_score][1]
+    assert scored.loss_fn_inputs["target_tokens"].data == [12, 21]
 
 
 def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client):
@@ -553,7 +584,9 @@ class TextSampler(TinkerSampler):
 
 def chat(sampler, **options):
     payload = {"model": "m", "messages": [{"role": "user", "content": "go"}], **options}
-    return sample_chat(sampler, None, payload, model="m", runtime_load_id="start")
+    return sample_chat(
+        sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=ClosingTagWarning()
+    )
 
 
 @pytest.mark.unit
@@ -610,7 +643,195 @@ def test_a_client_can_send_back_an_answer_with_its_reasoning_content():
     sampler = TextSampler([1, 2], [10, 11, 12], window=4096)
     answer = chat(sampler)["choices"][0]["message"]
     history = [{"role": "user", "content": "go"}, answer, {"role": "user", "content": "next"}]
-    again = sample_chat(sampler, None, {"model": "m", "messages": history}, model="m", runtime_load_id="start")
+    again = chat(sampler, messages=history)
     assert again["training"]["request_messages"][1] == answer
     with pytest.raises(UpstreamStatusError, match="system/user/assistant messages"):
         chat(sampler, messages=[{"role": "user", "content": "go", "reasoning_content": "plan"}])
+
+
+class TemplateSampler(TinkerSampler):
+    """Renders the prompt text of a real chat template for the request's last message and samples ``reply``.
+
+    ``prompts`` maps the content of the request's last message to the text that the template renders for it; tokens
+    are ``TemplateTokenizer``'s."""
+
+    def __init__(self, prompts, reply):
+        self.prompts, self.tokenizer = prompts, TemplateTokenizer({})
+        self.reply = tuple(self.tokenizer.encode(reply))
+
+    def render(self, messages, *, template_kwargs):
+        return self.tokenizer.encode(self.prompts[messages[-1]["content"]])
+
+    def decode(self, tokens, *, skip_special_tokens=True):
+        return self.tokenizer.decode(tokens)
+
+    def sample(self, sampler_path, prompt, params, *, topk_logprobs):
+        return SampleResult(self.reply, tuple(-0.1 for _ in self.reply), "stop")
+
+    def close(self):
+        return
+
+    def context_window(self):
+        return 4096
+
+
+# What Qwen3's chat template renders: for "go" the generation prompt, which opens no <think>; for an assistant
+# prefill, with continue_final_message, the prefill after an empty think block or with its reasoning in one.
+QWEN3_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n",
+    "<think>\nLet me check the": (
+        "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<think>\nLet me check the"
+    ),
+}
+# GLM-4.7's template keeps a closed prefill as it is; Qwen3's moves its reasoning out, which transformers refuses.
+GLM_4_7_RENDERS = {"<think>a</think>The": "[gMASK]<sop><|user|>go<|assistant|><think>a</think>The"}
+# Qwen3.5's template opens <think> for the reply, and renders a plain prefill after an empty think block.
+QWEN3_5_RENDERS = {
+    "go": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "Sure": "<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nSure",
+}
+
+
+def buffered_and_streamed(sampler, messages, warning):
+    """The message of one Tinker chat answer, and the message that a client folds from its stream."""
+    payload = {"model": "m", "messages": messages}
+    response = sample_chat(sampler, None, payload, model="m", runtime_load_id="start", closing_tag_warning=warning)
+
+    async def frames():
+        return [frame async for frame in chat_stream(response, {**payload, "stream": True}).chunks]
+
+    streamed = fold_stream(stream_events(asyncio.run(frames())))
+    return response, response["choices"][0]["message"], streamed["choices"][0]["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("renders", "prefill", "reply", "message"),
+    [
+        (
+            QWEN3_RENDERS,
+            "<think>\nLet me check the",
+            " x</think>answer",
+            {"content": "answer", "reasoning_content": "x"},
+        ),
+        (QWEN3_RENDERS, "<think>\nLet me check the", " x", {"content": "", "reasoning_content": "x"}),
+        (GLM_4_7_RENDERS, "<think>a</think>The", " cat.</think>", {"content": " cat.</think>"}),
+        (QWEN3_5_RENDERS, "Sure", ", here.", {"content": ", here."}),
+    ],
+)
+def test_an_assistant_prefill_decides_whether_the_continuation_starts_in_reasoning(renders, prefill, reply, message):
+    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": prefill}]
+    sampler = TemplateSampler(renders, reply)
+    response, buffered, streamed = buffered_and_streamed(sampler, messages, ClosingTagWarning())
+    assert buffered == {"role": "assistant", **message}
+    assert streamed == buffered
+    training = response["training"]
+    assert training["tokens"][training["prompt_length"] :] == list(sampler.reply), "the split leaves the tokens"
+    assert training["loss_mask"] == [1] * len(sampler.reply)
+
+
+@pytest.mark.unit
+def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_a_warning(caplog):
+    warning = ClosingTagWarning()
+    sampler = TemplateSampler(QWEN3_RENDERS, "plan</think>answer")
+    with caplog.at_level("WARNING", logger="reef.core.reasoning"):
+        response, buffered, streamed = buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+        buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
+    assert buffered == streamed == {"role": "assistant", "content": "plan</think>answer"}
+    assert len(caplog.records) == 1 and response["id"] in caplog.text
+
+
+@pytest.mark.unit
+def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(client):
+    order: list[str] = []
+
+    class TrackedFuture:
+        def __init__(self, label, value):
+            self.label = label
+            self.value = value
+
+        def result(self, timeout=None):
+            order.append(f"wait:{self.label}")
+            return self.value
+
+    class PipelinedTrainer(Trainer):
+        def forward(self, data, loss_fn):
+            order.append("submit:forward")
+            return TrackedFuture(
+                "forward",
+                SimpleNamespace(
+                    loss_fn_outputs=[
+                        {"logprobs": SimpleNamespace(data=[-0.1] * len(datum.model_input))} for datum in data
+                    ]
+                ),
+            )
+
+        def forward_backward(self, data, loss_fn, loss_fn_config=None):
+            order.append("submit:forward_backward")
+            return TrackedFuture("forward_backward", SimpleNamespace(metrics={"loss:sum": -1.0}))
+
+        def optim_step(self, adam_params):
+            order.append("submit:optim_step")
+            return TrackedFuture("optim_step", None)
+
+        def save_state(self, name, ttl_seconds):
+            order.append("submit:save_state")
+            return TrackedFuture("save_state", SimpleNamespace(path="tinker://next/state"))
+
+        def save_weights_for_sampler(self, name, ttl_seconds):
+            order.append("submit:save_weights_for_sampler")
+            return TrackedFuture("save_weights_for_sampler", SimpleNamespace(path="tinker://next/sampler"))
+
+    class PipelinedSampler(Sampler):
+        def compute_logprobs(self, prompt):
+            order.append("submit:base_logprobs")
+            return TrackedFuture("base_logprobs", [None, *([-0.2] * (len(prompt) - 1))])
+
+    class PipelinedService(Service):
+        def create_training_client_from_state_with_optimizer(self, path):
+            self.events.append(("restore_with_optimizer", path))
+            return PipelinedTrainer(self.events)
+
+    client._sdk.ServiceClient = lambda **kwargs: (  # type: ignore[method-assign]
+        client._sdk.events.append(("session",)) or PipelinedService(client._sdk.events)
+    )
+    client.base_client = PipelinedSampler(client._sdk.events)
+
+    class KlLoss(ImportanceSamplingLoss):
+        needs_base_logprobs = True
+
+        def check_kl_coef(self, kl_coef: float) -> None:
+            return
+
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row_a = TokenRow((10, 11, 20), (1,), (), 1.0)
+    row_b = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(
+            base,
+            [[[row_a, row_b]], [[row_b]]],
+            KlLoss(),
+            [[1e-4], [5e-5]],
+            kl_coef=0.1,
+        )
+    )
+    assert len(slices) == 2
+    assert [event[0] for event in client._sdk.events if event[0] in {"session", "restore_with_optimizer"}] == [
+        "session",
+        "restore_with_optimizer",
+    ]
+    assert order.index("submit:forward") < order.index("wait:forward")
+    # Both base_logprobs in slice 1 submit before the first result wait.
+    first_wait_base = order.index("wait:base_logprobs")
+    assert order[:first_wait_base].count("submit:base_logprobs") == 2
+    assert order.index("submit:optim_step") < order.index("wait:forward_backward")
+    assert order.index("submit:save_weights_for_sampler") < order.index("wait:save_state")
+
+    # Full-parameter clients keep one train() session per slice.
+    full_calls: list[list[TokenRow]] = []
+    client._lora_rank = None
+    client.train = lambda start, steps, loss, rates, *, kl_coef: (  # type: ignore[method-assign]
+        full_calls.append(list(steps[0])) or (base, {})
+    )
+    list(client.train_slices(base, [[[row_a]], [[row_b]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0))
+    assert len(full_calls) == 2

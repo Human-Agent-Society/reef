@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import reef.routing.reef_lifecycle_client as client_module
-from reef.routing.reef_lifecycle_client import (
+import reef.routing.managed.reef_lifecycle_client as client_module
+from reef.routing.managed.reef_lifecycle_client import (
     LifecycleStatus,
     ReefLifecycleClient,
     RoutingControlError,
@@ -142,13 +142,13 @@ def serving(child: SlowChild) -> Iterator[Path]:
             worker.join()
 
 
-def client_for(path: Path, *, open_timeout_seconds: float = 30.0) -> ReefLifecycleClient:
+def client_for(path: Path, *, timeout_seconds: float = 0.2, open_timeout_seconds: float = 30.0) -> ReefLifecycleClient:
     return ReefLifecycleClient(
         path,
         "test",
         "generation",
         "private-test-token",
-        timeout_seconds=0.2,
+        timeout_seconds=timeout_seconds,
         open_timeout_seconds=open_timeout_seconds,
     )
 
@@ -188,7 +188,8 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
     """HTTP statuses other than 200 are checked, also with a single request, in the socket test below."""
     child = SlowChild([], **reply)
     with serving(child) as path, pytest.raises(RoutingControlError, match=failure) as error:
-        client_for(path).request("close")
+        # Time enough for a busy machine: an attempt that times out is sent again.
+        client_for(path, timeout_seconds=10.0).request("close")
     assert not isinstance(error.value, RoutingControlTimeoutError)
     assert error.value.retryable is retryable
     assert len(child.bodies) == 1
@@ -210,7 +211,7 @@ def test_only_a_timeout_is_requested_again(reply: dict[str, bool | bytes], failu
 def test_a_reply_that_is_not_a_lifecycle_status_is_refused_once_and_not_retryable(reply: dict[str, object]) -> None:
     child = SlowChild([], reply_body=json.dumps(reply).encode())
     with serving(child) as path, pytest.raises(RoutingControlError, match="not a lifecycle status") as error:
-        client_for(path).request("close")
+        client_for(path, timeout_seconds=10.0).request("close")
     assert not isinstance(error.value, RoutingControlTimeoutError) and error.value.retryable is False
     assert len(child.bodies) == 1
 

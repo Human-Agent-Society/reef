@@ -28,6 +28,9 @@ The map, one subpackage per job:
     ``native`` (the loop, its graph and the resident ``serve`` form).
 ``capture``
     the capture proxy between a harness and Reef: tags and receipts.
+``run_calls``
+    the recorder that gives each call that a capture proxy captures to the
+    store of a run's calls (``reef.storage.scenario.record_items.RunCallStore``).
 ``gateway``
     the loopback gateway an agent process reaches its model and its tools
     through, which meters each call.
@@ -42,27 +45,3 @@ Reef server. The evolution loop is ``reef.train.harness_backend``; versioning
 (staging, publishing, the commit history, recovery and activation) is Reef's
 artifact stack (``reef.artifact``, ``reef.control.scenario``).
 """
-
-from reef.harness.adapters.descriptor import AdapterDescriptor, ConfigTarget, DescriptorError, load_descriptor
-from reef.harness.runs.run import TaskResult, TaskRunError, TrajectoryKeepError, run_task
-from reef.harness.runs.trajectory import TrajectoryError, read_opencode_session, read_pi_session
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
-
-__all__ = [
-    "AdapterDescriptor",
-    "ConfigTarget",
-    "DescriptorError",
-    "HarnessTree",
-    "RenderError",
-    "TaskResult",
-    "TaskRunError",
-    "TrajectoryError",
-    "TrajectoryKeepError",
-    "TreePatch",
-    "load_descriptor",
-    "read_opencode_session",
-    "read_pi_session",
-    "render_tree",
-    "run_task",
-    "validate_tree",
-]

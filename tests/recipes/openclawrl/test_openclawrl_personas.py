@@ -16,10 +16,6 @@ from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     student_style_violations,
     student_violations,
 )
-from recipes.openclawrl.jobs import OpenClawRLJobSettings
-from recipes.openclawrl.samples import OpenClawRLJudgingSettings, OpenClawRLSamples
-from reef.samples.staleness import ServedArtifacts
-from reef.train.pipeline import TrainingPipeline
 
 CLEAN_REPLY = """Sure, here is the working.
 
@@ -75,103 +71,6 @@ def test_student_flags_ai_style_markers(reply: str) -> None:
 def test_student_does_not_flag_inline_math_or_asterisk_multiplication() -> None:
     reply = "we do 3 * 4 which is 12, then 12 + 5 makes 17, so 17 is the answer"
     assert STUDENT.prefers(reply)
-
-
-class _FakeWorker:
-    def __init__(self) -> None:
-        self._verdicts = []
-
-    def submit(self, job) -> bool:
-        return True
-
-    def poll(self):
-        judgments, self._verdicts = self._verdicts, []
-        return judgments
-
-    def close(self) -> None:
-        pass
-
-    def push(self, judgment) -> None:
-        self._verdicts.append(judgment)
-
-
-def _judged_turns(processor, worker, artifact_ids: list[str], score: float = 1.0) -> None:
-    """One single-turn session per producing artifact entry, judged with ``score``."""
-    from recipes.openclawrl.turns import TurnJudgment
-    from reef.core.records_types import AgentRecord, RequestType
-
-    for index, artifact_id in enumerate(artifact_ids):
-        first = [{"role": "user", "content": f"q-{index}"}]
-        for receipt, messages in (
-            (f"i{index}", first),
-            (f"i{index}-next", [*first, {"role": "assistant", "content": "a"}, {"role": "user", "content": "ok"}]),
-        ):
-            processor.push(
-                AgentRecord.create(
-                    scenario="s",
-                    request_type=RequestType.INFERENCE,
-                    payload={
-                        "messages": messages,
-                        "tools": [{"type": "function", "function": {"name": "noop"}}],
-                        # The inference service names the answering artifact; the record has no tensors.
-                        "artifact_id": artifact_id,
-                        "response": {"choices": [{"message": {"role": "assistant", "content": "a"}}]},
-                    },
-                    agent_record_id=receipt,
-                )
-            )
-        worker.push(
-            TurnJudgment(
-                f"i{index}",
-                score=score,
-                # The un-enhanced anchor: its teacher reads the student's own sequence.
-                teacher_cands=({"hint": "", "messages": None},),
-            )
-        )
-
-
-@pytest.mark.unit
-def test_openclawrl_processor_drops_unfillable_stale_artifact_candidates() -> None:
-    from recipes.openclawrl import OpenClawRLJobData
-    from reef.samples.context import PipelineContext
-
-    worker = _FakeWorker()
-    context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
-    processor = TrainingPipeline(
-        context,
-        samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
-    )
-    # Two stale leftovers from before a weight swap, then a fresh generation.
-    _judged_turns(processor, worker, ["v1", "v1", "v2", "v2", "v2"])
-
-    processor.produce()
-    processor.mark_stale(ServedArtifacts(("v1", "v2")))
-    batch = processor.build_job_data(3)
-    artifact_ids = {sample.artifact_id for sample in batch.samples}
-    assert artifact_ids == {"v2"}
-    assert len(batch.samples) == 3
-
-
-@pytest.mark.unit
-def test_openclawrl_processor_keeps_single_artifact_queue_intact() -> None:
-    from recipes.openclawrl import OpenClawRLJobData
-    from reef.samples.context import PipelineContext
-
-    worker = _FakeWorker()
-    context = PipelineContext("s")
-    stage = OpenClawRLSamples(OpenClawRLJudgingSettings(), worker=worker)
-    processor = TrainingPipeline(
-        context,
-        samples=stage,
-        sample2job=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
-    )
-    _judged_turns(processor, worker, ["v1", "v1"])
-    # All-one-artifact queue below batch size: nothing is dropped, not ready yet.
-    processor.produce()
-    assert not processor.ready(3)
-    assert processor.status()["ready_samples"] == 2
 
 
 @pytest.mark.unit

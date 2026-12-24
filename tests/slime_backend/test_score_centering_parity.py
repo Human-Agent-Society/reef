@@ -9,7 +9,7 @@ exactly when the sampler's tail is proportional to the trainer's (the
 approximation's assumption), which separates approximation error from
 implementation error. SAO's own loss, with the weight SAO declares, must
 compose the same way. The trainer's log-probs come from the tensor-parallel
-gather at world size one, and across four ranks in the last test.
+gather at world size one, and across two ranks in the last test.
 """
 
 from __future__ import annotations
@@ -20,18 +20,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from recipes.sao.slime.algorithm import SaoAlgorithm
-from recipes.sao.slime.worker import compute_sao_loss
-from reef.train.slime_backend.algorithm import PolicyGradientWeight
-from reef.train.slime_backend.importance_sampling import ImportanceSamplingAlgorithm
-from reef.train.slime_backend.importance_sampling.objective import truncated_importance_sampling
-from reef.train.slime_backend.score_centering import ScoreCenteringSettings
-from reef.train.slime_backend.score_centering.heads import PADDING_LOG_PROB
-from reef.train.slime_backend.score_centering.term import centering_term, importance_weight
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.objectives.importance_sampling.objective import truncated_importance_sampling
+from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering
+from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
+from reef.train.slime_backend.objectives.score_centering.term import centering_term, importance_weight
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
 
+pytestmark = pytest.mark.usefixtures("without_torch_compile")
+
 VOCAB = 7
-MIN_TAIL_MASS = ScoreCenteringSettings().min_tail_mass
+MIN_TAIL_MASS = ScoreCentering().min_tail_mass
 WEIGHTS = (
     PolicyGradientWeight("none"),
     PolicyGradientWeight("truncated", upper=1.2),
@@ -192,6 +193,9 @@ def test_top_k_head_approximates_an_arbitrary_tail() -> None:
 
 @pytest.mark.unit
 def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
+    # Imported here, because each spawned rank imports this module and the torch.compile decorator loads the compiler.
+    from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
+
     # SAO's surrogate masks the ratio to its trust region; the weight it
     # declares must be that mask, so its loss plus the term is the paper's
     # MIS + SC gradient with SAO's bounds.
@@ -322,11 +326,11 @@ def test_padded_positions_stay_finite() -> None:
         assert torch.isfinite(logits.grad).all()
 
 
-def sharded_worker(rank: int, world: int, port: int) -> None:
+def sharded_worker(rank: int, world: int, rendezvous: str) -> None:
     """One tensor-parallel rank: the gradient on its vocab shard must be the dense gradient's slice."""
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
     try:
         vocab = 24
         generator = torch.Generator().manual_seed(7)
@@ -358,15 +362,11 @@ def sharded_worker(rank: int, world: int, port: int) -> None:
 
 
 @pytest.mark.unit
-def test_sharded_term_matches_the_dense_computation_across_vocab_shards() -> None:
-    import socket
-
+def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     import torch.multiprocessing as multiprocessing
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    multiprocessing.spawn(sharded_worker, args=(4, port), nprocs=4, join=True)
+    # The ranks meet through a file, not a reserved TCP port that another process could take first.
+    multiprocessing.spawn(sharded_worker, args=(2, str(tmp_path / "rendezvous")), nprocs=2, join=True)
 
 
 def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_everything() -> None:

@@ -11,12 +11,63 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from reef.core.errors import ReefError
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.errors import ResourceConflictError
+from reef.core.records_types import RecordLoss
+from reef.core.trajectory.index import RecordLink
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 
-class RecordConflictError(ReefError):
-    """A record id already identifies different content."""
+class RecordConflictError(ResourceConflictError):
+    """A record id already identifies different content.
+
+    Its code is ``record_conflict``.
+    """
+
+    code = "record_conflict"
+
+
+class RecordAccess(ABC):
+    """Persistence and audit access for Control's accepted interaction records.
+
+    Implementations operate on existing scenarios, validate report references, and serialize conflicting writes.
+    Record IDs identify immutable content, excluding ``created_at`` from retry comparison. An identical retry
+    returns the original receipt; different content raises ``RecordConflictError``. Unknown or deleted scenarios
+    raise ``ScenarioNotFoundError``, except that ``read`` may return None. Scenario creation and consumer wakeup
+    belong to the caller. This interface does not expose training consumption or select a storage backend.
+    """
+
+    @abstractmethod
+    def append(self, item: AgentRecord) -> tuple[AgentRecord, bool]:
+        """Return the stored receipt and whether it was inserted after validating and persisting ``item``."""
+
+    @abstractmethod
+    def append_many(self, items: Sequence[AgentRecord]) -> tuple[tuple[AgentRecord, ...], bool]:
+        """Atomically persist 1 to 1000 records of one scenario, preserving input order.
+
+        Return their receipts and whether any record was inserted. Validation errors or conflicts write nothing.
+        A report can refer to an earlier inference in the same batch or an already stored inference.
+        """
+
+    @abstractmethod
+    def read(self, scenario: str, record_id: str) -> dict[str, JsonValue] | None:
+        """Return retained audit detail or None when absent, scoped to ``scenario``.
+
+        Detail contains sequence, agent_record_id, request_type, created_at, references, artifact_id, score and
+        payload. Sequence is the positive append sequence; the other fields are the stored record's values,
+        with score copied from its payload or null. Consumed records remain visible until retention removes them.
+        """
+
+    @abstractmethod
+    def read_many(
+        self, scenario: str, *, after_sequence: int = 0, limit: int = 50, request_type: RequestType | None = None
+    ) -> dict[str, JsonValue]:
+        """Return ``scenario``, ``records`` metadata and ``next_after_sequence`` for a retained audit page.
+
+        After a nonnegative sequence, return at most ``limit`` (1 to 100) records in append order, optionally
+        filtered by request type. Metadata has the fields of ``read`` except payload. The next sequence is the
+        last returned sequence when more matching records remain, otherwise null.
+        """
 
 
 @dataclass(frozen=True)
@@ -41,7 +92,7 @@ class RecordRetention:
 
     Retry metadata, indexes and database overhead are outside the body budget.
     Capacity alone triggers automatic eviction; records do not expire by age.
-    A sweep applies the budget (``DataStore.prune_records``), so the bodies can exceed it between two sweeps.
+    A sweep applies the budget (``RecordRetentionStore.prune``), so the bodies can exceed it between two sweeps.
     """
 
     max_bytes: int = 20 * 1024**3
@@ -121,6 +172,10 @@ class RecordStore(ABC):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         """Count training-visible records by optional type and append sequence."""
 
+    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
+        """Return whether at least one training-visible record matches the optional type and append sequence."""
+        return self.count(scenario, request_type=request_type, after_sequence=after_sequence) > 0
+
     @abstractmethod
     def last_sequence(self, scenario: str) -> int:
         """The append sequence of the newest training-visible record of ``scenario``; 0 when it has none."""
@@ -147,11 +202,17 @@ class RecordStore(ABC):
         not stored. A store that keeps no trajectories treats each record as a trajectory of one call.
 
         The trajectory is the earlier calls with the same API format and tools whose messages the record's messages
-        extend, and then the record (``reef.core.trajectory_index``). A retry with the same messages takes the place
+        extend, and then the record (``reef.core.trajectory.index``). A retry with the same messages takes the place
         of the call that it retries. A call that retention deleted is left out. A record without a message list is a
         trajectory of one call.
         """
         return () if self.read_for_audit(scenario, agent_record_id) is None else (agent_record_id,)
+
+    def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
+        """The link that the store made for each record of ``agent_record_ids`` when it wrote it, by ID, with the
+        parent as a record ID of the scenario (``DataStore.record_links``). A store that keeps no links gives none,
+        and a reader then links the records by their content (``TrajectoryIndex.add``)."""
+        return {}
 
     def loss(self, scenario: str) -> RecordLoss:
         """The records that retention deleted, including after a restart; a store without retention returns zero."""
@@ -162,13 +223,4 @@ class RecordStore(ABC):
         """Release resources; repeated closes are harmless."""
 
 
-__all__ = [
-    "AgentRecord",
-    "AppendResult",
-    "RecordConflictError",
-    "RecordLoss",
-    "RecordRetention",
-    "RecordStore",
-    "RequestType",
-    "StoredRecord",
-]
+__all__ = ["AppendResult", "RecordAccess", "RecordConflictError", "RecordRetention", "RecordStore", "StoredRecord"]

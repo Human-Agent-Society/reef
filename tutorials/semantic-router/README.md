@@ -1,10 +1,17 @@
 # Route requests between a student and a teacher per Scenario
 
-Clients call a record-only Reef server directly. `reef serve` runs one
-unmodified Semantic Router (SR) container next to Reef and asks it which model
-an automatic request should use; Reef then calls that model and returns its
-normal JSON or SSE response with a receipt. Each Scenario has its own targets,
-default target and routing rules:
+Reef can choose, for each request, which of several models answers. In this tutorial an easy request goes to a small
+student model, and a request that matches a rule goes to a teacher model.
+
+- **You will:** start Reef with a Semantic Router (SR) beside it, send requests that go to the student and to the
+  teacher, and change the policy while Reef runs.
+- **You need:** Linux with Docker, and no GPU: a CPU stand-in replaces the models. [Requirements](#requirements) lists
+  each.
+
+`reef serve` runs one unmodified SR container next to a record-only Reef server. Clients call
+Reef only. For an automatic request, Reef asks
+SR which model to use, calls that model, and returns its normal JSON or SSE response with a receipt. Each Scenario has
+its own targets, default target and routing rules:
 
 - `model: auto` goes to the Scenario's default target (the student), unless
   a keyword or domain rule matches the request. It then goes to that rule's
@@ -164,12 +171,13 @@ reef:
   routing_deployment:
     deployment_id: opd-routing   # names the SR container and its saved state
     restart_policy: fail_stop    # or bounded: up to max_restarts SR recoveries
-recipe: {implementation: recipe}
 inference:
-  # Reef's launcher needs a reachable default; routed requests use the manifest's targets.
+  # Reef's launcher needs a reachable default; routed requests use the manifest's targets, and a routed scenario
+  # serves the model of its default target.
   upstream_url: http://127.0.0.1:8101
-  upstream_model: code-student
 ```
+
+The file has no recipe: the routed scenarios mount none, so they keep their records and train nothing.
 
 Start it in its own terminal:
 

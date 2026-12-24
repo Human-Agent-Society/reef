@@ -27,26 +27,31 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionError, ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar
+from aiohttp import (
+    ClientConnectionError,
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    TCPConnector,
+)
 
 from reef.core.values import strict_json_object
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
     DEFAULT_RULE,
-    RoutingAdapter,
-    RoutingDecision,
+    PREVIEW_BODY_LIMIT_BYTES,
     RoutingRequestError,
     RoutingScenario,
     scenario_entrypoint,
 )
+from reef.routing.selection import TargetSelector
 
 PREVIEW_PATH = "/api/v1/routing/preview"
 #: The runtime hash a preview must run against, and the one it actually used (pkg/headers/config_hash.go).
 EXPECTED_HASH_HEADER = "x-sr-bench-expected-config-hash"
 RETURNED_HASH_HEADER = "x-vsr-config-hash"
-#: The router accepts a preview body of at most this many bytes. A larger one fails in its outer
-#: ``http.MaxBytesReader`` (apiserver/middleware.go:36), which the pinned native router reports as 400
-#: INVALID_INPUT rather than 413. Reef refuses such a body locally with 413 and never sends it.
-PREVIEW_BODY_LIMIT_BYTES = 10 * 1024 * 1024
 #: The router may still be writing a reply this long after its request deadline (config/api_routing_preview.go:12).
 RESPONSE_WRITE_ALLOWANCE_SECONDS = 5.0
 #: A reply echoes the evaluated prompt as ``original_text``; Go's JSON encoder writes one byte as at most six.
@@ -73,8 +78,6 @@ EMPTY_DIAGNOSTICS = {
 MAX_JSON_DEPTH = 256
 ROUTER_ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 READ_CHUNK_BYTES = 64 * 1024
-#: The message of a readiness preview. Any selection valid for the Scenario passes, whichever rule it names.
-READINESS_TEXT = "Reef routing readiness check."
 
 
 @dataclass(frozen=True)
@@ -329,18 +332,17 @@ async def read_bounded(response: ClientResponse, limit: int) -> bytes:
     return bytes(data)
 
 
-class RoutingPreviewClient:
-    """One HTTP session to the router's preview route, opened by ``start`` and released by ``close``.
+class RoutingPreviewClient(TargetSelector):
+    """The ``TargetSelector`` that asks the Semantic Router: one HTTP session to its preview route.
 
     Values: ``settings`` is the ``PreviewSettings`` the client was made with.
     State: ``session`` is None (not started, or closed) or one open ``ClientSession``. ``start`` opens it
     and is refused while it is open; ``close`` releases it, does nothing when there is none, and allows a
     later ``start``. ``select`` and ``check_ready`` need an open session.
-    Operations: ``select(routing, scenario, payload)`` sends exactly one preview for an automatic request
-    of ``scenario``, a Scenario of ``routing.snapshot``, and returns a decision with ``target_id ∈
-    target_ids(scenario)`` or raises ``RoutingRequestError``. It starts no background task; a cancelled
-    ``select`` closes its connection and raises ``CancelledError``. ``check_ready`` sends one such preview
-    per Scenario. One service owns one client; requests share its session.
+    Operations: as ``TargetSelector`` defines them. ``select`` also raises ``RoutingRequestError`` (status
+    503, ``routing_unpublished``) while ``routing`` has no verified router runtime, and sends exactly one
+    preview otherwise. A cancelled ``select`` closes its connection. ``check_ready`` sends one preview per
+    Scenario.
     """
 
     def __init__(self, settings: PreviewSettings) -> None:
@@ -352,8 +354,13 @@ class RoutingPreviewClient:
     async def start(self) -> None:
         if self.session is not None:
             raise RuntimeError("routing preview client is already started")
-        # No environment proxies, netrc credentials, cookies or transparent decompression.
-        self.session = ClientSession(cookie_jar=DummyCookieJar(), trust_env=False, auto_decompress=False)
+        # No environment proxies, netrc credentials, cookies, transparent decompression, or connection limit.
+        self.session = ClientSession(
+            connector=TCPConnector(limit=0),
+            cookie_jar=DummyCookieJar(),
+            trust_env=False,
+            auto_decompress=False,
+        )
 
     async def close(self) -> None:
         session, self.session = self.session, None
@@ -427,25 +434,10 @@ class RoutingPreviewClient:
             raise router_failure("the router's preview reply is not one JSON object") from exc
         return checked_selection(routing, scenario, reply, list(returned_hashes))
 
-    async def check_ready(self, routing: RoutingAdapter) -> None:
-        """Preview one fixed message per Scenario; any selection valid for that Scenario passes.
-
-        Raises:
-            RoutingRequestError: A Scenario's preview failed or returned an unusable selection.
-        """
-        payload = {
-            "model": routing.snapshot.automatic_model,
-            "messages": [{"role": "user", "content": READINESS_TEXT}],
-        }
-        for scenario in routing.snapshot.scenarios.values():
-            await self.select(routing, scenario, payload)
-
 
 __all__ = [
     "EXPECTED_HASH_HEADER",
-    "PREVIEW_BODY_LIMIT_BYTES",
     "PREVIEW_PATH",
-    "READINESS_TEXT",
     "RETURNED_HASH_HEADER",
     "PreviewSettings",
     "RoutingPreviewClient",

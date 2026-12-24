@@ -8,13 +8,14 @@ import sys
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.core.weight_layout import ArtifactFormat
+from reef.inference.engines.sglang import config as sglang_config
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
+from reef.inference.engines.sglang.service import SGLangInferenceService
+from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.remote.runtime import serving_engine_config
-from reef.inference.sglang import config as sglang_config
-from reef.inference.sglang.launch import engine_environment
-from reef.inference.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.sglang.service import SGLangInferenceService
-from reef.inference.vllm.config import VLLMSettings
 
 FULL = ArtifactFormat("full")
 ADAPTER = ArtifactFormat("adapter", 8, ("q_proj", "v_proj"))
@@ -62,7 +63,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
     assert "enable_lora" not in config.options
     # An in-place pause keeps in-flight KV across a load, so no prefix is shared.
     assert config.pause_mode == "in_place" and config.options["disable_radix_cache"] is True
-    environment = engine_environment(config)
+    environment = config.engine_environment()
     assert environment[REEF_SGLANG_PLUGIN_ENV] == "1"
     assert environment["SGLANG_PLUGINS"] == "telemetry,reef"
     assert os.environ["SGLANG_PLUGINS"] == "telemetry"
@@ -70,7 +71,7 @@ def test_sglang_input_loads_the_model_with_the_flags_reef_serving_relies_on(monk
 
 def test_sglang_input_enables_reefs_plugin_without_other_plugins(monkeypatch):
     monkeypatch.delenv("SGLANG_PLUGINS", raising=False)
-    assert engine_environment(SGLangInferenceService.from_config(engine_input()).config)["SGLANG_PLUGINS"] == "reef"
+    assert SGLangInferenceService.from_config(engine_input()).config.engine_environment()["SGLANG_PLUGINS"] == "reef"
     assert "SGLANG_PLUGINS" not in os.environ
 
 
@@ -135,6 +136,8 @@ def test_router_options_configure_the_router_and_router_port_binds_it():
     assert config.options["context_length"] == 4096
     assert not [name for name in config.options if name.startswith("router")]
     assert engine_input()["router_port"] is None
+    # A deployment file quotes the port, as it quotes the other options.
+    assert engine_input(options={"router-port": "23000"})["router_port"] == 23000
 
 
 def test_another_engine_name_gets_the_sglang_input():
@@ -174,7 +177,7 @@ values = serving_engine_config('sglang', model_path='model', num_gpus=1, tensor_
     executor='auto', executor_options={}, environ={})
 json.dumps(values)
 assert 'ray' not in sys.modules
-assert {name for name in sys.modules if name.startswith('reef.inference.sglang.')} <= {'reef.inference.sglang.chat'}
+assert {name for name in sys.modules if name.startswith('reef.inference.engines.sglang.')} <= {'reef.inference.engines.sglang.chat'}
 """,
         ],
         capture_output=True,

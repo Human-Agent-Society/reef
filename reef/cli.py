@@ -1,37 +1,44 @@
 """reef CLI: entry point for reef.
 
 Usage:
-  reef serve --inference.upstream-url URL --inference.upstream-model MODEL  # connect a provider
+  reef serve --inference.upstream-url URL      # connect a provider
   reef serve -c path/to/stack.yaml             # start a configured stack
 
 `reef serve` starts local inference or a provider deployment without YAML, or reads
 a config's components and assembles their processes. Run `reef serve --help` for
 config options; the configuration reference documents the layout.
 
-Named recipe YAML is deployment data, not library data: point
-``REEF_RECIPE_CONFIG_DIR`` at your own directory.
+A deployment file holds no recipe: a scenario mounts its recipe. ``reef scenario
+mount`` mounts a recipe file on a scenario of a running Reef. ``reef recipe run``
+runs a recipe directory (``recipe.yml``) on a scenario, round by round. ``reef token
+create`` makes a token for a client of one scenario.
 """
 
 from __future__ import annotations
 
 import sys
 
-_COMMANDS = {"serve"}
+_COMMANDS = {"serve", "scenario", "recipe", "token"}
 
 
 def _help_text():
     return """\
 usage: reef <command> [options]
 
-  serve  Start inference, connect a provider, or run a configured stack
+  serve     Start inference, connect a provider, or run a configured stack (-c CONFIG)
+  scenario  Mount a recipe file on a scenario of a running Reef
+  recipe    Run a recipe directory on a scenario of a running Reef (run, status, stop)
+  token     Make a token for a client of one scenario
 
-  -c CONFIG   Optional config file; omitted means configuration-free startup
   --version   Print the installed reef version
 
 Examples:
-  reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model
-  reef serve -c path/to/local-sglang.yaml
-  reef serve -c path/to/external-provider.yaml
+  reef serve --provider openai
+  reef serve --inference.upstream-url http://localhost:8000
+  reef serve -c path/to/serve-sglang.yaml
+  reef serve -c path/to/serve.yaml
+  reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
+  reef token create demo --expires-in 30d
 """
 
 
@@ -60,11 +67,22 @@ def main(argv=None):
         print(_help_text(), file=sys.stderr)
         sys.exit(2)
 
-    from reef.deploy import DeployConfigError, DeployStartupError
-    from reef.deploy import main as _serve_main
+    from reef.core.errors import DeployConfigError
+    from reef.deploy.orchestrator import DeployStartupError
+    from reef.deploy.orchestrator import main as _serve_main
+    from reef.deploy.recipe_cli import main as _recipe_main
+    from reef.deploy.scenario_cli import main as _scenario_main
+    from reef.deploy.token_cli import main as _token_main
 
     try:
-        _serve_main(rest)
+        if cmd == "scenario":
+            _scenario_main(rest)
+        elif cmd == "recipe":
+            _recipe_main(rest)
+        elif cmd == "token":
+            _token_main(rest)
+        else:
+            _serve_main(rest)
     except DeployConfigError as exc:
         # Deploy config errors are typed library errors; the CLI owns the exit.
         print(f"[reef] ERROR: {exc}", file=sys.stderr)

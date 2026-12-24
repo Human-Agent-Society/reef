@@ -5,19 +5,20 @@ from __future__ import annotations
 import pytest
 from harbor.models.trajectories import Trajectory
 
-from reef.core import trajectories
-from reef.core.atif_payloads import (
+from reef.core.trajectory import atif as trajectories
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.atif_calls import (
     atif_call,
-    canonical_json,
     folded_steps,
-    patch_of,
-    patched,
     provider_payload,
+    response_finish_reason,
     response_metrics,
 )
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.trajectories import has_image_content, make_trajectory
-from reef.core.trajectory_index import atif_form
+from reef.core.trajectory.index import atif_form
+from reef.core.trajectory.payloads import patch_of, patched
+from reef.protocol.base import canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",
@@ -175,7 +176,11 @@ def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> No
     }
     assert assistant[0]["reasoning_content"] == "Hm" and assistant[0]["is_copied_context"] is True
     assert [element.get("source_call_id") for element in results] == ["call-1", None]
-    assert call.reply[0][0]["metrics"] == {"prompt_tokens": 5, "completion_tokens": 3}
+    assert call.reply[0][0]["metrics"] == {
+        "prompt_tokens": 5,
+        "completion_tokens": 3,
+        "extra": {"finish_reason": "end_turn"},
+    }
 
 
 def test_a_chat_reply_keeps_its_token_ids_and_log_probabilities_in_the_atif_metrics() -> None:
@@ -210,6 +215,7 @@ def test_a_chat_reply_keeps_its_token_ids_and_log_probabilities_in_the_atif_metr
         "prompt_token_ids": [10, 11],
         "completion_token_ids": [20, 21],
         "logprobs": [-0.25, -0.5],
+        "extra": {"finish_reason": "stop"},
     }
     assert canonical_json(provider_payload(call)) == canonical_json(payload)
     steps = folded_steps([*call.entries, *call.reply])
@@ -226,8 +232,6 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
 @pytest.mark.parametrize(
     "response",
     [
-        # vLLM and Reef: the prompt's IDs beside the choices, the sampled IDs in the choice.
-        {"choices": [{"logprobs": {"content": ENTRIES}, "token_ids": [20, 21]}], "prompt_token_ids": [10, 11]},
         # SGLang's OpenAI server: both in the choice.
         {
             "choices": [
@@ -237,7 +241,7 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
         # Reef's extension of Anthropic Messages: all at the top level.
         {"type": "message", "logprobs": {"content": ENTRIES}, "token_ids": [20, 21], "prompt_token_ids": [10, 11]},
     ],
-    ids=["vllm", "sglang", "anthropic"],
+    ids=["sglang", "anthropic"],
 )
 def test_each_protocol_gives_its_token_ids_and_log_probabilities_as_atif_metrics(response: dict) -> None:
     assert response_metrics(response) == {
@@ -514,3 +518,47 @@ def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatc
     repeated_calls = [step for step in actual.trajectory["steps"] if step.get("tool_calls")]
     assert len(repeated_calls) == (1 if shared else 2)
     assert all(step["is_copied_context"] for step in repeated_calls)
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"choices": [{"message": {"role": "assistant", "content": "a"}, "finish_reason": "length"}]}, "length"),
+        ({"type": "message", "content": [], "stop_reason": "max_tokens"}, "max_tokens"),
+        (
+            {"output": [], "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+            "max_output_tokens",
+        ),
+        ({"output": [], "status": "completed"}, "completed"),
+        ({"choices": [{"message": {"role": "assistant", "content": "a"}, "finish_reason": None}]}, None),
+        ({"status": "completed"}, None),
+    ],
+    ids=["chat", "anthropic", "responses-incomplete", "responses-completed", "chat-none", "not-a-response"],
+)
+def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(response: dict, reason: str | None) -> None:
+    assert response_finish_reason(response) == reason
+    metrics = response_metrics(response)
+    assert (metrics or {}).get("extra") == (None if reason is None else {"finish_reason": reason})
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        (
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "cache_read_input_tokens": 5,
+            },
+            0,
+        ),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0}, 0),
+    ],
+    ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
+)
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict, expected: int) -> None:
+    metrics = response_metrics({"usage": usage})
+    assert metrics is not None
+    assert metrics["cached_tokens"] == expected

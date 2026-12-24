@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import stat
 import sys
@@ -14,12 +15,12 @@ from typing import Any
 import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
-from reef.artifact import (
+from reef.artifact.artifact import ArtifactSourceError
+from reef.artifact.files import DirectoryFiles, directory_checksum
+from reef.artifact.sources import (
     REFERENCE_FILE,
-    ArtifactSourceError,
     ArtifactSourceReader,
     ArtifactSources,
-    DirectoryFiles,
     DownloadedSnapshot,
     FileReader,
     HuggingFaceReader,
@@ -27,7 +28,7 @@ from reef.artifact import (
     HuggingFaceRevisionFiles,
     S3Reader,
     SourceFiles,
-    directory_checksum,
+    model_directory,
     read_reference,
 )
 
@@ -174,7 +175,7 @@ class FakeS3Client:
     def get_object(self, **request: str) -> dict[str, Any]:
         # boto3 names the request's fields Bucket and Key.
         self.downloads.append(request["Key"])
-        return {"Body": types.SimpleNamespace(read=lambda: self.objects[request["Key"]])}
+        return {"Body": io.BytesIO(self.objects[request["Key"]])}
 
     def download_file(self, bucket: str, key: str, filename: str) -> None:
         if self.fail:
@@ -225,6 +226,43 @@ def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> No
 
 
 @pytest.mark.unit
+def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> None:
+    client, _ = s3
+    payload = b"0123456789abcdef" * 100
+    client.objects = {"models/a/weights.safetensors": payload}
+    read_sizes: list[int | None] = []
+    closed = False
+
+    class ChunkedBody:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.offset = 0
+
+        def read(self, size: int | None = None) -> bytes:
+            assert size is not None and size > 0, "sha256 must stream with bounded reads"
+            read_sizes.append(size)
+            chunk = self.data[self.offset : self.offset + min(size, 128)]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    real_get_object = client.get_object
+
+    def streaming_get_object(**request: str) -> dict[str, Any]:
+        real_get_object(**request)
+        return {"Body": ChunkedBody(payload)}
+
+    client.get_object = streaming_get_object  # type: ignore[method-assign]
+    files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
+    assert closed is True
+    assert len(read_sizes) > 1 and all(size == 1 << 20 for size in read_sizes)
+
+
+@pytest.mark.unit
 def test_an_s3_uri_skips_folder_markers(tmp_path: Path, s3) -> None:
     client, _ = s3
     # The S3 console's "Create folder" writes an empty object whose key ends in "/".
@@ -244,6 +282,71 @@ def test_an_s3_uri_skips_folder_markers(tmp_path: Path, s3) -> None:
         client.objects = {"models/b/config.json": b"{}", **extra}
         with pytest.raises(ValueError, match=message):
             reader.open("s3://bucket/models/b")
+
+
+@pytest.mark.unit
+def test_an_s3_uri_refuses_two_keys_for_the_same_file(tmp_path: Path, s3) -> None:
+    client, _ = s3
+    client.objects = {
+        "models/a/./weights": b"weights",
+        "models/a/config.json": b"{}",
+        "models/a/sub/w.bin": b"shard",
+    }
+    reader = S3Reader.from_config({})
+    files = reader.open("s3://bucket/models/a")
+    target = copied(files, tmp_path / "copy")
+    assert tree(target) == ["config.json", "sub/w.bin", "weights"]
+    assert files.read_bytes("weights") == (target / "weights").read_bytes() == b"weights"
+    assert files.version == reader.open("s3://bucket/models/a/").version
+
+    client.objects["models/a/weights"] = b"other"
+    client.downloads.clear()
+    with pytest.raises(ValueError, match="multiple objects for file weights"):
+        reader.open("s3://bucket/models/a")
+    assert client.downloads == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Weights", "weights"),
+        ("sub/W.bin", "SUB/w.bin"),
+        ("café.json", "café.json"),
+        ("CAFÉ.json", "café.json"),
+    ],
+    ids=["case", "folder-case", "nfc-nfd", "case-and-normalization"],
+)
+def test_an_s3_uri_refuses_keys_that_one_filesystem_stores_as_one_file(s3, first: str, second: str) -> None:
+    # A case-insensitive or normalizing filesystem, such as macOS's, would copy both objects to one file.
+    client, _ = s3
+    client.objects = {"models/a/config.json": b"{}", f"models/a/{first}": b"one", f"models/a/{second}": b"two"}
+    with pytest.raises(ValueError, match="multiple objects for file") as refused:
+        S3Reader.from_config({}).open("s3://bucket/models/a")
+    assert f"models/a/{first}" in str(refused.value) and f"models/a/{second}" in str(refused.value)
+    assert client.downloads == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("first", "second", "names"),
+    [
+        ("A/x", "a/y", "models/a/A and models/a/a"),
+        ("Sub", "sub/w.bin", "models/a/Sub and models/a/sub"),
+        ("caf\u00e9/x", "cafe\u0301/y", "models/a/cafe\u0301 and models/a/caf\u00e9"),
+    ],
+    ids=["folders", "file-and-folder", "nfc-nfd-folders"],
+)
+def test_an_s3_uri_refuses_folder_names_that_one_filesystem_stores_as_one(
+    s3, first: str, second: str, names: str
+) -> None:
+    # On a case-insensitive filesystem, A/x and a/y would both land in A/, and Sub would block the folder sub/.
+    client, _ = s3
+    client.objects = {f"models/a/{first}": b"one", f"models/a/{second}": b"two"}
+    with pytest.raises(ValueError, match="differ only by letter case or Unicode normalization") as refused:
+        S3Reader.from_config({}).open("s3://bucket/models/a")
+    assert names in str(refused.value)
+    assert client.downloads == []
 
 
 @pytest.mark.unit
@@ -319,3 +422,27 @@ def test_an_artifact_refers_to_a_revision_when_it_holds_the_reference(tmp_path: 
     (stored / REFERENCE_FILE).write_text("not json")
     with pytest.raises(ValueError, match="no JSON object"):
         read_reference(stored)
+
+
+def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_path, monkeypatch):
+    local = tmp_path / "models" / "coder"
+    local.mkdir(parents=True)
+    assert model_directory(str(local)) == local.resolve()
+    # A repository downloads into this host's cache, at the version that the model names.
+    snapshot = tmp_path / "hub" / "snapshots" / COMMIT
+    snapshot.mkdir(parents=True)
+    calls: list[dict[str, str]] = []
+
+    def snapshot_download(**request: str) -> str:
+        calls.append(request)
+        return str(snapshot)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    assert model_directory("org/coder") == snapshot.resolve()
+    assert model_directory("hf://org/coder@main") == snapshot.resolve()
+    assert calls == [{"repo_id": "org/coder"}, {"repo_id": "org/coder", "revision": "main"}]
+    # A path names no repository, even when it does not exist; neither does a name of another form.
+    for model in (str(tmp_path / "missing"), "./coder", "~/coder", "coder", "org/team/coder"):
+        with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
+            model_directory(model)
+    assert len(calls) == 2

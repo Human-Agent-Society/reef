@@ -1,8 +1,7 @@
 """The inference component: its contracts, and the selection of its implementation without training code.
 
 An ``InferenceService`` owns its engines and borrows the GPUs of an ``InferenceResources``.
-``inference_service_for`` builds the service that the ``inference.backend``
-setting names.
+``inference_service_for`` builds the service that an engine name selects.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from typing import Any, Self
 
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import Plugin, PluginConfigError
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.placement import (
     DeploymentResources,
     GpuBundles,
@@ -22,7 +21,7 @@ from reef.execution.executor.placement import (
     ModelGpuReservation,
     reserve_model_gpus,
 )
-from reef.inference.interfaces import InferenceBackend
+from reef.inference.engine_contracts import InferenceBackend
 
 
 class InferenceResources(DeploymentResources):
@@ -124,29 +123,27 @@ class BuiltinEngine:
 #: The bundled engines, by the name that ``inference.backend`` gives them.
 BUILTIN_ENGINES: Mapping[str, BuiltinEngine] = {
     "sglang": BuiltinEngine(
-        "reef.inference.sglang.service:SGLangInferenceService", "reef.inference.sglang.chat:SGLangInferenceHandler"
+        "reef.inference.engines.sglang.service:SGLangInferenceService",
+        "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
     ),
     "vllm": BuiltinEngine(
-        "reef.inference.vllm.service:VLLMInferenceService", "reef.inference.vllm.chat:VLLMInferenceHandler"
+        "reef.inference.engines.vllm.service:VLLMInferenceService",
+        "reef.inference.engines.vllm.chat:VLLMInferenceHandler",
     ),
 }
 
-#: The entry point group whose entries name other ``InferenceService`` classes.
-INFERENCE_BACKEND_GROUP = "reef.inference_backends"
-
 
 def inference_service_for(name: str | None, config: Mapping[str, Any]) -> InferenceService:
-    """The unstarted service of the ``inference.backend`` value ``name`` (default ``sglang``), built from ``config``.
+    """The unstarted service of the engine ``name`` (default ``sglang``), built from ``config``.
 
-    ``name`` is a bundled engine, an installed ``reef.inference_backends`` entry point, or a
-    ``package.module:ClassName`` reference; each names an ``InferenceService`` class, built with its
-    ``from_config``. Raise ``DeployConfigError`` for another name.
+    ``name`` is the ``--engine`` of the inference component: a bundled engine, or a ``package.module:ClassName``
+    reference. Each names an ``InferenceService`` class, built with its ``from_config``. The ``inference.backend``
+    setting takes only the bundled engines. Raise ``DeployConfigError`` for another name.
     """
     try:
         service_class = InferenceService.resolve_class(
             name or "sglang",
             builtins={engine: classes.service for engine, classes in BUILTIN_ENGINES.items()},
-            entry_point_group=INFERENCE_BACKEND_GROUP,
             setting="inference backend",
         )
     except PluginConfigError as exc:

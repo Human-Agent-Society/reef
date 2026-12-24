@@ -27,7 +27,7 @@ from typing import Any, Self
 
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.agent.run import fill
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.workspace import NOTES_FILE, SUMMARY_FILE, json_object, output_text
@@ -44,12 +44,12 @@ class AgentMethodSettings(PluginSettings):
 
     Values: ``prompts`` is the path of the method folder, which holds
     ``START.md``. ``model`` names the binding the agent runs on: ``served``
-    or an ``evolution.models`` entry.
+    or an ``harness.models`` entry.
     Purpose: ``AgentMethod.from_config`` parses it.
     """
 
     prompts: str = config_option("", help="The method folder: START.md, an optional RESUME.md, the agent's tree.")
-    model: str = config_option("served", help="The model the agent runs on: served, or an evolution.models name.")
+    model: str = config_option("served", help="The model the agent runs on: served, or an harness.models name.")
 
     def __post_init__(self) -> None:
         if not self.prompts.strip():
@@ -64,7 +64,7 @@ class AgentMethod(HarnessAlgorithm):
     Values: ``start`` is the prompt of a job and ``resume`` the prompt of a
     job that continues from ``state/``, ``None`` to use ``start``. ``tree``
     is the agent's own harness tree, and ``model`` the binding it runs on.
-    Purpose: a deployment names ``reef.train.harness_backend:AgentMethod``
+    Purpose: a deployment names ``reef.plugins.training_backend:AgentMethod``
     in ``evolution.method`` with the folder in its config.
     """
 

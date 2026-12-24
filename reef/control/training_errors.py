@@ -32,7 +32,7 @@ class TrainingErrors:
         #: The last error for each (scenario, worker that recorded it).
         self.errors: dict[tuple[str, str], str] = {}
         self.failure_counts: dict[str, int] = {}
-        #: The last failure to build the training status. It is not specific to one scenario.
+        #: The failures of the last training status build: one line for each scenario whose status failed.
         self.status_build_error: str | None = None
 
     def record(self, scenario: str, error: str, source: str) -> None:
@@ -61,12 +61,10 @@ class TrainingErrors:
                 self.errors.pop(key)
             self.failure_counts.pop(scenario, None)
 
-    def set_status_build_error(self, error: str | None) -> bool:
-        """Keep or clear the failure to build the training status, and return whether it changed."""
+    def set_status_build_error(self, error: str | None) -> None:
+        """Keep or clear the failures of the training status build."""
         with self.lock:
-            changed = error != self.status_build_error
             self.status_build_error = error
-            return changed
 
     def snapshot(self) -> tuple[dict[tuple[str, str], str], str | None]:
         """A copy of the recorded errors and the status build error."""

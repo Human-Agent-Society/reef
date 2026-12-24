@@ -10,9 +10,9 @@ torch = pytest.importorskip("torch")
 
 from tests.support.distill_cpu import install_cpu_batch_adapters
 
-from recipes.sdft.slime.algorithm import SdftAlgorithm, SdftSettings
-from reef.train.slime_backend.distill.objective import distill_loss
-from reef.train.slime_backend.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
+from reef.train.slime_backend.objectives.distill.objective import distill_loss
+from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
 
 @pytest.fixture
@@ -62,7 +62,8 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         "loss_masks": masks,
         "distill_sample_weights": sample_weights,
         # The old-policy log-probabilities that the actor computes with the job's start weights.
-        "log_probs": list(sampler_log_probs.gather(-1, sampled[:, None])[:, 0].split(lengths)),
+        "log_probs": list(probabilities.log().gather(-1, sampled[:, None])[:, 0].split(lengths)),
+        "rollout_log_probs": list(sampler_log_probs.gather(-1, sampled[:, None])[:, 0].split(lengths)),
         "distill_teacher_topk_ids": list(teacher_head_ids.split(lengths)),
         "distill_teacher_topk_log_probs": list(teacher_log_probs.gather(-1, teacher_head_ids).split(lengths)),
         "distill_teacher_sampled_log_probs": list(teacher_log_probs.gather(-1, sampled[:, None])[:, 0].split(lengths)),
@@ -110,10 +111,20 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         [mask * weight / mask.sum().clamp_min(1) for mask, weight in zip(effective_masks, sample_weights, strict=True)]
     )
     torch.testing.assert_close(logits.grad, expected * reduction_weights[:, None], atol=2e-6, rtol=2e-5)
+    if cap > 0:
+        metric_weights = torch.cat([mask / mask.sum().clamp_min(1) for mask in effective_masks])
+        torch.testing.assert_close(metrics["distill_is_weight"], (weights[rows, sampled] * metric_weights).sum())
+        disagreement = (probabilities.log() - sampler_log_probs).abs()[rows, sampled]
+        torch.testing.assert_close(metrics["distill_log_prob_abs_diff"], (disagreement * metric_weights).sum())
     assert teacher_log_probs.grad is None
     assert torch.equal(batch["loss_masks"][0], torch.tensor([1.0, 0.0, 1.0]))
     assert "advantages" not in batch
     torch.testing.assert_close(metrics["loss"], loss.detach())
+
+    if cap > 0:
+        without_sampler = {key: value for key, value in batch.items() if key != "rollout_log_probs"}
+        with pytest.raises(ValueError, match="requires the sampler's log-probabilities"):
+            distill_loss(args, without_sampler, logits, reduce)
 
     args.score_centering = False
     plain_loss, plain_metrics = distill_loss(args, batch, logits, reduce)
@@ -123,3 +134,88 @@ def test_opd_loss_matches_full_vocabulary_centered_gradient(
         torch.testing.assert_close(metrics["score_centering_term"], torch.zeros(()), atol=2e-6, rtol=0)
     else:
         assert abs(metrics["score_centering_term"].item()) > 1e-5
+
+
+@pytest.mark.unit
+def test_per_token_distillation_reports_sample_and_sequence_weights_over_active_tokens(cpu_batch_adapters) -> None:
+    args = Namespace(score_centering=False, calculate_per_token_loss=True)
+    SdftAlgorithm().apply_driver_options(
+        args,
+        SdftSettings(divergence="reverse", top_k=1, importance_sampling_cap=4.0, importance_sampling_level="sequence"),
+    )
+    lengths = [2, 3]
+    masks = [torch.tensor([0, 1]), torch.ones(3)]
+    # The student assigns probability 1/2 to every token. The two sequences have ratios 2 and 1.
+    sampler = [torch.full((2,), 0.25).log(), torch.full((3,), 0.5).log()]
+    batch = {
+        "total_lengths": [3, 4],
+        "response_lengths": lengths,
+        "unconcat_tokens": [torch.zeros(length + 1, dtype=torch.long) for length in lengths],
+        "loss_masks": masks,
+        "distill_sample_weights": [3.0, 0.5],
+        "rollout_log_probs": sampler,
+        "distill_teacher_topk_ids": [torch.zeros((length, 1), dtype=torch.long) for length in lengths],
+        "distill_teacher_topk_log_probs": [row[:, None] for row in sampler],
+        "distill_teacher_sampled_log_probs": sampler,
+    }
+    _, metrics = distill_loss(args, batch, torch.zeros((5, 2)), lambda values: (values * torch.cat(masks)).sum())
+    assert metrics["distill_is_weight"].item() == pytest.approx(2 + 3)
+    assert metrics["distill_sample_weight"].item() == pytest.approx(3 + 3 * 0.5)
+
+
+@pytest.mark.unit
+def test_distill_loss_with_score_centering_and_is_runs_one_global_lse_and_skips_log_prob_pass(
+    cpu_batch_adapters, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from reef.train.slime_backend.objectives.distill import objective as objective_module
+
+    lse_calls = 0
+    original_lse = objective_module.global_log_sum_exp
+
+    def counting_lse(*args, **kwargs):
+        nonlocal lse_calls
+        lse_calls += 1
+        return original_lse(*args, **kwargs)
+
+    loss_module = sys.modules["slime.backends.megatron_utils.loss"]
+
+    def forbid_log_probs(*_args, **_kwargs):
+        raise AssertionError("get_log_probs_and_entropy must be skipped when sampled log-probs are reused")
+
+    monkeypatch.setattr(objective_module, "global_log_sum_exp", counting_lse)
+    monkeypatch.setattr(loss_module, "get_log_probs_and_entropy", forbid_log_probs)
+
+    logits = torch.randn(4, 6, requires_grad=True)
+    probs = logits.detach().softmax(-1)
+    head_ids = probs.topk(3, dim=-1).indices
+    sampled = torch.tensor([0, 1, 2, 3])
+    lengths = [2, 2]
+    masks = [torch.ones(2), torch.ones(2)]
+    batch = {
+        "total_lengths": [3, 3],
+        "response_lengths": lengths,
+        "unconcat_tokens": [torch.cat([torch.tensor([0]), t]) for t in sampled.split(lengths)],
+        "loss_masks": masks,
+        "distill_sample_weights": [1.0, 1.0],
+        "rollout_log_probs": list(probs.log().gather(-1, sampled[:, None])[:, 0].split(lengths)),
+        "distill_teacher_topk_ids": list(head_ids[:, :2].split(lengths)),
+        "distill_teacher_topk_log_probs": list(probs.log().gather(-1, head_ids[:, :2]).split(lengths)),
+        "distill_teacher_sampled_log_probs": list(probs.log().gather(-1, sampled[:, None])[:, 0].split(lengths)),
+        TOPK_INDICES_KEY: list(head_ids.split(lengths)),
+        TOPK_LOG_PROBS_KEY: list(probs.log().gather(-1, head_ids).split(lengths)),
+    }
+    args = Namespace(score_centering=True, score_centering_top_k=3, score_centering_min_tail_mass=1e-6)
+    SdftAlgorithm().apply_driver_options(
+        args,
+        SdftSettings(
+            divergence="reverse",
+            top_k=2,
+            importance_sampling_cap=1.5,
+            importance_sampling_level="token",
+        ),
+    )
+    loss, _ = distill_loss(args, batch, logits, lambda values: values.sum())
+    loss.backward()
+    assert lse_calls == 1

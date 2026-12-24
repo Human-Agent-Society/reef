@@ -1,0 +1,16 @@
+# A recipe class that trains the runs that pass a check (tests/support/scored_runs.py), on Tinker: one sample a passing
+# run, four samples a job, the built-in sft objective.
+model: Qwen/Qwen3-8B
+recipe:
+  implementation: reef.plugins.samples:WeightTrainingRecipe
+  report: tests.support.scored_runs:ScoreReport
+  config:
+    job-parameters:
+      objective: sft
+  samples:
+    min-score: 1.0
+  jobs:
+    job-samples: 4
+pipeline:
+  samples:
+    module: tests.support.scored_runs:PassingRuns

@@ -1,23 +1,33 @@
 """Validate records, training requests, uploaded trajectories and uploaded tasks of one loaded scenario.
 
 The dispatcher calls these functions under the scenario's lock. They append records, uploaded trajectories and
-uploaded Harbor tasks durably, queue training requests (``reef.train.training_requests``), and count the ``ingest/*``
+uploaded Harbor tasks durably, queue training requests (``reef.control.training_requests``), and count the ``ingest/*``
 metrics of records and requests. They do not start training: the caller wakes the trainers after new data lands.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import hashlib
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from reef.control.scenario.scenario import Scenario
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import ReportValidationError, validate_report_payload
+from reef.control.trainers.recipe_calls import RecipeCall
+from reef.control.trainers.trainer import Trainer
 from reef.core.training_request import TrainingRequest
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.queue import WorkItem
+from reef.core.work.training_requests import request_of
 from reef.harness.tree.checks import directive_shaped, secret_shaped
-from reef.storage.coordination.work_queue import WorkItem
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import ReportValidationError, validate_report_payload
+from reef.protocol.training import TrainingSource
+from reef.storage.data.items import ItemUse
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.records import RecordConflictError
-from reef.train.trainer import Trainer
+from reef.storage.scenario.samples import SampleStore
 
 
 def training_request_refusal(text: str, requires: Sequence[Mapping[str, Any]] = ()) -> str | None:
@@ -41,34 +51,69 @@ def training_request_refusal(text: str, requires: Sequence[Mapping[str, Any]] = 
     return None
 
 
-def file_request(current: Scenario, request_id: str, payload: Mapping[str, Any]) -> WorkItem:
+def file_request(
+    current: Scenario, request_id: str, payload: Mapping[str, Any], samples: SampleStore | None
+) -> WorkItem:
     """Check a training request and queue it in ``current``'s requests; return its queue item.
+
+    Control resolves trajectory sets or benchmarks at admission. A resend of a queued
+    request keeps the samples that the first send queued, since the sets can hold other items by then.
 
     A retry of a request that the scenario queued before returns its item. Otherwise the text and ``requires``
     must pass the screens (``training_request_refusal``), a trainer that trains must take the request's samples
     (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. The training mode does
-    not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, and
+    not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, ``ReefError`` for a new
+    request whose job another scenario's training would refuse (``JobLoop.check_training``), and
     ``RecordConflictError`` for an ID that the scenario queued with another payload.
     """
     if current.training_requests is None:
         raise ValueError(f"scenario {current.name!r} takes no training requests: it has no training request queue")
     try:
-        retry = current.training_requests.get(request_id) is not None
+        queued = current.training_requests.get(request_id)
+        retry = queued is not None
         trainers = [
             component_trainer.trainer for component_trainer in current.trainers if component_trainer.trainer.trains
         ]
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
-        request = TrainingRequest.from_json(payload, request_id=request_id)
-        if not retry:
+        request, sets = TrainingRequest.from_command(payload, request_id=request_id)
+        if request.isolated and not retry:
+            # A harness continues its previous job's method state even when given a different starting tree.
+            if len(trainers) != 1 or current.training_component is None:
+                raise ValueError("isolated training requires a single weight trainer")
+            trainer = trainers[0].pipeline.store.trainer
+            prefix = RecipeCall.training_prefix(current.name) + RecipeCall.key_prefix(trainer)
+            if not request_id.startswith(prefix) or request_id == prefix:
+                raise ValueError("only this scenario's recipe can request isolated training")
+            if not current.store.durable:
+                raise ValueError("isolated training requires a durable commit history")
+        if queued is not None:
+            request = replay_selection(request, sets, request_of(queued))
+        else:
+            request = resolve_selection(request, sets, samples)
             refusal = training_request_refusal(request.text, request.requires)
             if refusal is not None:
                 raise ValueError(refusal)
             check_request(trainers, request)
-            if request.train_from is not None and not any(
-                row["artifact_id"] == request.train_from for row in current.artifact_rows()
-            ):
-                raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
+            for request_trainer in trainers:
+                # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
+                request_trainer.job_loop_required().check_training()
+            if request.train_from is not None:
+                start = next(
+                    (
+                        row
+                        for row in current.artifact_catalog.artifact_rows()
+                        if row["artifact_id"] == request.train_from
+                    ),
+                    None,
+                )
+                if start is None:
+                    raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
+                if start.get("isolated") and not request.isolated:
+                    # A live child would bypass the candidate's activation guard on its first checkpoint.
+                    selected = current.artifact_status()[start["component"]]
+                    if request.train_from not in (selected["training_start"], selected["active"]):
+                        raise ValueError("select this isolated candidate for activation or training before live use")
         return current.training_requests.file(request)
     except RecordConflictError:
         current.operations.increment("ingest/rejected_conflict_total")
@@ -129,6 +174,152 @@ def validate_record(current: Scenario, item: AgentRecord, preceding: Mapping[str
     return None
 
 
+def replay_selection(
+    request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest
+) -> TrainingRequest:
+    """Compare selectors, never live membership. The queue compares the remaining request fields."""
+    saved_sets = tuple(source for source, _ in saved.sources)
+    # Equality of sources leaves ``repeat`` out, so compare it on its own.
+    changed = sets != saved_sets or [source.repeat for source in sets] != [source.repeat for source in saved_sets]
+    if saved.sources and changed:
+        raise RecordConflictError(f"request {request.id!r} already has different content")
+    # Old queue items kept the union only. A retry of a set request keeps that exact union, which trains once.
+    if not saved.sources and (
+        bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
+    ):
+        raise RecordConflictError(f"request {request.id!r} already has different content")
+    return replace(request, samples=saved.samples, sources=saved.sources, extra_positions=saved.extra_positions)
+
+
+def resolve_selection(
+    request: TrainingRequest, sets: tuple[TrainingSource, ...], samples: SampleStore | None
+) -> TrainingRequest:
+    """Resolve selectors once. Keep an ID once even when several sources select it.
+
+    The fractional part of a source's ``repeat`` chooses a share of its members (``member_share``). Below 1, the source
+    keeps only that share. Above 1, the share trains one time more (``TrainingRequest.extra_positions``). ``ValueError`` for an
+    empty source, and for sources that would split a comparison group: two sources that select a trajectory or members
+    of one group need the same ``repeat``, and a fractional ``repeat`` takes no group that another source selects too.
+    """
+    if not sets:
+        return request
+    indexes: dict[str, int] = {}
+    members: list[tuple[TrainingSource, tuple[int, ...]]] = []
+    if samples is None:
+        raise ValueError("no sample store to read the sets from")
+    tasks = task_members(samples, sets) if sets[0].kind != "set" else {}
+    # The ``repeat`` of each group (``trajectory_members``) that the sources so far select.
+    repeats: dict[str, int | float] = {}
+    extra: dict[int, None] = {}
+    for source in sets:
+        if source.kind == "set":
+            groups = dict(trajectory_members(samples, source))
+            selected = set(groups.values())
+            if any(repeats[group] != source.repeat for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares trajectories or groups with a set that has another repeat"
+                )
+            if source.repeat % 1 and any(group.startswith("group:") for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares a comparison group with another set, so no share can train"
+                )
+            repeats.update(dict.fromkeys(selected, source.repeat))
+            # 2.3 % 1 is not 1.3 % 1 in binary, and equal fractions choose equal shares.
+            fraction = source.repeat if source.repeat < 1 else round(source.repeat % 1, 9)
+            share = member_share(groups, fraction, request.id) if source.repeat % 1 else []
+            ids: Iterable[str] = share if source.repeat < 1 else groups
+        else:
+            ids, share = tasks[source], []
+        positions = tuple(indexes.setdefault(item, len(indexes)) for item in ids)
+        if not positions:
+            raise ValueError(f"no training samples for {source}")
+        members.append((source, positions))
+        if source.repeat > 1:
+            extra.update(dict.fromkeys(indexes[item] for item in share))
+    return replace(request, samples=tuple(indexes), sources=tuple(members), extra_positions=tuple(extra))
+
+
+def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str]:
+    """The trajectories of the ``share``, a fraction between 0 and 1, in the order of ``groups``.
+
+    ``groups`` maps each trajectory ID to its group (``trajectory_members``). The digest of ``seed`` and the group's
+    name orders the groups, so equal arguments give an equal result. The result holds the whole groups of the shortest
+    prefix of that order with at least ``share`` of the trajectories, rounded, and at least one."""
+    target = max(1, round(len(groups) * share))
+    sizes = Counter(groups.values())
+    chosen: set[str] = set()
+    count = 0
+    for group in sorted(sizes, key=lambda name: hashlib.sha256(f"{seed}\0{name}".encode()).digest()):
+        if count >= target:
+            break
+        chosen.add(group)
+        count += sizes[group]
+    return [item for item, group in groups.items() if group in chosen]
+
+
+def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator[tuple[str, str]]:
+    """Each trajectory ID and its group, in store order, without reading trajectory content. The group is the one that
+    the trajectory trains in, or its own ID when it trains alone."""
+    after = 0
+    while page := samples.data.query(
+        samples.owner,
+        ItemFilter(kind="trajectory", scenario=source.scenario, trajectory_set=source.name),
+        after=after,
+        limit=MAX_QUERY_LIMIT,
+        content=False,
+    ):
+        for item in page:
+            # Only a stage of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
+            stage_group = None if samples.own_origin(item) is None else item.metadata.get("group")
+            group = item.metadata.get("group_id") or stage_group
+            yield item.item_id, f"group:{group}" if group else f"item:{item.item_id}"
+        after = page[-1].sequence
+
+
+def task_members(samples: SampleStore, sets: tuple[TrainingSource, ...]) -> dict[TrainingSource, dict[str, None]]:
+    """Read train uses once. A task held for evaluation by another benchmark must not join that selection."""
+    groups: dict[TrainingSource, dict[str, None]] = {source: {} for source in sets}
+    after = 0
+    while page := samples.data.uses.page(
+        samples.owner,
+        samples.scenario,
+        kinds=("task",),
+        after=after,
+        limit=MAX_QUERY_LIMIT,
+        content=False,
+    ):
+        for use in page:
+            if use.split != "train":
+                continue
+            for source in task_sources(use, samples.scenario):
+                if source in groups:
+                    groups[source][use.item.item_id] = None
+        after = page[-1].sequence
+    return groups
+
+
+def task_sources(use: ItemUse, scenario: str) -> Iterator[TrainingSource]:
+    """A held benchmark identifies the use. Older tasks carry a direct scenario mark and benchmark metadata."""
+    if use.held_set is not None:
+        yield TrainingSource("benchmark", use.held_set)
+        return
+    metadata = use.item.metadata
+    origin = metadata.get("origin")
+    if isinstance(origin, Mapping) and origin.get("scenario") == scenario and isinstance(origin.get("component"), str):
+        return
+    held = metadata.get("benchmarks")
+    uses = dict(held) if isinstance(held, Mapping) else {}
+    if isinstance(metadata.get("benchmark_uses"), Mapping):
+        uses.update(metadata["benchmark_uses"])
+    benchmarks = [
+        key for key, info in uses.items() if isinstance(info, Mapping) and scenario in info.get("revisions", {})
+    ]
+    older = metadata.get("benchmark_id")
+    if isinstance(older, str) and older:
+        benchmarks.append(older)
+    yield from (TrainingSource("benchmark", key) for key in benchmarks)
+
+
 def check_request(trainers: Sequence[Trainer], request: TrainingRequest) -> None:
     """Raise ``ValueError`` unless one of ``trainers`` can run ``request``, with the first trainer's reason."""
     reasons: list[str] = []
@@ -184,10 +375,10 @@ def check_use(current: Scenario, trajectories: bool, train_tasks: bool) -> None:
     artifact evaluation runs its tasks.
     """
     if trajectories and not any(
-        component_trainer.trainer.pipeline.accepts_trajectories for component_trainer in current.trainers
+        component_trainer.trainer.pipeline.facts.accepts_trajectories for component_trainer in current.trainers
     ):
         raise ValueError(f"the recipe of scenario {current.name!r} does not accept uploaded trajectories")
     if train_tasks and not any(
-        component_trainer.trainer.accepts_imported_tasks for component_trainer in current.trainers
+        component_trainer.trainer.pipeline.facts.accepts_imported_tasks for component_trainer in current.trainers
     ):
         raise ValueError(f"the recipe of scenario {current.name!r} does not train on imported tasks")

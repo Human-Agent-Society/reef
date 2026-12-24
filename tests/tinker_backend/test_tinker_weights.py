@@ -13,12 +13,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError
-from reef.inference.serving import ArtifactWeightFiles
-from reef.tinker.checkpoint import TinkerArtifact
-from reef.tinker.weights import TinkerSamplerWeights
-from reef.train.tinker_backend.checkpoint import TinkerCheckpoint
+from reef.integration.tinker.checkpoint import TinkerArtifact
+from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.protocol.base import ReefError
+from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 
 MODEL = "Qwen/Qwen3-8B"
 CHECKPOINT = TinkerCheckpoint(MODEL, 32, "tinker://run/weights/4", "tinker://run/sampler_weights/4")
@@ -75,7 +74,7 @@ class SDK:
 def sdk(tmp_path, monkeypatch) -> SDK:
     value = SDK(tmp_path)
     value.archives[CHECKPOINT.sampler_path] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b"tinker"}
-    monkeypatch.setattr("reef.tinker.weights.tinker_sdk", lambda: value)
+    monkeypatch.setattr("reef.integration.tinker.weights.tinker_sdk", lambda: value)
 
     def build_lora_adapter(*, base_model, adapter_path, output_path):
         value.conversions.append((base_model, (Path(adapter_path) / "adapter_model.safetensors").read_bytes()))
@@ -127,13 +126,6 @@ def test_an_artifact_the_weights_cannot_give_is_refused(tmp_path, sdk, monkeypat
     monkeypatch.delenv("TINKER_API_KEY", raising=False)
     with pytest.raises(PluginConfigError, match="TINKER_API_KEY"):
         TinkerSamplerWeights.from_config({"cache_dir": str(tmp_path)})
-
-
-@pytest.mark.unit
-def test_an_artifact_without_an_adapter_gives_no_adapter_files(tmp_path):
-    with pytest.raises(ReefError, match="holds no PEFT adapter in adapter/"):
-        ArtifactWeightFiles().weight_files(tmp_path, "adapter")
-    assert ArtifactWeightFiles().weight_files(tmp_path, "full").path == tmp_path
 
 
 def test_the_serving_side_reads_the_sampler_of_a_whole_manifest():

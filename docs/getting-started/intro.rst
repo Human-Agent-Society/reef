@@ -1,31 +1,57 @@
-Reef: continual learning for AI agents
-======================================
+Reef: Infrastructure for continually self-improving agents
+==========================================================
 
-Reef sits between an agent and its model. It records each model exchange and the feedback on it,
-such as a test result, a grader score or a user rating. A recipe turns that feedback into a new version of the
-model weights or of the agent's harness: its rules, prompts, skills and code. Reef evaluates and saves each version,
-decides which one serves, and records which version gave each response.
+Reef is a server between an agent and its model. It records the agent's model calls and your feedback on them, trains
+a new version of the model or of the agent's harness from that feedback, and serves it on the same endpoint.
+
+The **harness** is the code, prompts, rules, skills and tools that run a task and call the model. A **recipe** decides
+which feedback trains, and which new version serves. Reef names the version that answered each call.
 
 .. figure:: ../assets/reef-overview-light.svg
-   :alt: The harness sends requests and feedback through Reef. Reef returns model responses and publishes new versions.
+   :alt: Reef encompasses the agent: its harness and its model. The harness sends model calls and feedback to Reef, and gets answers and a new harness back. Reef runs inference on the model and loads new weights into it.
 
-Where to go
------------
+Start here
+----------
 
-Six guides cover Reef from the first call to production:
+Follow the `five-minute quickstart <quickstart.rst>`__ to record a model call and a report
+on your laptop. No GPU is required. It starts Reef with one command, in front of a model that you already use:
 
-#. `Use Reef <../user-guide/use-reef.rst>`__: one workload through the whole loop, from a model call to a trained
-   version that serves.
-#. `Write a recipe <../developer-guide/write-a-recipe.rst>`__: define your own training method as four classes,
-   each with a base class that says what to implement.
-#. `Evolve a model <../user-guide/evolve-your-model.rst>`__: the four classes of a weight recipe, with SDFT.
-#. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__: the four classes of a harness recipe, with
-   GEPA.
-#. `Connect an agent <../user-guide/connect-an-agent.rst>`__: any OpenAI-compatible client, the Python client, or a
-   coding agent, and the adapters.
-#. `Run Reef in production <../user-guide/production.rst>`__: the processes, the state, the training, the serving
-   and the sandboxes.
+.. code:: bash
 
-To look something up, use the `recipes <../user-guide/recipes.rst>`__, the
-`settings <../reference/configuration-settings.rst>`__, the `services <../reference/services.rst>`__ and the
-`HTTP API <../reference/http-api.rst>`__.
+   reef serve --provider openai
+
+Then read `How Reef works <concepts.rst>`__ to see how the call, report and recipe fit together. On a Reef
+that also trains, this command starts a recipe on the scenario ``demo``:
+
+.. code:: bash
+
+   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
+
+Choose a task
+-------------
+
+- `Connect an agent <../user-guide/connect-an-agent.rst>`__ to collect calls and feedback from a model endpoint.
+- `Use Reef <../user-guide/use-reef.rst>`__ to train and serve a model, then
+  `evolve the model <../user-guide/evolve-your-model.rst>`__ from demonstrations.
+- `Evolve a harness <../user-guide/evolve-your-harness.rst>`__ to improve a coding agent's rules and skills
+  with a model endpoint and Docker, and no training GPU.
+- `Choose a recipe <../user-guide/recipes.rst>`__ for your feedback and compute budget.
+- `Run Reef in production <../user-guide/production.rst>`__ and `operate the deployment <../user-guide/operate.rst>`__.
+
+Build a learning method
+-----------------------
+
+- `Write a recipe <../developer-guide/write-a-recipe.rst>`__ to decide which runs train and which version serves.
+- `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ to change how the model learns from them.
+- `Python protocols <../reference/python-protocols.rst>`__ gives the Python types that an algorithm reads: a job and its
+  samples.
+
+Look things up
+--------------
+
+- `Install Reef <installation.rst>`__ on a laptop or GPU server, or install the client alone.
+- Use the `HTTP API <../reference/http-api.rst>`__ or `Reef CLI <../reference/cli.rst>`__ to control a deployment.
+- Configure `the deployment <../reference/configuration.rst>`__ and
+  `the recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
+  Look up individual keys in `Settings <../reference/configuration-settings.rst>`__.
+- Look up a term in the `glossary <../reference/glossary.rst>`__.

@@ -59,21 +59,67 @@ package, to find the owner of a change.
   draw the layer diagram again.
   `tests/contributing/test_codebase_structure.py` fails when the page, the
   diagram, the docstrings, or the imports disagree.
-- Services talk only through the work queues of the shared store. Each queue has
-  a `QueueContract` beside the code that runs its items, and each payload,
-  result and progress entry is a `Message` (`reef/core/messages.py`). Build and
-  read items only through the contract (`WorkKind.new_work`, `payload_of`,
-  `result_of`, `progress_of`); never read the keys of a stored item by hand. A
-  new queue is registered in `reef/api/contracts.py`. Document each message's
-  `JSON keys:` in its docstring, and run
+- Services talk only through the work queues of the shared store. Define each
+  `QueueContract` in its domain under `reef.core.work`. Register the same
+  object in `reef/core/work/catalog.py`. Data uses this catalog for dispatch
+  and the services reference. Keep storage, execution and lease management
+  in the services. Each payload, result and progress entry is a `Message`
+  (`reef.core.messages`).
+  Build and read items only through the contract (`WorkKind.new_work`,
+  `payload_of`, `result_of`, `progress_of`). Never read stored keys by hand.
+  Document each message's `JSON keys:` in its docstring, and run
   `.venv/bin/python .github/scripts/check_service_reference.py --write` to
   regenerate `docs/reference/services.rst`.
+- Reserve `reef.protocol` for values and interfaces that recipe and algorithm
+  authors construct, read or implement directly. For each new public type,
+  show the author task in an example or contract test. Keep this package
+  importable with the standard library alone. HTTP, storage, work queues
+  and runtime implementations belong in their owning packages.
+- Code in another repository imports from four places only:
+  `reef.protocol`, `reef.plugins.<kind>`, `reef.assembly` and, in tests,
+  `reef.testing`. The code of this repository (`reef/` and `recipes/`)
+  imports each name from its defining module, never from
+  `reef.plugins` or `reef.assembly`; `test_plugin_kinds.py` checks this.
+  To move or rename a listed name, change its line in the list in the same
+  pull request and say so under Compatibility. To remove one, first move
+  its users.
+- `reef/plugins` is the catalog of the plugin kinds (RFC #2285): one module
+  for each kind, such as `data_store` or `inference_runtime`. A module lists
+  the base classes of the kind, the classes that their signatures name, the
+  errors that a plugin raises or catches, and the built-in classes. When a
+  listed abstract class names another Reef class in a signature, list that
+  class too. Its docstring says what Reef calls and
+  when, and ends with the line of its base classes. When you add a base
+  class for code outside Reef, add it to the module of its kind, or add a
+  kind, and run `.venv/bin/python .github/scripts/check_plugin_reference.py
+  --write`. `tests/contributing/test_plugin_kinds.py` checks the modules and
+  the page.
+- `reef/assembly` lists the parts that build a Reef service, for a deployment
+  that hosts Reef in its own process: reading the settings, opening the
+  stores, and building the application. A plugin does not use it. It has the
+  shape of a module of `reef/plugins`, and the same test checks it.
+- A file outside `reef/` names a Reef class in a `module:Class` reference
+  through the module of its kind, such as
+  `reef.plugins.samples:SFTSamples`. This holds for the documents, the
+  recipes and the workflows. List a built-in class that a user selects by
+  reference in the module of its kind.
+  `tests/contributing/test_class_references.py` checks the references.
+- `reef.testing` holds tools for the tests of code outside Reef. Each tool
+  is a whole operation for a test, such as "load this recipe file as control
+  loads it". Do not use it to list names of other modules. A part of one of
+  Reef's own services belongs in neither `reef.testing` nor a kind: give
+  the test a tool in `reef.testing` that hides the
+  part. A name that a plugin or a worker of a deployment calls in
+  production, such as the context of a serving work, belongs in the module
+  of its kind.
 - A package imports only from its own layer and from the layers below, at any
   scope. Fix an import that goes up by moving the shared code down, not by
   moving the import into a function.
-- Keep shared mechanisms in `reef/` and method-specific policy in `recipes/`.
-  The core must not import cookbook methods; `recipes/` does not ship in the
-  Reef wheel.
+- A training algorithm, such as a Slime or Tinker loss or a harness evolution
+  method, is a built-in of its backend in `reef/train/<backend>/`, named by a
+  short name. `recipes/` holds control recipes and the examples of the
+  built-in algorithms, and does not ship in the Reef wheel. The core must not
+  import `recipes`.
 - Keep `reef-client` a separate, dependency-free protocol client. Harnesses
   consume `reef_client`; they should not need Reef's server or training stack.
 - Keep the base installation usable on CPU. GPU dependencies belong to the
@@ -371,7 +417,7 @@ keep unrelated working-tree changes intact.
 - Before adding a component, read
   [Extending Reef](docs/contributing/codebase-structure.rst#extending-reef).
 - For recipes and examples, read [recipes/AGENTS.md](recipes/AGENTS.md) and the
-  method's README. Keep examples self-contained.
+  README of the recipe or algorithm. Keep examples self-contained.
 - For harness adapters, read
   [Connect an agent](docs/user-guide/connect-an-agent.rst#write-an-adapter).
   Golden harness trees under `tests/harness/data/harness_goldens/` are

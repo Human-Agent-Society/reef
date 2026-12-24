@@ -8,12 +8,14 @@ revision that cannot change (``REFERENCE_FILE``, which ``read_reference`` reads 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
 import stat
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +35,8 @@ from reef.core.plugins import ConfiguredPlugin, PluginSettings
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
 REFERENCE_FILE = "hf-reference.json"
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+#: Read size used when streaming S3 objects for SHA-256 hashing (1 MiB).
+S3_HASH_CHUNK_BYTES = 1 << 20
 
 
 class SourceFiles(ArtifactFiles):
@@ -90,13 +94,27 @@ class DirectorySource(DirectoryFiles, SourceFiles):
 
 
 class S3PrefixFiles(SourceFiles):
-    """The objects under ``prefix`` in ``bucket``, at their keys below the prefix.
+    """An import's files from one S3 bucket and prefix, indexed by normalized relative path.
 
-    One listing gives ``paths``. An empty object whose key ends in ``/`` is a folder marker, such as the S3
-    console's "Create folder" writes, and is skipped. A key that ends in ``/`` and holds data, a key that is both a
-    file and a folder, a key outside the prefix, and an empty prefix are refused with ``ValueError``. ``version``
-    is the SHA-256 of the paths and ETags, so the same objects read again give the same version. ``sha256``,
-    ``read_bytes`` and ``copy_into`` download the objects they read.
+    Skip zero-byte folder markers whose raw keys end in ``/``. Raise ``ValueError`` when a marker holds data.
+    For each remaining key, remove the prefix and parse the suffix with ``PurePosixPath``. It must be relative
+    and have at least one component and no ``..`` component. Otherwise, raise ``ArtifactSourceError``.
+    Each ``as_posix()`` path maps to one raw key. The suffixes ``./weights`` and ``weights`` both become
+    ``weights``.
+    Raise ``ValueError``, before any download, if two distinct keys map to paths that are equal after Unicode
+    canonical caseless matching (NFD, ``casefold``, NFD), such as ``weights`` and ``./weights``, ``Weights`` and
+    ``weights``, or the NFC and NFD forms of ``é``. A case-insensitive or normalizing filesystem would store
+    those paths as one file, and ``copy_into`` would overwrite one object with the other. For the same reason,
+    raise ``ValueError`` if a folder and another folder or a file, such as ``A/x`` and ``a/y`` or ``Sub`` and
+    ``sub/w.bin``, have names that are equal after this matching. Also raise ``ValueError`` if a path is both a
+    file and a folder, or the prefix has no files.
+
+    ``paths()`` lists normalized paths in component order. ``key(path)`` returns the mapped raw key.
+    ``read_bytes(path)`` reads that object's bytes. Both raise ``FileNotFoundError`` for paths absent from
+    ``paths()``.
+    If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
+    ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
+    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -107,6 +125,8 @@ class S3PrefixFiles(SourceFiles):
         self.bucket = bucket
         prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
         self.keys: dict[str, str] = {}
+        # The raw key of each path, by the path's canonical caseless form.
+        caseless_keys: dict[str, str] = {}
         etags: list[tuple[str, str]] = []
         try:
             for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
@@ -118,8 +138,16 @@ class S3PrefixFiles(SourceFiles):
                     relative = PurePosixPath(item["Key"][len(prefix) :])
                     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                         raise ArtifactSourceError(f"{uri} holds an object outside its prefix: {item['Key']}")
-                    self.keys[relative.as_posix()] = item["Key"]
-                    etags.append((relative.as_posix(), str(item["ETag"])))
+                    path = relative.as_posix()
+                    caseless = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+                    earlier = caseless_keys.setdefault(caseless, item["Key"])
+                    if earlier != item["Key"]:
+                        raise ValueError(
+                            f"{uri} holds multiple objects for file {path}: {earlier}, {item['Key']}. Keys must "
+                            "differ by more than './', letter case or Unicode normalization"
+                        )
+                    self.keys[path] = item["Key"]
+                    etags.append((path, str(item["ETag"])))
         except client_errors as exc:
             raise ArtifactSourceError(f"failed to read {uri}: {exc}") from exc
         if not self.keys:
@@ -127,6 +155,18 @@ class S3PrefixFiles(SourceFiles):
         folders = {parent.as_posix() for path in self.keys for parent in PurePosixPath(path).parents}
         if both := sorted(folders & set(self.keys)):
             raise ValueError(f"{uri} holds a key that is both a file and a folder: {prefix}{both[0]}")
+        # Two files with one caseless path were refused above. Here, the names of folders, and of a file and a
+        # folder, must not be equal after the same matching either.
+        caseless_names: dict[str, str] = {}
+        for name in sorted(folders | set(self.keys)):
+            earlier = caseless_names.setdefault(
+                unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold()), name
+            )
+            if earlier != name:
+                raise ValueError(
+                    f"{uri} holds {prefix}{earlier} and {prefix}{name}, which differ only by letter case or Unicode "
+                    "normalization. One filesystem can store them as one file or folder"
+                )
         self.listed = tuple(sorted(self.keys, key=path_order))
         self.etag_version = hashlib.sha256(json.dumps(sorted(etags)).encode()).hexdigest()
 
@@ -138,12 +178,23 @@ class S3PrefixFiles(SourceFiles):
         return self.listed
 
     def sha256(self, path: str) -> str:
-        return hashlib.sha256(self.read_bytes(path)).hexdigest()
+        key = self.key(path)
+        digest = hashlib.sha256()
+        try:
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body):
+                while chunk := body.read(S3_HASH_CHUNK_BYTES):
+                    digest.update(chunk)
+        except self.client_errors as exc:
+            raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        return digest.hexdigest()
 
     def read_bytes(self, path: str) -> bytes:
         key = self.key(path)
         try:
-            return cast(bytes, self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read())
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            with contextlib.closing(body):
+                return cast(bytes, body.read())
         except self.client_errors as exc:
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
@@ -218,6 +269,24 @@ def download_huggingface_snapshot(
     if not version:
         raise ArtifactSourceError(f"cannot determine immutable Hugging Face version from snapshot path: {local_path}")
     return DownloadedSnapshot(local_path=local_path, version=version)
+
+
+def model_directory(model: str) -> Path:
+    """The local directory of the model that ``model`` names: the directory itself, ``~`` expanded, when it is one
+    on this host, else the snapshot of the Hugging Face repository ``org/model`` that it names
+    (``parse_huggingface_source``), which Hugging Face downloads once into its cache.
+
+    Raise ``ArtifactSourceError`` when ``model`` is neither: a path of this host that is no directory, a name of
+    another form, or a repository that does not download.
+    """
+    directory = Path(model).expanduser()
+    if directory.is_dir():
+        return directory.resolve()
+    # A path of this host names no repository, even when it does not exist: a repository is org/model.
+    repository = model.strip().removeprefix("hf://").split("@", 1)[0]
+    if model.startswith(("/", "~", ".")) or repository.count("/") != 1:
+        raise ArtifactSourceError(f"the model {model!r} is no directory on this host and no Hugging Face repository")
+    return download_huggingface_snapshot(parse_huggingface_source(model)).local_path
 
 
 @dataclass(frozen=True)
@@ -370,6 +439,10 @@ class ArtifactSourceReader(ConfiguredPlugin, ABC):
     @abstractmethod
     def open(self, uri: str) -> SourceFiles: ...
 
+    def open_harbor_package(self, uri: str, owner: str) -> SourceFiles:
+        """Authorize an isolated application for this workspace and open its bounded source. Disabled by default."""
+        raise ValueError("this source does not authorize isolated Harbor packages")
+
 
 class HuggingFaceReader(ArtifactSourceReader):
     """Opens ``hf://org/model[@revision]``: the files of the commit that the revision names, which is the version.
@@ -435,7 +508,9 @@ class S3Reader(ArtifactSourceReader):
             import boto3
             from botocore.exceptions import BotoCoreError, ClientError
         except ImportError as exc:
-            raise ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'") from exc
+            error = ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'")
+            error.retryable = False
+            raise error from exc
         return S3PrefixFiles(uri, boto3.client("s3", endpoint_url=self.endpoint_url), (BotoCoreError, ClientError))
 
 
@@ -457,12 +532,16 @@ class ArtifactSources:
             raise ValueError(f"two artifact source readers read one scheme: {sorted(schemes)}")
 
     def open(self, uri: str) -> SourceFiles:
+        return self.reader(uri).open(uri)
+
+    def reader(self, uri: str) -> ArtifactSourceReader:
+        """Select the configured reader without accessing the source."""
         scheme, separator, _ = uri.partition("://")
         reader = next((reader for reader in self.readers if scheme in reader.schemes), None) if separator else None
         if reader is None:
             known = sorted(scheme for reader in self.readers for scheme in reader.schemes)
             raise ValueError(f"{uri!r} is no URI of a known scheme; the readers read {known}")
-        return reader.open(uri)
+        return reader
 
     @classmethod
     def from_setting(cls, value: Sequence[object]) -> ArtifactSources:

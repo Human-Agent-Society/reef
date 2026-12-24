@@ -10,10 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.execution.executor.placement import GpuBundles
-from reef.inference.sglang.config import SGLangSettings
-from reef.inference.sglang.engine import ReefSGLangEngine
-from reef.inference.sglang.launch import SGLangEngineGroup
+from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.engine import ReefSGLangEngine
+from reef.inference.engines.sglang.launch import SGLangEngineGroup
 
 
 def test_sglang_imports_with_training_packages_blocked():
@@ -24,8 +26,8 @@ def test_sglang_imports_with_training_packages_blocked():
             """
 import sys
 sys.modules.update(dict.fromkeys(('slime', 'megatron', 'reef.train.slime_backend')))
-from reef.inference.sglang import chat, config, control, engine, executor, launch, plugin, service
-from reef.inference.interfaces import InferenceEngine
+from reef.inference.engines.sglang import chat, config, engine, launch, plugin, service, worker
+from reef.inference.engine_contracts import InferenceEngine
 assert engine.ReefSGLangEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith('slime.') or name.startswith('reef.train.slime_backend.') for name in sys.modules)
 """,
@@ -38,7 +40,7 @@ assert not any(name.startswith('slime.') or name.startswith('reef.train.slime_ba
 
 @pytest.fixture
 def native_engine(monkeypatch):
-    from reef.inference.sglang import engine as module
+    from reef.inference.engines.sglang import engine as module
 
     fields = [
         "model_path",
@@ -91,7 +93,7 @@ def test_native_launch_uses_supplied_placement_and_versions_before_registration(
 
 
 def test_group_places_each_engine_on_its_reserved_gpus_and_its_own_ports(monkeypatch):
-    from reef.inference.sglang import launch
+    from reef.inference.engines.sglang import launch
 
     calls, constructed, initialized = [], [], []
 
@@ -140,14 +142,14 @@ def test_group_rejects_noncontiguous_gpu_reservations_before_launch(monkeypatch)
 
 @pytest.mark.parametrize("visible,physical,expected", [("4,5,6,7", 6, 2), ("4,5,6,7", 2, 2), ("", 3, 3)])
 def test_native_launch_maps_physical_placement_to_visible_gpu(monkeypatch, visible, physical, expected):
-    from reef.inference.sglang.process import local_gpu_id
+    from reef.inference.engines.process import local_gpu_id
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     assert local_gpu_id(physical) == expected
 
 
 def test_engine_process_starts_the_http_server_without_the_training_allocator_settings(monkeypatch):
-    from reef.inference.sglang import process as module
+    from reef.inference.engines.sglang import process as module
 
     started = []
     monkeypatch.setitem(
@@ -164,7 +166,7 @@ def test_engine_process_starts_the_http_server_without_the_training_allocator_se
 
 
 def test_engine_starts_in_its_own_spawned_process(monkeypatch):
-    from reef.inference.sglang import process as module
+    from reef.inference.engines.sglang import process as module
 
     events = []
 
@@ -184,11 +186,9 @@ def test_engine_starts_in_its_own_spawned_process(monkeypatch):
 
 
 def test_sglang_enables_reef_plugin_without_training_preflight(monkeypatch):
-    from reef.inference.sglang.launch import engine_environment
-
     monkeypatch.setenv("SGLANG_PLUGINS", "telemetry")
     config = SGLangSettings("model", 1, 1, 1)
-    env = engine_environment(config)
+    env = config.engine_environment()
     assert env["SGLANG_PLUGINS"] == "telemetry,reef"
     assert env["SGLANG_REEF_PLUGIN"] == "1"
     assert config.options["disable_radix_cache"] is True

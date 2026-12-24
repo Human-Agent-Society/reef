@@ -9,26 +9,29 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from tests.support.config_helpers import load_deployment
 from tests.support.config_helpers import load_harness_deployment as load_config
-from tests.support.harness_jobs import configured_component
+from tests.support.harness_jobs import configured_component, objects_of
 
 from recipes.beta import reefine
-from recipes.beta.reefine import AnswerScorer, ReefineMethod, ReefineRecipe
-from recipes.beta.reefine import answer as reefine_answer
+from recipes.beta.reefine import AnswerScorer, ReefineRecipe
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import grade_text
+from reef.config.parsing import service_config_from_mapping
 from reef.control.ingest import training_request_refusal
-from reef.control.scenario.live_objects import LiveObjects, harness_models
-from reef.deploy.service_config import service_config_from_mapping
+from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.activation import AlwaysActivate
-from reef.harness.tree import HarnessTree
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TUTORIAL = REPO_ROOT / "recipes" / "beta" / "reefine" / "examples"
@@ -52,7 +55,7 @@ DROPPED_WORDS = (
 @pytest.fixture
 def run_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """recipes/beta/reefine/examples/run.py as a module, loaded from its path: it is a script, not a package."""
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     spec = importlib.util.spec_from_file_location("harness_requests_run", TUTORIAL / "run.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("run.py could not be loaded")
@@ -65,28 +68,30 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     """The demos use the built-in recipe with tutorial-local state, no agent, training_mode manual (one step per
     accepted instruction and no failure driven step between them) and the evaluation's floor over the one health task,
     so a change publishes when the tree still works and an extension still waits."""
-    from reef.api.assembly import _upstream_runtime, load_named_recipe
+    from reef.deploy.scenario_cli import read_recipe_file, recipe_object
+    from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "dummy")
     monkeypatch.setenv("REEF_PYTHON", sys.executable)
     monkeypatch.setenv("PWD", str(REPO_ROOT))
-    path = TUTORIAL / "configs" / "deployment.yaml"
+    path = TUTORIAL / "configs" / "serve-demo.yaml"
     config = load_config(path)
     section = config["evolution"]
     # A person activates a tree that changes an extension; every other passing tree serves at once.
     assert config["activation"] == {"module": "always", "config": {"review_kinds": ["extension"]}}
-    assert section["agent"] is None
+    assert config["harness"]["agent"] is None
     # The files name what a deployment sets: the method, the policy and the scorer are the recipe's.
     assert set(section["evaluation"]) == {"tasks"} and "method" not in section
     assert config["data"]["training_mode"] == "manual"
     # The health task alone, the profile's own: the floor checks that the tree still works, not the change.
     assert section["evaluation"]["tasks"] == [HEALTH_TASK]
-    serve = load_config(TUTORIAL / "configs" / "serve.yaml")["evolution"]
+    serve_config = load_config(TUTORIAL / "configs" / "serve.yaml")
+    serve = serve_config["evolution"]
     assert serve["evaluation"]["tasks"] == [HEALTH_TASK]
     # The serve config's agent works in a step's directory, and pi reads every AGENTS.md above it: not this checkout's.
-    assert not Path(serve["state_dir"]).expanduser().resolve().is_relative_to(REPO_ROOT)
+    assert not Path(serve_config["harness"]["state_dir"]).expanduser().resolve().is_relative_to(REPO_ROOT)
     assert grade_text(HEALTH_TASK, "$ echo reef-ok\nreef-ok") == 1.0
     assert [service["name"] for service in config["processes"]] == ["reef"]
     # The serve config gives the method's own settings alone, not its module.
@@ -100,50 +105,43 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
         assert config["reef"][key].startswith("recipes/beta/reefine/examples/work/")
     assert config["run_dir"].startswith("recipes/beta/reefine/examples/work/")
     # The step workspaces and the history stay with the run's state.
-    assert section["state_dir"].startswith("recipes/beta/reefine/examples/work/")
-    assert config["reef"]["port"] == 8901 and config["reef"]["token"] == "reef-local"
+    assert config["harness"]["state_dir"].startswith("recipes/beta/reefine/examples/work/")
+    assert config["reef"]["port"] == 8901 and config["reef"]["tokens"] == ("reef-local",)
 
-    service = service_config_from_mapping(config)
-    built, runtime = load_named_recipe(
-        "deployment",
-        {**os.environ, "REEF_RECIPE_CONFIG_DIR": str(TUTORIAL / "configs")},
-        default_runtime=_upstream_runtime(service),
-    )
-    assert isinstance(built, ReefineRecipe) and built.evolution.adapter == "pi"
+    # run.sh mounts recipe-demo.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
+    service = service_config_from_mapping(load_deployment(path))
+    built = DeploymentRecipes(service, os.environ).load(recipe_object(TUTORIAL / "configs" / "recipe-demo.yaml"))
+    runtime = deployment_objects(service, os.environ, runs_training=False).runtime
+    assert isinstance(built, ReefineRecipe) and built.adapter == "pi"
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
     # No agent: the method answers each request in text.
     live = LiveObjects(runtime=runtime)
-    component = configured_component(built, live)
-    assert isinstance(component.method, ReefineMethod) and component.agent is None
+    component = configured_component(built, live, harness=config["harness"])
+    assert isinstance(objects_of(component).method, ReefineMethod) and component.agent is None
     assert built.training_mode == "manual"
     assert (built.evaluation_settings.policy, built.evaluation_settings.floor_score) == ("floor", 1.0)
-    assert isinstance(component.scorer, AnswerScorer)
-    assert harness_models(built, live).served().model == "provider/model-a"
+    assert isinstance(objects_of(component).scorer, AnswerScorer)
+    # The recipe file names the scenario's model, which its runs call; the deployment names none.
+    model = read_recipe_file(TUTORIAL / "configs" / "recipe-demo.yaml").model
+    assert model == "provider/model-a" and component.models.served("reefine-demo", model).model == model
     # No seed in the deployment: the first tree is the recipe's own, the starter skill.
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
 
 
-def test_run_py_help_names_the_modes() -> None:
-    # run.sh puts the repository on PYTHONPATH so run.py can import the recipe; do the same here.
-    environment = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-    done = subprocess.run(
-        [sys.executable, str(TUTORIAL / "run.py"), "--help"],
-        capture_output=True,
-        text=True,
-        cwd=TUTORIAL,
-        env=environment,
-    )
-    assert done.returncode == 0, done.stderr
+def test_run_py_help_names_the_modes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def help_of(*arguments: str) -> str:
+        """What ``python run.py <arguments> --help`` prints."""
+        monkeypatch.setattr(sys, "argv", ["run.py", *arguments, "--help"])
+        with pytest.raises(SystemExit) as ended:
+            runpy.run_path(str(TUTORIAL / "run.py"), run_name="__main__")
+        assert ended.value.code == 0
+        return capsys.readouterr().out
+
+    modes = help_of()
     for mode in ("install", "bugfix", "research", "measure"):
-        assert mode in done.stdout
-    measure = subprocess.run(
-        [sys.executable, str(TUTORIAL / "run.py"), "measure", "--help"],
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-    assert "--n" in measure.stdout, measure.stderr
+        assert mode in modes
+    assert "--n" in help_of("measure")
 
 
 def test_run_sh_refuses_an_unknown_mode_before_touching_anything() -> None:
@@ -288,7 +286,7 @@ def test_the_workspace_fixture_fails_exactly_one_test() -> None:
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=", str(workspace)],
         cwd=workspace,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         capture_output=True,
         text=True,
     )
@@ -325,7 +323,7 @@ def test_the_example_is_listed_with_the_beta_recipes() -> None:
         "run.sh",
         "run.py",
         "pyproject.toml",
-        "configs/deployment.yaml",
+        "configs/serve-demo.yaml",
         "demos/bugfix.md",
         "demos/research.md",
     ):

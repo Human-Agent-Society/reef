@@ -1,7 +1,7 @@
 """Slime's own rollout group: the SGLang engines of Slime's serving session, for the component's rollout jobs.
 
 The engines belong to the training component, not to Reef's serving: they answer only the rollouts of a dataset job
-or a task job (``reef.train.slime_backend.harbor_rollouts``), at the weights that the job trains. Slime starts, syncs
+or a task job (``reef.train.slime_backend.rollouts``), at the weights that the job trains. Slime starts, syncs
 and offloads them as in its own training loop. With ``--colocate`` they share the training GPUs, and Slime moves
 the GPU memory between the engines and the training workers; otherwise they run on GPUs of their own.
 
@@ -24,7 +24,7 @@ from reef.execution.executor.process_guard import DEPLOYMENT_ENV
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
 
-#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.sglang.plugin``). The image's
+#: The variable that loads Reef's SGLang plugin into an engine (``reef.inference.engines.sglang.plugin``). The image's
 #: SGLang takes a weight update only inside a session that Slime does not open; the plugin opens it.
 SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
@@ -122,6 +122,17 @@ class SlimeRolloutGroup:
     def placements(self) -> dict[str, GpuBundles | None]:
         """The serving session's GPUs, by role (``actor``, ``critic``, ``rollout``), which the workers train on."""
         return {role: None if value is None else GpuBundles(*value) for role, value in self.startup.placements.items()}
+
+    def check_health(self, timeout_s: float) -> None:
+        """Raise unless the session's rollout manager and serving owner both answer within ``timeout_s`` seconds.
+
+        The check uses the handles of the two actors that this driver attached to, so a later session of the same name
+        does not pass. ``RuntimeError``: the startup holds no serving owner, as with external engines.
+        """
+        owner = self.startup.serving
+        if owner is None:
+            raise RuntimeError("Slime's rollout startup holds no serving owner, so Reef cannot check its session")
+        ray.get([actor.__ray_ready__.remote() for actor in (self.manager, owner)], timeout=timeout_s)
 
     def sync(self, actor_group: SlimeTrainGroup) -> None:
         """Load the actor's weights into the engines, which then hold GPU memory and serve."""

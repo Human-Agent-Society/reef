@@ -1,7 +1,7 @@
 """Commit history contract and the scenario store that combines it with a record store.
 
 CommitHistory is the contract for the ordered commits of one scenario
-generation. ``reef.storage.sql.commits`` implements it as a table in the scenario's record
+generation. ``reef.storage.sql.scenario.commits`` implements it as a table in the scenario's record
 database. CommitHistoryScenarioStore combines a CommitHistory with an injected
 RecordStore. The history append is the durable commit point; recovery restores
 consumption progress. Artifact publication is not in this module.
@@ -11,17 +11,27 @@ from __future__ import annotations
 
 import itertools
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 from reef.storage.data.tasks import TaskStorage
-from reef.storage.scenario.commits import RECORD_KIND, CommitHistoryError, CommitRecord, CommitSnapshots
+from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver, notify_committed
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
+
+
+def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | None:
+    """Find a retry in increasing commit order, allowing gaps before a recovered checkpoint."""
+    if not records or number > records[-1].commit_number:
+        return None
+    record = records[bisect_left(records, number, key=lambda row: row.commit_number)]
+    return record if record.commit_number == number else None
 
 
 def same_commit(left: CommitRecord, right: CommitRecord) -> bool:
@@ -129,6 +139,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         evaluations: EvaluationStore,
         database: Closeable | None = None,
         initial_commit_number: int = 0,
+        observers: tuple[CommitObserver, ...] = (),
     ) -> None:
         if not isinstance(scenario, str) or not scenario:
             raise ValueError("scenario must be a non-empty string")
@@ -146,10 +157,10 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._evaluations = evaluations
         self._commit_history = commit_history
         self._initial_commit_number = initial_commit_number
+        self.observers = observers
         self._read_history: tuple[CommitRecord, ...] = ()
         self._cached_history: tuple[CommitRecord, ...] = ()
         self._snapshots: CommitSnapshots | None = None
-        self._commits_by_number: dict[int, CommitRecord] = {}
         self._lock = RLock()
         self._closed = False
 
@@ -194,7 +205,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
             self._snapshots = snapshots
             self._read_history = ()
             self._cached_history = ()
-            self._commits_by_number.clear()
 
     def history(self) -> tuple[CommitRecord, ...]:
         # Commits are append-only, so a read needs no lock against other writers.
@@ -208,6 +218,13 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._commit_history.training_run_position()
 
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        recorded = self.append_checked_commit(expected_commit_number, commit)
+        # Outside the lock, as the commit landed: an identical retry is reported again, so observers tolerate repeats.
+        notify_committed(self.observers, recorded)
+        return recorded
+
+    def append_checked_commit(self, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
+        """``append_commit`` without the notification: the commit that landed, or the identical one stored before."""
         with self._locked():
             if (
                 not isinstance(expected_commit_number, int)
@@ -224,7 +241,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"commit number must be {expected_commit_number + 1}, got {commit.commit_number}"
                 )
             history = self._history()
-            existing = self._commits_by_number.get(commit.commit_number)
+            existing = commit_at(history, commit.commit_number)
             if existing is not None:
                 if not same_commit(existing, commit):
                     raise ScenarioStoreConflictError(
@@ -238,6 +255,11 @@ class CommitHistoryScenarioStore(ScenarioStore):
                 )
             self._commit_history.append(commit)
             return commit
+
+    def observe(self, observer: CommitObserver) -> None:
+        with self._lock:
+            self._ensure_open()
+            self.observers = (*self.observers, observer)
 
     def recover(self, *, checkpoint: CommitRecord | None) -> CommitRecord | None:
         with self._locked():
@@ -301,8 +323,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._cached_history
         previous = self._read_history
         appended = len(previous) <= len(records) and (not previous or records[len(previous) - 1] is previous[-1])
-        if not appended:
-            self._commits_by_number.clear()
         for record in records[len(previous) if appended else 0 :]:
             if record.scenario != self._scenario:
                 raise ReefError(
@@ -310,17 +330,9 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"not {self._scenario!r}"
                 )
         located = records if self._snapshots is None else self._snapshots.locate(records)
-        self._commits_by_number.update({record.commit_number: record for record in located})
         self._read_history = records
         self._cached_history = located
         return located
 
 
-__all__ = [
-    "RECORD_KIND",
-    "CommitHistory",
-    "CommitHistoryError",
-    "CommitHistoryScenarioStore",
-    "CommitRecord",
-    "same_commit",
-]
+__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "commit_at", "same_commit"]

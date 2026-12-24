@@ -55,6 +55,10 @@ function documentHeadings(file) {
   if (extname(file) === ".rst") {
     const html = compileForHeadings(readFileSync(file, "utf8"));
     for (const match of html.matchAll(/<h[1-6] id="([^"]+)">/g)) headings.add(match[1]);
+    // An endpoint block keeps the anchor of its route, as lib/docs.ts endpointId gives it.
+    for (const match of readFileSync(file, "utf8").matchAll(/^\.\. container:: endpoint\n\n   ``([A-Z]+ \/[^`\s]*)``$/gm)) {
+      headings.add(match[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""));
+    }
   } else {
     // The ids that lib/docs.ts gives a README's headings, which are GitHub's.
     const slugger = new GithubSlugger();
@@ -122,7 +126,7 @@ function validateLink(file, href) {
 // GitHub renders RST with docutils and prints a directive it does not know as
 // source text, so a page uses only docutils directives that the site renders.
 // This runs first: the compiler below stops at a directive it does not know.
-const githubDirectives = new Set(["code", "code-block", "container", "figure", "image", "list-table", "warning"]);
+const githubDirectives = new Set(["code", "code-block", "container", "figure", "image", "list-table", "note", "tip", "warning"]);
 const unknownDirectives = filesWithExtension(docsRoot, ".rst").flatMap((file) =>
   [...readFileSync(file, "utf8").matchAll(/^\s*\.\. ([a-z-]+)::/gm)]
     .filter((match) => !githubDirectives.has(match[1]))

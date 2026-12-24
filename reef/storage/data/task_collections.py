@@ -2,22 +2,28 @@
 
 A task item names its benchmarks in its metadata, under ``benchmarks``. A benchmark is not stored: it is every task
 item of an owner whose ``benchmarks`` has the name. A collection is a stored value of one owner that names benchmarks
-and other collections of that owner. This module defines the collection value and the rules that the names follow.
-``DataStore`` keeps the collections.
+and other collections of that owner. This module defines the collection value, the rules that the names follow, and
+``TaskCollectionStore``, the part of ``DataStore`` that keeps the collections.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import ReefError
-from reef.core.evaluation import COLLECTION_AVERAGES, CollectionAverage
+from reef.core.errors import MissingResourceError
+from reef.core.evaluation.collection import COLLECTION_AVERAGES, CollectionAverage
 
 
-class CollectionNotFoundError(ReefError):
-    """A collection name that the owner does not store."""
+class CollectionNotFoundError(MissingResourceError):
+    """A collection name that the owner does not store.
+
+    Its code is ``collection_not_found``.
+    """
+
+    code = "collection_not_found"
 
 
 def check_names(value: object, name: str) -> tuple[str, ...]:
@@ -41,8 +47,8 @@ class TaskCollection:
     has no benchmark, and a client can add them later. ``collections`` names other collections of the same owner,
     and does not have ``name``. ``average`` is ``task`` or ``benchmark``: how an evaluation on the collection
     computes its mean score (``EvaluationCollection``).
-    Purpose: a client stores it (``DataStore.write_collection``); the collection routes and an evaluation on the
-    collection read its benchmarks (``collection_benchmarks``).
+    Purpose: a client stores it (``TaskCollectionStore.write``); the collection routes, an evaluation on the
+    collection and a scenario that holds the collection read its benchmarks (``collection_benchmarks``).
     """
 
     name: str
@@ -106,4 +112,57 @@ def collection_benchmarks(stored: Mapping[str, TaskCollection], name: str) -> tu
     return tuple(found)
 
 
-__all__ = ["CollectionNotFoundError", "TaskCollection", "check_names", "collection_benchmarks"]
+def containing_collections(stored: Mapping[str, TaskCollection], name: str) -> tuple[str, ...]:
+    """The names of the collections of ``stored`` that have the collection ``name`` under them, ``name`` included,
+    in name order. ``stored`` maps each collection of one owner by its name and has no cycle
+    (``collection_benchmarks``). A change to the collection ``name`` changes the benchmarks of each of them."""
+    found = {name}
+    grown = True
+    while grown:
+        above = {other for other, collection in stored.items() if found.intersection(collection.collections)}
+        grown = not above <= found
+        found |= above
+    return tuple(sorted(found))
+
+
+class TaskCollectionStore(ABC):
+    """The collections of the owners of one data store (``DataStore.task_collections``).
+
+    No operation changes an item. A write keeps the collections of an owner without a cycle and without a name of an
+    unknown collection (``collection_benchmarks``). An invalid owner is a ``ValueError``. A scenario can hold a
+    collection (``ScenarioHolds.hold``): a write then changes the uses of the scenario as the benchmarks of the
+    collection change.
+    """
+
+    @abstractmethod
+    def read_all(self, owner: str) -> tuple[TaskCollection, ...]:
+        """The collections of ``owner``, in name order."""
+
+    @abstractmethod
+    def write(self, owner: str, collection: TaskCollection, *, allow_new_benchmarks: bool = True) -> None:
+        """Store ``collection``, in place of the collection of ``owner`` with its name if there is one.
+
+        Raise ``ValueError`` when ``collection`` names a collection that ``owner`` does not store, or makes a cycle.
+        When ``allow_new_benchmarks`` is False, also raise ``ValueError`` under the write lock if the saved collection
+        expands any benchmark not already in the stored collection.
+        In the same transaction, each scenario that holds ``collection`` or a collection above it
+        (``containing_collections``) starts to use the tasks of each benchmark that it now holds, and stops the uses
+        of each benchmark that it no longer holds (``ScenarioHolds``).
+        """
+
+    @abstractmethod
+    def delete(self, owner: str, name: str) -> bool:
+        """Remove the collection ``name`` of ``owner`` and return True, or return False for an unknown name.
+
+        Raise ``ValueError`` while another collection of ``owner`` names it, or a scenario holds it.
+        """
+
+
+__all__ = [
+    "CollectionNotFoundError",
+    "TaskCollection",
+    "TaskCollectionStore",
+    "check_names",
+    "collection_benchmarks",
+    "containing_collections",
+]

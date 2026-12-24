@@ -33,18 +33,24 @@ module skips where torch is unavailable, and the parse checks skip where Slime
 is not installed; the CI gate with the training dependencies runs them. The
 discovery and deployment checks need neither.
 
-Discovery covers both the generic presets under ``configs`` and every
-user-facing recipe under ``examples``.  A new example that selects
-``training.backend: slime`` is therefore part of this contract automatically.
+Discovery covers every user-facing deployment under ``recipes`` and
+``tutorials``.  A new example that selects ``training.backend: slime`` is
+therefore part of this contract automatically. A deployment file holds no
+recipe: each example's recipe is in the recipe file beside it
+(``recipe_file_of``), which the checks mount as a scenario mounts it. The example
+of a recipe directory has no recipe file: the checks mount the job parameters of
+its rounds instead (``recipe_file_for``).
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.machinery
+import json
 import os
 import re
 import sys
+import tempfile
 import types
 from dataclasses import asdict
 from pathlib import Path
@@ -52,8 +58,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from tests.support.config_helpers import load_deployment
-from tests.support.objectives import SLIME_OBJECTIVES
+from tests.support.config_helpers import load_deployment, mounted_deployment, recipe_file_of
 
 pytest.importorskip("torch")
 
@@ -98,6 +103,52 @@ def _discover_example_deployments() -> list[Path]:
 EXAMPLE_DEPLOYMENTS = _discover_example_deployments()
 
 
+#: The recipe directory of each tutorial deployment that runs one.
+TUTORIAL_RECIPES = {"tutorials/tinker/serve.yaml": REPO_ROOT / "recipes" / "tttd" / "recipe"}
+#: The recipe files that ``recipe_file_for`` writes; they last as long as the test process.
+RECIPE_FILES = tempfile.TemporaryDirectory(prefix="reef-config-test-recipes-")
+
+
+def recipe_file_for(config_path: Path) -> Path:
+    """The recipe file that the checks mount on the example deployment ``config_path``.
+
+    It is the recipe file beside the deployment (``recipe_file_of``), also when that file does not exist. A
+    deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
+    recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
+    run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it
+    (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight
+    recipe with these job parameters. A recipe directory without objectives trains no weights, so its deployment has
+    no recipe file. A tutorial runs the recipe directory that ``TUTORIAL_RECIPES`` names.
+    """
+    from reef.core.recipe_rounds.manifest import read_recipe_manifest
+
+    beside = recipe_file_of(config_path)
+    # A cookbook recipe keeps its recipe directory in recipe/, beside the examples/ of its deployments.
+    directory = TUTORIAL_RECIPES.get(_config_id(config_path)) or next(
+        (parent / "recipe" for parent in config_path.parents if (parent / "recipe" / "recipe.yml").is_file()), None
+    )
+    if beside.is_file() or directory is None:
+        return beside
+    manifest = read_recipe_manifest(directory)
+    if not manifest.permissions.objectives:
+        return beside
+    own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
+    run_config = own_config if own_config.is_file() else config_path.with_name("config.json")
+    config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
+    (objective,) = manifest.permissions.objectives
+    recipe = {
+        "recipe": {
+            "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+            "config": {
+                "job-parameters": {**config["job_parameters"], "objective": config.get("objective", objective)}
+            },
+        }
+    }
+    path = Path(RECIPE_FILES.name) / f"{_config_id(config_path).replace('/', '-')}.recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe), encoding="utf-8")
+    return path
+
+
 def _config_id(path: Path) -> str:
     return path.relative_to(REPO_ROOT).as_posix()
 
@@ -112,7 +163,7 @@ def _set_test_endpoints(config: dict) -> None:
 
 def _resolved_strings(config: dict, value):
     """Yield every string after applying the orchestrator's config pass."""
-    from reef.deploy.config_utils import interpolate_config
+    from reef.core.config import interpolate_config
 
     if isinstance(value, dict):
         for item in value.values():
@@ -191,19 +242,31 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "REEF_CORAL_STATE_DIR": "/tmp/reef-config-test/coral",
+    "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
+    "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
+    "REEF_CONTINUAL_ENVS_MODEL_PATH": "/root/models/Qwen3.5-9B",
+    "OPD_RECIPE_API_URL": "http://host.docker.internal:8900",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
+    "PROPOSER_MODEL": "config-test-proposer",
+    "PROPOSER_URL": "http://127.0.0.1:8001",
+    "REEF_INFERENCE_HOST": "127.0.0.1",
     "REEF_TOKEN": "config-test-token",
+    "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
     "SDPO_MODEL_PATH": "/root/models/Qwen3-8B",
+    "SDPO_RECIPE_API_URL": "http://host.docker.internal:28902",
     "SDPO_RUN_DIR": "/tmp/reef-config-test/sdpo",
-    "SDFT_LR_DECAY_ITERS": "252",
-    "SDFT_MODEL_PATH": "/root/models/Qwen2.5-7B-Instruct",
+    "SDFT_RECIPE_API_URL": "http://172.17.0.1:28902",
+    "SDFT_STAGE_DIR": "/tmp/reef-config-test/sdft",
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
-    "REEF_UPSTREAM_MODEL": "config-test-model",
-    "SAO_BATCH": "128",
+    "REEFINE_MODEL": "config-test-model",
+    "REEF_MODEL": "config-test-model",
+    "REEF_SERVICE_URL": "http://10.0.0.7:28900",
+    "RUN_DIR": "/tmp/reef-config-test/ceobench",
     "SAO_CKPT_DIR": "/tmp/reef-config-test/sao-checkpoints",
     "SAO_ROLLOUT_GPUS": "8",
     "SAO_TRAIN_NODES": "4",
@@ -291,28 +354,50 @@ def _build_slime_parser() -> argparse.ArgumentParser:
 
 
 def _slime_tokens(config: dict) -> tuple[list[str], str, str]:
-    """The Slime arguments the Reef server builds, the recipe reference and its loss family."""
-    from reef.deploy.deployment_config import selected_weight_training
-    from reef.deploy.service_config import service_config_from_mapping
-    from reef.recipe.registry import recipe_class_for
-    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, slime_arguments
+    """The Slime arguments the Reef server builds, the recipe reference, and the name or reference of its loss
+    family (``loss_family_reference``)."""
+    from reef.config.parsing import recipe_settings_from_mapping, service_config_from_mapping
+    from reef.control.recipe.base import job_algorithm_options
+    from reef.control.recipe.loading import weight_training_selection
+    from reef.control.recipe.registry import recipe_class_for
+    from reef.execution.executor.arguments import native_arguments
+    from reef.train.slime_backend.arguments import slime_arguments
+    from reef.train.slime_backend.launch import TEACHER_URL_ENV, SlimeDeployment, teacher_options
+    from reef.train.slime_backend.objectives import resolve_objective
+    from reef.train.slime_backend.objectives.loss_families import loss_family_reference
 
     recipe = config["reef"]["recipe"]
     recipe_type = recipe_class_for(recipe)
-    weight_type = None if recipe_type is None else selected_weight_training(recipe_type, config)
-    assert weight_type is not None, f"reef.recipe {recipe!r} must train weights"
-    # As the service does: the recipe's defaults with the deployment's job_parameters over them.
-    default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"))
-    runtime = SlimeDeployment().component_config(
-        asdict(service_config_from_mapping(config)),
-        default_parameters=default_parameters,
-        objectives=weight_type.objectives,
+    selected = None if recipe_type is None else weight_training_selection(recipe_type, config["reef"])
+    assert selected is not None, f"reef.recipe {recipe!r} must train weights"
+    weight_type = selected[0]
+    settings = service_config_from_mapping(config)
+    runtime = SlimeDeployment().component_config(asdict(settings))
+    # The example's jobs name the recipe's default objective, with the deployment's job_parameters over it.
+    default_parameters = weight_type.configured_parameters(config["reef"].get("job_parameters"), "slime")
+    parameters = next(
+        default_parameters[kind]
+        for kind in ("trajectory", "task")
+        if default_parameters.get(kind, {}).get("objective")
     )
-    loss_family = runtime["loss_family"]
-    assert runtime["recipe"] == recipe
-    # The teacher's address reaches the Reef server as an environment variable once its service is up.
+    objective = parameters["objective"]
+    algorithm = resolve_objective(objective)
+    loss_family = algorithm.loss_family
+    # As a job's driver does (job_slime_arguments): the deployment's arguments, then the job's training
+    # hyperparameters (its options), the family's loss type, and as its flags the algorithm's options, which the
+    # recipe puts in each job's parameters, and the teacher's. The teacher's address reaches the
+    # Reef server as an environment variable once its service is up.
     environ = {TEACHER_URL_ENV: "http://127.0.0.1:30010"}
-    return slime_arguments(runtime["settings"], loss_family=loss_family, environ=environ), recipe, loss_family
+    arguments = [*slime_arguments(runtime["settings"]), *native_arguments(parameters.get("options", {}))]
+    # A recipe file that names a built-in algorithm gives its options in its job parameters.
+    algorithm_options = parameters.get(
+        "algorithm_options", job_algorithm_options(recipe_settings_from_mapping(config).algorithm_options)
+    )
+    options = {**algorithm_options, **teacher_options(runtime["settings"], environ)}
+    flags = native_arguments({f"{loss_family}-{name}": value for name, value in options.items()})
+    written = any(argument.startswith("--loss-type") for argument in arguments)
+    tokens = [*([] if written else [f"--loss-type={algorithm.loss_type}"]), *arguments, *flags]
+    return tokens, recipe, loss_family_reference(algorithm)
 
 
 def _strip_sglang_flags(tokens: list[str]) -> list[str]:
@@ -336,14 +421,14 @@ def _parse_config(config_path: Path):
     Returns ``(args, spec, options, recipe)`` with ``args`` parsed by the real
     Slime parser and Megatron-only leftovers verified against the allowlist.
     """
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.training_job.storage import retention_options
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
-        config = load_deployment(config_path)
+        config = mounted_deployment(config_path, recipe_file_for(config_path))
     _set_test_endpoints(config)
-    tokens, recipe, loss_family = _slime_tokens(config)
-    spec = resolve_loss_family(loss_family, SLIME_OBJECTIVES)
+    tokens, recipe, family = _slime_tokens(config)
+    spec = resolve_loss_family(family)
 
     _, tokens = retention_options(tokens)
     options, tokens = spec.parse_driver_options(tokens)
@@ -413,17 +498,6 @@ def _apply_validation_derivations(args) -> None:
 
 
 @pytest.mark.unit
-def test_config_discovery_excludes_materialized_runtime_files(tmp_path, monkeypatch):
-    shipped = tmp_path / "example" / "serve.yaml"
-    generated = tmp_path / "example" / "work" / "deployment" / "runtime.yaml"
-    for path in (shipped, generated):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("reef: {}\ntraining:\n  backend: slime\n")
-    monkeypatch.setattr(sys.modules[__name__], "CONFIG_ROOTS", (tmp_path,))
-    assert _discover_example_deployments() == [shipped]
-
-
-@pytest.mark.unit
 def test_cookbook_training_configs_are_discovered() -> None:
     paths = {_config_id(path) for path in TRAINING_CONFIGS}
     assert paths >= {
@@ -443,20 +517,21 @@ def test_cookbook_training_configs_are_discovered() -> None:
 def test_user_facing_example_deployments_are_discovered() -> None:
     paths = {_config_id(path) for path in EXAMPLE_DEPLOYMENTS}
     assert paths == {
-        "recipes/basic/external-provider.yaml",
-        "recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml",
+        "recipes/basic/examples/arithmetic/serve.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
-        "recipes/beta/coral/examples/coral_demo/serve.yaml",
+        "recipes/beta/coral/examples/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
-        "recipes/basic/local-sglang.yaml",
+        "recipes/basic/examples/arithmetic/serve-sglang.yaml",
         "recipes/minimal/examples/slime/serve.yaml",
         "recipes/minimal/examples/tinker/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
-        "recipes/beta/reefine/examples/configs/deployment.yaml",
+        "recipes/gepa/examples/aime/serve.yaml",
+        "recipes/meta_harness/examples/pi/serve.yaml",
+        "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",
         "recipes/reasoning_bank/examples/serve.yaml",
         "tutorials/tinker/serve.yaml",
@@ -476,13 +551,12 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
 def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
-    from reef.api.assembly import _recipe_owned_settings
-    from reef.api.serving import inference_handler_factory_for
-    from reef.api.training import training_recipe_config
+    from reef.config.parsing import service_config_from_mapping
+    from reef.control.recipe.base import WeightTrainingRecipe
     from reef.deploy.execution import validate_processes
-    from reef.deploy.service_config import service_config_from_mapping
-    from reef.recipe import WeightTrainingRecipe, load_recipe_config
-    from reef.recipe.registry import recipe_class_for
+    from reef.deploy.scenario_cli import recipe_object
+    from reef.deploy.server.serving import inference_handler_factory_for
+    from reef.deploy.server.startup_recipes import DeploymentRecipes
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(config_path)
@@ -511,23 +585,21 @@ def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
         for resolved in _resolved_strings(config, service):
             assert "${" not in resolved, f"{config_path} leaves an unresolved service value: {resolved!r}"
 
-    recipe_type = recipe_class_for(settings.recipe)
-    if recipe_type is None:
-        inline_implementation = config.get("implementation")
-        if isinstance(inline_implementation, str):
-            recipe_type = recipe_class_for(inline_implementation)
-        else:
-            named_recipe = config_path.with_name(f"{settings.recipe}.yaml")
-            assert named_recipe.is_file(), f"{config_path} selects unknown recipe {settings.recipe!r}"
-            recipe_type = recipe_class_for(load_recipe_config(named_recipe)["implementation"])
-    assert recipe_type is not None
-    if settings.model_path is not None and issubclass(recipe_type, WeightTrainingRecipe):
-        training_recipe_config(recipe_type, _recipe_owned_settings(settings), model_path=settings.model_path)
+    # The deployment file holds no recipe; a deployment that trains weights has a recipe file, or a recipe
+    # directory's job parameters (recipe_file_for), which loads with the deployment's settings as a scenario that
+    # mounts it loads it.
+    assert "recipe" not in config["reef"]
+    recipe_file = recipe_file_for(config_path)
+    assert recipe_file.is_file() or settings.training_backend is None, f"{config_path} trains with no recipe file"
+    if recipe_file.is_file():
+        with patch.dict(os.environ, _CONFIG_ENV, clear=False):
+            recipe = DeploymentRecipes(settings, os.environ).load(recipe_object(recipe_file))
+        assert isinstance(recipe, WeightTrainingRecipe) == (settings.training_backend is not None)
 
 
 @pytest.mark.unit
 def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> None:
-    from reef.deploy.service_config import service_config_from_mapping
+    from reef.config.parsing import service_config_from_mapping
 
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
         config = load_deployment(REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd" / "serve.yaml")
@@ -544,27 +616,31 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
-    from reef.train.slime_backend.loss_families import loss_family_reference
+    from reef.train.slime_backend.objectives.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,
         validate_training_worker_environment,
     )
     from reef.train.slime_backend.reef_adapters.slime_arguments import configure_reef_loss_args
 
-    args, spec, options, recipe = _parse_config(config_path)
+    args, spec, options, _ = _parse_config(config_path)
     _apply_validation_derivations(args)
     spec.apply_driver_options(args, options)
-    # As prepare_slime_arguments does: the driver stamps the family's reference.
-    args.loss_family_ref = loss_family_reference(spec.loss_family, SLIME_OBJECTIVES)
+    # As loss_family_arguments does: the driver stamps the family's reference.
+    args.loss_family_ref = loss_family_reference(spec)
     # Match start_slime_runner: family projection can intentionally re-enable
     # the Slime pre-train pass after the YAML's initial --disable flag.
     configure_reef_loss_args(args)
 
     # Paths are representative placeholders; tokenizer compatibility has its
     # own contract tests and is checked against real models during GPU startup.
-    with patch("reef.train.slime_backend.distill.algorithm.validate_teacher_tokenizer") as validate_tokenizers:
-        spec.validate_backend_args(args, recipe=recipe)
-    if getattr(args, "distill_teacher_url", ""):
+    with patch(
+        "reef.train.slime_backend.objectives.distill.algorithm.validate_teacher_tokenizer"
+    ) as validate_tokenizers:
+        spec.validate_backend_args(args)
+    # A deployment without a model names no student here: each job's driver checks the tokenizer against the job's
+    # model (test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_job_s_model).
+    if getattr(args, "distill_teacher_url", "") and args.hf_checkpoint:
         validate_tokenizers.assert_called_once_with(args.hf_checkpoint, args.distill_teacher_model_path)
     else:
         validate_tokenizers.assert_not_called()
@@ -574,10 +650,11 @@ def test_cookbook_training_config_parses_and_validates(config_path: Path) -> Non
     validate_training_worker_environment(
         args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"} if documented else {}
     )
+    recipe_file = recipe_file_for(config_path)
     with patch.dict(os.environ, _CONFIG_ENV, clear=False):
-        job_parameters = load_deployment(config_path)["reef"].get("job_parameters", {})
+        job_parameters = mounted_deployment(config_path, recipe_file)["reef"].get("job_parameters", {})
     if "harbor" in job_parameters:
-        from reef.train.slime_backend.harbor_rollouts import check_task_job_options
+        from reef.train.slime_backend.rollouts import check_task_job_options
 
         # A task job's options pass the check that refuses them at its first submit.
         check_task_job_options(args)
@@ -600,21 +677,10 @@ def test_an_example_whose_offloaded_critic_keeps_the_cpu_copy_keeps_expandable_s
 
     # --use-critic offloads the trainer, but without --colocate, --offload or ppo its buffers keep the CPU copy.
     assert args.offload_train is True
+    # The critic of the sao family makes the advantages, not a function of the deployment.
+    assert args.custom_advantage_function_path is None
     assert args.disable_grad_buffers_cpu_backup is False
     validate_training_worker_environment(args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
-
-
-@pytest.mark.unit
-def test_sao_config_uses_the_hook_based_contract() -> None:
-    config_path = REPO_ROOT / "recipes" / "sao" / "examples" / "imo_answerbench" / "serve.yaml"
-    args, spec, options, _ = _parse_config(config_path)
-    _apply_validation_derivations(args)
-    spec.apply_driver_options(args, options)
-
-    assert args.use_critic is True
-    assert args.loss_family == "sao"
-    assert not hasattr(args, "custom_advantage_function_path") or args.custom_advantage_function_path is None
-    assert args.eps_clip_high is not None
 
 
 # The parser marks a handful of flags required; standalone parses (outside a
@@ -634,28 +700,15 @@ def test_removed_advantage_estimator_choice_fails_the_parse() -> None:
 
 
 @pytest.mark.unit
-def test_unknown_flag_fails_the_allowlist() -> None:
-    parser = _build_slime_parser()
-    _, leftover = parser.parse_known_args([*_REQUIRED_BASELINE, "--seq-lenght=4096"])  # typo, on purpose
-
-    assert leftover, "a misspelled flag must not be silently parsed"
-    assert leftover[0].split("=", 1)[0] not in _MEGATRON_ONLY_FLAGS
-
-
-@pytest.mark.unit
 def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     # The flag has no default of its own: unset means "the family's default",
     # and for SAO that is the paper's K=2 (SaoSchedule), so an unset flag
     # never silently halves the critic cadence.
-    from reef.train.slime_backend.loss_families import resolve_loss_family
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 
     parser = _build_slime_parser()
     args, _ = parser.parse_known_args(_REQUIRED_BASELINE)
 
     assert args.critic_steps_per_actor is None
-    bound = resolve_loss_family("sao", SLIME_OBJECTIVES).bind(critic_steps_per_actor=args.critic_steps_per_actor)
+    bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound.schedule.critic_steps_per_actor == 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

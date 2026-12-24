@@ -20,9 +20,8 @@ from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
-from reef.core.evaluation import RolloutScore
-from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer, VerifierFailedError
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
     ExecutorSettings,
@@ -34,7 +33,7 @@ from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.harbor.agent import run_harbor_task
+from reef.harness.harbor.runner import run_harbor_task
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult, TaskRunError, run_task
 from reef.harness.runs.trajectory import (
@@ -46,6 +45,7 @@ from reef.harness.runs.trajectory import (
     stage_path,
 )
 from reef.harness.tree.checks import clip_record_text
+from reef.protocol.evaluation.scores import RolloutScore
 
 #: The record file beside one evaluation run's kept trajectory.
 RECORD_RUN_FILE = "run.json"
@@ -80,7 +80,10 @@ class TaskEvaluationWorker:
     ``transfer_records`` returns the record as an archive, for a worker that
     does not share the driver's file system. ``task_containers`` runs each
     task, a Harbor task directory, in the task's own container
-    (``run_harbor_task``) instead of in ``executor``.
+    (``run_harbor_task``) instead of in ``executor``. ``work_directory`` is
+    the directory that holds those runs while they run (``run_harbor_task``),
+    or None for the system's temp directory. It is None for a worker that
+    does not share the driver's file system, and has no effect on macOS.
     Purpose: the worker pool builds one per worker; only run and scorer
     state crosses the process boundary, never the recipe.
     """
@@ -94,6 +97,7 @@ class TaskEvaluationWorker:
     owner_lease: bool = False
     transfer_records: bool = False
     task_containers: bool = False
+    work_directory: Path | None = None
 
     def __post_init__(self) -> None:
         self.executor.preflight()
@@ -127,7 +131,14 @@ class TaskEvaluationWorker:
         token = RUN_OWNER_LEASE.set(self.owner_lease)
         try:
             if self.task_containers:
-                result = run_harbor_task(self.descriptor, files, task, timeout=self.timeout, keep_dir=record_dir)
+                result = run_harbor_task(
+                    self.descriptor,
+                    files,
+                    task,
+                    timeout=self.timeout,
+                    keep_dir=record_dir,
+                    work_directory=self.work_directory,
+                )
             else:
                 result = run_task(
                     self.descriptor,
@@ -196,7 +207,17 @@ class TaskEvaluationWorker:
                 agents,
                 path,
             )
-        score = float(self.scorer.score_with_models(task, result, models))
+        try:
+            score = float(self.scorer.score_with_models(task, result, models))
+        except VerifierFailedError as error:
+            # The verifier ran and gave no reward: a score of 0 would judge the tree for the verifier's fault.
+            return ScoredRun(
+                RolloutScore.failed(),
+                FailureObservation(task=task, stage="verifier", cause=str(error)),
+                residue,
+                agents,
+                path,
+            )
         if not math.isfinite(score):
             raise ValueError(f"run scorer returned a non-finite score {score!r} for task {task!r}")
         reply = final_assistant_text(result.trajectory)
@@ -240,6 +261,37 @@ def write_run_record(record_dir: Path | None, task: str, result: TaskResult | No
         handle.write(json.dumps(record, indent=2, default=str) + "\n")
 
 
+@dataclass(frozen=True)
+class BatchRuns:
+    """The outcome of one batch of runs of an ``EvaluationWorkerPool``.
+
+    Values: ``count`` is the number of runs of the batch, a non-negative int. ``finished`` maps the position of
+    each run that finished, from 0 in submission order, to its scored run; each position is less than ``count``.
+    ``error`` is the first error, in submission order, that a run of the batch raised. It is None exactly when
+    every run finished, so that ``finished`` then has ``count`` runs.
+    Operations: ``scored()`` is the scored runs in submission order; it raises ``error`` when a run raised.
+    Purpose: ``EvaluationWorkerPool.run_batch`` makes it. The evaluator adds the finished runs to its history before
+    it raises ``error``, so that a later call does not run them again.
+    """
+
+    count: int
+    finished: Mapping[int, ScoredRun]
+    error: Exception | None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
+            raise ValueError("a batch has a non-negative number of runs")
+        if any(not 0 <= position < self.count for position in self.finished):
+            raise ValueError("a finished run has a position of its batch")
+        if (self.error is None) != (len(self.finished) == self.count):
+            raise ValueError("a batch has an error exactly when a run did not finish")
+
+    def scored(self) -> list[ScoredRun]:
+        if self.error is not None:
+            raise self.error
+        return [self.finished[position] for position in range(self.count)]
+
+
 class EvaluationWorkerPool:
     """One lazy, fixed-size group of run workers per scenario; it never runs failed work again.
 
@@ -265,13 +317,21 @@ class EvaluationWorkerPool:
         first error of a batch is raised after every run of the batch has
         finished.
         """
+        return self.run_batch(task_runs, models).scored()
+
+    def run_batch(self, task_runs: Sequence[TaskRun], models: ModelBindings) -> BatchRuns:
+        """Run every run and return the batch: the runs that finished, and the first error of a run that raised.
+
+        A batch drains before the next one starts, scorer errors included. An error that is no run's error is
+        raised: a closed pool, an executor that does not start, and a submission that fails.
+        """
         with self.lock:
             if self.closed:
                 if self.executor is not None and self.executor.failure is not None:
                     self.executor.check_health()
                 raise RuntimeError("evolution worker pool is closed")
             if not task_runs:
-                return []
+                return BatchRuns(0, {}, None)
             if self.executor is None:
                 config = evaluation_executor_config(self.selection, self.requirements, self.worker)
                 try:
@@ -295,23 +355,21 @@ class EvaluationWorkerPool:
                 self.closed = True
                 self.executor.shutdown()
                 raise
-            results: list[ScoredRun] = []
+            finished: dict[int, ScoredRun] = {}
             first_error: Exception | None = None
             try:
-                for future in pending:
+                for position, future in enumerate(pending):
                     try:
-                        results.append(future.result())
+                        finished[position] = future.result()
                     except Exception as exc:
                         if first_error is None:
                             first_error = exc
-                if first_error is not None:
-                    raise first_error
-                return results
-            except BaseException as exc:
-                if not isinstance(exc, Exception):
-                    self.closed = True
-                    self.executor.shutdown()
+            except BaseException:
+                # An error that is no ``Exception``, such as an interrupt, retires the pool.
+                self.closed = True
+                self.executor.shutdown()
                 raise
+            return BatchRuns(len(pending), finished, first_error)
 
     def close(self) -> None:
         with self.lock:

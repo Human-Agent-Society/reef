@@ -3,18 +3,21 @@
 Training makes artifacts and never activates one. A scenario's ``ActivationRule`` decides for each new
 artifact: activate it at once, after its evaluation, or never. The committer asks the rule when a training step
 publishes an artifact, and the training record keeps the result (``CommitRecord.activated``). The artifact
-evaluation service asks the rule when an evaluation of an artifact finishes. A deployment names the rule in its
+evaluation service asks the rule when an evaluation of an artifact finishes. The rule is not asked about an artifact
+that a recipe round trained: the round decides (``reef.control.recipe.activation``). A deployment names the rule in its
 ``activation`` section, and a scenario can select a built-in rule for itself (``ScenarioSettings.activation``).
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
-from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import ConfiguredPlugin
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 @dataclass(frozen=True)
@@ -38,10 +41,18 @@ class MadeArtifact:
         ):
             raise ValueError("a made artifact's changed_kinds is a frozenset of non-empty kind names")
 
+    def to_json(self) -> dict[str, Any]:
+        """This value as a JSON object, which ``from_json`` reads back. ``changed_kinds`` is sorted."""
+        return {"component": self.component, "changed_kinds": sorted(self.changed_kinds)}
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> MadeArtifact:
+        """The value that ``to_json`` wrote. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed value."""
+        return cls(value["component"], frozenset(value["changed_kinds"]))
+
 
 class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
-    """Decides whether Reef activates an artifact that training made. It is the ``Evaluation`` that Reef asks for a
-    weight recipe, and the rule that a deployment names in its ``activation`` section.
+    """Decides whether Reef activates an artifact that training made.
 
     Operations: ``activates(made)`` is true when Reef activates ``made`` as soon as a training step publishes it.
     ``activates_evaluated(artifact_id, evaluation)`` is true when Reef activates the artifact ``artifact_id``
@@ -49,7 +60,8 @@ class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
     alone. Purpose: the scenario's committer and the artifact evaluation service ask the rule of the scenario's
     recipe, and activate the artifact when it says so. Reef builds the rule from the config of the ``activation``
     section with the class method ``from_config(config)``; the inherited one takes no config.
-    ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation.
+    ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation. Such a rule overrides
+    ``activates_evaluated``: the default uses no score, and Reef refuses to mount a rule that keeps it.
     ``accepts(scores)``, the method of ``Evaluation``, answers as ``activates`` does for a version without scores,
     and false for a version with scores; a rule that reads scores overrides it.
     """

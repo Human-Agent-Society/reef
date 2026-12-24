@@ -8,13 +8,14 @@ cleanup before allocating a replacement deployment.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -199,30 +200,79 @@ def retire(token: str, timeout_s: float = 30) -> dict[str, float | int]:
         time.sleep(0.05)
 
 
+class _StopWaiter:
+    """Wait for owner pipe EOF or SIGTERM/SIGINT using a lock-free self-pipe."""
+
+    def __init__(self, owner_fd: int) -> None:
+        self._owner_fd = owner_fd
+        self._wake_read, self._wake_write = os.pipe()
+        os.set_blocking(self._wake_read, False)
+        os.set_blocking(self._wake_write, False)
+        self._previous_term: Any = None
+        self._previous_int: Any = None
+        self._closed = False
+
+    def install(self) -> None:
+        """Install signal handlers before publishing the guard record so early signals cannot kill the guard."""
+
+        def _wake_on_signal(_signum: int, _frame: Any) -> None:
+            with contextlib.suppress(OSError):
+                os.write(self._wake_write, b"\x00")
+
+        self._previous_term = signal.signal(signal.SIGTERM, _wake_on_signal)
+        self._previous_int = signal.signal(signal.SIGINT, _wake_on_signal)
+
+    def wait(self) -> None:
+        """Block until the owner closes its lease pipe or SIGTERM/SIGINT wakes the self-pipe."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._owner_fd, selectors.EVENT_READ)
+            selector.register(self._wake_read, selectors.EVENT_READ)
+            while True:
+                for key, _ in selector.select():
+                    if key.fd == self._wake_read:
+                        return
+                    try:
+                        data = os.read(self._owner_fd, 1)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+
+    def close(self, *, restore_signals: bool = True) -> None:
+        """Update signal handlers before closing the self-pipe descriptors and owner pipe."""
+        if self._closed:
+            return
+        self._closed = True
+        if restore_signals:
+            if self._previous_term is not None:
+                signal.signal(signal.SIGTERM, self._previous_term)
+            if self._previous_int is not None:
+                signal.signal(signal.SIGINT, self._previous_int)
+        else:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for descriptor in (self._wake_read, self._wake_write, self._owner_fd):
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
 def main() -> None:
     import psutil
 
     token, owner, descriptor = sys.argv[1:]
     group = int(owner)
     owner_started = psutil.Process(group).create_time()
-    stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_args: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_args: stopping.set())
-    record = _directory(token) / f"{group}.json"
-    temporary = record.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"guard_pid": os.getpid(), "guard_started": psutil.Process().create_time()}))
-    os.replace(temporary, record)
-
-    def watch_owner() -> None:
-        try:
-            while os.read(int(descriptor), 1):
-                pass
-        finally:
-            os.close(int(descriptor))
-            stopping.set()
-
-    threading.Thread(target=watch_owner, daemon=True).start()
-    stopping.wait()
+    waiter = _StopWaiter(int(descriptor))
+    try:
+        waiter.install()
+        record = _directory(token) / f"{group}.json"
+        temporary = record.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"guard_pid": os.getpid(), "guard_started": psutil.Process().create_time()}))
+        os.replace(temporary, record)
+        waiter.wait()
+    finally:
+        # Ignore repeated signals while retiring the group and recording completion.
+        waiter.close(restore_signals=False)
     # The worker established this private group before spawning any children.
     # Force retirement: a failed model process cannot safely finish a write.
     _retire_group(group, owner_started)

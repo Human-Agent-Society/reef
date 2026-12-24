@@ -38,34 +38,39 @@ from tests.routing.routing_fakes import (
 )
 from yarl import URL
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.auth import create_authentication_middleware
-from reef.api.lifecycle import (
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import CONTROL_APPLICATION, create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.scenario.registration import ModelStart
+from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.payload import read_object
+from reef.execution.listener import bind_listener
+from reef.protocol.records import AgentRecord
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
+from reef.routing.lifecycle import (
     INFERENCE_FINALIZATION,
-    REQUEST_ACCEPTANCE,
     LifecycleSettings,
     PendingWrites,
     RequestAcceptance,
     RoutingPublisher,
     WriteAdmission,
+)
+from reef.routing.lifecycle_app import (
+    REQUEST_ACCEPTANCE,
     create_acceptance_middleware,
     create_control_app,
     register_admission,
     serve_managed,
 )
-from reef.api.request_handling import RequestHandling
-from reef.api.routes.payload import read_object
-from reef.api.settings import ServiceSettings
-from reef.core import AgentRecord
-from reef.routing.deployment_controller import RoutingDeploymentController
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingSnapshot
-from reef.routing.reef_lifecycle_client import (
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.reef_lifecycle_client import (
     CANDIDATE_CHECK_PATH,
     LifecycleStatus,
     ReefLifecycleClient,
     RoutingControlError,
 )
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.routing.manifest import RoutingSnapshot
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 
@@ -309,7 +314,7 @@ def test_unexpected_stream_error_does_not_send_a_successful_terminal_response() 
 
 @pytest.mark.parametrize("failure", [ValueError, RecordConflictError, RuntimeError])
 def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
 ) -> None:
     """Error translation maps the first two to 400 and 409 inside admission; the third is unmapped."""
     appends: list[str] = []
@@ -331,7 +336,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
         provider_app.router.add_post("/v1/chat/completions", completion)
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
+            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
             stack.callback(dispatcher.close)
             router = await stack.enter_async_context(running_router(adapter.snapshot))
             lifecycle = LifecycleSettings(
@@ -381,7 +386,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
             assert b'"reef"' not in raw and b"[DONE]" not in raw
             # The stream was recorded once, and that write failed; nothing was stored.
             assert len(appends) == 1 and acceptance.writes.failed_count == 1
-            assert dispatcher.get_or_create_scenario("coding").records.replay("coding") == ()
+            assert dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding") == ()
 
     asyncio.run(run())
 
@@ -548,22 +553,24 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     started = threading.Event()
     finish = threading.Event()
     dispatcher = routing_dispatcher(tmp_path)
-    original = dispatcher.get_or_create_scenario
+    original = dispatcher.lifecycle.registry.get_or_create
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
-    def initialize(scenario: str):
+    def initialize(scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None):
         started.set()
         if not finish.wait(5):
             raise TimeoutError("test initialization was not released")
-        return original(scenario)
+        return original(scenario, start, allow_implicit_creation=allow_implicit_creation)
 
-    monkeypatch.setattr(dispatcher, "get_or_create_scenario", initialize)
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
         service = RequestHandling(dispatcher, writes=writes)
-        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision))
+        task = asyncio.create_task(
+            service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1", create=True)
+        )
         await asyncio.to_thread(started.wait, 5)
         try:
             task.cancel()
@@ -574,7 +581,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
         finally:
             finish.set()
         assert await writes.wait(5)
-        assert dispatcher.registry.get_loaded("coding") is not None
+        assert dispatcher.lifecycle.registry.get_loaded("coding") is not None
 
     try:
         asyncio.run(run())
@@ -710,7 +717,7 @@ def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_pat
                     )
                     assert response.status == 200, await response.text()
                     await response.read()
-                    records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
+                    records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                     assert len(records) == 1
                     assert records[0].payload["metadata"]["routing"]["execution_outcome"] == "completed"
                     await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("close", 1))
@@ -793,13 +800,12 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
                 await started.wait()
                 writer.close()
                 await writer.wait_closed()
-                # Allow the transport's disconnect callback to run before
-                # the provider finishes. Both policies must retain one record.
-                await asyncio.sleep(0.03)
-                finish.set()
-                async with asyncio.timeout(2):
+                # With cancellation, the provider stays blocked until Reef records the disconnect.
+                if not cancel_on_disconnect:
+                    finish.set()
+                async with asyncio.timeout(5):
                     while True:
-                        records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
+                        records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                         if records:
                             break
                         await asyncio.sleep(0.01)
@@ -815,7 +821,9 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
     asyncio.run(run())
 
 
-def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(tmp_path: Path) -> None:
+def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(
+    dispatcher_stack, tmp_path: Path
+) -> None:
     """The production server: Unix-only control (0600), public TCP, and real disconnect during selection.
 
     The fake router holds the preview; the client's TCP connection closes; the router's answer comes later.
@@ -840,13 +848,12 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
         directory = Path(tempfile.mkdtemp(prefix="reef-ctl-"))
         directory.chmod(0o700)
         control_socket = directory / "control.sock"
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
+        # The server serves on this bound listener, as on the one that reef serve passes for reef.port 0.
+        listener = bind_listener("127.0.0.1", 0)
         port = listener.getsockname()[1]
-        listener.close()
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
+            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
             stack.callback(dispatcher.close)
             router = await stack.enter_async_context(running_router(adapter.snapshot))
             lifecycle = LifecycleSettings(
@@ -869,6 +876,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                     port=port,
                     control_socket=control_socket,
                     shutdown_timeout_seconds=1,
+                    listener=listener,
                 )
             )
             try:
@@ -918,7 +926,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                 router.hold.set()
                 await asyncio.sleep(0.2)
                 assert provider_calls == []
-                loaded = dispatcher.registry.get_loaded("coding")
+                loaded = dispatcher.lifecycle.registry.get_loaded("coding")
                 assert loaded is None or loaded.records.replay("coding") == ()
             finally:
                 if not server.done():
@@ -940,7 +948,8 @@ import concurrent.futures
 import sys
 import threading
 from aiohttp import web
-from reef.api.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance, configure_owner_watch
+from reef.routing.lifecycle import LifecycleSettings, PendingWrites, RequestAcceptance
+from reef.routing.lifecycle_app import configure_owner_watch
 app = web.Application()
 state = RequestAcceptance(LifecycleSettings('test', 'generation', 'control', finalization_timeout_seconds=0.1), PendingWrites())
 configure_owner_watch(app, state, int(sys.argv[1]))
@@ -1010,19 +1019,22 @@ def test_invalid_control_commands_do_not_change_acceptance(overrides: dict[str, 
     assert not acceptance.accepting
 
 
-def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers() -> None:
+def test_an_open_past_its_deadline_never_opens_but_an_applied_open_still_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     acceptance = RequestAcceptance(settings(), PendingWrites())
     with pytest.raises(web.HTTPServiceUnavailable):
         acceptance.control(command("open", open_deadline_monotonic=time.monotonic() - 1))
     # An expired open changes nothing; the revision stays free.
     assert (acceptance.control_revision, acceptance.accepting) == (-1, False)
-    applied = command("open", 1, open_deadline_monotonic=time.monotonic() + 0.05)
+    deadline = time.monotonic() + 60
+    applied = command("open", 1, open_deadline_monotonic=deadline)
     assert acceptance.control(applied)["accepting"] is True
-    time.sleep(0.1)
+    monkeypatch.setattr("reef.routing.lifecycle.time", SimpleNamespace(monotonic=lambda: deadline + 1))
     # The owner's retry after the deadline reads the open it already applied.
     assert acceptance.control(applied)["control_revision"] == 1
     with pytest.raises(web.HTTPConflict):
-        acceptance.control({**applied, "open_deadline_monotonic": time.monotonic() + 60})
+        acceptance.control({**applied, "open_deadline_monotonic": deadline + 60})
     # Only an open carries a deadline.
     with pytest.raises(web.HTTPBadRequest):
         acceptance.control(command("close", 2, open_deadline_monotonic=time.monotonic() + 60))
@@ -1303,25 +1315,38 @@ async def child_on_socket(
             yield SocketChild(socket_path, app[REQUEST_ACCEPTANCE], router, checks, posts, authorizations)
 
 
-def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_path: Path) -> None:
-    """The reviewed case: sequential provider checks outlast the old budget of only Scenario previews (11 s here)."""
+def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sequential provider checks outlast a budget that counts only Scenario previews."""
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
-        ServiceSettings(recipe="base", inference_timeout_s=6).routed_service(),
+        ServiceSettings(inference_timeout_s=6).routed_service(),
         FakeRuntime([]),
         registry_root=tmp_path / "registry",
     )
 
     async def run() -> None:
-        async with child_on_socket(tmp_path, delay_seconds=5.6, timeout_s=6) as child:
+        async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=6) as child:
+            loop = asyncio.get_running_loop()
+            real_loop_time = loop.time
+
+            # Charge each actual check and preview to the command and HTTP timeouts.
+            def readiness_seconds() -> float:
+                return 5.8 * len(child.checks) + 0.8 * len(child.router.previews)
+
             allowance = controller.open_timeout_seconds(child.router.snapshot)
             client = ReefLifecycleClient(
                 child.socket_path, "deployment", "generation", "control", open_timeout_seconds=allowance
             )
-            started = time.monotonic()
-            status = await asyncio.to_thread(client.request, "open")
-            elapsed = time.monotonic() - started
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + readiness_seconds())
+            with monkeypatch.context() as patches:
+                patches.setattr("reef.routing.lifecycle.time", clock)
+                patches.setattr("reef.routing.lifecycle_app.time", clock)
+                patches.setattr("reef.routing.managed.reef_lifecycle_client.time", clock)
+                patches.setattr(loop, "time", lambda: real_loop_time() + readiness_seconds())
+                status = await asyncio.to_thread(client.request, "open")
             # The child's own status, read back through the owner's typed wire parser.
             assert (status.accepting, status.control_revision) == (True, 1)
             assert status.to_json() == child.acceptance.status()
@@ -1329,7 +1354,6 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
             assert child.posts == ["/reef/lifecycle"]
             assert child.checks == ["student", "teacher"]
             assert len(child.router.previews) == 1
-            assert 11 < elapsed < allowance
 
     asyncio.run(run())
 
@@ -1347,7 +1371,9 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
         lifecycle_timers.append(timer)
         return timer
 
-    monkeypatch.setattr("reef.api.lifecycle.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer}))
+    monkeypatch.setattr(
+        "reef.routing.lifecycle_app.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": kept_timer})
+    )
 
     async def run() -> None:
         # The provider check or the preview waits for this event.
@@ -1536,15 +1562,21 @@ def test_a_candidate_check_never_holds_a_command_and_fails_once_it_is_overtaken(
         # The first provider holds the check's model-list request until the test releases it.
         hold = asyncio.Event()
         async with child_on_socket(
-            tmp_path, delay_seconds=0, timeout_s=2, environ=SPARE_CREDENTIAL, hold=hold
+            tmp_path,
+            delay_seconds=0,
+            timeout_s=5 if interruption == "deadline" else 2,
+            environ=SPARE_CREDENTIAL,
+            hold=hold,
         ) as child:
             path, version = candidate_manifest(child, tmp_path, "spare_credential")
-            deadline = time.monotonic() + (0.3 if interruption == "deadline" else 30)
+            deadline = time.monotonic() + (1.5 if interruption == "deadline" else 30)
             body = check_body(child, path, version, check_deadline_monotonic=deadline)
             checking = asyncio.create_task(post_check(child, body))
 
             async def held() -> None:
                 while not child.checks:
+                    if checking.done():
+                        raise AssertionError(f"candidate check finished before reaching provider: {checking.result()}")
                     await asyncio.sleep(0.01)
 
             # The timeouts here only stop a failing test; nothing waits for them to pass.

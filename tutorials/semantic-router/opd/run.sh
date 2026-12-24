@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Exercise auto-selected student rollouts and teacher controls against an existing native OPD service.
 set -euo pipefail
-usage="Usage: [SR_IMAGE=repository@sha256:...|sha256:...] REEF_TOKEN=... $0 /path/to/deepmath.jsonl"
+usage="Usage: [SR_IMAGE=repository@sha256:...|sha256:...] REEF_TOKEN=... OPD_MODEL_PATH=... OPD_RUN_DIR=... $0 /path/to/deepmath.jsonl"
 if [[ ${1:-} == --help ]]; then echo "$usage"; exit 0; fi
 [[ $# == 1 && -s $1 && -f $1 ]] || { echo "$usage" >&2; exit 2; }
 : "${REEF_TOKEN:?Set REEF_TOKEN to the token of your native OPD service}"
+: "${OPD_MODEL_PATH:?Set the student directory that you gave to serve-native.sh}"
+# The config that serve-native.sh wrote; the driver runs the OPD recipe with it on the native scenario.
+recipe_config=${OPD_RECIPE_CONFIG:-${OPD_RUN_DIR:+$OPD_RUN_DIR/config.json}}
+[[ -n $recipe_config && -f $recipe_config ]] ||
+    { echo "Set OPD_RUN_DIR to the directory of serve-native.sh, or OPD_RECIPE_CONFIG to its config.json." >&2; exit 2; }
+recipe_config=$(cd "$(dirname "$recipe_config")" && pwd)/$(basename "$recipe_config")
 # Optional: without SR_IMAGE, reef serve builds the pinned router image on its first start and reuses it afterwards.
 sr_image=${SR_IMAGE:-}
 if [[ -n $sr_image ]]; then
@@ -19,7 +25,7 @@ python=$("${REEF_PYTHON:-python3}" -c 'import sys; print(sys.executable)')
 export REEF_PYTHON="$python"
 deployment_section="{}"
 if [[ -n $sr_image ]]; then
-    revision=$("$python" -c 'from reef.routing.containers import SEMANTIC_ROUTER_REVISION; print(SEMANTIC_ROUTER_REVISION)')
+    revision=$("$python" -c 'from reef.routing.managed.containers import SEMANTIC_ROUTER_REVISION; print(SEMANTIC_ROUTER_REVISION)')
     installed=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$sr_image")
     [[ $installed == "$revision" ]] || { echo "SR_IMAGE must have revision $revision." >&2; exit 1; }
     deployment_section="{semantic_router_image: '$sr_image'}"
@@ -73,8 +79,7 @@ reef:
   run_dir: '\${OPD_ROUTING_RUN_DIR:?}/run'
   routing_manifest: '\${OPD_ROUTING_RUN_DIR:?}/manifest.yaml'
   routing_deployment: {deployment_id: '$deployment_id', sr_management_port: $sr_port}
-recipe: {implementation: recipe}
-inference: {upstream_url: 'http://127.0.0.1:$STUDENT_BRIDGE_PORT', upstream_model: student, timeout_s: 180}
+inference: {upstream_url: 'http://127.0.0.1:$STUDENT_BRIDGE_PORT', timeout_s: 180}
 storage:
   artifact_repository: '\${OPD_ROUTING_RUN_DIR:?}/artifacts.git'
   artifact_work_dir: '\${OPD_ROUTING_RUN_DIR:?}/artifact-work'
@@ -137,7 +142,9 @@ until grep -q '^\[reef-routing\].*"state": "ready"' "$run_dir/reef.log"; do
     fi
     sleep 1
 done
-env -u OPD_TEACHER_API_KEY "$python" -u "$example/run_steps.py" --train-data "$1" >"$run_dir/driver.log" 2>&1 &
+env -u OPD_TEACHER_API_KEY "$python" -u "$example/run_steps.py" --train-data "$1" \
+    --recipe-config "$recipe_config" --model "$OPD_MODEL_PATH" \
+    >"$run_dir/driver.log" 2>&1 &
 driver_pid=$!
 if wait "$driver_pid"; then
     cat "$run_dir/driver.log"

@@ -21,28 +21,19 @@ from __future__ import annotations
 import logging
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact
+from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
-from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, read_reference
-from reef.core.errors import ReefError
-from reef.core.evaluation import ArtifactKind
-from reef.core.served_models import ServedArtifact
+from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
+from reef.core.evaluation.policy import ArtifactKind
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.interfaces import (
-    AdapterEngine,
-    InferenceBackend,
-    InferenceHandler,
-    InferenceRuntime,
-    RuntimeContractError,
-    RuntimeLoadId,
-    full_weight_name,
-    new_runtime_load_id_incarnation,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import AdapterEngine, InferenceBackend
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -52,6 +43,15 @@ from reef.inference.residency import (
     adapter_name,
     parse_adapter_name,
 )
+from reef.inference.types import (
+    RuntimeContractError,
+    RuntimeLoadId,
+    converted_apis,
+    full_weight_name,
+    new_runtime_load_id_incarnation,
+    normalize_provider_apis,
+)
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
     them. Before that, the runtime only sends requests, and an operation that changes the engines raises
     ``ReefError``. ``weights`` gives each snapshot's weight files; the default is ``ArtifactWeightFiles``.
 
+    The boolean engines_open starts false. It is true from the return of engines.open until
+    engines.close succeeds, even if version initialization or generation preparation fails.
+    The backend in ``_opened`` is available only after both steps succeed.
+
     Runtime load IDs belong to one fresh incarnation, so a restart never reuses an ID for other weights. The base
     model serves under the first one, ``base_version``, and each load under the next unused one;
     ``activate_checkpoint`` returns it. ``loaded_version`` is the load ID of the last successful activation, which
@@ -209,6 +213,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         if not engines.request_pinning:
             raise RuntimeContractError(
@@ -216,9 +221,11 @@ class SavedWeightServingRuntime(InferenceRuntime):
                 "each request on its weights (ServingEngines.request_pinning)"
             )
         super().__init__(base_url=engines.base_url, inference_timeout_s=inference_timeout_s)
+        self._apis = normalize_provider_apis(apis=apis, label="serving runtime api")
         self._weights = ArtifactWeightFiles() if weights is None else weights
         self.engines = engines
         self._opened: InferenceBackend | None = None
+        self.engines_open = False
         self._handler = handler
         self._model_path = model_path
         self.lock = threading.RLock()
@@ -231,6 +238,21 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.stopping = threading.Event()
         self._watcher: threading.Thread | None = None
 
+    @property
+    def api(self) -> str:
+        """The primary API dialect served by these engines."""
+        return self._apis[0]
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects served by these engines, in preference order."""
+        return self._apis
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self._handler.native_apis
+        return self._apis if native is None else converted_apis(native)
+
     def set_owner_sequence(self, sequence: int) -> None:
         self.engines.set_owner_sequence(sequence)
 
@@ -242,6 +264,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
             if self._opened is not None:
                 return
             opened = self.engines.open()
+            self.engines_open = True
             backend = opened.backend
             if not opened.attached:
                 backend.initialize_version(self.loaded_version)
@@ -326,8 +349,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.stopping.set()
         if self._watcher is not None:
             self._watcher.join()
-        if self._opened is not None:
-            self.engines.close()
+        with self.lock:
+            if self.engines_open:
+                self.engines.close()
+                self.engines_open = False
 
 
 class BackendAdapterEngine(AdapterEngine):
@@ -389,6 +414,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.residency = AdapterResidencyManager(adapter_capacity)
         #: The artifact ID of each resident adapter, indexed by its runtime load ID.
@@ -403,6 +429,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     @property
@@ -499,14 +526,24 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             current = self.residency.current_adapter(scenario)
             if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
                 return current.runtime_load_id
-            path = artifact.materialize().local_path
-            if path is None:
-                raise ReefError("serving a snapshot requires a materialized artifact")
-            if holds_base_root(path):
+        # Download and inspect checkpoint files outside self.lock so reads and other scenarios do not stall.
+        path = artifact.materialize().local_path
+        if path is None:
+            raise ReefError("serving a snapshot requires a materialized artifact")
+        is_base = holds_base_root(path)
+        files = None if is_base else self._weights.weight_files(path, "adapter")
+        with self.lock:
+            if self.recovery_pending:
+                self.recover_engines()
+            current = self.residency.current_adapter(scenario)
+            if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
+                return current.runtime_load_id
+            if is_base:
                 self.residency.serve_base(scenario)
                 self.base_artifact_ids[scenario] = artifact_id
                 return self.base_version
-            files = self._weights.weight_files(path, "adapter")
+            if files is None:
+                raise ReefError("adapter weight files were not resolved")
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
@@ -612,6 +649,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
@@ -622,6 +660,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
@@ -664,10 +703,14 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         with self.lock:
             if self.served_artifact_id == artifact_id and not self.recovery_pending:
                 return self.loaded_version
-            path = artifact.materialize().local_path
-            if path is None:
-                raise ReefError("serving a snapshot requires a materialized artifact")
-            files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
+        # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
+        path = artifact.materialize().local_path
+        if path is None:
+            raise ReefError("serving a snapshot requires a materialized artifact")
+        files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
+        with self.lock:
+            if self.served_artifact_id == artifact_id and not self.recovery_pending:
+                return self.loaded_version
             version = self.next_version()
             backend = self.backend
             self.recovery_pending = True
@@ -684,18 +727,20 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             return version
 
     def base_weight_files(self) -> WeightFiles:
-        """The base model's files, which a base root loads: the directory ``model_path``.
+        """The base model's files, which a base root loads: the directory of ``model_path`` on this host, or the
+        snapshot of the Hugging Face repository that it names (``model_directory``).
 
-        Raise ``ReefError`` when ``model_path`` is no directory on this host. The engines then cannot load the
-        base model again after another artifact, since a load sends them a directory of this host.
+        Raise ``ReefError`` when ``model_path`` is neither. The engines then cannot load the base model again after
+        another artifact, since a load sends them a directory of this host.
         """
-        directory = Path(self.model_path).expanduser()
-        if not self.model_path or not directory.is_dir():
+        if not self.model_path:
+            raise ReefError("a base root serves the base model, but the runtime names no model path")
+        try:
+            return WeightFiles(model_directory(self.model_path), "full")
+        except ArtifactSourceError as exc:
             raise ReefError(
-                f"a base root serves the base model, but the model path {self.model_path!r} is no directory on "
-                "this host, so the engines cannot load it"
-            )
-        return WeightFiles(directory, "full")
+                f"a base root serves the base model, but the engines cannot load {self.model_path!r}: {exc}"
+            ) from exc
 
     def release_checkpoint(self) -> None:
         """Stop serving the bound checkpoint and bind none, as before the first verified activation.

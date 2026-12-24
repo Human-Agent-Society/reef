@@ -21,8 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
-import socket
 import subprocess
 import sys
 import textwrap
@@ -32,18 +32,23 @@ from pathlib import Path
 
 import pytest
 from tests.support.config_helpers import connect_training_objects
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.stub_engine import adapter_weights_id
 
+from reef.config.parsing import service_config_from_mapping
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
-from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ScenarioModel
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.service_config import service_config_from_mapping
-from reef.inference.interfaces import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
+from reef.inference.engine_groups import AdapterGroupsRuntime
+from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
-from reef.train.jobs import JobLoopState
+from reef.inference.types import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"
@@ -170,7 +175,7 @@ def write_fake_sdk(root: Path, model: str) -> Path:
 def served_call(version: str, index: int):
     """Rollout ``index``: a served call without tokens, as the inference service records it with the artifact
     ``version`` that answered."""
-    from reef.core import AgentRecord, RequestType
+    from reef.protocol.records import AgentRecord, RequestType
 
     return AgentRecord.create(
         scenario=SCENARIO,
@@ -205,12 +210,10 @@ def inference_component(tmp_path):
 
     The client carries no serving-owner sequence. The receiver accepts its calls only until a control plane starts
     engines with request pinning; after that, the test gives the client the owner's sequence."""
+    from reef.core.http.remote import engine_group_url
+    from reef.inference.engine_groups import engine_group_name
     from reef.inference.remote.service import RemoteControl
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "component.log"
     env = {key: value for key, value in os.environ.items() if not key.startswith(("REEF_", "RAY_"))}
     # The component's Ray session declares two pretend GPUs and the stand-in runs no CUDA code. Ray refuses that
@@ -218,14 +221,23 @@ def inference_component(tmp_path):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.update(TOKENS, PYTHONPATH=os.pathsep.join([str(REPO_ROOT), env.get("PYTHONPATH", "")]))
     command = [sys.executable, "-m", "reef.inference.remote", "--engine", ENGINE, "--host", "127.0.0.1"]
-    command += ["--port", str(port), "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
+    # The component binds a free port before it names it, so no other process can take the port.
+    command += ["--port", "0", "--work-dir", str(tmp_path / "remote-work"), "--ray-num-gpus", "2"]
     with log_path.open("w") as log:
         component = subprocess.Popen(
             command, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
         )
-    control = RemoteControl(url, TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
     try:
         deadline = time.monotonic() + 120
+        while (listening := re.search(r"^listening on 127\.0\.0\.1:(\d+)$", log_path.read_text(), re.M)) is None:
+            assert component.poll() is None, log_path.read_text()[-4000:]
+            assert time.monotonic() < deadline, "component did not bind:\n" + log_path.read_text()[-4000:]
+            time.sleep(0.05)
+        assert int(listening[1]) != 0
+        url = f"http://127.0.0.1:{listening[1]}"
+        # The serving runtime serves the scenario's adapters in the adapter group of the model, its first group.
+        group = engine_group_name("adapter", 1, MODEL)
+        control = RemoteControl(engine_group_url(url, group), TOKENS["REEF_REMOTE_CONTROL_TOKEN"])
         while True:
             assert component.poll() is None, log_path.read_text()[-4000:]
             try:
@@ -246,11 +258,11 @@ def control_plane(tmp_path, monkeypatch, url, repository):
 
     ``repository`` is the artifact backend factory; a restart passes the same one, which holds the snapshots.
     """
-    from recipes.tttd.recipe import TTTDRecipe
-    from reef.control.dispatcher import Dispatcher
-    from reef.storage.sql.coordination import open_coordination
-    from reef.storage.sql.sqlite import SQLiteScenarioStorage
-    from reef.train.pipeline import PipelineSettings
+    from tests.support.step_recipe import StepRecipe
+
+    from reef.control.recipe.stages import PipelineSettings
+    from reef.storage.sql.coordination.store import open_coordination
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     if not REAL:
         monkeypatch.syspath_prepend(str(write_fake_sdk(tmp_path, MODEL)))
@@ -259,19 +271,18 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     api_key = os.environ["TINKER_API_KEY"] if REAL else "fake-key"
     for name, value in {**TOKENS, "TINKER_API_KEY": api_key}.items():
         monkeypatch.setenv(name, value)
+    # The recipe's pipeline: the Dispatcher runs the test recipe with it.
+    pipeline = {
+        "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
+        "jobs": {"config": {"job_samples": 4}},
+    }
     raw = {
-        "recipe": {"implementation": "recipes.tttd.recipe:TTTDRecipe"},
         # The serving executor of the component's SGLang stack. The engine, receiver and handler stay built in.
         "execution": {"rollout": SERVING_EXECUTOR},
-        "pipeline": {
-            "record2sample": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "sample2job": {"config": {"job_samples": 4}},
-        },
         "inference": {
-            "model-path": MODEL,
             "backend": ENGINE,
             "num-gpus": 2,
-            "handler-factory": "reef.inference.sglang.chat:SGLangInferenceHandler",
+            "handler-factory": "reef.inference.engines.sglang.chat:SGLangInferenceHandler",
             "remote": {"url": url},
         },
         "training": {
@@ -286,29 +297,26 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     }
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     assert [service["name"] for service in config["processes"]] == ["reef"]
-    component, inference = connect_training_objects(
-        service_config_from_mapping(config),
-        model_path=MODEL,
-        default_parameters={},
-        objectives=TTTDRecipe.objectives,
-    )
+    component, inference = connect_training_objects(service_config_from_mapping(config), model_path=MODEL)
     dispatcher = None
     try:
-        dispatcher = Dispatcher(
-            TTTDRecipe(
-                pipeline_stages=PipelineSettings.from_setting(
-                    raw["pipeline"], spec=TTTDRecipe.pipeline_spec(), environ={}
-                ),
-            ),
+        dispatcher = assemble_dispatcher(
             repository,
-            live=LiveObjects(runtime=inference, training_component=component, training_facts=component.facts),
+            live=LiveObjects(runtime=inference, training=component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             # A file, as a deployment keeps it: a restarted control plane reads what the engines serve.
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
-        )
+            recipes=FixedRecipe(
+                StepRecipe(
+                    pipeline_stages=PipelineSettings.from_setting(
+                        pipeline, spec=StepRecipe.pipeline_spec(), environ={}
+                    ),
+                )
+            ),
+        ).start()
         yield dispatcher, component, inference
     finally:
         if dispatcher is not None:
@@ -323,30 +331,22 @@ def loop_state(scenario) -> JobLoopState:
 
 
 def train_one_step(dispatcher, inference) -> None:
-    """Feed one TTTD group through the Dispatcher and wait until the scenario commits the job's end."""
-    from reef.core import AgentRecord, RequestType
+    """Feed one step of one group through the Dispatcher and wait until the scenario commits the job's end."""
+    from reef.protocol.records import AgentRecord, RequestType
 
-    scenario = dispatcher.get_or_create_scenario(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     # The staleness check keeps only data of the artifact that the scenario serves.
     version = scenario.serving_artifact_id()
     for index in range(4):
-        dispatcher.accept_record(served_call(version, index))
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(served_call(version, index))
+        dispatcher.records.accept_record(
             AgentRecord.create(
                 scenario=SCENARIO,
                 request_type=RequestType.REPORT,
                 payload={
                     "score": float(index),
                     "references": [f"i{index}"],
-                    "metadata": {
-                        "algorithm": "tttd",
-                        "step": 0,
-                        "group": 0,
-                        "rollout": index,
-                        "groups_per_step": 1,
-                        "rollouts_per_group": 4,
-                        "comparison_set": "tttd-step-0-group-0",
-                    },
+                    "metadata": {"step": 0, "group": 0, "rollout": index},
                 },
                 references=(f"i{index}",),
                 agent_record_id=f"r{index}",
@@ -356,7 +356,7 @@ def train_one_step(dispatcher, inference) -> None:
     while loop_state(scenario).finished_jobs < 1 and time.monotonic() < deadline:
         time.sleep(0.05)
     state = loop_state(scenario)
-    assert state.finished_jobs == 1, json.dumps(dispatcher.build_training_status(), default=str)[:3000]
+    assert state.finished_jobs == 1, json.dumps(dispatcher.training_status.build(), default=str)[:3000]
     assert state.last_job.event == "finished", state.last_job
 
 
@@ -365,7 +365,7 @@ def served_adapters(tmp_path) -> list[Path]:
 
 
 def wait_for_serving(
-    dispatcher: Dispatcher, inference: AdapterServingRuntime, *, adapter: bool = True
+    dispatcher: Dispatcher, inference: AdapterGroupsRuntime, *, adapter: bool = True
 ) -> ServedArtifact:
     """Wait for the selected artifact and return its published route: with ``adapter``, also wait for this
     runtime's recovery of its adapter. A base root has no adapter. The route counts when it names what the runtime
@@ -373,8 +373,8 @@ def wait_for_serving(
     routes = dispatcher.coordination.served_models
     deadline = time.monotonic() + (1500 if REAL else 120)
     while time.monotonic() < deadline:
-        item = routes.current_request(SCENARIO)
-        selected = dispatcher.get_or_create_scenario(SCENARIO).artifact_selection().to_dict()
+        item = dispatcher.coordination.serving_requests.current_request(SCENARIO)
+        selected = dispatcher.lifecycle.registry.get_or_create(SCENARIO).artifact_selection().to_dict()
         if item is not None and item.payload.get("selection") == selected:
             # A restart can read the prior worker's completed request before recovering its adapter.
             recovered = inference.serving_adapter_runtime_load_id(SCENARIO) is not None
@@ -387,25 +387,35 @@ def wait_for_serving(
     pytest.fail("the selected adapter did not start serving")
 
 
-def owner_sequence(inference: AdapterServingRuntime) -> int:
+def model_group(inference: AdapterGroupsRuntime) -> AdapterServingRuntime:
+    """The adapter group of the scenario's model, which serves its adapters."""
+    group = inference.group_of(SCENARIO)
+    assert group is not None, "the scenario's model has no adapter group"
+    return group
+
+
+def owner_sequence(inference: AdapterGroupsRuntime) -> int:
     """The serving-owner sequence that this control plane's runtime sends with each control call to the component."""
-    return inference.engines.service.control.owner_sequence
+    engines = model_group(inference).engines
+    assert isinstance(engines, ComponentEngines)
+    return engines.service.control.owner_sequence
 
 
-def generate(inference: AdapterServingRuntime, served: ServedArtifact) -> dict:
+def generate(inference: AdapterGroupsRuntime, served: ServedArtifact) -> dict:
     """Send one native generation to the route ``served`` and return the engines' answer.
 
     The request is the one that the inference service makes for a route: the runtime's handler addresses it to the
     route's model name and names that route to the receiver. ``UpstreamStatusError`` when the receiver or the
     engines refuse it."""
-    handler = inference.inference_handler
+    handler = inference.handler_for(served.url)
+    assert handler is not None
     request = handler.address_model({}, served.model_name)
     payload = handler.client.payload(request, [1, 2, 3], {"max_new_tokens": 1}, stream=False)
     artifact = InferenceArtifact(served.artifact_id, served_model=served.model_name)
     return asyncio.run(handler.post_json(handler.client.generate_path, payload, artifact=artifact))
 
 
-def refusal_status(inference: AdapterServingRuntime, served: ServedArtifact) -> int:
+def refusal_status(inference: AdapterGroupsRuntime, served: ServedArtifact) -> int:
     """The HTTP status with which the component refuses a generation for the route ``served``."""
     with pytest.raises(UpstreamStatusError) as refused:
         generate(inference, served)
@@ -414,7 +424,7 @@ def refusal_status(inference: AdapterServingRuntime, served: ServedArtifact) -> 
 
 @pytest.mark.integration
 def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component(tmp_path, monkeypatch):
-    from reef.artifact import InMemoryRepositoryBackend
+    from reef.artifact.memory import InMemoryRepositoryBackend
 
     pytest.importorskip("ray")  # the component process starts its own Ray session
     # The default start is a base root, which control writes from the backend's facts: the engines serve the base
@@ -425,16 +435,18 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             monkeypatch.delenv(key)
     with inference_component(tmp_path) as (url, control):
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.get_or_create_scenario(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             base_route = wait_for_serving(dispatcher, inference, adapter=False)
             assert inference.serving_adapter_runtime_load_id(SCENARIO) is None
-            initial = inference.base_version
+            initial = model_group(inference).base_version
             # The route of the base root names the base model under the load ID that the owner gave it. The receiver
             # admits a request only under such a bound name.
             assert inference.served_model_name(SCENARIO) == full_weight_name(MODEL, initial)
-            assert base_route == ServedArtifact(scenario.serving_artifact_id(), url, full_weight_name(MODEL, initial))
+            assert base_route == ServedArtifact(
+                scenario.serving_artifact_id(), control.url, full_weight_name(MODEL, initial)
+            )
             assert served_adapters(tmp_path) == []
-            assert inference.base_url == url
+            assert model_group(inference).base_url == control.url
             # The receiver pins requests, so it accepts a control call only with the owner's sequence.
             with pytest.raises(InferenceOwnerLostError):
                 control.call("GET", "runtime-load-ids")
@@ -446,14 +458,14 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             # A request under the base route reaches the base model. A request without a bound name reaches nothing.
             answer = generate(inference, base_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (MODEL, initial)
-            assert refusal_status(inference, ServedArtifact(base_route.artifact_id, url, MODEL)) == 421
+            assert refusal_status(inference, ServedArtifact(base_route.artifact_id, control.url, MODEL)) == 421
             train_one_step(dispatcher, inference)
             adapter_route = wait_for_serving(dispatcher, inference)
             published = inference.serving_adapter_runtime_load_id(SCENARIO)
             assert published is not None and published != initial
             assert inference.served_model_name(SCENARIO) == adapter_name(SCENARIO, published)
             assert adapter_route == ServedArtifact(
-                scenario.serving_artifact_id(), url, adapter_name(SCENARIO, published)
+                scenario.serving_artifact_id(), control.url, adapter_name(SCENARIO, published)
             )
             assert adapter_route.artifact_id != base_route.artifact_id
             assert control.call("GET", "runtime-load-ids")["runtime_load_ids"] == [published] * 2
@@ -464,7 +476,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             answer = generate(inference, adapter_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (weights, published)
             assert inference.inference_admission_status["open"]
-            start = Path(loop_state(dispatcher.get_or_create_scenario(SCENARIO)).start)
+            start = Path(loop_state(dispatcher.lifecycle.registry.get_or_create(SCENARIO)).start)
             assert start.parent.parent == tmp_path / "tinker" / "jobs"
             if not REAL:
                 events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
@@ -483,7 +495,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
         # A restarted control plane is a new serving owner. It takes over no engine: it starts a new stack on the
         # component and loads the committed adapter into it once, under the first load ID of its own incarnation.
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.get_or_create_scenario(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             restored_route = wait_for_serving(dispatcher, inference)
             # The receiver now refuses the control calls of the first owner.
             with pytest.raises(InferenceOwnerLostError):
@@ -491,13 +503,15 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             assert owner_sequence(inference) > first_owner
             control.owner_sequence = owner_sequence(inference)
             restored = inference.serving_adapter_runtime_load_id(SCENARIO)
-            base = RuntimeLoadId.parse(inference.base_version)
+            base = RuntimeLoadId.parse(model_group(inference).base_version)
             assert base.incarnation != RuntimeLoadId.parse(initial).incarnation
             assert restored == str(RuntimeLoadId(base.incarnation, base.sequence + 1))
             assert restored != published
             assert control.call("GET", "runtime-load-ids")["runtime_load_ids"] == [restored] * 2
             # The new route binds the same artifact under the new adapter name.
-            assert restored_route == ServedArtifact(adapter_route.artifact_id, url, adapter_name(SCENARIO, restored))
+            assert restored_route == ServedArtifact(
+                adapter_route.artifact_id, control.url, adapter_name(SCENARIO, restored)
+            )
             assert inference.served_model_name(SCENARIO) == adapter_name(SCENARIO, restored)
             (adapter,) = served_adapters(tmp_path)
             assert (adapter / "adapter_config.json").is_file()

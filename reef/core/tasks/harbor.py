@@ -13,7 +13,6 @@ directory stays, and nothing under it is a task.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -31,14 +30,14 @@ from pathlib import Path, PurePosixPath
 import tomli_w
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.core.errors import ReefError
+from reef.core.http.generator import task_document
+from reef.protocol.base import ReefError
 
 #: The ``version`` every task.toml under ``recipes/`` declares; Harbor reads it as ``schema_version``.
 TASK_CONFIG_VERSION = "1.0"
 #: The task.toml keys that reef writes itself, so ``HarborTask.config`` cannot set them.
 RESERVED_CONFIG_KEYS = ("version", "schema_version", "metadata")
-#: In ``HarborTask.document()``, a binary file is ``{BINARY_FILE_KEY: <its bytes, base64 encoded>}``.
-BINARY_FILE_KEY = "base64"
+
 STAGING_DIRECTORY = ".staging"
 TASK_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 REEF_TABLE_KEYS = ("digest", "source_agent_record_ids")
@@ -133,16 +132,7 @@ class HarborTask:
 
         A text file is its string. A binary file is ``{BINARY_FILE_KEY: <its bytes, base64 encoded>}``.
         """
-        return {
-            "name": self.name,
-            "files": {
-                path: content if isinstance(content, str) else {BINARY_FILE_KEY: base64.b64encode(content).decode()}
-                for path, content in self.files.items()
-            },
-            "config": dict(self.config),
-            "metadata": dict(self.metadata),
-            "source_agent_record_ids": list(self.source_agent_record_ids),
-        }
+        return task_document(self.name, self.files, self.config, self.metadata, self.source_agent_record_ids)
 
     @property
     def digest(self) -> str:

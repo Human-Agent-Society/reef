@@ -9,25 +9,37 @@ from __future__ import annotations
 import argparse
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import fields
 from typing import Any
 
 import yaml
 
-from reef.api.settings import service_config_arguments
+from reef.config.layout import SECTION_PATHS, component_config_arguments, deployment_config_arguments
+from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
-from reef.core.errors import DeployConfigError, ReefError
-from reef.deploy.deployment_config import RECIPE_SECTION_PATHS, component_config_arguments, deployment_config_arguments
-from reef.deploy.service_config import service_override
+from reef.core.errors import DeployConfigError
+from reef.core.model_metadata import ModelMetadata
+from reef.deploy.generator import GeneratorSettings
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
+from reef.inference.model_entry import MODEL_KEYS
+from reef.observability.tracing import TracingSettings
+from reef.observability.wandb import WandbSettings
+from reef.protocol.base import ReefError
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.train.harness_backend.agent.settings import AGENT_KEYS
+from reef.train.harness_backend.multimodal import MULTIMODAL_KEYS
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
 
-With no selected config, --inference.upstream-url and --inference.upstream-model start Reef's
+With no selected config, --inference.upstream-url (or --provider) starts Reef's
 record-only recipe on 127.0.0.1:8900. No YAML is required.
-Alternatively, --inference.model-path starts managed SGLang inference and Reef;
+Alternatively, --inference.backend sglang starts Reef with a local SGLang engine,
+which starts with the model of the first scenario that serves;
 --inference.tensor-parallel-size selects the visible GPU count (default: 1).
+Each scenario names its model when it is created.
 Config files are selected explicitly with -c; REEF_CONFIG and ./reef.yaml
 are not discovered by the launcher.
 
@@ -47,10 +59,10 @@ Config overrides:
   to inspect their definitions. Unknown fields and flags are errors.
 
   Examples:
-    reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
-    reef serve --inference.upstream-url http://localhost:8000 --inference.upstream-model my-model
-    reef serve -c stack.yaml --inference.model-path Qwen/Qwen2.5-1.5B-Instruct
-    reef serve -c path/to/local-sglang.yaml --reef.port 9000
+    reef serve --provider openai
+    reef serve --inference.backend sglang
+    reef serve --inference.upstream-url http://localhost:8000
+    reef serve -c path/to/serve-sglang.yaml --reef.port 9000
     reef serve -c stack.yaml --training.options.save /tmp/ckpt
 """
 
@@ -91,6 +103,32 @@ def native_override(key: str) -> tuple[tuple[str, ...], str] | None:
     return None
 
 
+def field_names(settings_type: type) -> frozenset[str]:
+    """The names of the settings that the dataclass ``settings_type`` declares."""
+    return frozenset(setting.name for setting in fields(settings_type))
+
+
+METADATA_KEYS = field_names(ModelMetadata)
+#: The object settings whose reader takes a key in either spelling and refuses a key in both (``folded_keys``): the
+#: keys that Reef declares in each one, by the resolved path of the object. ``*`` stands for a name that the user
+#: chooses. An object outside this table holds the user's own keys, or its reader takes the last spelling, which is
+#: that of the flag.
+DECLARED_KEYS: Mapping[tuple[str, ...], frozenset[str]] = {
+    ("harness",): field_names(HarnessDeploymentSettings),
+    ("harness", "agent"): AGENT_KEYS,
+    ("harness", "multimodal"): MULTIMODAL_KEYS,
+    ("harness", "models", "*"): MODEL_KEYS,
+    ("harness", "models", "*", "metadata"): METADATA_KEYS,
+    ("harness", "model_metadata", "*"): METADATA_KEYS,
+    ("generator",): field_names(GeneratorSettings),
+    ("observability", "wandb"): field_names(WandbSettings),
+    ("observability", "tracing"): field_names(TracingSettings),
+    ("reef", "inference_models", "*"): MODEL_KEYS,
+    ("reef", "inference_models", "*", "metadata"): METADATA_KEYS,
+    ("reef", "routing_deployment"): field_names(RoutingDeploymentSettings),
+}
+
+
 def object_override_path(key: str, arguments: tuple[ConfigArgument, ...]) -> tuple[str, ...] | None:
     """Locate a leaf in a declared opaque object; its component owns value validation."""
     prefixes: list[tuple[str, tuple[str, ...]]] = []
@@ -107,12 +145,50 @@ def object_override_path(key: str, arguments: tuple[ConfigArgument, ...]) -> tup
     return None
 
 
+def given_path(config: Mapping[str, Any], path: Sequence[str]) -> list[str]:
+    """``path``, with each key that Reef declares (``DECLARED_KEYS``) in the spelling that ``config`` gives it.
+
+    A declared key that ``config`` does not hold, and any other name, stays as it is.
+    """
+    spelled = []
+    node: Any = config
+    place: tuple[str, ...] = ()
+    for part in path:
+        values = node if isinstance(node, Mapping) else {}
+        name = part.replace("-", "_")
+        if name in DECLARED_KEYS.get(place, frozenset()):
+            part = next((given for given in values if str(given).replace("-", "_") == name), part)
+            place = (*place, name)
+        elif (*place, "*") in DECLARED_KEYS:
+            place = (*place, "*")
+        else:
+            place = (*place, part)
+        spelled.append(part)
+        node = values.get(part)
+    return spelled
+
+
 class InvalidOverrideError(ReefError, ValueError):
     """A leftover ``reef serve`` argument is not a valid ``--key`` override."""
 
 
 class _ImplicitOverride(str):
     """A valueless flag, retained until the selected component schema is known."""
+
+
+def override_argument(key: str, arguments: tuple[ConfigArgument, ...]) -> ConfigArgument | None:
+    """Find the first setting that declares either spelling of this CLI flag."""
+    flag = f"--{key}"
+    return next((arg for arg in arguments if flag in arg.flags or flag in arg.negative_flags), None)
+
+
+def check_override(key: str, value: str, argument: ConfigArgument) -> None:
+    """Check whether the selected flag requires, permits or forbids an explicit value."""
+    if isinstance(value, _ImplicitOverride):
+        if argument.kind != "bool":
+            raise InvalidOverrideError(f"argument --{key} requires a value")
+    elif f"--{key}" in argument.negative_flags:
+        raise InvalidOverrideError(f"argument --{key} does not take a value")
 
 
 def _parse_overrides(extras: list[str]) -> dict[str, str]:
@@ -130,7 +206,6 @@ def _parse_overrides(extras: list[str]) -> dict[str, str]:
         if not token.startswith("--"):
             raise InvalidOverrideError(f"unrecognized argument: {token!r}")
         key = token[2:]
-        has_value = True
         if "=" in key:
             key, value = key.split("=", 1)
             i += 1
@@ -139,17 +214,12 @@ def _parse_overrides(extras: list[str]) -> dict[str, str]:
             i += 2
         else:
             value = _ImplicitOverride("true")
-            has_value = False
             i += 1
         if not key:
             raise InvalidOverrideError(f"override is missing a name: {token!r}")
-        declared = service_override(key, value)
-        if declared is not None:
-            argument, _ = declared
-            if not has_value and argument.kind != "bool":
-                raise InvalidOverrideError(f"argument --{key} requires a value")
-            if has_value and f"--{key}" in argument.negative_flags:
-                raise InvalidOverrideError(f"argument --{key} does not take a value")
+        argument = override_argument(key, service_config_arguments())
+        if argument is not None:
+            check_override(key, value, argument)
         # Preserve the last occurrence's position as well as its value, so
         # a repeated spelling can still override an intervening alias.
         overrides.pop(key, None)
@@ -172,7 +242,8 @@ def _apply_overrides(
 
     A declared flag sets its setting. Another dotted key traverses nested
     sections (e.g. ``training.checkpoint_dir``). The caller refuses a key that
-    no selected schema declares.
+    no selected schema declares. The value of a declared key of an object (``DECLARED_KEYS``) replaces the value that
+    ``config`` gives it in either spelling. A name that the user chooses, such as a model's, matches only itself.
     """
     config = copy.deepcopy(config)
     for key, raw_value in overrides.items():
@@ -191,34 +262,28 @@ def _apply_overrides(
             )
             options_node[path[-1]] = options
             continue
-        declared = service_override(key, raw_value)
+        declared = override_argument(key, service_config_arguments())
         if declared is None:
-            for candidate in arguments:
-                if f"--{key}" in (*candidate.flags, *candidate.negative_flags):
-                    if isinstance(raw_value, _ImplicitOverride) and candidate.kind != "bool":
-                        raise InvalidOverrideError(f"argument --{key} requires a value")
-                    if f"--{key}" in candidate.negative_flags:
-                        if not isinstance(raw_value, _ImplicitOverride):
-                            raise InvalidOverrideError(f"argument --{key} does not take a value")
-                        raw_value = "false"
-                    declared = candidate, raw_value
-                    break
+            declared = override_argument(key, arguments)
+            if declared is not None:
+                check_override(key, raw_value, declared)
         if declared is not None:
-            argument, raw_value = declared
-            key = ".".join(argument.path)
+            if f"--{key}" in declared.negative_flags:
+                raw_value = "false"
+            key = ".".join(declared.path)
         if declared is None:
             object_path = object_override_path(key, (*service_config_arguments(), *arguments))
             if object_path is not None:
                 key = ".".join(object_path)
         if declared is None:
-            for public, internal in RECIPE_SECTION_PATHS.items():
+            for public, internal in SECTION_PATHS.items():
                 prefix = ".".join(public) + "."
                 if key.startswith(prefix):
                     key = ".".join(internal) + "." + key[len(prefix) :].replace("-", "_")
                     break
         if "." not in key and declared is None:
             key = f"reef.{key}"
-        parts = key.split(".")
+        parts = given_path(config, key.split("."))
         node: dict[str, Any] = config
         for index, part in enumerate(parts[:-1]):
             if part not in node:
@@ -240,6 +305,14 @@ def _apply_overrides(
     return config
 
 
+#: ``reef serve --provider``: the upstream URL and the key that each known provider stands for. A key of None comes
+#: from ``REEF_UPSTREAM_API_KEY`` and is required; ollama ignores its key, so any word will do.
+PROVIDERS: dict[str, tuple[str, str | None]] = {
+    "ollama": ("http://127.0.0.1:11434", "ollama"),
+    "openai": ("https://api.openai.com", None),
+}
+
+
 def build_serve_parser(
     *, service_arguments: bool = True, config: Mapping[str, Any] | None = None
 ) -> argparse.ArgumentParser:
@@ -254,11 +327,16 @@ def build_serve_parser(
         for argument in deployment_config_arguments():
             argument.add_to(parser)
     parser.add_argument(
-        "--model",
+        "--provider",
         default=None,
-        metavar="[PROVIDER/]MODEL",
-        help="The upstream model; a known provider prefix (ollama, openai) fills the URL and the key.",
+        choices=sorted(PROVIDERS),
+        help=(
+            "A known provider: fills inference.upstream-url and its key (openai reads REEF_UPSTREAM_API_KEY). Each "
+            "scenario names its model."
+        ),
     )
+    # Removed (RFC #1972): each scenario names its model. Kept only to explain the removal.
+    parser.add_argument("--model", default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--service",
         default=None,
@@ -268,8 +346,6 @@ def build_serve_parser(
             "training, evaluation, data or harness. Without it, one process runs all of them."
         ),
     )
-    # The older name of ``--service``. It gives the same value, and the help does not show it.
-    parser.add_argument("--component", dest="service", default=None, choices=SERVICE_NAMES, help=argparse.SUPPRESS)
     parser.add_argument(
         "--print-config",
         action="store_true",

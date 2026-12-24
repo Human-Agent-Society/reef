@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from reef.evaluation.harness import TaskScorer, verifier_reward
+from reef.evaluation.harness.scoring import TaskScorer, verifier_reward
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import final_assistant_text
 

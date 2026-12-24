@@ -3,18 +3,26 @@
 A client creates task items from a gzip-compressed tar archive whose top-level entries are Harbor task
 directories, one for each task, named by the task (``reef.control.operations.data``). ``unpack_task_archive`` unpacks and
 checks such an archive. ``list_imported_tasks`` lists the tasks that a scenario uses. No aiohttp types appear
-here. ``reef.api.routes.tasks`` adapts the listing to HTTP.
+here. ``reef.control.api.routes.tasks`` adapts the listing to HTTP.
 """
 
 from __future__ import annotations
 
+import gzip
+import io
 import tarfile
+import zlib
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.storage.data.tasks import task_limit_errors
+from reef.samples.service.records import TrainerRecords
+from reef.storage.data.local_tasks import task_limit_errors
+from reef.storage.data.tasks import TaskStoreReads, check_task_store_name
 
 #: The most tasks in one upload.
 MAX_TASKS_PER_UPLOAD = 1000
@@ -26,18 +34,52 @@ DEFAULT_MAX_TASK_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_UNPACKED_BYTES = 8 * 1024**3
 
 
-def unpack_task_archive(archive: Path, target: Path) -> tuple[Path, ...]:
+class LimitedGzipFile(gzip.GzipFile):
+    """The unpacked stream of a gzip file, of which no byte after the first ``max_bytes`` is read.
+
+    Values: ``path`` is a local file, and ``max_bytes`` an int from 0. ``read`` and ``seek`` are those of ``GzipFile``
+    for an end within ``max_bytes``, and raise ``ValueError`` before they unpack anything for a later end. A read names
+    its number of bytes. Purpose: ``unpack_task_archive`` gives it to ``tarfile``, which reads the headers of an
+    archive into memory. A small gzip file can unpack to far more than its size.
+    """
+
+    def __init__(self, path: Path, max_bytes: int) -> None:
+        super().__init__(path, "rb")
+        self.max_bytes = max_bytes
+
+    def check_end(self, end: int) -> None:
+        if end > self.max_bytes:
+            raise ValueError(
+                f"the archive unpacks to more than {self.max_bytes} bytes; "
+                "create larger tasks by reference to the task file store"
+            )
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            raise io.UnsupportedOperation("a limited stream is read by a number of bytes")
+        self.check_end(self.tell() + size)
+        return super().read(size)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        start = super().seek(0, io.SEEK_CUR) if whence == io.SEEK_CUR else 0
+        self.check_end(start + offset)
+        return super().seek(offset, whence)
+
+
+def unpack_task_archive(archive: Path, target: Path, *, max_unpacked_bytes: int | None = None) -> tuple[Path, ...]:
     """Unpack the tar.gz file ``archive`` into ``target`` and return its top-level task directories, in name order.
 
     Every entry is a regular file or a directory under a top-level directory whose name is a task name
     (``TASK_NAME_PATTERN``); a top-level file, a link, a device, an absolute path, a ``..`` component or another
     top-level name is refused with ``ValueError``, as is an archive of no task or of more than
-    ``MAX_TASKS_PER_UPLOAD`` tasks, of files that unpack to more than ``MAX_ARCHIVE_UNPACKED_BYTES``, and a task that
-    breaks a limit of ``reef.storage.data.tasks.task_limit_errors``.
+    ``MAX_TASKS_PER_UPLOAD`` tasks, one that unpacks to more than ``max_unpacked_bytes``
+    (``MAX_ARCHIVE_UNPACKED_BYTES`` without it), and a task that
+    breaks a limit of ``reef.storage.data.local_tasks.task_limit_errors``.
     Nothing is unpacked then.
     """
+    limit = MAX_ARCHIVE_UNPACKED_BYTES if max_unpacked_bytes is None else max_unpacked_bytes
     try:
-        with tarfile.open(archive, mode="r:gz") as tar:
+        with LimitedGzipFile(archive, limit) as unpacked, tarfile.open(fileobj=unpacked, mode="r:") as tar:
             members = tar.getmembers()
             tasks: dict[str, list[tuple[str, int | None]]] = {}
             for member in members:
@@ -60,17 +102,14 @@ def unpack_task_archive(archive: Path, target: Path) -> tuple[Path, ...]:
                     raise ValueError(f"{name!r} is not a task name: it must match {TASK_NAME_PATTERN.pattern}")
             if len(tasks) > MAX_TASKS_PER_UPLOAD:
                 raise ValueError(f"an upload holds at most {MAX_TASKS_PER_UPLOAD} tasks")
-            if sum(member.size for member in members if member.isfile()) > MAX_ARCHIVE_UNPACKED_BYTES:
-                raise ValueError(
-                    f"the archive unpacks to more than {MAX_ARCHIVE_UNPACKED_BYTES} bytes; "
-                    "create larger tasks by reference to the task file store"
-                )
+            # A sparse file takes less of the stream than of the disk.
+            unpacked.check_end(sum(member.size for member in members if member.isfile()))
             for name, entries in sorted(tasks.items()):
                 errors = task_limit_errors(entries)
                 if errors:
                     raise ValueError(f"task {name!r} breaks a limit: " + " ".join(error.message for error in errors))
             tar.extractall(target, filter="data")
-    except (tarfile.TarError, EOFError, OSError) as exc:
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
         raise ValueError(f"the body is not a gzip-compressed tar archive: {exc}") from exc
     return tuple(target / name for name in sorted(tasks))
 
@@ -93,6 +132,82 @@ def list_imported_tasks(dispatcher: Dispatcher, scenario: str) -> dict[str, Any]
                 "files_digest": task.digest,
                 "trained": bool(task.train_counts),
             }
-            for task in dispatcher.listed_imported_tasks(scenario)
+            for task in dispatcher.records.listed_imported_tasks(scenario)
         ],
     }
+
+
+@contextmanager
+def opened_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> Iterator[TaskStoreReads]:
+    """The task store ``name`` of ``scenario``, read from a session of the scenario's storage that closes when the
+    block ends; the scenario is not loaded. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
+    ``ValueError`` for an empty ``name``."""
+    if not name:
+        raise ValueError("name the task store, such as generated-tasks")
+    check_task_store_name(name)
+    if not dispatcher.scenarios.has(scenario):
+        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+    session = dispatcher.storage.open(scenario)
+    try:
+        yield session.tasks.open(name)
+    finally:
+        session.close()
+
+
+def read_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> dict[str, Any]:
+    """The generations and published tasks of the task store ``name`` of ``scenario``: ``{scenario, store,
+    generations, tasks}``. A generation is ``GenerationState.to_json``, in generation order; a task is
+    ``StoredTask.to_json``, in publication order. A store that holds nothing yet is empty."""
+    with opened_task_store(dispatcher, scenario, name) as store:
+        return {
+            "scenario": scenario,
+            "store": name,
+            "generations": [state.to_json() for state in store.generations()],
+            "tasks": [task.to_json() for task in store.tasks()],
+        }
+
+
+def read_task_store_documents(
+    dispatcher: Dispatcher, scenario: str, name: str, *, state: bool, prefix: str = ""
+) -> dict[str, Any]:
+    """The documents of the task store ``name`` of ``scenario`` whose keys start with ``prefix``, in increasing key
+    order: ``{scenario, store, documents}``, ``documents`` mapping each key to its text. ``state`` reads the state
+    documents (``S``) instead of the documents (``D``)."""
+    with opened_task_store(dispatcher, scenario, name) as store:
+        if state:
+            found = {key: store.state_document(key) for key in store.state_document_keys(prefix=prefix)}
+        else:
+            found = {key: document for key, document in store.documents().items() if key.startswith(prefix)}
+        documents = {key: found[key] for key in sorted(found) if found[key] is not None}
+        return {"scenario": scenario, "store": name, "documents": documents}
+
+
+#: The most record IDs that one read of ``read_trainer_records`` names.
+MAX_RECORD_READS = 100
+
+
+def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequence[str]) -> dict[str, Any]:
+    """The records ``record_ids`` of ``scenario`` as its trainers read them again (``TrainerRecords.read_many``): a
+    record of the scenario, else a record item of another scenario that it uses. ``{scenario, records}``, each record
+    as ``AgentRecord.to_json``, in the order of ``record_ids``, without the IDs that the scenario no longer holds. It
+    reads from a session of the scenario's storage and does not load the scenario. Raise ``ScenarioNotFoundError``
+    for an unknown scenario, and ``ValueError`` for no ID or more than ``MAX_RECORD_READS``."""
+    if not record_ids or len(record_ids) > MAX_RECORD_READS:
+        raise ValueError(f"name 1 to {MAX_RECORD_READS} record IDs")
+    if not dispatcher.scenarios.has(scenario):
+        raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+    session = dispatcher.storage.open(scenario)
+    try:
+        samples = dispatcher.storage.sample_store(scenario, session)
+        ids = list(dict.fromkeys(record_ids))
+        found = (
+            session.records.read_many(scenario, ids)
+            if samples is None
+            else TrainerRecords(session.records, samples).read_many(ids)
+        )
+        return {
+            "scenario": scenario,
+            "records": [found[record_id].to_json() for record_id in ids if record_id in found],
+        }
+    finally:
+        session.close()

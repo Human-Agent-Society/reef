@@ -8,9 +8,10 @@ For each step of ``PROMPTS_PER_STEP`` training prompts, in the order
               log-probs
     report  — the dataset's demonstration as the report's ``teacher_context`` against
               that sample's receipt
-    learn   — Reef's recipe batches the step's reports, runs one optimizer
-              step and publishes the weights; the loop blocks on that
-              snapshot, so the next step samples from the updated policy
+    learn   — a round of the recipe trains one job on the step's reports, one
+              optimizer step, and the next round serves the trained artifact;
+              the loop waits until it serves, so the next step samples from
+              the updated policy
 
 Every ``EVAL_EVERY`` steps, and before the first, the stage submits its step
 number to the task's judge, which scores the served model on both skills'
@@ -30,7 +31,7 @@ import skills
 
 TASK = json.loads((Path(__file__).with_name("task.json")).read_text())["task"]
 EPOCHS = int(os.environ.get("SDFT_EPOCHS", "2"))
-# MUST equal serve.yaml's training.config.global_batch_size.
+# MUST equal job_samples and global-batch-size in config.json, the config of the recipe's run.
 PROMPTS_PER_STEP = int(os.environ.get("SDFT_PROMPTS_PER_STEP", "32"))
 SEED = int(os.environ.get("SDFT_SEED", "42"))
 MAX_TOKENS = int(os.environ.get("SDFT_MAX_TOKENS", "2048"))
@@ -55,14 +56,12 @@ def main() -> None:
     if STEPS:
         schedule = schedule[:STEPS]
     client = skills.make_client()
-    # The inference routes serve only a scenario that exists: create it before the first model call.
-    client.post("/reef/scenarios", skills.SCENARIO, {"name": skills.SCENARIO})
     print(
         f"[{TASK}] {len(examples)} training prompts, {len(schedule)} steps of {PROMPTS_PER_STEP} "
         f"({EPOCHS} epochs, seed {SEED}); service {skills.SERVICE_URL}, scenario {skills.SCENARIO}",
         flush=True,
     )
-    steps_before = skills.wait_for_training(0, TRAIN_TIMEOUT_S)
+    serving = skills.wait_for_artifact(None, TRAIN_TIMEOUT_S)
     print(f"[{TASK} step 0] judge: {submit(0)}", flush=True)
     for step, prompt_indices in enumerate(schedule, start=1):
         started = time.time()
@@ -77,7 +76,7 @@ def main() -> None:
         sampled = time.time()
         for (_, demonstration), (_, receipt, _) in zip(wave, outputs, strict=True):
             client.report(skills.SCENARIO, {"references": [receipt], "metadata": {"teacher_context": demonstration}})
-        trained = skills.wait_for_training(steps_before + step, TRAIN_TIMEOUT_S)
+        serving = skills.wait_for_artifact(serving, TRAIN_TIMEOUT_S)
         finished = time.time()
         print(
             json.dumps(
@@ -85,7 +84,7 @@ def main() -> None:
                     "task": TASK,
                     "step": step,
                     "steps": len(schedule),
-                    "training_steps": trained,
+                    "artifact_id": serving,
                     "mean_completion_tokens": sum(tokens for _, _, tokens in outputs) / len(outputs),
                     "truncated": sum(1 for _, _, tokens in outputs if tokens >= MAX_TOKENS),
                     "sample_s": round(sampled - started, 1),

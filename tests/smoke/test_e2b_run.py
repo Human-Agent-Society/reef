@@ -13,16 +13,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from reef.evaluation.harness import TaskEvaluationWorker, TaskScorer
-from reef.evaluation.harness.runner import TaskRun
+from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b import E2BExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
 from reef.execution.sandbox.process import ProgramTimeoutError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_E2B") != "1", reason="opt-in paid E2B/OpenRouter test")
 
@@ -90,7 +91,7 @@ def model_endpoint():
 @pytest.mark.parametrize("adapter,api", [("pi", "openai"), ("codex", "responses")])
 def test_real_agent_rollout_through_generic_executor(adapter, api, model_endpoint, tmp_path):
     descriptor = get_adapter(adapter)
-    configured = build_executor({"executor": "e2b", "sandbox": {"forward_ports": [model_endpoint]}})
+    configured = build_executor({"provider": "e2b", "forward_ports": [model_endpoint]})
     executor, _ = configured.for_program(AdapterProgram(descriptor))
     binding = ModelBinding(
         base_url=f"http://127.0.0.1:{model_endpoint}",
@@ -115,7 +116,7 @@ def test_real_agent_rollout_through_generic_executor(adapter, api, model_endpoin
 
 
 def test_remote_inputs_are_readonly_and_timeout_retires_children(tmp_path):
-    executor, _ = build_executor({"executor": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
+    executor, _ = build_executor({"provider": "e2b"}).for_program(AdapterProgram(get_adapter("pi")))
     assert isinstance(executor, E2BExecutor)
     session = replace(executor, binary="python3", timeout_s=90).open()
     root = tmp_path / "rollout"
@@ -168,7 +169,7 @@ def test_the_evaluation_worker_scores_a_real_remote_rollout(model_endpoint, tmp_
     """The harness backend's evaluation rollouts and the rollouts a method scores with ``tools.evaluate`` run
     through this same worker."""
     descriptor = get_adapter("pi")
-    configured = build_executor({"executor": "e2b", "sandbox": {"forward_ports": [model_endpoint]}})
+    configured = build_executor({"provider": "e2b", "forward_ports": [model_endpoint]})
     executor, _ = configured.for_program(AdapterProgram(descriptor))
     binding = ModelBinding(
         base_url=f"http://127.0.0.1:{model_endpoint}",
@@ -183,4 +184,4 @@ def test_the_evaluation_worker_scores_a_real_remote_rollout(model_endpoint, tmp_
     scored = worker.run(TaskRun(bound_files(binding, "pi"), task, record_dir), ModelBindings(binding))
     assert scored.score.value == 1.0 and scored.failure is None
     assert scored.reply is not None and "REEF_E2B_OK" in scored.reply
-    assert (record_dir / "rollout.json").is_file()
+    assert (record_dir / "run.json").is_file()

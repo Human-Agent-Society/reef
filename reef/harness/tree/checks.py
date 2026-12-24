@@ -62,7 +62,12 @@ SECRET_TEXT = re.compile(
     r"|gho_[A-Za-z0-9]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    # The whole key block. The search for its end stops at the next key, so that a text of many first lines takes
+    # no quadratic time. When the end is cut off: the headers and the lines of the key, each a line of its own.
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"|(?:(?:\\[nr]|\s)+(?:(?:Proc-Type|DEK-Info):[^\\\r\n]*|[A-Za-z0-9+/=]{40,})"
+    r"|(?:\\[nr]|[\r\n])+[ \t]*[A-Za-z0-9+/=]+[ \t]*(?=\\[nr]|[\r\n\"'`]|\Z))*))"
 )
 #: Instruction-override shapes in recorded traffic: the phrasings that tell a
 #: reader to drop its instructions, a forged system message, and chat-template
@@ -130,7 +135,7 @@ def reject_inline_secret(data: Any, path: str) -> None:
     A tree persists verbatim in every git snapshot that holds it. No render path needs a
     credential in the tree - the served model binds through
     ``reef.upstream_api_key`` and is injected at run render, method
-    models declare ``evolution.models.<name>.api_key_env`` - so a secret
+    models declare ``harness.models.<name>.api_key_env`` - so a secret
     field here has no consumer and only a leak to persist. The name match
     (singular, plural, string or string list value) detects common inline
     credentials; all supported channels keep credentials out of the tree.
@@ -143,7 +148,7 @@ def reject_inline_secret(data: Any, path: str) -> None:
                 raise ValueError(
                     f"config field {where!r} carries an inline credential; the harness tree "
                     "never holds secrets: set reef.upstream_api_key for the served model or "
-                    "evolution.models.<name>.api_key_env for method models"
+                    "harness.models.<name>.api_key_env for method models"
                 )
             reject_inline_secret(value, where)
     elif isinstance(data, (list, tuple)):
@@ -207,7 +212,7 @@ def reject_secret_shaped_text(text: str, where: str) -> None:
         raise ValueError(
             f"{where} carries an inline credential; the harness tree never holds secrets: "
             "set reef.upstream_api_key for the served model or "
-            "evolution.models.<name>.api_key_env for method models"
+            "harness.models.<name>.api_key_env for method models"
         )
 
 

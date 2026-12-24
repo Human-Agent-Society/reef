@@ -9,10 +9,17 @@ from argparse import Namespace
 
 
 class SlimeArguments(Namespace):
-    """Slime's namespace with explicit Reef adapter inputs and derived hooks."""
+    """Slime's namespace with explicit Reef adapter inputs and derived hooks.
+
+    use_dynamic_batch_size is a bool. A partial namespace defaults it to
+    True. Fixed batching requires micro_batch_size to be a positive int.
+    Dynamic batching does not use micro_batch_size for step admission.
+    """
 
     num_rollout: int
     global_batch_size: int
+    micro_batch_size: int
+    use_dynamic_batch_size: bool = True
     save_hf: str
     save: str
     compute_advantages_and_returns: bool
@@ -34,7 +41,8 @@ class SlimeArguments(Namespace):
     num_critic_only_steps: int
     critic_lr: float | None
     lr: float
-    hf_checkpoint: str
+    # None for a deployment that names no model: each job's driver adds the model of its scenario.
+    hf_checkpoint: str | None
     # The chat template arguments with which the component renders a recorded trajectory, as serving renders it.
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
@@ -50,6 +58,8 @@ class SlimeArguments(Namespace):
     no_save_optim: bool = False
     # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
+    keep_old_actor: bool = False
+    ref_update_interval: int | None = None
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
@@ -66,7 +76,7 @@ class SlimeArguments(Namespace):
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
     train_env_vars: dict[str, str]
     advantage_estimator: str
-    # Slime's native options that a task job reads (reef.train.slime_backend.harbor_rollouts).
+    # Slime's native options that a task job reads (reef.train.slime_backend.rollouts).
     rewards_normalization: bool
     n_samples_per_prompt: int
     rollout_batch_size: int
@@ -84,6 +94,10 @@ class SlimeArguments(Namespace):
     rollout_top_p: float
     rollout_top_k: int
     rollout_max_response_len: int | None
+    # The prompt and response tokens of one rollout call together, or None for the engines' own context.
+    rollout_max_context_len: int | None
+    # The engines' context length that the deployment sets, or None for the model's own.
+    sglang_context_length: int | None
     sglang_router_ip: str
     sglang_router_port: int
     reef_rollout_tensor_dtypes: dict[str, str]
@@ -97,9 +111,17 @@ class SlimeArguments(Namespace):
     loss_type: str
     custom_megatron_before_train_step_hook_path: str | None = None
     reef_chained_before_train_step_hook_path: str | None = None
-    reef_configured_advantage_estimator: str | None = None
     reef_learning_rate_schedule_state: dict[str, object] | None = None
     decoupled_lr: float | None = None
     reef_chained_megatron_init_path: str | None = None
     reef_chained_critic_args_hook_path: str | None = None
     reef_chained_model_provider_path: str | None = None
+
+    def __init__(self, **values: object) -> None:
+        super().__init__(**values)
+        if type(self.use_dynamic_batch_size) is not bool:
+            raise ValueError("use_dynamic_batch_size must be a bool.")
+        if not self.use_dynamic_batch_size:
+            size = values.get("micro_batch_size")
+            if type(size) is not int or size < 1:
+                raise ValueError("Fixed batching needs a positive micro_batch_size.")

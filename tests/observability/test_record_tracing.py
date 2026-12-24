@@ -7,24 +7,28 @@ import time
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
+from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
-from reef.api.streaming import stream_record
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
-from reef.core import AgentRecord, RequestType
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.parsing import service_config_from_mapping
+from reef.control.assembly import assemble_dispatcher
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
-from reef.deploy.service_config import service_config_from_mapping
-from reef.observability import TracingSettings, build_record_observer
+from reef.inference.api.streaming import stream_record
+from reef.observability.factory import build_record_observer
+from reef.observability.tracing import TracingSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver
+from reef.storage.scenario.observer import RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------
 
@@ -33,19 +37,27 @@ from reef.storage.sql.sqlite import SQLiteScenarioStorage
 def test_tracing_settings_defaults_to_disabled_and_rejects_unknown_settings() -> None:
     assert TracingSettings.from_mapping(None) == TracingSettings()
     assert TracingSettings.from_mapping({}).enabled is False
-    with pytest.raises(ValueError, match=r"unknown observability\.tracing settings: exporter"):
+    with pytest.raises(ValueError, match=r"observability\.tracing does not take exporter; it takes"):
         TracingSettings.from_mapping({"enabled": True, "exporter": "jaeger"})
     with pytest.raises(ValueError, match="headers must map header names to strings"):
         TracingSettings.from_mapping({"headers": {"Authorization": 1}})
     with pytest.raises(ValueError, match="endpoint must be a non-empty string"):
         TracingSettings.from_mapping({"endpoint": " "})
-    with pytest.raises(ValueError, match="must be a mapping"):
+    with pytest.raises(ValueError, match="must be an object"):
         TracingSettings.from_mapping("http://localhost:4318")
     with pytest.raises(ValueError, match=r"set observability\.tracing\.authorization"):
         TracingSettings.from_mapping({"headers": {"authorization": "Basic abc"}})
     # The constructor checks the same conditions as the section reader.
-    with pytest.raises(ValueError, match="service_name must be a non-empty string"):
+    with pytest.raises(ValueError, match="service-name must be a non-empty string"):
         TracingSettings(service_name=" ")
+
+
+@pytest.mark.unit
+def test_tracing_settings_take_both_spellings_and_keep_the_header_names() -> None:
+    config = TracingSettings.from_mapping({"service-name": "reef-prod", "headers": {"x-team": "ml", "x_team": "a"}})
+    assert (config.service_name, config.headers) == ("reef-prod", {"x-team": "ml", "x_team": "a"})
+    with pytest.raises(ValueError, match=r"observability\.tracing names service-name twice, in both spellings"):
+        TracingSettings.from_mapping({"service-name": "a", "service_name": "b"})
 
 
 @pytest.mark.unit
@@ -91,10 +103,10 @@ def test_tracing_settings_parses_every_setting() -> None:
 @pytest.mark.unit
 def test_service_config_carries_the_tracing_section() -> None:
     settings = service_config_from_mapping(
-        {"reef": {"recipe": "recipe"}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
+        {"reef": {}, "observability": {"tracing": {"enabled": True, "endpoint": "http://c:4318"}}}
     )
     assert settings.tracing_config == {"enabled": True, "endpoint": "http://c:4318"}
-    assert service_config_from_mapping({"reef": {"recipe": "recipe"}}).tracing_config == {}
+    assert service_config_from_mapping({"reef": {}}).tracing_config == {}
 
 
 @pytest.mark.unit
@@ -137,13 +149,12 @@ def test_enabled_tracing_builds_the_opentelemetry_observer() -> None:
 @pytest.mark.unit
 def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer, exporter = observer_and_exporter()
-    from reef.observability.open_telemetry import record_span_context
-
     item = AgentRecord.create(
         scenario="math",
         request_type=RequestType.INFERENCE,
         payload={
             "model": "qwen",
+            "system": "be brief",
             "messages": [{"role": "user", "content": "2+2?"}],
             "artifact_id": "artifact-3",
             "metadata": {"tags": ["eval", "smoke"]},
@@ -161,9 +172,9 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer.record_accepted(item)
     span = finished_spans(observer, exporter)["chat qwen"]
 
-    expected = record_span_context("math", "i1")
-    assert span.context.trace_id == expected.trace_id
-    assert span.context.span_id == expected.span_id
+    # Literal IDs: a report that a later process or release records joins this trace.
+    assert span.context.trace_id == 0x62AB298D25D6F809E3C1DC678E10C866
+    assert span.context.span_id == 0x161FDF4BF6304C74
     assert span.parent is None
     assert span.kind.name == "CLIENT"
     assert span.start_time == span.end_time == 1_700_000_000_500_000_000
@@ -182,7 +193,7 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
         "gen_ai.usage.input_tokens": 7,
         "gen_ai.usage.output_tokens": 1,
         "gen_ai.response.finish_reasons": ("stop",),
-        "gen_ai.input.messages": '[{"content": "2+2?", "role": "user"}]',
+        "gen_ai.input.messages": '[{"content": "be brief", "role": "system"}, {"content": "2+2?", "role": "user"}]',
         "gen_ai.output.messages": '[{"content": "4", "role": "assistant"}]',
     }
 
@@ -264,41 +275,18 @@ def test_captured_usage_takes_precedence_over_stream_body() -> None:
 
 
 @pytest.mark.unit
-def test_spans_carry_the_exchange_and_feedback_text() -> None:
-    observer, exporter = observer_and_exporter()
-    observer.record_accepted(
-        token_inference(
-            "i1",
-            model="qwen",
-            system="be brief",
-            messages=[{"role": "user", "content": "hi"}],
-            response={"choices": [{"message": {"role": "assistant", "content": "hello"}}]},
-        )
-    )
-    observer.record_accepted(report("r1", "i1", feedback={"note": "good"}))
-    spans = finished_spans(observer, exporter)
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.input.messages"]) == [
-        {"role": "system", "content": "be brief"},
-        {"role": "user", "content": "hi"},
-    ]
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.output.messages"]) == [
-        {"role": "assistant", "content": "hello"}
-    ]
-    assert json.loads(spans["feedback"].attributes["reef.feedback"]) == {"note": "good"}
-
-
-@pytest.mark.unit
 def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import record_span_context
 
-    observer.record_accepted(token_inference("i1", model="qwen"))
+    observer.record_accepted(token_inference("i1", model="qwen", messages=[{"role": "user", "content": "hi"}]))
     observer.record_accepted(token_inference("i2", model="qwen"))
     observer.record_accepted(report("r1", "i1", "i2", score=0.25, feedback="secret transcript"))
-    observer.record_accepted(report("r2"))
+    observer.record_accepted(report("r2", feedback={"note": "good"}))
     observer.close()
     spans = {span.attributes["reef.agent_record_id"]: span for span in exporter.get_finished_spans()}
 
+    assert json.loads(spans["i1"].attributes["gen_ai.input.messages"]) == [{"role": "user", "content": "hi"}]
     scored = spans["r1"]
     first = record_span_context("math", "i1")
     assert scored.name == "feedback"
@@ -313,6 +301,7 @@ def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     unreferenced = spans["r2"]
     assert unreferenced.parent is None
     assert unreferenced.context.trace_id == record_span_context("math", "r2").trace_id
+    assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
 
 
 @pytest.mark.unit
@@ -399,11 +388,10 @@ class _FailingObserver(_CapturingObserver):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
-def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
-    tmp_path, observer_type
-) -> None:
+def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
     observer = observer_type()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer)
+    second = _CapturingObserver()
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(observer, second))
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -431,30 +419,41 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     assert [commit.commit_number for commit in observer.committed] == [1]
     assert observer.committed[0].consumed_ids == frozenset({"i1", "r1"})
     assert observer.closed
+    assert second.accepted == observer.accepted
+    assert second.committed == [recorded]
+    assert second.closed
+
+
+@pytest.mark.unit
+def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_path) -> None:
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(_CapturingObserver(),))
+    store = storage.open("math")
+    try:
+        store.records.append_many([conversation("first", 1), conversation("last", 2)])
+        assert store.records.trajectory("math", "last") == ("first", "last")
+    finally:
+        store.close()
+        storage.close()
 
 
 @pytest.mark.unit
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
-    dispatcher = Dispatcher(
-        TestPolicyRecipe(),
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
-        scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records", observers=(observer,)),
         coordination=memory_coordination(),
-    )
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    ).start()
     try:
-        served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(report("r1", "i1"))
-        for _ in range(5000):
-            if finished_jobs(dispatcher):
-                break
-            time.sleep(0.001)
-        assert finished_jobs(dispatcher) == 1
+        served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
+        wait_until(lambda: finished_jobs(dispatcher) == 1, message="the job did not finish")
     finally:
         dispatcher.close()
 
@@ -466,3 +465,101 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         ("math", 3, frozenset()),
     ]
     assert observer.closed
+
+
+@pytest.mark.unit
+def test_large_commit_emits_spans_off_lock_without_drops() -> None:
+    import threading
+
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+
+    export_started = threading.Event()
+    release_export = threading.Event()
+
+    class BlockingExporter(InMemorySpanExporter):
+        def export(self, spans):
+            export_started.set()
+            release_export.wait(timeout=5)
+            return super().export(spans)
+
+    exporter = BlockingExporter()
+    observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=5000,
+        high_water_offset=0,
+        consumed_ids=frozenset(f"r-{index}" for index in range(5000)),
+        recorded_at=1_700_000_000.0,
+    )
+    started = time.monotonic()
+    observer.record_committed(commit)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.2
+    assert observer.dropped_events == 0
+    release_export.set()
+    observer.close()
+    assert len(exporter.get_finished_spans()) == 5001
+
+
+@pytest.mark.unit
+def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from reef.observability import open_telemetry
+
+    real_loads = json.loads
+    load_calls = 0
+
+    def counting_loads(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(open_telemetry.json, "loads", counting_loads)
+    chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
+    chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
+    chunks.append("data: [DONE]\n\n")
+    usage = open_telemetry.stream_token_usage("".join(chunks))
+    assert usage == {"input_tokens": 42, "output_tokens": 17}
+    assert load_calls <= 2
+
+
+@pytest.mark.unit
+def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
+    import threading
+
+    observer, _ = observer_and_exporter()
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=1,
+        high_water_offset=0,
+        consumed_ids=frozenset(),
+        recorded_at=1_700_000_000.0,
+    )
+    observer.record_committed(commit)
+    observer.flush()
+    closer = threading.Thread(target=observer.close)
+    put_nowait = observer.pending.put_nowait
+
+    def close_before_the_put(event) -> None:
+        # A close that starts after the closed check and before the put.
+        closer.start()
+        closer.join(timeout=0.3)
+        put_nowait(event)
+
+    observer.pending.put_nowait = close_before_the_put
+    observer.record_committed(commit)
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    # The worker took the event before it stopped, so a flush has nothing to wait for.
+    assert observer.pending.unfinished_tasks == 0

@@ -33,7 +33,7 @@ class EvaluationSettings(Settings):
     are plugin settings (a ``package.module:Class`` reference, or a mapping
     with ``module`` and ``config``); the harness training component requires a scorer unless
     ``policy`` is ``none``. ``policy`` is one of ``POLICIES`` and ``statistic`` one of
-    ``STATISTICS``. ``min_margin`` ≥ 0, ``floor_score`` > 0 and
+    ``STATISTICS``. ``min_scored_share`` is from 0 to 1. ``min_margin`` ≥ 0, ``floor_score`` > 0 and
     ``task_timeout_s`` > 0 are finite numbers, ``repeats`` ≥ 1, and every
     count ≥ 0. ``collector`` needs ``collect_failures``. ``agent_host`` is a
     non-empty host name or address: an agent that plays a Harbor task in the
@@ -82,6 +82,14 @@ class EvaluationSettings(Settings):
         ),
     )
     floor_score: float = config_option(1.0, help="The score every floor run must reach. It must be positive.")
+    min_scored_share: float = config_option(
+        0.0,
+        help=(
+            "The least share of runs that must have a score, from 0 to 1: of each task's runs for floor, and of "
+            "the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit. "
+            "A job whose evaluation class is no floor or compare policy fails its check with a share above 0."
+        ),
+    )
     repeats: int = config_option(1, help="The runs per task and tree.")
     task_timeout_s: float = config_option(600.0, help="The seconds one task run may take.")
     agent_host: str = config_option(
@@ -136,6 +144,7 @@ class EvaluationSettings(Settings):
         for label, number in (
             ("min_margin", self.min_margin),
             ("floor_score", self.floor_score),
+            ("min_scored_share", self.min_scored_share),
             ("task_timeout_s", self.task_timeout_s),
         ):
             if not math.isfinite(number):
@@ -144,6 +153,8 @@ class EvaluationSettings(Settings):
             raise ValueError("evaluation.min_margin must be at least 0")
         if self.floor_score <= 0:
             raise ValueError("evaluation.floor_score must be positive")
+        if not 0 <= self.min_scored_share <= 1:
+            raise ValueError("evaluation.min_scored_share must be from 0 to 1")
         if self.repeats < 1:
             raise ValueError("evaluation.repeats must be at least 1")
         if self.task_timeout_s <= 0:

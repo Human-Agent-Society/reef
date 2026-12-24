@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from harbor.environments.base import BaseEnvironment, ExecResult
 
-from reef.execution.sandbox.e2b import E2BExecutor, E2BSession
+from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.environment import ExecutorEnvironment, run_sync
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
 

@@ -6,7 +6,7 @@ import functools
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
-from reef.core.reports.base import JSON_SCHEMA_DIALECT, Report, ReportValidationError
+from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 
 __all__ = ["AnyComponentReport", "any_component_report", "shared_report_type"]
 
@@ -76,4 +76,6 @@ def shared_report_type(report_types: Iterable[type[Report] | None]) -> type[Repo
         return None
     if len(declared) == 1:
         return declared[0]
-    return any_component_report(tuple(declared))
+    # The cache hashes the report classes themselves. Each class is an instance of type.
+    key: tuple[type, ...] = tuple(declared)
+    return any_component_report(key)

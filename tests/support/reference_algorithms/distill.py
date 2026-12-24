@@ -7,7 +7,7 @@ every response position, the divergence over the full vocabulary between
 the teacher's next-token distribution and the student's; the per-sample
 mean over the trained tokens; and the truncated importance-sampling weight.
 ``tests/slime_backend/test_distill_parity.py`` pins the tensor code in
-``reef/train/slime_backend/distill/divergence.py`` to it.
+``reef/train/slime_backend/objectives/distill/divergence.py`` to it.
 """
 
 from __future__ import annotations
@@ -62,9 +62,3 @@ def sequence_importance_weight(
     ]
     trained = sum(loss_mask)
     return sum(ratio * mask for ratio, mask in zip(ratios, loss_mask, strict=True)) / max(trained, 1)
-
-
-def sample_loss(per_token: Sequence[float], loss_mask: Sequence[int], weight: float = 1.0) -> float:
-    """The reference's per-sample loss: the masked mean token divergence scaled by the sample's weight."""
-    trained = sum(loss_mask)
-    return weight * sum(value * mask for value, mask in zip(per_token, loss_mask, strict=True)) / max(trained, 1)

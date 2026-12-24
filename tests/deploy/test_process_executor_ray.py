@@ -12,9 +12,11 @@ import urllib.request
 import pytest
 
 from reef.deploy.execution import validate_processes
-from reef.deploy.orchestrator import _Stack
+from reef.deploy.inference import free_loopback_port
 from reef.deploy.process import RayProcessWorker
-from reef.execution.executor import Executor, ExecutorFailedError, ExecutorLaunch, WorkerSpec
+from reef.deploy.stack import _Stack
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.failure import ExecutorFailedError
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 
@@ -29,12 +31,6 @@ def ray_cluster():
         yield ray
     finally:
         ray.shutdown()
-
-
-def _port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 @pytest.mark.parametrize("owned", [True, False])
@@ -85,7 +81,8 @@ def test_ray_idle_worker_death_fails_busy_peer_without_retries(ray_cluster, owne
 
 @pytest.mark.parametrize("backend", ["ray", "auto"])
 def test_ray_service_publishes_address_and_passes_it_to_local_consumer(tmp_path, ray_cluster, backend):
-    port = _port()
+    # http.server binds the port itself on a Ray worker, so the port comes from outside the ephemeral ports.
+    port = free_loopback_port(0)
     output = tmp_path / "seen-url"
     config = {
         "processes": [
@@ -129,7 +126,8 @@ def test_ray_service_publishes_address_and_passes_it_to_local_consumer(tmp_path,
 
 
 def test_killing_ray_owner_retires_its_service_process_group(tmp_path, ray_cluster):
-    port = _port()
+    # http.server binds the port itself on a Ray worker, so the port comes from outside the ephemeral ports.
+    port = free_loopback_port(0)
     service = {
         "name": "prm",
         "command": [sys.executable, "-m", "http.server", str(port)],

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import time
 import urllib.error
@@ -11,24 +10,21 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import aiohttp
 import pytest
 from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.evaluation import PolicyModel
-from reef.core.served_models import ServedArtifact
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation import artifact_endpoint
-from reef.evaluation.artifact_endpoint import CLOSED_ERROR, ArtifactEndpoint, ProviderCooldowns, refusal_limit
+from reef.evaluation.service import artifact_endpoint, artifact_endpoint_server
+from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
+from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
-from reef.inference.interfaces import (
-    REQUEST_SESSION_KEY,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
-    InferenceStream,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 
 
 class RefusingHandler(InferenceHandler):
@@ -93,12 +89,14 @@ class EngineHandler(InferenceHandler):
     def __init__(self) -> None:
         self.bodies: list[dict[str, Any]] = []
         self.session_keys: list[str | None] = []
+        self.configs: list[Mapping[str, Any]] = []
 
     def request_payload(self, payload: Mapping[str, Any], *, serving_config: Mapping[str, Any]) -> dict[str, Any]:
-        return {**payload, "temperature": 0.2}
+        return {**payload, "temperature": 0.2, **serving_config}
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.bodies.append(payload)
+        self.configs.append(artifact.serving_config)
         self.session_keys.append(REQUEST_SESSION_KEY.get())
         return {"artifact_id": artifact.artifact_id}
 
@@ -130,6 +128,26 @@ def test_a_call_reaches_an_engine_that_another_process_started_with_the_engines_
         chat = {"model": "from-the-agent", "messages": [{"role": "user", "content": "ok"}]}
         assert call(endpoint.url, "/v1/chat/completions", chat) == (200, {"artifact_id": "artifact:r7"})
     assert runtime.engine.bodies == [{**chat, "model": "engine-model", "temperature": 0.2}]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("remote", [False, True])
+def test_evaluation_applies_the_request_policy_before_addressing_the_engine(remote: bool) -> None:
+    runtime = StartedElsewhereRuntime() if remote else Runtime(any_artifact=True)
+    if not remote:
+        runtime.handler = EngineHandler()
+    served = ServedArtifact("artifact:r7", "https://engine.invalid", "engine-model") if remote else None
+    artifact = Artifact(
+        SnapshotRef(revision="storage:checkpoint", parent_revision=None), None, artifact_id="artifact:r7"
+    )
+    policy = {"top_p": 0.95, "temperature": 1, "reasoning_effort": "high"}
+    body = {"model": "agent", "top_p": 1}
+    with ArtifactEndpoint(runtime, artifact, served, serving_config=policy) as endpoint:
+        assert call(endpoint.url, "/v1/chat/completions", body) == (200, {"artifact_id": "artifact:r7"})
+    handler = runtime.engine if remote else runtime.handler
+    assert handler.bodies == [{"model": "engine-model" if remote else "agent", **policy}]
+    assert handler.configs == [policy]
+    assert body == {"model": "agent", "top_p": 1}
 
 
 @pytest.mark.unit
@@ -185,6 +203,11 @@ def test_the_endpoint_answers_every_call_from_its_artifact_and_maps_each_failure
             {"artifact_id": "artifact:r7", "path": "/v1/chat/completions"},
         )
         assert call(endpoint.url, "/v1/embeddings", chat)[0] == 404
+        # The Anthropic SDK posts /v1/messages?beta=true: the route is the path without its query.
+        assert call(endpoint.url, "/v1/messages?beta=true", chat) == (
+            200,
+            {"artifact_id": "artifact:r7", "path": "/v1/messages"},
+        )
         assert call(endpoint.url, "/v1/chat/completions", [1, 2])[0] == 400
         assert call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "bad"}]})[0] == 422
         status, body = call(endpoint.url, "/v1/chat/completions", {"messages": [{"content": "?"}]})
@@ -280,10 +303,12 @@ def test_a_call_that_a_rate_limit_refused_is_sent_again_unchanged_until_it_is_an
         # A payment refusal is not sent again, also when an intermediary added a wait; the wait reaches the agent.
         (refused(402, limit=UpstreamLimit.PAYMENT, retry_after_seconds=5.0), 402, "payment_required", 5),
         (refused(429, limit=UpstreamLimit.PAYMENT), 429, "payment_required", None),
-        # An older handler's 402 that names no limit requires payment; its 403 names none.
+        # An older handler's 402 that names no limit requires payment, and its 401 refuses access. Only the handler
+        # that read a 403's body names its limit.
         (refused(402), 402, "payment_required", None),
+        (refused(401), 401, "access_denied", None),
         (refused(403), 403, None, None),
-        (refused(401), 401, None, None),
+        (refused(403, limit=UpstreamLimit.ACCESS), 403, "access_denied", None),
         # A 500 keeps the provider's wait in its body, but no Retry-After header tells the agent to wait.
         (refused(500, retry_after_seconds=7.0), 500, None, 7),
         # A limit on a status that names none is no limit.
@@ -297,7 +322,9 @@ def test_no_other_failure_is_sent_again_and_a_refusal_keeps_its_status_limit_and
     runtime, handler = scripted(failure, REPLY)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         answer_status, body, retry_after = answered(endpoint.url, CHAT)
-    header = None if wait_seconds is None or status not in artifact_endpoint.REFUSAL_STATUSES else str(wait_seconds)
+    header = (
+        None if wait_seconds is None or status not in artifact_endpoint_server.REFUSAL_STATUSES else str(wait_seconds)
+    )
     assert (answer_status, body["error"].get("code"), retry_after) == (status, code, header)
     assert body["error"].get("retry_after_seconds") == wait_seconds
     assert len(handler.payloads) == 1
@@ -312,8 +339,6 @@ def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
     monkeypatch: pytest.MonkeyPatch, failure_kind: str
 ) -> None:
     from http.client import IncompleteRead
-
-    import aiohttp
 
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     failures: dict[str, BaseException] = {
@@ -349,8 +374,6 @@ def test_transient_upstream_and_eof_errors_retry_with_backoff_and_recover(
 def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
     monkeypatch: pytest.MonkeyPatch, failure_kind: str, expected_status: int, expected_wait: int | None
 ) -> None:
-    import aiohttp
-
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
     failures: dict[str, BaseException] = {
         "502": refused(502),
@@ -371,8 +394,6 @@ def test_transient_errors_surface_clear_error_when_retry_budget_is_exhausted(
 
 @pytest.mark.unit
 def test_a_streaming_call_retries_when_first_chunk_hits_unexpected_eof(monkeypatch: pytest.MonkeyPatch) -> None:
-    import aiohttp
-
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
 
     class FailingFirstChunkHandler(StreamingHandler):
@@ -474,7 +495,6 @@ def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monk
 def test_malformed_2xx_and_non_disconnect_client_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     import ssl
 
-    import aiohttp
     from aiohttp.client_reqrep import ConnectionKey
 
     monkeypatch.setattr(artifact_endpoint, "TRANSIENT_FIRST_WAIT_SECONDS", 0.01)
@@ -525,8 +545,8 @@ def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.
 
 @pytest.mark.unit
 def test_opened_stream_prefetch_preserves_stream_object_and_recording_fields() -> None:
-    from reef.evaluation.artifact_endpoint import OpenedStream
-    from reef.inference.interfaces import InferenceAdmissionHandle
+    from reef.evaluation.service.artifact_endpoint_server import OpenedStream
+    from reef.inference.types import InferenceAdmissionHandle
 
     async def non_empty() -> object:
         yield b"first"
@@ -661,6 +681,21 @@ def test_a_streaming_agent_gets_one_stream_after_its_call_was_sent_again(short_w
 
 
 @pytest.mark.unit
+def test_a_handler_that_fails_without_a_status_gives_a_502_that_the_capture_keeps() -> None:
+    runtime, _ = scripted(OSError("the host is unreachable"))
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        proxy = CaptureProxy(endpoint.url, "s", is_unrecorded=True)
+        proxy.start()
+        try:
+            status, _ = call(f"http://127.0.0.1:{proxy.port}", "/v1/chat/completions", CHAT)
+            turns = proxy.drain()
+        finally:
+            proxy.stop()
+    # The capture keeps the failure, so the rollout counts it as a failure of the inference service.
+    assert (status, [turn["status"] for turn in turns]) == (502, [502])
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(("provider_wait", "held_seconds"), [(600.0, range(590, 601)), (None, range(10, 31))])
 def test_a_rate_limit_holds_the_calls_to_its_model_route_and_no_other(monkeypatch, provider_wait, held_seconds):
     # The last try's refusal holds the route for the provider's wait, or for a backoff of 15 to 30 s without one.
@@ -746,9 +781,12 @@ def test_a_call_that_its_route_holds_ends_with_its_rollout_and_sends_nothing(end
         (402, {"error": {"code": 402, "message": "refused"}}, UpstreamLimit.PAYMENT),
         (502, {"error": {"message": "the runtime could not answer from the artifact"}}, None),
         (503, {"error": {"code": "rate_limit"}}, None),
-        # Only a 403 with the code is a spending cap.
+        # A 403 names a limit only by its code. A 401 refuses access.
         (403, {"error": {"code": "payment_required"}}, UpstreamLimit.PAYMENT),
+        (403, {"error": {"code": "access_denied"}}, UpstreamLimit.ACCESS),
         (403, {"error": {"message": "Forbidden"}}, None),
+        (401, {"error": {"message": "invalid key"}}, UpstreamLimit.ACCESS),
+        (401, None, UpstreamLimit.ACCESS),
         # A 200 answer is no refusal, whatever error code its body holds.
         (200, {"choices": [], "error": {"code": "payment_required"}}, None),
         (200, {"error": {"code": "rate_limit"}}, None),
@@ -858,7 +896,6 @@ def test_a_route_wait_keeps_no_handler_alive() -> None:
     cooldowns.hold(handler, "a", time.monotonic() + 600)
     assert cooldowns.resume_at(handler, "a") > time.monotonic()
     del handler
-    gc.collect()
     assert retired() is None
     # A new handler gets no wait of the dead one, also with its id, and the next refusal drops the dead route.
     assert cooldowns.resume_at(ScriptedHandler(REPLY), "a") == 0.0
@@ -1032,3 +1069,31 @@ def test_an_endpoint_with_log_probs_streams_and_the_capture_adds_up_the_token_id
     assert response["choices"][0]["token_ids"] == [11, 12]
     assert [entry["token"] for entry in response["choices"][0]["logprobs"]["content"]] == ["fi", "ve"]
     assert response["choices"][0]["message"]["content"] == "five"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "header_lines",
+    [
+        b"Content-Length: abc\r\n",
+        b"Content-Length: -1\r\n",
+        b"Content-Length: 2\r\nContent-Length: 2\r\n",
+    ],
+    ids=["non-numeric", "negative", "duplicate"],
+)
+def test_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
+    import socket
+    from urllib.parse import urlsplit
+
+    runtime = Runtime(any_artifact=True)
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        parsed = urlsplit(endpoint.url)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
+            response = b""
+            while chunk := sock.recv(4096):
+                response += chunk
+    status_line = response.split(b"\r\n", 1)[0]
+    assert b" 400 " in status_line, f"unexpected response: {response!r}"
+    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]

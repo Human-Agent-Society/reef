@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Choose whether a pull request runs the installed-wheel contracts.
+
+The package job always builds the wheel, checks its metadata and dependency boundaries, imports it and starts it. The
+installed-wheel contracts (``tests/packaging/wheel-tests.txt``) also run tests against the installed wheel. They find
+three faults that the source suite cannot find:
+
+- the wheel does not ship a file that the code reads;
+- the code imports a module that the wheel does not declare as a dependency;
+- the code reads a path outside the installed package.
+
+The contracts also run with fewer packages installed than the source suite: the wheel and the test tools, without
+Reef's ``dev`` extra. So a test module, a test helper or a recipe that the contracts run can fail there when it
+imports a new third-party module, or reads a path relative to the working directory.
+
+A pull request can cause one of these faults only through the changes that ``wheel_suite`` lists. For any other
+change, the source suite runs the same tests on the same code. When the script cannot read the changes, it selects
+the full suite.
+
+Usage: ``select_wheel_suite.py BASE_SHA``. The script compares ``BASE_SHA`` with ``HEAD``, prints the reasons, and
+writes ``suite=full`` or ``suite=skip`` to ``$GITHUB_OUTPUT`` when that variable is set.
+"""
+
+import ast
+import difflib
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+#: Changes to these paths change what the wheel ships, how it installs, or how the contracts run.
+PACKAGING_INPUT = re.compile(
+    r"^(pyproject\.toml|setup\.py|setup\.cfg|MANIFEST\.in|uv\.lock|third_party/|tests/packaging/|tests/conftest\.py"
+    r"|\.github/workflows/ci\.yml|\.github/scripts/select_wheel_suite\.py)"
+)
+#: Added code that names one of these can read a file location or a package resource.
+FILE_ACCESS = re.compile(
+    r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
+    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
+)
+#: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
+FIRST_PARTY = frozenset({"reef", "reef_client"})
+#: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
+#: these top-level modules too.
+CONTRACT_FIRST_PARTY = FIRST_PARTY | {"tests", "recipes"}
+#: The list of the test modules that the contracts run.
+CONTRACT_LIST = "tests/packaging/wheel-tests.txt"
+STATUSES = frozenset("ACDMRTU")
+
+
+@dataclass(frozen=True)
+class ChangedPath:
+    """One entry of ``git diff --name-status``.
+
+    Members: ``status`` is the first letter of git's status, one of A, C, D, M, R, T and U. ``path`` is the path after
+    the change and ``previous_path`` the path before it. ``previous_path`` equals ``path`` unless the status is C or R.
+    ``wheel_suite`` reads the values; ``changed_paths`` makes them from git's output.
+    """
+
+    status: str
+    path: str
+    previous_path: str
+
+    def __post_init__(self) -> None:
+        if self.status not in STATUSES:
+            raise ValueError(f"unknown git status {self.status!r} for {self.path!r}")
+        if self.status not in "CR" and self.previous_path != self.path:
+            raise ValueError(f"{self.path!r} has status {self.status} but a different previous path")
+
+
+@dataclass(frozen=True)
+class Selection:
+    """The installed-wheel contracts that one pull request runs, and why.
+
+    Members: ``full`` is true when the pull request runs every contract and false when it runs none. ``reasons`` has
+    one line for each change that requires the full suite, or one line that says the changes could not be read.
+    ``full`` is true exactly when ``reasons`` is not empty. ``main`` prints the reasons and writes ``full`` to the
+    job's outputs.
+    """
+
+    full: bool
+    reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.full != bool(self.reasons):
+            raise ValueError("a selection runs the full suite exactly when it gives a reason")
+
+
+def top_level_imports(source: str) -> set[str]:
+    """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.partition(".")[0])
+    return names
+
+
+def python_change_reasons(
+    path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
+) -> list[str]:
+    """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
+    ``first_party``, an added line that names a file location, a package resource or the working directory, or a
+    version that does not parse. ``base_source`` is empty for a module that the change adds."""
+    try:
+        new_imports = top_level_imports(head_source) - top_level_imports(base_source)
+    except SyntaxError:
+        return [f"{path}: a version does not parse"]
+    reasons = [
+        f"{path}: imports {name}" for name in sorted(new_imports - first_party) if name not in sys.stdlib_module_names
+    ]
+    added = [
+        line[1:]
+        for line in difflib.unified_diff(base_source.splitlines(), head_source.splitlines(), lineterm="", n=0)
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    if any(FILE_ACCESS.search(line) for line in added):
+        reasons.append(f"{path}: adds a line that reads a file location or a package resource")
+    return reasons
+
+
+def runs_in_contracts(path: str, contract_modules: frozenset[str]) -> bool:
+    """Whether the contracts run the Python file ``path`` of the checkout: a listed test module, a test helper, a
+    ``conftest.py`` of the tests, or a recipe."""
+    return path.endswith(".py") and (
+        path in contract_modules
+        or path.startswith(("tests/support/", "recipes/"))
+        or (path.startswith("tests/") and path.endswith("/conftest.py"))
+    )
+
+
+def needs_sources(change: ChangedPath, contract_modules: frozenset[str]) -> bool:
+    """Whether ``wheel_suite`` reads the base and head source of ``change``."""
+    if change.path.startswith("reef/"):
+        return change.status == "M" and change.path.endswith(".py")
+    return change.status != "D" and runs_in_contracts(change.path, contract_modules)
+
+
+def wheel_suite(
+    changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str, str]], contract_modules: frozenset[str]
+) -> Selection:
+    """Select the full suite when a change can make the wheel differ from the source tree, or can make code that the
+    contracts run fail with the packages of the contracts only.
+
+    Args:
+        changes: every path that the pull request changes.
+        sources: for each change for which ``needs_sources`` is true, the base and head source of its file, with an
+            empty base for a file that the change adds. A change that needs its sources and that ``sources`` lacks
+            selects the full suite.
+        contract_modules: the test modules that ``CONTRACT_LIST`` names.
+    """
+    reasons = []
+    for change in changes:
+        paths = {change.path, change.previous_path}
+        if any(PACKAGING_INPUT.match(path) for path in paths):
+            reasons.append(f"{change.path}: a packaging input")
+        elif not any(path.startswith("reef/") for path in paths):
+            if not needs_sources(change, contract_modules):
+                continue
+            if change.path not in sources:
+                reasons.append(f"{change.path}: its source could not be read")
+            else:
+                reasons.extend(python_change_reasons(change.path, *sources[change.path], CONTRACT_FIRST_PARTY))
+        elif change.status != "M":
+            reasons.append(f"{change.path}: status {change.status} changes the files under reef/")
+        elif not change.path.endswith(".py"):
+            reasons.append(f"{change.path}: a file under reef/ that is not Python")
+        elif change.path not in sources:
+            reasons.append(f"{change.path}: its source could not be read")
+        else:
+            reasons.extend(python_change_reasons(change.path, *sources[change.path]))
+    return Selection(full=bool(reasons), reasons=tuple(reasons))
+
+
+def changed_paths(base: str) -> list[ChangedPath]:
+    """The paths that differ between ``base`` and ``HEAD``, with renames and copies detected."""
+    output = subprocess.run(
+        ["git", "diff", "--name-status", "-z", "--find-renames", "--find-copies", base, "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    fields = output.split("\0")
+    changes = []
+    index = 0
+    while index < len(fields) and fields[index]:
+        status = fields[index][0]
+        if status in "CR":
+            changes.append(ChangedPath(status, fields[index + 2], fields[index + 1]))
+            index += 3
+        else:
+            changes.append(ChangedPath(status, fields[index + 1], fields[index + 1]))
+            index += 2
+    return changes
+
+
+def file_at(revision: str, path: str) -> str:
+    """The text of ``path`` at ``revision``."""
+    return subprocess.run(["git", "show", f"{revision}:{path}"], check=True, capture_output=True, text=True).stdout
+
+
+def base_source(base: str, change: ChangedPath) -> str:
+    """The source of ``change`` at ``base``: empty for an added file, the previous file for a rename or a copy."""
+    return "" if change.status == "A" else file_at(base, change.previous_path)
+
+
+def main(arguments: list[str]) -> int:
+    if len(arguments) != 1:
+        print("usage: select_wheel_suite.py BASE_SHA", file=sys.stderr)
+        return 2
+    base = arguments[0]
+    try:
+        changes = changed_paths(base)
+        contract_modules = frozenset(file_at("HEAD", CONTRACT_LIST).split())
+        sources = {
+            change.path: (base_source(base, change), file_at("HEAD", change.path))
+            for change in changes
+            if needs_sources(change, contract_modules)
+        }
+        selection = wheel_suite(changes, sources, contract_modules)
+    except (subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as error:
+        selection = Selection(full=True, reasons=(f"the changes could not be read: {error}",))
+    if selection.full:
+        print("Run every installed-wheel contract:")
+        for reason in selection.reasons:
+            print(f"- {reason}")
+    else:
+        print("Skip the installed-wheel contracts: no change can make the wheel differ from the source tree.")
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write(f"suite={'full' if selection.full else 'skip'}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

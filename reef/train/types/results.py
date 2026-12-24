@@ -48,8 +48,9 @@ class TrainingCommit:
     that the job's request named as its start, or ``None``: with it, ``artifact`` does not become the trainer's
     training start (``JobLoop.publish``). Only a commit that publishes an artifact has it.
 
-    The commit does not decide whether ``artifact`` serves; the scenario's
-    activation rule does. ``changed_kinds`` holds the harness node kinds that
+    ``isolated`` is true for a candidate checkpoint with a named start. This excludes it from automatic
+    activation. For other checkpoints the scenario's activation rule decides whether ``artifact`` serves.
+    ``changed_kinds`` holds the harness node kinds that
     ``artifact`` changes from the tree it was trained from, and the rule reads
     it. It is empty for weights and for a commit that publishes nothing.
 
@@ -66,6 +67,7 @@ class TrainingCommit:
     train_from: str | None = None
     changed_kinds: frozenset[str] = frozenset()
     component: str | None = None
+    isolated: bool = False
 
     def __post_init__(self) -> None:
         if self.state is not None and not isinstance(self.state, Mapping):
@@ -87,6 +89,8 @@ class TrainingCommit:
             raise ValueError(
                 "train_from must be a non-empty artifact ID on a commit that publishes an artifact, or None"
             )
+        if not isinstance(self.isolated, bool) or (self.isolated and self.train_from is None):
+            raise ValueError("isolated must be a boolean and requires train_from when true")
         if not isinstance(self.changed_kinds, frozenset) or any(
             not isinstance(kind, str) or not kind for kind in self.changed_kinds
         ):

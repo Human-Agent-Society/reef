@@ -54,7 +54,11 @@ export function DocContent({ content, sourcePath }: { content: string; sourcePat
       }
 
       if (node.name === "pre") {
-        return <CodeBlock className={node.attribs.class}>{domToReact(children, options)}</CodeBlock>;
+        return (
+          <CodeBlock className={node.attribs.class} label={node.attribs["data-label"]}>
+            {domToReact(children, options)}
+          </CodeBlock>
+        );
       }
 
       if (node.name === "div" && node.attribs.class?.split(" ").includes("admonition")) {
@@ -112,7 +116,7 @@ export function DocContent({ content, sourcePath }: { content: string; sourcePat
         return (
           // An RST or Markdown image always has a source; an empty alt remains
           // meaningful for decorative images and avoids inventing copy.
-          // eslint-disable-next-line @next/next/no-img-element
+          // oxlint-disable-next-line nextjs/no-img-element
           <img {...node.attribs} src={resolveImageSource(node.attribs.src ?? "", sourcePath)} alt={node.attribs.alt ?? ""} />
         );
       }

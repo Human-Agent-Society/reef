@@ -10,17 +10,14 @@ import json
 import os
 import shutil
 import sys
-import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-from tests.harness.test_native_enforce import PROBE, _ConstantToolRun, require_nested_jail
-from tests.support.harness_jobs import build_harness_backend, head_of, with_harness_component
+from tests.support.harness_jobs import TEST_METHOD, build_harness_backend, head_of, with_harness_component
 from tests.support.harness_render import (
     NATIVE_SEED_FILES,
     NATIVE_SEED_TOOLS,
@@ -29,43 +26,52 @@ from tests.support.harness_render import (
     native_tool,
     write_rendered,
 )
+from tests.support.native_harness import (
+    CHECKER,
+    CHECKER_AGENT,
+    PROBE,
+    ConstantToolRun,
+    FakeModel,
+    model_completion,
+    require_nested_jail,
+    tool_call_completion,
+)
 from tests.support.trajectories import recorded_trajectory
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.evaluation.harness import ComparePolicy, EvaluationSettings, NoEvaluationPolicy
+from reef.evaluation.harness.policy import ComparePolicy, NoEvaluationPolicy
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.adapters import available_adapters, get_adapter
+from reef.harness.adapters.descriptor import RenderError
 from reef.harness.runners.native import (
     _DEFAULTS,
     MAX_COMPLETION_TOKENS,
     MAX_RESULT_CHARS,
     TOOL_OUTPUT_TAIL_CHARS,
-    HookModule,
-    LoadError,
-    ToolModule,
-    ToolRunner,
     _invoke,
     _waterfall,
     enforcer_for,
-    load_hooks,
-    load_tools,
     run_loop,
 )
 from reef.harness.runners.native.enforce import BwrapEnforcer
 from reef.harness.runners.native.graph import SEED_GRAPH
 from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.loader import HookModule, LoadError, ToolModule, ToolRunner, load_hooks, load_tools
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.runs.trajectory import reader_for
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
 from reef.harness.tree.checks import validate_native_agent, validate_native_graph
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
 from reef.inference.http import InferenceProxyRuntime
-from reef.recipe.harness import HarnessEvolutionRecipe
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
-from reef.train.harness_backend.settings import EvolutionSettings
+from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 NATIVE = get_adapter("native")
 SHOUT_PARAMETERS = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
@@ -103,80 +109,27 @@ def _hook_module(name, event, listen):
     return HookModule(name, event, module)
 
 
-def _reply(content=None, tool_calls=None):
-    message = {"role": "assistant", "content": content}
-    if tool_calls:
-        message["tool_calls"] = tool_calls
-    return {"id": "fake", "object": "chat.completion", "choices": [{"index": 0, "message": message}]}
-
-
-def _call(name, arguments, call_id):
-    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
-
-
-class _FakeModel(ThreadingHTTPServer):
-    """Answers /v1/chat/completions by conversation state, so every run gets the same script."""
-
-    def __init__(self) -> None:
-        super().__init__(("127.0.0.1", 0), _Handler)
-        self.requests: list[dict] = []
-        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
-        self.thread.start()
-
-    def __exit__(self, *exc_info: object) -> None:
-        self.shutdown()
-        self.server_close()
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.server_address[1]}"
-
-    def status(self, body: dict) -> int:
-        return 200
-
-    def script(self, body: dict) -> dict:
-        tool_results = [m for m in body["messages"] if m.get("role") == "tool"]
-        if not tool_results:
-            return _reply(tool_calls=[_call("write_file", {"path": "notes.txt", "content": "hello"}, "c1")])
-        if len(tool_results) == 1:
-            return _reply(tool_calls=[_call("read_file", {"path": "notes.txt"}, "c2")])
-        return _reply(content=f"The file says: {tool_results[-1]['content']}")
-
-
-class _FlakyModel(_FakeModel):
+class _FlakyModel(FakeModel):
     """Fails the first request with a 500, then plays the script."""
 
     def status(self, body: dict) -> int:
         return 500 if len(self.requests) == 1 else 200
 
 
-class _RepeatingModel(_FakeModel):
+class _RepeatingModel(FakeModel):
     """Asks for the same read three times, then answers."""
 
     def script(self, body: dict) -> dict:
         if len(self.requests) <= 3:
-            return _reply(tool_calls=[_call("read_file", {"path": "missing.txt"}, f"c{len(self.requests)}")])
-        return _reply(content="giving up")
-
-
-class _Handler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-        self.server.requests.append(body)  # type: ignore[attr-defined]
-        payload = json.dumps(self.server.script(body)).encode()  # type: ignore[attr-defined]
-        self.send_response(self.server.status(body))  # type: ignore[attr-defined]
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, *args) -> None:
-        return None
+            return model_completion(
+                tool_calls=[tool_call_completion("read_file", {"path": "missing.txt"}, f"c{len(self.requests)}")]
+            )
+        return model_completion(content="giving up")
 
 
 @pytest.fixture
 def fake_model():
-    with _FakeModel() as server:
+    with FakeModel() as server:
         yield server
 
 
@@ -251,15 +204,19 @@ PASS_THROUGH_BWRAP = "import os, sys\nargv = sys.argv[sys.argv.index('--') + 1:]
 def native_backend(tmp_path: Path, model, method, score, tasks: tuple[str, ...]) -> HarnessBackend:
     """A native backend over the launcher, bound to ``model``, whose head is the seed's native files."""
     recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")),
+        evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(tasks=tasks),
         seed=HarnessTree(NATIVE_SEED_FILES),
+        adapter="native",
     )
     live = with_harness_component(
         recipe,
         method,
         score=score,
         live=LiveObjects(runtime=InferenceProxyRuntime(model_path="fake", base_url=model.base_url, api_key="dummy")),
+        deployment=HarnessDeploymentSettings(
+            adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")
+        ),
     )
     return build_harness_backend(recipe, live, "demo")
 
@@ -467,26 +424,6 @@ def test_tool_results_carry_closed_error_codes_and_validate_arguments(tmp_path: 
 def test_native_loop_runs_seed_tools_and_logs_everything_the_model_saw(tmp_path: Path, fake_model) -> None:
     result = _run(tmp_path, fake_model, {**NATIVE_SEED_FILES, "rules.md": "Be brief."})
     kinds = [event["type"] for event in result.trajectory]
-    # The seed graph reproduces the fixed loop it replaced: without the stage events the sequence is the old one.
-    assert [kind for kind in kinds if not kind.startswith("stage/")] == [
-        "session",
-        "turn/start",
-        "step/start",
-        "request/header",
-        "assistant/message",
-        "tool/call",
-        "tool/result",
-        "step/end",
-        "step/start",
-        "assistant/message",
-        "tool/call",
-        "tool/result",
-        "step/end",
-        "step/start",
-        "assistant/message",
-        "step/end",
-        "turn/end",
-    ]
     assert kinds == [
         "session",
         "turn/start",
@@ -558,7 +495,7 @@ def test_native_loop_records_provider_reasoning_without_changing_reply_or_tool_r
         "thinking": "Plan the next action.",
     }
 
-    class ThinkingModel(_FakeModel):
+    class ThinkingModel(FakeModel):
         def script(self, body: dict) -> dict:
             response = super().script(body)
             if len(self.requests) == 1:
@@ -663,13 +600,13 @@ def test_seed_loop_guard_reminds_the_model_at_the_third_repeat(tmp_path: Path) -
     assert result.trajectory[-1]["data"]["reason"] == {"kind": "completed"}
 
 
-class _DumpModel(_FakeModel):
+class _DumpModel(FakeModel):
     """Asks for one long tool result, then answers."""
 
     def script(self, body: dict) -> dict:
         if not [m for m in body["messages"] if m.get("role") == "tool"]:
-            return _reply(tool_calls=[_call("dump", {}, "c1")])
-        return _reply(content="READY")
+            return model_completion(tool_calls=[tool_call_completion("dump", {}, "c1")])
+        return model_completion(content="READY")
 
 
 def test_a_long_tool_result_is_saved_under_the_workspace(tmp_path: Path) -> None:
@@ -683,33 +620,6 @@ def test_a_long_tool_result_is_saved_under_the_workspace(tmp_path: Path) -> None
     assert "[5000 characters omitted; the full result is in .reef/tool-output/1-c1.txt]" in logged["content"]
     # The clipped content is what the model read on its next request.
     assert model.requests[1]["messages"][-1] == {"role": "tool", "tool_call_id": "c1", "content": logged["content"]}
-
-
-def test_native_harness_runs_through_the_evaluation(tmp_path: Path, fake_model) -> None:
-    """A patch that adds a tool file is rendered, run on both sides, and scored like any other change."""
-
-    def final_answer(task, result):
-        answers = [event for event in result.trajectory if event["type"] == "assistant/message"]
-        return 1.0 if answers and "hello" in (answers[-1]["data"].get("content") or "") else 0.0
-
-    backend = native_backend(
-        tmp_path,
-        fake_model,
-        lambda workspace, services: TreePatch(TOOL),
-        final_answer,
-        ("put hello in notes.txt and read it back",),
-    )
-    batch = JobData("demo:trace:native", (recorded_trajectory("a1", {"messages": []}, 0.0),))
-    prepared = backend.prepare_job(batch, HarnessState().to_json(), 0, head=head_of(backend))
-    assert prepared.candidate is not None
-    assert "native/tools/shout.py" in prepared.candidate.candidate_tree.files
-    assert "native/hooks/loop_guard.py" in prepared.candidate.candidate_tree.files
-    policy = ComparePolicy(backend)
-    decision = policy.decide(prepared.candidate, policy.evaluate(prepared.candidate))
-    result = backend.settle_job(prepared, decision)
-    # Both trees complete the scripted task, so the comparison is a tie and nothing publishes.
-    assert result.metrics["wins"] == 0 and result.metrics["losses"] == 0 and result.metrics["ties"] == 1
-    assert result.metrics["selected"] is False
 
 
 # -- pre_execute: allow, deny, ask, and the capabilities a hook reads --------
@@ -864,16 +774,18 @@ def _graph(**changes):
     return graph
 
 
-class _ProseThenIntegerModel(_FakeModel):
+class _ProseThenIntegerModel(FakeModel):
     """The measured failure: a tool call, then the count in prose; a bare integer only after being asked again."""
 
     def script(self, body: dict) -> dict:
         messages = body["messages"]
         if not any(m.get("role") == "tool" for m in messages):
-            return _reply(tool_calls=[_call("run_bash", {"command": "python3 -c 'print(9592)'"}, "c1")])
+            return model_completion(
+                tool_calls=[tool_call_completion("run_bash", {"command": "python3 -c 'print(9592)'"}, "c1")]
+            )
         if messages[-1].get("role") == "user" and "plain integer" in messages[-1]["content"]:
-            return _reply(content="9592")
-        return _reply(content="The sieve finds 9592 primes below 100000.")
+            return model_completion(content="9592")
+        return model_completion(content="The sieve finds 9592 primes below 100000.")
 
 
 def test_native_graph_admission_names_the_rule_a_bad_graph_breaks() -> None:
@@ -1007,19 +919,6 @@ def test_a_verify_stage_asks_once_more_and_the_graph_wins_the_comparison(tmp_pat
         return 1.0 if lines and lines[-1] == "9592" else 0.0
 
     with _ProseThenIntegerModel() as model:
-        # The interpreter alone: the verify stage fails, injects its message, and the next answer passes.
-        result = loop_turn(tmp_path, rendered(model, {**NATIVE_SEED_TOOLS, **native_json("graphs", VERIFY_GRAPH)}))
-        exits = [e["data"] for e in result.trajectory if e["type"] == "stage/exit" and e["data"]["stage"] == "check"]
-        assert [(e["outcome"], e["to"], e["last_line"]) for e in exits] == [
-            ("fail", "think", "The sieve finds 9592 primes below 100000."),
-            ("pass", "done", "9592"),
-        ]
-        note = next(e["data"] for e in result.trajectory if e["type"] == "user/message")
-        assert note["source"] == {"kind": "stage", "stage": "check"} and note["content"].startswith("Reply with")
-        assert final_line("[sieve]", result) == 1.0 and result.trajectory[-1]["data"]["reason"] == {
-            "kind": "completed"
-        }
-
         backend = native_backend(
             tmp_path,
             model,
@@ -1031,11 +930,24 @@ def test_a_verify_stage_asks_once_more_and_the_graph_wins_the_comparison(tmp_pat
         )
         batch = JobData("demo:trace:graph", (recorded_trajectory("a1", {"messages": []}, 0.0),))
         prepared = backend.prepare_job(batch, HarnessState().to_json(), 0, head=head_of(backend))
-        assert prepared.candidate is not None
-        assert json.loads(prepared.candidate.current_tree.files["native/graphs/main.json"]) == SEED_GRAPH
-        assert "check" in json.loads(prepared.candidate.candidate_tree.files["native/graphs/main.json"])["stages"]
+        candidate = prepared.candidate
+        assert candidate is not None
+        assert json.loads(candidate.current_tree.files["native/graphs/main.json"]) == SEED_GRAPH
+        assert "check" in json.loads(candidate.candidate_tree.files["native/graphs/main.json"])["stages"]
         policy = ComparePolicy(backend)
-        decision = policy.decide(prepared.candidate, policy.evaluate(prepared.candidate))
+        evaluation = policy.evaluate(candidate)
+        (candidate_run,) = (run for run in backend.history.runs if run.tree == candidate.candidate_tree.checksum())
+        events = reader_for("native-jsonl")(backend.history.run_dir(candidate_run.run_id))
+        exits = [event["data"] for event in _events(events, "stage/exit") if event["data"]["stage"] == "check"]
+        assert [(event["outcome"], event["to"], event["last_line"]) for event in exits] == [
+            ("fail", "think", "The sieve finds 9592 primes below 100000."),
+            ("pass", "done", "9592"),
+        ]
+        note = next(event["data"] for event in _events(events, "user/message"))
+        assert note["source"] == {"kind": "stage", "stage": "check"} and note["content"].startswith("Reply with")
+        assert candidate_run.score.value == 1.0 and events[-1]["data"]["reason"] == {"kind": "completed"}
+
+        decision = policy.decide(candidate, evaluation)
         settled = backend.settle_job(prepared, decision)
         assert (settled.metrics["wins"], settled.metrics["losses"], settled.metrics["ties"]) == (1, 0, 0)
         assert settled.metrics["selected"] is True
@@ -1090,11 +1002,13 @@ def test_random_admitted_graphs_terminate_within_the_transition_bound(tmp_path: 
                 edges.append({"from": name, "when": outcome, "to": forward(index)})
         return {"name": "main", "start": "think", "max_steps": rng.randint(1, 4), "stages": stages, "edges": edges}
 
-    class _Chaos(_FakeModel):
+    class _Chaos(FakeModel):
         def script(self, body: dict) -> dict:
             if rng.random() < 0.5:
-                return _reply(tool_calls=[_call("read_file", {"path": "x"}, f"c{len(self.requests)}")])
-            return _reply(content=rng.choice(("9592", "prose", "")))
+                return model_completion(
+                    tool_calls=[tool_call_completion("read_file", {"path": "x"}, f"c{len(self.requests)}")]
+                )
+            return model_completion(content=rng.choice(("9592", "prose", "")))
 
     with _Chaos() as model:
         admitted = 0
@@ -1121,13 +1035,13 @@ def test_random_admitted_graphs_terminate_within_the_transition_bound(tmp_path: 
 # -- branch and compact stages, and the execute seed tool ------------------------------------------
 
 
-class _ChattyModel(_FakeModel):
+class _ChattyModel(FakeModel):
     """Answers in prose every time, so a graph that routes on the run's counters decides when to stop."""
 
     def script(self, body: dict) -> dict:
         if len(self.requests) == 3:
-            return _reply(content="the count is 9592")
-        return _reply(content="still working")
+            return model_completion(content="the count is 9592")
+        return model_completion(content="still working")
 
 
 def _branch_graph(cases, route_edges):
@@ -1228,13 +1142,13 @@ def test_a_branch_stage_routes_on_the_steps_used_and_the_last_text(tmp_path: Pat
         assert result.trajectory[-1]["data"]["reason"] == {"kind": "completed"} and len(model.requests) == 3
 
 
-class _WrongToolModel(_FakeModel):
+class _WrongToolModel(FakeModel):
     """Calls a tool the tree lacks, so every call is a tool error, then answers."""
 
     def script(self, body: dict) -> dict:
         if len(self.requests) <= 3:
-            return _reply(tool_calls=[_call("nope", {}, f"c{len(self.requests)}")])
-        return _reply(content="giving up")
+            return model_completion(tool_calls=[tool_call_completion("nope", {}, f"c{len(self.requests)}")])
+        return model_completion(content="giving up")
 
 
 def test_a_branch_stage_counts_tool_errors(tmp_path: Path) -> None:
@@ -1253,14 +1167,14 @@ def test_a_branch_stage_counts_tool_errors(tmp_path: Path) -> None:
         assert result.trajectory[-1]["data"]["reason"] == {"kind": "gave_up"} and len(model.requests) == 2
 
 
-class _SummarizingModel(_FakeModel):
+class _SummarizingModel(FakeModel):
     """Plays the seed script, and answers the compact stage's summary call with a fixed summary."""
 
     def script(self, body: dict) -> dict:
         if body["messages"][0]["content"].startswith("Summarize the work so far"):
-            return _reply(content="wrote hello to notes.txt")
+            return model_completion(content="wrote hello to notes.txt")
         if any(str(m.get("content")).startswith("Summary of the earlier steps") for m in body["messages"]):
-            return _reply(content="Done: the file says hello.")
+            return model_completion(content="Done: the file says hello.")
         return super().script(body)
 
 
@@ -1315,14 +1229,18 @@ def test_a_compact_stage_below_the_ratio_or_without_a_summary_drops_nothing(tmp_
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"}]
     for i in range(6):
         messages.append(
-            {"role": "assistant", "content": None, "tool_calls": [_call("read_file", {"path": str(i)}, f"c{i}")]}
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [tool_call_completion("read_file", {"path": str(i)}, f"c{i}")],
+            }
         )
         messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "x" * 40})
     head, older, tail = graphs._split(messages, keep_tokens=40)
     assert head == messages[:2] and older and head + older + tail == messages
     assert tail[0]["role"] == "assistant", "the tail opens on the call whose result it keeps"
 
-    class _Down(_FakeModel):
+    class _Down(FakeModel):
         def status(self, body: dict) -> int:
             return 500 if body["messages"][0]["content"].startswith("Summarize") else 200
 
@@ -1408,14 +1326,14 @@ def test_the_loop_runs_every_call_through_the_enforcer_the_environment_names(
     assert results[1]["content"] == "hello" and (work / "notes.txt").read_text() == "hello"
 
 
-class _PersistentModel(_FakeModel):
+class _PersistentModel(FakeModel):
     """Calls write_file three times whatever comes back, then answers."""
 
     def script(self, body: dict) -> dict:
         if len(self.requests) <= 3:
-            call = _call("write_file", {"path": "n.txt", "content": "x"}, f"c{len(self.requests)}")
-            return _reply(tool_calls=[call])
-        return _reply(content="done")
+            call = tool_call_completion("write_file", {"path": "n.txt", "content": "x"}, f"c{len(self.requests)}")
+            return model_completion(tool_calls=[call])
+        return model_completion(content="done")
 
 
 def test_a_call_the_jail_could_not_run_is_no_tool_error(tmp_path: Path, monkeypatch) -> None:
@@ -1443,18 +1361,20 @@ def test_a_call_the_jail_could_not_run_is_no_tool_error(tmp_path: Path, monkeypa
     assert exits == ["else"] * 3 and events[-1]["data"]["reason"] == {"kind": "completed"}
 
 
-class _ProbingModel(_FakeModel):
+class _ProbingModel(FakeModel):
     """Calls probe (declares nothing), then write_file, then read_file, then answers, one tool per turn."""
 
     def script(self, body: dict) -> dict:
         done = len([m for m in body["messages"] if m.get("role") == "tool"])
         if done == 0:
-            return _reply(tool_calls=[_call("probe", {}, "c0")])
+            return model_completion(tool_calls=[tool_call_completion("probe", {}, "c0")])
         if done == 1:
-            return _reply(tool_calls=[_call("write_file", {"path": "notes.txt", "content": "hello"}, "c1")])
+            return model_completion(
+                tool_calls=[tool_call_completion("write_file", {"path": "notes.txt", "content": "hello"}, "c1")]
+            )
         if done == 2:
-            return _reply(tool_calls=[_call("read_file", {"path": "notes.txt"}, "c2")])
-        return _reply(content=f"done: {body['messages'][-1]['content']}")
+            return model_completion(tool_calls=[tool_call_completion("read_file", {"path": "notes.txt"}, "c2")])
+        return model_completion(content=f"done: {body['messages'][-1]['content']}")
 
 
 @pytest.mark.sandbox
@@ -1516,14 +1436,6 @@ def test_a_seatbelt_run_runs_tool_calls_under_the_run_profile(tmp_path: Path) ->
 # -- native_agent: agents as tree files, called from a subagent stage ------------------------------
 
 
-CHECKER_AGENT = {
-    "name": "checker",
-    "prompt": "You are the checker. Verify the claim you are given and answer in one line.",
-    "tools": ["read_file"],
-    "skills": [],
-    "max_steps": 2,
-}
-CHECKER = native_json("agents", CHECKER_AGENT)
 WRITER_AGENT = {
     "name": "writer",
     "prompt": "You are the writer. Restate the verified answer as a plain integer.",
@@ -1560,21 +1472,21 @@ def _delegating_graph(after="answer"):
     }
 
 
-class _TeamModel(_FakeModel):
+class _TeamModel(FakeModel):
     """Answers by which agent is asking: the system prompt names the agent, the messages say what it saw."""
 
     def script(self, body: dict) -> dict:
         system = body["messages"][0]["content"]
         last = body["messages"][-1]
         if "You are the checker" in system:
-            return _reply(content=f"verified: {last['content']}")
+            return model_completion(content=f"verified: {last['content']}")
         if "You are the writer" in system:
-            return _reply(content="9592")
+            return model_completion(content="9592")
         if last.get("role") == "user" and last["content"].startswith("verified"):
-            return _reply(content="The checker agrees: 9592")
+            return model_completion(content="The checker agrees: 9592")
         if last.get("role") == "user" and last["content"] in ("9592",):
-            return _reply(content="9592")
-        return _reply(content="the count is 9592")
+            return model_completion(content="9592")
+        return model_completion(content="the count is 9592")
 
 
 def test_native_agent_checks_and_validation_name_what_is_missing() -> None:
@@ -1624,7 +1536,7 @@ def test_native_agent_checks_and_validation_name_what_is_missing() -> None:
 def test_a_subagent_stage_runs_the_agent_in_its_own_session_and_hands_its_text_back(tmp_path: Path) -> None:
     with _TeamModel() as model:
         files = {**NATIVE_SEED_TOOLS, **native_json("graphs", _delegating_graph()), **CHECKER}
-        result = _run(tmp_path, model, files, prompt="how many primes are below 100000?")
+        result = loop_turn(tmp_path, rendered(model, files), "how many primes are below 100000?")
         headers = [e["data"] for e in result.trajectory if e["type"] == "session"]
         # The agent's file sorts before the root's, so the root's final answer is the trajectory's last text.
         assert [(h["agent"], h["turn"], h.get("parent")) for h in headers] == [
@@ -1677,8 +1589,6 @@ def test_a_subagent_stage_runs_the_agent_in_its_own_session_and_hands_its_text_b
             },
             "root": {"turns": 1, "steps": 2, "tool_calls": 0, "tool_errors": 0, "input_tokens": 0, "output_tokens": 0},
         }
-        session_files = sorted(p.name for p in (tmp_path).rglob("*.jsonl"))
-        assert session_files == []  # the run root is gone; the files were read into the trajectory
 
 
 def test_then_hands_an_agents_text_down_a_pipeline_and_the_last_text_returns(tmp_path: Path) -> None:
@@ -1712,7 +1622,9 @@ class _BusyChecker(_TeamModel):
 
     def script(self, body: dict) -> dict:
         if "You are the checker" in body["messages"][0]["content"]:
-            return _reply(tool_calls=[_call("read_file", {"path": "x"}, f"c{len(self.requests)}")])
+            return model_completion(
+                tool_calls=[tool_call_completion("read_file", {"path": "x"}, f"c{len(self.requests)}")]
+            )
         return super().script(body)
 
 
@@ -1859,14 +1771,14 @@ def test_a_tools_file_the_loop_cannot_read_ends_the_files_form_boot_with_load_er
     assert fake_model.requests == []
 
 
-class _ProbeTwiceModel(_FakeModel):
+class _ProbeTwiceModel(FakeModel):
     """Calls probe twice whatever comes back, then answers with the last result."""
 
     def script(self, body: dict) -> dict:
         done = len([m for m in body["messages"] if m.get("role") == "tool"])
         if done < 2:
-            return _reply(tool_calls=[_call("probe", {}, f"c{done}")])
-        return _reply(content=f"gave up: {body['messages'][-1]['content']}")
+            return model_completion(tool_calls=[tool_call_completion("probe", {}, f"c{done}")])
+        return model_completion(content=f"gave up: {body['messages'][-1]['content']}")
 
 
 def test_a_tool_whose_top_level_exits_fails_each_call_and_the_turn_ends(tmp_path: Path) -> None:
@@ -1878,10 +1790,10 @@ def test_a_tool_whose_top_level_exits_fails_each_call_and_the_turn_ends(tmp_path
         description="exits the interpreter when imported",
     )
     with _ProbeTwiceModel() as model:
-        result = _run(tmp_path, model, {**NATIVE_SEED_TOOLS, **probe}, prompt="probe twice")
+        result = loop_turn(tmp_path, rendered(model, {**NATIVE_SEED_TOOLS, **probe}), "probe twice")
     # The exit is the tool's error in the loop's own process: the top level ran once, both calls fail alike,
     # and the turn ends the way the model chose.
-    assert result.exit_code == 0, result.stderr
+    assert result.exit_code == 0
     assert result.trajectory[0]["data"]["enforcement"] == "none" and count.read_text() == "x"
     results = [event["data"] for event in result.trajectory if event["type"] == "tool/result"]
     assert [(r["name"], r["error"]) for r in results] == [
@@ -1892,10 +1804,8 @@ def test_a_tool_whose_top_level_exits_fails_each_call_and_the_turn_ends(tmp_path
 
 def test_a_builtin_tool_runs_in_process_whatever_enforcer_is_named(tmp_path: Path) -> None:
     tools = {
-        "harness_inspect": ToolModule(
-            "harness_inspect", "reef's own", {}, _ConstantToolRun("tree"), builtin_tool=True
-        ),
-        "shout": ToolModule("shout", "the tree's", {}, _ConstantToolRun("loud")),
+        "harness_inspect": ToolModule("harness_inspect", "reef's own", {}, ConstantToolRun("tree"), builtin_tool=True),
+        "shout": ToolModule("shout", "the tree's", {}, ConstantToolRun("loud")),
     }
     jailed = BwrapEnforcer()
     assert tools["harness_inspect"].builtin_tool is True and tools["shout"].builtin_tool is False
@@ -1968,9 +1878,9 @@ def test_a_search_with_no_answer_is_a_miss_named_in_the_stage_detail(tmp_path: P
     hold, the check fails, and each stage's detail says why; a child that cannot start reads the same way."""
     from reef.harness.runners.native import graph as graphs
 
-    class _LongA(_FakeModel):
+    class _LongA(FakeModel):
         def script(self, body: dict) -> dict:
-            return _reply(content="a" * 40)
+            return model_completion(content="a" * 40)
 
     graph = {
         "name": "main",

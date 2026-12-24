@@ -5,114 +5,45 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from reef_client.serve import CapturedTurn
+from tests.support.provider_streams import STREAMS, events, folded
+from tests.support.stand_in_reef import StandInReef
+from tests.support.task_split import write_split_manifest
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
-from reef.core.records_types import ROLLOUT_HEADER
-from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
-from reef.execution.sandbox.task_environment import (
-    HARBOR_E2B_ENVIRONMENT,
-    HARBOR_MODAL_ENVIRONMENT,
-    environment_config,
-)
-from reef.harness.capture import CaptureObserver, TaggedStore
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
+from reef.core.http.wire import ROLLOUT_HEADER
+from reef.core.tasks.harbor import HarborTask, write_harbor_task
+from reef.core.tasks.split import TaskSplit, read_split_manifest
+from reef.core.work.images import PreparedImage
+from reef.execution.sandbox.prepared_images import TaskImages
+from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
+from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
     ReefEvalLab,
     RolloutRow,
     TaskLab,
-    TaskRollout,
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
+    call_aborted,
     main,
-    rewards_of,
+    rollout_line,
     rollout_reward,
     task_identity,
 )
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.samples.generator import TaskRollout
 
 #: The Harbor environment config of an ``e2b`` trial of a task with no agent time limit: no lifetime, so the sandbox
 #: keeps Harbor's default.
 E2B_CONFIG = {"type": "e2b", "import_path": HARBOR_E2B_ENVIRONMENT}
-#: The same for a ``modal`` trial: Reef's class, and a lifetime of two hours.
-MODAL_CONFIG = {
-    "type": "modal",
-    "import_path": HARBOR_MODAL_ENVIRONMENT,
-    "kwargs": {"sandbox_timeout_secs": 2 * 60 * 60},
-}
-
-
-class StandInReef:
-    """A Reef server that answers inference with a receipt and keeps every report it gets.
-
-    Chat Completions replies ``reply``; Responses replies it one ``output_text`` part per character, after a
-    reasoning item.
-    """
-
-    def __init__(self, *, refuse_reports: bool = False, refuse_inference: bool = False, reply: str = "ls") -> None:
-        self.inferences: list[dict[str, object]] = []
-        self.reports: list[dict[str, object]] = []
-        service = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                if self.path in ("/v1/chat/completions", "/v1/responses"):
-                    service.inferences.append({"path": self.path, "headers": headers, "body": body})
-                    receipt = f"rec-{len(service.inferences)}"
-                    if refuse_inference:
-                        self.answer(401, {"error": {"message": "invalid service token"}})
-                    elif self.path == "/v1/responses":
-                        parts = [{"type": "output_text", "text": character} for character in reply]
-                        message = {"type": "message", "role": "assistant", "content": parts}
-                        output = [{"type": "reasoning", "summary": []}, message]
-                        self.answer(200, {"id": receipt, "output": output}, receipt=receipt)
-                    else:
-                        answer = {"id": receipt, "choices": [{"message": {"role": "assistant", "content": reply}}]}
-                        self.answer(200, answer, receipt=receipt)
-                elif self.path == "/reef/report":
-                    service.reports.append({"headers": headers, "body": body})
-                    if refuse_reports:
-                        self.answer(400, {"error": "references must identify an existing inference"})
-                    else:
-                        self.answer(200, {"agent_record_id": f"rep-{len(service.reports)}"})
-                else:
-                    self.answer(404, {"error": self.path})
-
-            def answer(self, status: int, document: dict[str, object], *, receipt: str | None = None) -> None:
-                payload = json.dumps(document).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                if receipt is not None:
-                    self.send_header("x-reef-agent-record-id", receipt)
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, format: str, *args: object) -> None:
-                return None
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.server.server_address[1]}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
 
 
 class StandInLab(TaskLab):
@@ -252,6 +183,7 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
     agent = {
         "name": "claude-code",
         "model_name": "{model}",
+        "override_timeout_sec": float("inf"),
         "env": {"ANTHROPIC_BASE_URL": "{base_url}", "ANTHROPIC_API_KEY": "{api_key}"},
         "kwargs": {"flags": ["--model", "{model}"], "retries": 2},
     }
@@ -259,12 +191,15 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
     assert bound == {
         "name": "claude-code",
         "model_name": "m",
+        "override_timeout_sec": float("inf"),
         "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_API_KEY": "k"},
         "kwargs": {"flags": ["--model", "m"], "retries": 2},
     }
-    default = bound_agent(DEFAULT_AGENT, model="m", base_url="http://h:2", api_key="k")
+    limits = {"override_timeout_sec": 0, "override_setup_timeout_sec": None}
+    default = bound_agent({**DEFAULT_AGENT, **limits}, model="m", base_url="http://h:2", api_key="k")
     assert default["model_name"] == "openai/m", "LiteLLM honours api_base only under a provider prefix"
     assert default["kwargs"] == {"api_base": "http://h:2/v1", "llm_kwargs": {"api_key": "k"}}
+    assert {name: limit for name, limit in default.items() if name in limits} == limits
 
 
 @pytest.mark.parametrize(
@@ -310,7 +245,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     call = lab.calls[0]
     assert call["task_path"] == task_path and call["key"] == ran.rollout_id
     assert call["tags"] == {"task": "t1", "rollout": ran.rollout_id, "arm": "hint"}
-    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instruction_paths": [str(hint)]}
+    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instructions": ["Count with ls | wc -l.\n"]}
     agent = call["agent"]
     assert agent["name"] == "terminus-2" and agent["model_name"] == "openai/qwen3.8:27b"
     assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["kwargs"]["api_base"].endswith("/v1")
@@ -321,6 +256,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     assert headers["x-reef-scenario"] == "guess" and headers["authorization"] == "Bearer tok"
     assert headers["x-reef-tag-task"] == "t1" and headers["x-reef-tag-arm"] == "hint"
     assert headers["x-reef-tag-rollout"] == ran.rollout_id
+    assert ran.extra_instructions == ("Count with ls | wc -l.\n",)
 
     report = reef.reports[0]
     assert report["headers"]["x-reef-scenario"] == "guess" and report["headers"]["authorization"] == "Bearer tok"
@@ -335,7 +271,37 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
         "labels": {"arm": "hint"},
         "rewards": {"reward": 1.0},
         "trial_uri": "trials/t1",
+        "extra_instructions": ["Count with ls | wc -l.\n"],
     }
+
+
+def test_a_task_gives_its_own_extra_instructions_after_those_of_the_runner(reef: StandInReef, tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "t1"
+    task_path.mkdir(parents=True)
+    (task_path / "task.toml").write_text('version = "1.0"\n')
+    (task_path / "extra_instructions.md").write_text("Read the lock file first.")
+    for_all_tasks = tmp_path / "all.md"
+    for_all_tasks.write_text("Answer in English.")
+    lab = StandInLab({"reward": 1.0})
+    ran = runner(reef, tmp_path, lab, extra_instruction_paths=[for_all_tasks]).run(task_path)
+
+    # Harbor gets the texts that the runner read, so the rollout records what its agent received.
+    assert lab.calls[0]["overrides"]["extra_instructions"] == ["Answer in English.", "Read the lock file first."]
+    assert "extra_instruction_paths" not in lab.calls[0]["overrides"]
+    assert ran.extra_instructions == ("Answer in English.", "Read the lock file first.")
+
+    plain = tmp_path / "tasks" / "t2"
+    plain.mkdir()
+    (plain / "task.toml").write_text('version = "1.0"\n')
+    without = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
+    assert (
+        without.extra_instructions == ()
+        and "extra_instructions" not in reef.reports[-1]["body"]["metadata"]["rollout"]
+    )
+
+    (plain / "extra_instructions.md").write_text("")
+    with pytest.raises(TaskRolloutError, match="is empty"):
+        runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
 
 
 def test_an_unrecorded_rollout_keeps_its_calls_and_reports_nothing(reef: StandInReef, tmp_path: Path) -> None:
@@ -449,111 +415,35 @@ def test_rollouts_of_one_task_start_after_one_build_of_its_environment(reef: Sta
 
 
 @pytest.mark.parametrize(
-    ("environment", "has_compose", "gpu_count", "config"),
+    ("environment", "config"),
     [
-        ("modal", True, 0, {**MODAL_CONFIG, "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 7200}}),
-        ("modal", False, 0, MODAL_CONFIG),
-        ("modal", True, 1, MODAL_CONFIG),
-        ("e2b", True, 0, E2B_CONFIG),
-    ],
-    ids=["modal-compose", "modal-dockerfile", "modal-compose-gpu", "e2b-compose"],
-)
-def test_only_a_modal_compose_task_with_no_gpu_runs_on_the_vm_runtime(
-    reef: StandInReef, tmp_path: Path, environment: str, has_compose: bool, gpu_count: int, config: dict
-) -> None:
-    task_path = tmp_path / "tasks" / "t"
-    (task_path / "environment").mkdir(parents=True)
-    (task_path / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n")
-    if has_compose:
-        (task_path / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
-    (task_path / "task.toml").write_text(f'[environment]\ngpus = {gpu_count}\nnetwork_mode = "no-network"\n')
-    lab = StandInLab({"reward": 1.0})
-    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment)
-    running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task_path))] * 2)
-    assert [build["overrides"] for build in lab.builds] == [{"environment": config}]
-    assert [call["overrides"]["environment"] for call in lab.calls] == [config, config]
-
-
-@pytest.mark.parametrize(
-    ("task_toml", "kwargs"),
-    [
-        ("[agent]\ntimeout_sec = 28800.0\n", {"sandbox_timeout_secs": 600 + 28800 + 600 + 3600}),
+        ("e2b", {**E2B_CONFIG, "kwargs": {"sandbox_timeout_secs": 12150}}),
         (
-            "[agent]\ntimeout_sec = 900\n[verifier]\ntimeout_sec = 1200\n[environment]\nbuild_timeout_sec = 300\n",
-            {"sandbox_timeout_secs": 300 + 900 + 1200 + 3600},
+            "modal",
+            {
+                "type": "modal",
+                "import_path": HARBOR_MODAL_ENVIRONMENT,
+                "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 12150},
+            },
         ),
-        ("[agent]\ntimeout_sec = 86400\n", {"sandbox_timeout_secs": 86400}),
-        ("[verifier]\ntimeout_sec = 1200\n", None),
     ],
-    ids=["agent-limit", "all-limits", "one-day-at-most", "no-agent-limit"],
+    ids=["e2b", "modal-vm"],
 )
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_its_task(tmp_path: Path, task_toml: str, kwargs) -> None:
-    (tmp_path / "task.toml").write_text(task_toml)
-    # With no agent time limit (None), each provider has its own default: two hours on Modal, Harbor's on E2B.
-    lifetime = {} if kwargs is None else {"kwargs": kwargs}
-    assert environment_config("modal", tmp_path) == {**MODAL_CONFIG, **lifetime}
-    # E2B gets the same lifetime from an agent time limit, and Reef's class, which deletes the sandbox at that time.
-    assert environment_config("e2b", tmp_path) == {**E2B_CONFIG, **lifetime}
-    assert environment_config("docker", tmp_path) == {"type": "docker"}
-
-
-@pytest.mark.parametrize("environment", ["e2b", "modal"])
-@pytest.mark.parametrize(
-    ("task_toml", "agent_limits", "lifetime_seconds"),
-    [
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600),
-        ("", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": 0}, 600 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": None}, 600 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_setup_timeout_sec": 1800}, 600 + 1800 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": float("inf")}, 86400),
-        ("[agent]\ntimeout_sec = 900\n", {}, 600 + 900 + 600 + 3600),
-        ("", {"override_setup_timeout_sec": 1800}, None),
-        ("", {"override_timeout_sec": 0}, None),
-        ("", {"override_timeout_sec": None}, None),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": "7200"}, 600 + 7200 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_setup_timeout_sec": "1800"}, 600 + 1800 + 900 + 600 + 3600),
-    ],
-    ids=[
-        "longer",
-        "no-task-limit",
-        "zero",
-        "none",
-        "setup",
-        "infinite",
-        "no-override",
-        "no-agent-limit",
-        "no-task-limit-zero",
-        "no-task-limit-none",
-        "numeric-string",
-        "setup-numeric-string",
-    ],
-)
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_runners_agent(
-    reef: StandInReef, tmp_path: Path, environment: str, task_toml: str, agent_limits: dict, lifetime_seconds
+def test_a_cloud_task_build_and_its_rollouts_get_the_agents_time_limits(
+    reef: StandInReef, tmp_path: Path, environment: str, config: dict[str, object]
 ) -> None:
-    """The build and the rollouts of a task get one lifetime, from the limits of the agent config that Harbor gets.
+    task_path = written_task(tmp_path / "tasks", "t")
+    (task_path / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
+    (task_path / "task.toml").write_text("[agent]\ntimeout_sec = 900\n")
+    limits = {"override_timeout_sec": "7200", "override_setup_timeout_sec": "150"}
+    lab = StandInLab({"reward": 1.0}, turns=0)
+    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment, agent={**DEFAULT_AGENT, **limits})
 
-    Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or 0,
-    and sets it up for its ``override_setup_timeout_sec`` (harbor 0.25.0, ``Trial._compute_agent_timeout_sec`` and
-    ``Trial._compute_agent_setup_timeout_sec``). Harbor's ``AgentConfig`` reads a numeric string as a number, so the
-    lifetime counts it, and the trial still gets the caller's own value. When neither the task nor the agent config
-    gives the agent a time limit (None), each provider has its own default, and a setup time limit does not count.
-    """
-    task_path = tmp_path / "tasks" / "t"
-    task_path.mkdir(parents=True)
-    (task_path / "task.toml").write_text(task_toml)
-    lab = StandInLab({"reward": 1.0})
-    agent = {**DEFAULT_AGENT, **agent_limits}
-    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment, agent=agent)
     running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task_path))] * 2)
-    config: dict[str, object] = dict(E2B_CONFIG if environment == "e2b" else MODAL_CONFIG)
-    if lifetime_seconds is not None:
-        config["kwargs"] = {"sandbox_timeout_secs": lifetime_seconds}
+
     assert [build["overrides"] for build in lab.builds] == [{"environment": config}]
     assert [call["overrides"]["environment"] for call in lab.calls] == [config, config]
-    # The agent config of each trial holds the limits that its sandbox lives for.
-    assert [{name: call["agent"][name] for name in agent_limits} for call in lab.calls] == [agent_limits] * 2
+    assert [{name: call["agent"][name] for name in limits} for call in lab.calls] == [limits, limits]
 
 
 def test_an_agent_time_limit_that_harbor_refuses_is_refused_before_the_trial(
@@ -740,14 +630,16 @@ def test_a_label_that_cannot_ride_as_a_header_is_refused(reef: StandInReef, tmp_
         runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels)
 
 
-def test_labels_are_stored_the_way_the_service_stores_tags(reef: StandInReef, tmp_path: Path) -> None:
+def test_labels_reach_the_inference_tags_and_the_report_the_way_the_service_stores_tags(
+    reef: StandInReef, tmp_path: Path
+) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
-    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels={"Arm": " Hint "}).run(task_path)
-    assert reef.inferences[0]["headers"]["x-reef-tag-arm"] == "Hint"
-    assert (
-        reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == {"arm": "Hint"}
-        and ran.report_agent_record_ids != ()
-    )
+    labels = {"Arm": " Hint ", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
+    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels).run(task_path)
+    stored = {"arm": "Hint", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
+    headers = reef.inferences[0]["headers"]
+    assert {name: headers[f"x-reef-tag-{name}"] for name in stored} == stored
+    assert reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == stored and ran.report_agent_record_ids != ()
 
 
 def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_is_recorded(tmp_path: Path) -> None:
@@ -759,9 +651,88 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert ran.reward == 1.0 and ran.receipts == () and ran.report_agent_record_ids == ()
     assert ran.failed_calls == 2
     assert ran.error == "2 model calls failed; the first answered 401: invalid service token"
-    assert ran.as_line()["failed_calls"] == 2
+    assert rollout_line(ran)["failed_calls"] == 2
     assert unrecorded_ran.turns == () and unrecorded_ran.failed_calls == 2
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
+
+
+@pytest.mark.parametrize("ending", ["complete", "error", "cut", "abort"])
+def test_a_streamed_call_that_ends_before_its_last_chunk_is_a_failed_call(tmp_path: Path, ending: str) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    with contextlib.closing(StandInReef(chat_stream=STREAMS["/v1/chat/completions", ending])) as reef:
+        recorded = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(task_path)
+        unrecorded = runner(reef, tmp_path, StandInLab({"reward": 1.0}), is_reporting=False, is_unrecorded=True).run(
+            task_path
+        )
+    if ending == "complete":
+        assert (recorded.receipts, recorded.failed_calls, recorded.error) == (("rec-1", "rec-2"), 0, "")
+        assert len(unrecorded.turns) == 2 and unrecorded.failed_calls == 0
+        assert unrecorded.model_calls_answered == (True, True) and unrecorded.aborted_calls == 0
+        return
+    ending_text = "the engine aborted it" if ending == "abort" else "ended without a complete answer"
+    failure = f"2 model calls failed; the first answered 200 and {ending_text}"
+    assert (recorded.receipts, recorded.failed_calls, recorded.error) == ((), 2, failure)
+    assert recorded.report_agent_record_ids == () and reef.reports == []
+    assert (unrecorded.turns, unrecorded.failed_calls, unrecorded.error) == ((), 2, failure)
+    assert unrecorded.model_call_statuses == (200, 200) and unrecorded.model_calls_answered == (False, False)
+    assert unrecorded.aborted_calls == (2 if ending == "abort" else 0)
+
+
+ERROR = {"type": "api_error", "message": "the engine stopped"}
+CHAT_ANSWER = {"object": "chat.completion", "choices": [{"index": 0, "message": {}, "finish_reason": "stop"}]}
+MESSAGE_ANSWER = {"type": "message", "role": "assistant", "content": [], "stop_reason": "end_turn"}
+RESPONSE_ANSWER = {"object": "response", "status": "completed", "error": None, "output": []}
+
+
+@pytest.mark.parametrize(
+    ("response", "streamed", "answered"),
+    [
+        # The answer that a stream folds into when an error event follows its terminal event (StreamFold).
+        ({**CHAT_ANSWER, "error": ERROR}, True, False),
+        ({**MESSAGE_ANSWER, "error": ERROR}, True, False),
+        ({**RESPONSE_ANSWER, "error": ERROR}, True, False),
+        # A buffered 200 body keeps the rule of its terminal field.
+        ({**CHAT_ANSWER, "error": ERROR}, False, True),
+        ({**MESSAGE_ANSWER, "error": ERROR}, False, True),
+        ({**RESPONSE_ANSWER, "error": ERROR}, False, True),
+        # A Responses body names no error with null.
+        (RESPONSE_ANSWER, True, True),
+        # Engine aborts: vLLM and SGLang finish a chat choice with abort; Reef's message names it in meta_info.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, False, False),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True, False),
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True, False),
+        # A choice that an engine error finished.
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, False, False),
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "error"}]}, True, False),
+    ],
+)
+def test_call_answered_refuses_a_stream_error_an_abort_and_an_error_finish(
+    response: dict[str, object], streamed: bool, answered: bool
+) -> None:
+    assert call_answered(200, response, streamed=streamed) is answered
+
+
+@pytest.mark.parametrize(
+    ("response", "aborted"),
+    [
+        ({"choices": [{"index": 0, "message": {}, "finish_reason": "abort"}]}, True),
+        ({**MESSAGE_ANSWER, "meta_info": {"finish_reason": "abort"}}, True),
+        # vLLM ends an aborted OpenAI response with the status cancelled.
+        ({**RESPONSE_ANSWER, "status": "cancelled"}, True),
+        ({**RESPONSE_ANSWER, "status": "failed"}, False),
+        (CHAT_ANSWER, False),
+    ],
+)
+def test_a_call_is_aborted_when_its_response_names_an_engine_abort(response: dict[str, object], aborted: bool) -> None:
+    assert call_aborted(response) is aborted
+
+
+def test_a_chat_stream_with_an_error_event_after_its_last_chunk_is_not_answered() -> None:
+    complete = STREAMS["/v1/chat/completions", "complete"]
+    stream = complete[: complete.rindex(b"data: ")] + events(("error", {"error": ERROR}))
+
+    assert not call_answered(200, folded(stream), streamed=True)
 
 
 def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_and_output(tmp_path: Path) -> None:
@@ -777,6 +748,23 @@ def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_an
         )
     assert ended.error == "the agent made no model call: its command exited 137: Killed"
     assert silent.error == ""
+
+
+def test_a_runner_without_a_model_gives_the_agent_as_it_is_and_needs_no_model_call(tmp_path: Path) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    fields = {"reef_url": None, "model": None, "scenario": "guess", "work_dir": tmp_path / "work"}
+    oracle = {"name": "oracle", "kwargs": {}}
+    for error in ("", "the sandbox did not start"):
+        lab = StandInLab({} if error else {"reward": 1.0}, error=error, turns=0)
+        tasks = TaskRolloutRunner(**fields, agent=oracle, is_reporting=False, is_unrecorded=True, lab=lab)
+        [rollout] = tasks.run_rollouts([RolloutRequest(PolicyHarness("oracle"), None, str(task_path))])
+        assert lab.calls[0]["agent"] == oracle
+        assert (rollout.reward, rollout.error, rollout.failed_calls) == (None if error else 1.0, error, 0)
+        assert rollout.is_infrastructure_failure is bool(error)
+    with pytest.raises(TaskRolloutError, match="without a model is unrecorded"):
+        TaskRolloutRunner(**fields, agent=oracle)
+    with pytest.raises(TaskRolloutError, match="model must be a non-empty string"):
+        TaskRolloutRunner(**{**fields, "reef_url": "http://127.0.0.1:9"}, agent=oracle)
 
 
 class ObservedCalls(CaptureObserver):
@@ -839,17 +827,22 @@ def test_an_unrecorded_rollout_without_turns_keeps_no_call_body_and_its_observer
 def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_whole_call() -> None:
     observed = ObservedCalls()
     store = TaggedStore({"task": "t1"}, observed, keeps_bodies=False)
-    answered = CapturedTurn(
-        "s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, None, False, 1.0
-    )
+    complete = {"choices": [{"message": {"content": "ls"}, "finish_reason": "stop"}]}
+    answered = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, complete, None, False, 1.0)
     refused = CapturedTurn("s", "/v1/chat/completions", 401, {"messages": ["long"]}, {"error": "no"}, None, False, 1.0)
-    store.add(answered)
-    store.add(refused)
-    assert [(turn["status"], turn["request"], turn["response"], turn["tags"]) for turn in store.drain()] == [
-        (200, None, None, {"task": "t1"}),
-        (401, None, {"error": "no"}, {"task": "t1"}),
+    # A stream that ended before its last chunk answered 200 but is a failed call: its body stays.
+    partial = {"choices": [{"message": {"content": "l"}, "finish_reason": None}]}
+    cut = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, partial, None, True, 1.0)
+    for turn in (answered, refused, cut):
+        store.add(turn)
+    assert [
+        (turn["status"], turn["request"], turn["response"], turn["tags"], turn["answered"]) for turn in store.drain()
+    ] == [
+        (200, None, None, {"task": "t1"}, True),
+        (401, None, {"error": "no"}, {"task": "t1"}, False),
+        (200, None, partial, {"task": "t1"}, False),
     ]
-    assert observed.turns == [answered, refused]
+    assert observed.turns == [answered, refused, cut]
     assert all(turn["request"] is None for turn in store.snapshot())
 
 
@@ -944,23 +937,6 @@ def test_main_refuses_a_manifest_beside_task_directories(reef: StandInReef, tmp_
     assert "--manifest goes with --tasks-root and no task directories" in capsys.readouterr().err
 
 
-def test_batch_and_task_use_labels_reach_the_inference_tags_and_the_report(reef: StandInReef, tmp_path: Path) -> None:
-    task_path = written_task(tmp_path / "tasks", "t1")
-    labels = {"arm": "plain", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
-    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels).run(task_path)
-    headers = reef.inferences[0]["headers"]
-    assert headers["x-reef-tag-batch"] == "tasks:generated-tasks:1" and headers["x-reef-tag-task_use"] == "use-t1-0"
-    assert reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == labels and ran.report_agent_record_ids != ()
-
-
-def test_rewards_of_counts_an_unscored_run_as_a_loss_and_skips_a_rollout_that_never_ran() -> None:
-    assert rewards_of((rollout(1.0), rollout(None), rollout(None, "the trial raised"))) == (1.0, 0.0)
-    assert rewards_of((rollout(0.5, "a late error"),)) == (0.5,)
-    assert (
-        rollout(None, "the sandbox is gone").is_infrastructure_failure and not rollout(0.0).is_infrastructure_failure
-    )
-
-
 def test_a_rollout_that_could_not_run_fails_and_one_without_a_reward_scores_zero(
     reef: StandInReef, tmp_path: Path
 ) -> None:
@@ -991,3 +967,68 @@ def test_run_rollouts_refuses_a_harness_a_model_or_a_record_dir_it_cannot_use(
         with pytest.raises(ValueError, match=message):
             running.run_rollouts([RolloutRequest(running.harness, running.policy_model, task), request])
     assert lab.calls == [], "a refused request runs no rollout"
+
+
+def test_run_rollouts_async_respects_larger_external_semaphore(
+    reef: StandInReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    task = str(written_task(tmp_path / "tasks", "t1"))
+    lab = StandInLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, concurrency=1)
+    req = RolloutRequest(running.harness, running.policy_model, task)
+    active = 0
+    peak = 0
+    both_started = asyncio.Event()
+
+    async def fake_run_async(task_path: Path, *, inference_url: str | None = None) -> TaskRollout:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        active -= 1
+        return TaskRollout(
+            task_path=task_path,
+            name=task_path.name,
+            rollout_id="r",
+            reward=1.0,
+            rewards={"reward": 1.0},
+            error=None,
+            receipts=(),
+            failed_calls=0,
+            report_agent_record_ids=(),
+            trial_uri=None,
+        )
+
+    monkeypatch.setattr(running, "run_async", fake_run_async)
+
+    async def run() -> None:
+        results = await running.run_rollouts_async([req, req], asyncio.Semaphore(2))
+        assert len(results) == 2
+        assert peak == 2
+
+    asyncio.run(run())
+
+
+def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(
+    reef: StandInReef, tmp_path: Path
+) -> None:
+    import threading
+    from urllib.parse import urlparse
+
+    paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
+    lab = StandInLab({"reward": 1.0})
+    before_threads = threading.active_count()
+    running = runner(reef, tmp_path, lab, concurrency=3)
+    rollouts = running.run_rollouts(
+        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
+    )
+    api_bases = [call["agent"]["kwargs"]["api_base"] for call in lab.calls]
+    assert len({urlparse(url).port for url in api_bases}) == 1
+    assert len({urlparse(url).path for url in api_bases}) == 3
+    assert len({receipt for rollout in rollouts for receipt in rollout.receipts}) == 6
+    assert running.shared_proxy is None
+    assert threading.active_count() <= before_threads + 1

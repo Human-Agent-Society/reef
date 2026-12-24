@@ -3,97 +3,33 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
-from tests.support.runtime_stubs import (
-    RecordedJob,
-    RecordingComponent,
-    StubFacts,
-    StubInferenceRuntime,
-    job_sized_stages,
-)
-from tests.support.samples import made_task
+from tests.support.polling import async_wait_until
+from tests.support.record_import import LearningRecipe, dispatcher_for, imported, inference_payload
+from tests.support.runtime_stubs import StubInferenceRuntime
 
-from reef.api.app import create_app
-from reef.api.routes.records import MAX_RECORD_IMPORT_BYTES
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.api.app import create_app
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.reports import ScoredRolloutReport
-from reef.inference.interfaces import InferenceHandler
-from reef.recipe import Recipe
-from reef.recipe.base import WeightTrainingRecipe
-from reef.samples import ReportSamples
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
-from reef.train import JobData
-from reef.train.job_queue import TrainingJobWorker
-from reef.train.pipeline import PipelineSpec
-from reef.train.sample2job import Jobs, JobsSettings
+from reef.core.http.records import MAX_RECORD_IMPORT_BYTES
+from reef.inference.contracts import InferenceHandler
+from reef.train.service.worker import TrainingJobWorker
 
 HEADERS = {"x-reef-scenario": "s", "Authorization": "Bearer import-test-token"}
-
-
-def inference_payload(text):
-    return {
-        "model": "example-model",
-        "messages": [{"role": "user", "content": text}],
-        "response": {"choices": [{"message": {"role": "assistant", "content": f"answer:{text}"}}]},
-        "metadata": {"source": "fixture"},
-    }
-
-
-def imported(record_id, payload=None, request_type="inference"):
-    return {
-        "agent_record_id": record_id,
-        "request_type": request_type,
-        "payload": inference_payload(record_id) if payload is None else payload,
-    }
-
-
-class FeedbackSamples(ReportSamples):
-    def make_sample(self, context):
-        return made_task(context.report.agent_record_id, metadata=context.inferences[0].payload)
-
-
-class FeedbackJobData(Jobs):
-    @classmethod
-    def from_config(cls, config, *, context, record2sample, environ):
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
-
-
-@dataclass(frozen=True, kw_only=True)
-class LearningRecipe(WeightTrainingRecipe):
-    """A weight recipe that makes one sample of each scored report and trains two samples in a job.
-    ``dispatcher_for`` gives its scenarios a ``RecordingComponent`` that keeps the jobs in ``batches``."""
-
-    batches: list[RecordedJob] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if self.pipeline_stages is None:
-            object.__setattr__(self, "pipeline_stages", job_sized_stages(self.pipeline_spec(), job_samples=2))
-        super().__post_init__()
-
-    @classmethod
-    def pipeline_spec(cls):
-        return PipelineSpec(FeedbackSamples, FeedbackJobData)
-
-    @property
-    def report_type(self):
-        return ScoredRolloutReport
 
 
 def served_live() -> LiveObjects:
     """Live objects whose runtime names an HTTP engine and a model, so a recipe's scenarios have a served model; the
     app's ``inference_handler`` answers for that engine."""
     return LiveObjects(runtime=StubInferenceRuntime(base_url="http://engine.test", model_path="example-model"))
+
+
+def imported_image() -> dict[str, object]:
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    return imported("image", {**inference_payload("q"), "messages": [{"role": "user", "content": [image]}]})
 
 
 class EchoHandler(InferenceHandler):
@@ -103,25 +39,6 @@ class EchoHandler(InferenceHandler):
     async def inference(self, artifact, path, payload):
         self.calls += 1
         return inference_payload(payload["messages"][0]["content"])["response"]
-
-
-def dispatcher_for(tmp_path, recipe, live=None):
-    """A dispatcher for ``recipe`` on ``live``. A ``LearningRecipe`` also gets a ``RecordingComponent``, whose jobs
-    the dispatcher's training worker runs, and a stub runtime when ``live`` has none."""
-    if isinstance(recipe, LearningRecipe):
-        component = RecordingComponent(recipe.batches)
-        live = replace(
-            LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
-            training_component=component,
-            training_facts=StubFacts(component),
-        )
-    return Dispatcher(
-        recipe,
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        coordination=memory_coordination(),
-    )
 
 
 async def wait_for_training(scenario, recipe, count):
@@ -136,16 +53,17 @@ async def wait_for_training(scenario, recipe, count):
             for record in scenario.store.history()
         )
 
-    async with asyncio.timeout(20):
-        while trained() < count or ended() < len(recipe.batches):
-            await asyncio.sleep(0.01)
+    await async_wait_until(
+        lambda: trained() >= count and ended() >= len(recipe.batches),
+        interval_seconds=0.01,
+        message="imported records did not finish training",
+    )
     assert trained() == count
 
 
-@pytest.mark.parametrize("endpoint", ("/v1/chat/completions", "/v1/messages"))
-def test_large_inference_context_reaches_the_handler(tmp_path, endpoint):
+def test_large_inference_context_reaches_the_handler(tmp_path):
     dispatcher = dispatcher_for(tmp_path, LearningRecipe(), served_live())
-    dispatcher.get_or_create_scenario("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     handler = EchoHandler()
     text = "x" * (3 * 1024 * 1024)
 
@@ -154,12 +72,13 @@ def test_large_inference_context_reaches_the_handler(tmp_path, endpoint):
             TestServer(create_app(dispatcher, tokens="import-test-token", inference_handler=handler))
         ) as client:
             await wait_for_inference(client, "s", headers=HEADERS)
-            response = await client.post(
-                endpoint, headers=HEADERS, json={"messages": [{"role": "user", "content": text}]}
-            )
-            assert response.status == 200, await response.text()
-            assert (await response.json())["choices"][0]["message"]["content"] == f"answer:{text}"
-            assert handler.calls == 1
+            for endpoint in ("/v1/chat/completions", "/v1/messages"):
+                response = await client.post(
+                    endpoint, headers=HEADERS, json={"messages": [{"role": "user", "content": text}]}
+                )
+                assert response.status == 200, await response.text()
+                assert (await response.json())["choices"][0]["message"]["content"] == f"answer:{text}"
+            assert handler.calls == 2
 
     try:
         asyncio.run(run())
@@ -180,6 +99,7 @@ def test_record_import_takes_a_long_trajectory_and_keeps_its_body_limit(tmp_path
                 body = {"records": [record]} if bulk else record
                 response = await client.post(endpoint, headers=HEADERS, json=body)
                 assert response.status == status, await response.text()
+            assert dispatcher.lifecycle.registry.get_or_create("s").records.read("s", "too-large") is None
 
     try:
         asyncio.run(run())
@@ -193,7 +113,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     recipe = LearningRecipe()
     dispatcher = dispatcher_for(tmp_path, recipe, served_live())
-    for worker in dispatcher.workers.workers:
+    for worker in dispatcher.workers.snapshot():
         if isinstance(worker, TrainingJobWorker):
             worker.poll_seconds = 0.01
     handler = EchoHandler()
@@ -222,7 +142,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
                 for record in records:
                     response = await client.post("/reef/records", headers=HEADERS, json=record)
                     assert response.status == 200, await response.text()
-            scenario = dispatcher.get_or_create_scenario("s")
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             processor = scenario.trainer.pipeline
             await wait_for_training(scenario, recipe, 6)
             if bulk:
@@ -309,13 +229,13 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
                     "scenario": "s",
                     "request_type": "inference",
                 }
-            scenario = dispatcher.get_or_create_scenario("s")
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             assert scenario.records.count("s") == 1
             assert scenario.records.read("s", "first").payload == body["payload"]
             other_headers = {**HEADERS, "x-reef-scenario": "other"}
             response = await client.post("/reef/records", headers=other_headers, json=imported("second"))
             assert response.status == 200
-            other = dispatcher.get_or_create_scenario("other")
+            other = dispatcher.lifecycle.registry.get_or_create("other")
             assert other.records.read("other", "first") is None
             assert scenario.records.read("s", "second") is None
             response = await client.post(
@@ -332,26 +252,11 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
             assert response.status == 400
             assert scenario.records.count("s") == 1
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_imported_reports_follow_the_recipes_report_schema(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher))) as client:
-            response = await client.post("/reef/records", headers=HEADERS, json=imported("source"))
-            assert response.status == 200
-            response = await client.post(
-                "/reef/records",
-                headers=HEADERS,
-                json=imported("missing-score", {"references": ["source"]}, "report"),
-            )
-            assert response.status == 400
-            assert dispatcher.get_or_create_scenario("s").records.read("s", "missing-score") is None
+            # A recipe that trains no weights stores an image.
+            image = imported_image()
+            response = await client.post("/reef/records", headers=HEADERS, json=image)
+            assert response.status == 200, await response.text()
+            assert scenario.records.read("s", "image").payload == image["payload"]
 
     try:
         asyncio.run(run())
@@ -360,7 +265,8 @@ def test_imported_reports_follow_the_recipes_report_schema(tmp_path):
 
 
 def test_batch_admission_is_atomic_and_ordered(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
+    recipe = LearningRecipe()
+    dispatcher = dispatcher_for(tmp_path, recipe)
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
@@ -383,7 +289,13 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             for body in invalid:
                 response = await client.post(endpoint, headers=HEADERS, json=body)
                 assert response.status == 400, await response.text()
-            scenario = dispatcher.get_or_create_scenario("s")
+            # A recipe that trains weights refuses an image.
+            image = imported_image()
+            for path, body in (("/reef/records", image), (endpoint, {"records": [imported("text"), image]})):
+                response = await client.post(path, headers=HEADERS, json=body)
+                assert response.status == 400, path
+                assert "record 'image' holds an image" in await response.text()
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             assert scenario.records.count("s") == 0
 
             body = {"records": [imported("first"), imported("first", inference_payload("conflict"))]}
@@ -392,6 +304,9 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             assert scenario.records.count("s") == 0
             response = await client.post(endpoint, headers=HEADERS, json={"records": [imported("first")] * 2})
             assert response.status == 200
+            # The recipe's report type requires a score.
+            unscored = imported("unscored", {"references": ["first"]}, "report")
+            assert (await client.post("/reef/records", headers=HEADERS, json=unscored)).status == 400
             assert scenario.records.count("s") == 1
             response = await client.post(
                 endpoint,
@@ -413,55 +328,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
                 },
             )
             assert response.status == 400
-            response = await client.post(
-                endpoint,
-                headers=HEADERS,
-                json={"records": [imported("large", {"text": "x" * MAX_RECORD_IMPORT_BYTES})]},
-            )
-            assert response.status == 413
-            assert scenario.records.read("s", "large") is None
-            assert not dispatcher.recipe.batches
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def image_payload():
-    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
-    return {**inference_payload("q"), "messages": [{"role": "user", "content": [image]}]}
-
-
-def test_a_weight_recipe_refuses_an_imported_image_and_stores_nothing(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
-            image = imported("image", image_payload())
-            response = await client.post("/reef/records", headers=HEADERS, json=image)
-            assert response.status == 400
-            assert "record 'image' holds an image" in await response.text()
-            body = {"records": [imported("text"), image]}
-            response = await client.post("/reef/records/batch", headers=HEADERS, json=body)
-            assert response.status == 400, "a batch stores nothing"
-            assert dispatcher.get_or_create_scenario("s").records.count("s") == 0
-            assert (await client.post("/reef/records", headers=HEADERS, json=imported("text"))).status == 200
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_a_recipe_that_trains_no_weights_stores_an_imported_image(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, Recipe())
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
-            image = imported("image", image_payload())
-            response = await client.post("/reef/records", headers=HEADERS, json=image)
-            assert response.status == 200, await response.text()
+            assert not recipe.batches
 
     try:
         asyncio.run(run())

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES = ("recipes/basic", "recipes/sao/examples/imo_answerbench")
+EXAMPLES = ("recipes/basic/examples/arithmetic", "recipes/sao/examples/imo_answerbench")
 
 
 def _write_command(directory: Path, name: str, source: str) -> None:
@@ -26,6 +26,9 @@ def _write_command(directory: Path, name: str, source: str) -> None:
     "mode", ["exit", "exit-success", "stale-ready", "hanging-probe", "ready", "workload-error", "signal"]
 )
 def test_example_startup_and_cleanup(tmp_path: Path, example: str, mode: str) -> None:
+    # As deep as in the repository: the launcher puts its relative root on the import path, and Python lists it.
+    tmp_path = tmp_path / example
+    tmp_path.mkdir(parents=True)
     script = tmp_path / "run.sh"
     shutil.copyfile(ROOT / example / "run.sh", script)
     commands = tmp_path / "bin"
@@ -40,8 +43,31 @@ mode = os.environ['REEF_TEST_MODE']
 if sys.argv[1:] == ['run.py']:
     Path('work/workload-started').touch()
     raise SystemExit(9 if mode == 'workload-error' else 0)
+if sys.argv[1:2] == ['run_config.py']:
+    # The launcher writes the config of the recipe run, and reads the rollouts of one job.
+    Path(sys.argv[3]).write_text(sys.argv[2])
+    print(1)
+    raise SystemExit(0)
+if sys.argv[1:4] == ['-m', 'reef', 'recipe']:
+    with open('work/recipe-commands', 'a') as commands:
+        print(*sys.argv[4:], file=commands)
+    if sys.argv[4] == 'run':
+        Path('work/recipe-run').write_text(' '.join(sys.argv[4:]))
+        print('  "run_id": "r1",')
+    elif not Path('work/recipe-run').exists():
+        raise SystemExit(1)
+    # A run of the basic recipe ends by itself; one that trains goes on.
+    elif sys.argv[5] == 'basic-arithmetic':
+        print(f'  "state": "{os.environ.get("REEF_TEST_RUN_STATE", "finished")}",')
+    else:
+        print('  "state": "running",')
+    raise SystemExit(0)
 Path('work/service.pid').write_text(str(os.getpid()))
 print('example startup output', flush=True)
+if mode in ('stale-ready', 'hanging-probe'):
+    Path('work/service-started').touch()
+    while not Path('work/probe-started').exists():
+        time.sleep(0.01)
 if mode in ('exit', 'exit-success', 'stale-ready', 'hanging-probe'):
     raise SystemExit(0 if mode == 'exit-success' else 7)
 def stop(signum, frame):
@@ -60,16 +86,19 @@ while True:
 from pathlib import Path
 
 mode = os.environ['REEF_TEST_MODE']
+if mode in ('stale-ready', 'hanging-probe'):
+    # Keep the owned service alive until the launcher reaches this probe.
+    while not Path('work/service-started').exists():
+        time.sleep(0.01)
+    Path('work/probe-started').touch()
 if mode == 'hanging-probe':
     # A probe without a short --max-time hangs past the test's timeout; a bounded one times out at once.
-    timeout = float(sys.argv[sys.argv.index('--max-time') + 1]) if '--max-time' in sys.argv else 120
-    if timeout > 5:
-        time.sleep(timeout)
+    timeout = float(sys.argv[sys.argv.index('--max-time') + 1]) if '--max-time' in sys.argv else 0
+    if not 0 < timeout <= 5:
+        time.sleep(120)
     raise SystemExit(28)
 if mode == 'stale-ready':
     # Answer only after Reef has exited, independent of process scheduling.
-    while not Path('work/service.pid').exists():
-        time.sleep(0.01)
     pid = int(Path('work/service.pid').read_text())
     while True:
         try:
@@ -100,17 +129,59 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
         start_new_session=True,
     )
     try:
-        if mode == "signal":
-            deadline = time.monotonic() + 5
-            while not (tmp_path / "work/service-started").exists():
-                assert process.poll() is None
-                assert time.monotonic() < deadline
+        markers = {"signal": "service-started", "stale-ready": "probe-started", "hanging-probe": "probe-started"}
+        if mode in markers:
+            reached = tmp_path / "work" / markers[mode]
+            deadline = time.monotonic() + 30
+            while not reached.exists() and process.poll() is None:
+                assert time.monotonic() < deadline, f"launcher did not reach {reached.name}"
                 time.sleep(0.01)
+            assert reached.exists(), f"launcher exited before {reached.name}"
+        if mode == "signal":
             process.send_signal(signal.SIGTERM)
-        _, stderr = process.communicate(timeout=8)
+        _, stderr = process.communicate(timeout=30)
         expected = {"ready": 0, "workload-error": 9, "signal": 143}.get(mode, 1)
         assert process.returncode == expected, stderr
         assert (tmp_path / "work/workload-started").exists() == (mode in ("ready", "workload-error"))
+        if "basic" in example:
+            commands_run = tmp_path / "work/recipe-commands"
+            # The recipe reads the report of the workload: it runs after a workload that succeeded.
+            assert commands_run.exists() == (mode == "ready")
+            if mode == "ready":
+                assert commands_run.read_text().splitlines() == [
+                    "run basic-arithmetic ../../recipe --url http://127.0.0.1:8900",
+                    "status basic-arithmetic r1 --url http://127.0.0.1:8900",
+                ]
+                failed = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=tmp_path,
+                    env={**env, "REEF_TEST_RUN_STATE": "failed"},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert failed.returncode == 1 and '"state": "failed"' in failed.stdout, failed.stderr
+        elif mode in ("ready", "workload-error"):
+            # The SAO example starts its recipe before its workload.
+            started = (tmp_path / "work/recipe-run").read_text()
+            model = Path(env["HOME"]) / "models" / "Qwen2.5-1.5B-Instruct"
+            assert started == (
+                f"run sao-smoke {tmp_path}/../../recipe --model {model} --config @{tmp_path}/work/config.json"
+            )
+            # A second start goes on with that run, and refuses another config.
+            (tmp_path / "work/recipe-run").write_text("the first start")
+            for config, code in (("config.json", expected), ("other.json", 1)):
+                again = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=tmp_path,
+                    env={**env, "SAO_CONFIG_JSON": config},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert again.returncode == code, again.stderr
+                assert ("runs the recipe with another config" in again.stderr) == (config == "other.json")
+            assert (tmp_path / "work/recipe-run").read_text() == "the first start"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr
             assert str(tmp_path / "work/reef.log") in stderr

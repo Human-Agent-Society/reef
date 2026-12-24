@@ -30,7 +30,8 @@ from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError, run_task
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 # Stands in for the runner: prove the run reaches it with what it needs.
 STUB = """#!/usr/bin/env python3
@@ -108,6 +109,7 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     events = result.trajectory
     assert [event["type"] for event in events] == ["verifier", "step"]
     assert events[0]["reward"] == 1.0
+    assert Path(events[0]["cwd"]).name == "workspace"
     # Both skill roots reached the runner: terminus-commands is a sibling of
     # terminus, so a tree read one level down would have lost the command.
     assert events[0]["tree"] == [
@@ -118,14 +120,6 @@ def test_a_run_reaches_the_runner_with_the_tree_and_leaves_no_residue(tmp_path: 
     ]
     # Harbor's trial tree and the session file are run state, not drift.
     assert result.residue == ()
-
-
-@pytest.mark.unit
-def test_the_run_runs_in_the_workspace(tmp_path: Path) -> None:
-    descriptor = get_adapter("terminus")
-    files = render(TREE)
-    result = run_task(descriptor, files, "hello-world", binary=_stub(tmp_path), timeout=60.0)
-    assert Path(result.trajectory[0]["cwd"]).name == "workspace"
 
 
 @pytest.mark.unit
@@ -260,7 +254,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
     # terminus isolates runs in Harbor's container, which cannot nest in
     # a local sandbox. Every caller of run_task is told, not just one backend.
     descriptor = get_adapter("terminus")
-    with pytest.raises(TaskRunError, match=r"cannot run under evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"cannot run under sandbox\.harness-runs\.provider: host"):
         run_task(
             descriptor,
             render(TREE),
@@ -275,7 +269,7 @@ def test_a_sandboxed_deployment_is_refused_at_the_shared_boundary(tmp_path: Path
 def test_an_extension_cannot_reach_a_local_process(tmp_path: Path) -> None:
     descriptor = get_adapter("terminus")
     files = render({**TREE, "extensions/agent.py": "class Agent: pass\n"})
-    with pytest.raises(TaskRunError, match=r"extension requires evolution\.executor: sandbox"):
+    with pytest.raises(TaskRunError, match=r"extension requires sandbox\.harness-runs\.provider: host"):
         run_task(descriptor, files, "hello-world", binary="must-never-be-launched")
 
 

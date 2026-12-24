@@ -10,14 +10,14 @@ import pytest
 from tests.support.samples import sample_store
 
 from reef.core.errors import ScenarioDeletedError
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
-from reef.storage.data.store import NewItem
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.sync import data_sync_key, request_data_sync
-from reef.storage.data.tasks import LocalTaskFileStore
-from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination import SQLiteCoordinationDatabase, SQLWorkQueue
-from reef.storage.sql.data import SQLiteDataStore
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def trajectory(item_id: str, **scenarios: str) -> NewItem:
@@ -49,28 +49,30 @@ def sample_ids(storage, session) -> list[str]:
     return [stored.sample_id for stored in sample_store(storage, "math", session).page()]
 
 
-def test_the_first_open_sets_the_owner_and_each_open_reads_the_owners_items(stores):
+def test_the_first_load_sets_the_owner_and_each_open_reads_the_owners_items(stores):
     stores.data.create("math", [trajectory("own", math="train")])
     stores.data.create("acme", [trajectory("t1", math="train")])
-    opened = DataScenarioStorage(stores.storage, stores.data)
-    with closing(opened.open("math")) as session:
-        assert opened.read_settings("math").owner == "math"
-        assert sample_ids(opened, session) == ["own"]
+    storage = stores.storage
+    storage.prepare_scenario("math")
+    with closing(storage.open("math")) as session:
+        assert storage.read_settings("math").owner == "math"
+        assert sample_ids(storage, session) == ["own"]
     # A scenario of another owner uses that owner's items only.
-    stores.storage.write_settings("math", replace(stores.storage.read_settings("math"), owner="acme"))
-    with closing(opened.open("math")) as session:
-        assert sample_ids(opened, session) == ["t1"]
+    storage.write_settings("math", replace(storage.read_settings("math"), owner="acme"))
+    with closing(storage.open("math")) as session:
+        assert sample_ids(storage, session) == ["t1"]
 
 
 def test_an_archive_releases_the_items_and_the_name_is_not_opened_again(stores):
     stores.data.create("math", [trajectory("t1", math="train")])
-    opened = DataScenarioStorage(stores.storage, stores.data)
-    with closing(opened.open("math")) as session:
-        assert sample_ids(opened, session) == ["t1"]
-    opened.archive("math")
+    storage = stores.storage
+    storage.prepare_scenario("math")
+    with closing(storage.open("math")) as session:
+        assert sample_ids(storage, session) == ["t1"]
+    storage.archive("math")
     assert stores.data.read("math", "t1").scenarios == {}
     with pytest.raises(ScenarioDeletedError):
-        opened.open("math")
+        storage.open("math")
 
 
 def test_one_queued_sync_covers_each_request_of_its_scenario_and_owner():

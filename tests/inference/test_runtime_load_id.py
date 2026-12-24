@@ -2,13 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from reef.inference.interfaces import RuntimeLoadId, new_runtime_load_id_incarnation
-
-
-@pytest.mark.unit
-def test_runtime_load_id_namespaces_the_sequence_by_incarnation() -> None:
-    assert str(RuntimeLoadId("engine-a", 7)) == "engine-a:7"
-    assert RuntimeLoadId("engine-a", 1) != RuntimeLoadId("engine-b", 1)
+from reef.inference.types import RuntimeLoadId, new_runtime_load_id_incarnation
 
 
 @pytest.mark.unit

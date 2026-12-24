@@ -5,27 +5,11 @@ from __future__ import annotations
 import pytest
 from tests.support.job_data import job_data_ref
 
-from reef.core.job_data import JobData
-from reef.core.messages import Message, MessageError
-from reef.observability.base import ExperimentRun
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
-from reef.train.component import SavedCheckpoint, TrainingJob
-from reef.train.job_queue import (
-    CHECK_KIND_CONTRACT,
-    CHECKS_CONTRACT,
-    CHECKS_QUEUE,
-    JOB_KIND_CONTRACT,
-    JOBS_CONTRACT,
-    JOBS_QUEUE,
-    CheckMetadata,
-    JobMetadata,
-    check_kind,
-    job_kind,
-    listed_checkpoints,
-)
-from reef.train.messages import (
+from reef.core.messages import Message
+from reef.core.training_jobs import SavedCheckpoint
+from reef.core.work import jobs
+from reef.core.work import training as queues
+from reef.core.work.jobs import (
     ArchiveCheckPayload,
     ArtifactCheckPayload,
     CheckPayload,
@@ -35,7 +19,28 @@ from reef.train.messages import (
     JobRequestSummary,
     JobResult,
     StoredCheckpoint,
+    job_id_for,
 )
+from reef.core.work.queue import WorkItem
+from reef.core.work.training import (
+    CHECK_KIND_CONTRACT,
+    CHECKS_CONTRACT,
+    CHECKS_QUEUE,
+    JOB_KIND_CONTRACT,
+    JOBS_CONTRACT,
+    JOBS_QUEUE,
+    CheckMetadata,
+    ExperimentRun,
+    JobMetadata,
+    check_kind,
+    job_kind,
+)
+from reef.protocol.base import MessageError
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.service.job_queue import listed_checkpoints
 
 
 def training_job(**fields) -> TrainingJob:
@@ -55,10 +60,13 @@ def old_job_payload(job: TrainingJob, request: dict | None = None) -> dict:
         "component": job.component,
         "previous_job_id": job.previous_job_id,
         "train_from_artifact_id": job.train_from_artifact_id,
+        "model": job.model,
     }
 
 
-JOB = training_job(component="policy", previous_job_id="j0", train_from_artifact_id="a1", request_id="r1")
+JOB = training_job(
+    component="policy", previous_job_id="j0", train_from_artifact_id="a1", request_id="r1", model="org/coder"
+)
 PLAIN = training_job()
 SUMMARY = {"id": "r1", "text": "prefer tests", "parameters": {"lr": 1e-5}}
 CHECKPOINT = SavedCheckpoint(2, "/jobs/j1/step-2", None, {"loss": 0.5}, frozenset({"b", "a"}), "j1:2:1:checkpoint")
@@ -94,8 +102,13 @@ def test_each_message_writes_the_json_of_before_and_reads_it_back(old: dict, mes
 
 @pytest.mark.unit
 def test_a_job_payload_gives_back_the_training_job_with_its_data_opened() -> None:
-    payload = JobPayload.from_json(old_job_payload(JOB, SUMMARY))
-    assert payload.training_job("j1", "s", MemoryDataStore(LocalTaskFileStore())) == JOB
+    store = SQLiteDataStore(None, LocalTaskFileStore())
+    payload = jobs.JobPayload.from_json(old_job_payload(JOB, SUMMARY))
+    assert store.job_directories.uses.unused_since(float("inf")) == ()
+    bound = payload.training_job("j1", "s", store.job_directories)
+    assert bound == JOB
+    assert bound.data.reader is store.job_directories
+    assert store.job_directories.uses.unused_since(float("inf")) == (JOB.data.key,)
     assert (payload.sample_count, payload.sample_kind) == (0, None)
 
 
@@ -106,6 +119,8 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
     short = {key: value for key, value in old_job_payload(PLAIN).items() if key in ("backend", "start")}
     payload = JobPayload.from_json(short | {"data": JOB.data.to_dict(), "parameters": {}, "request": None})
     assert (payload.component, payload.previous_job_id, payload.train_from_artifact_id) == (None, None, None)
+    # A job stored before jobs named their scenario's model trains the deployment's.
+    assert payload.model is None
     assert JobResult.from_json({"state": "finished"}) == JobResult({})
     assert CheckResult.from_json({}) == CheckResult(None)
 
@@ -158,3 +173,28 @@ def test_the_metadata_of_an_item_reads_with_its_defaults() -> None:
     assert CheckMetadata.of(check) == CheckMetadata(12.5, False)
     with pytest.raises(MessageError, match="stored_content must be a list"):
         JobMetadata.of(WorkItem(JOBS_QUEUE, "j1", "s", job_kind("steps"), {}, metadata={"stored_content": "j1:1"}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["steps", "slime", "custom-2"])
+def test_backend_selects_a_kind_independently_of_the_scenario_component(backend: str) -> None:
+    job = jobs.JobPayload.from_json({**old_job_payload(JOB), "backend": backend})
+    assert job.component == "policy"
+    kind = queues.job_kind(job.backend)
+    assert kind == f"training_job:{backend}"
+    assert queues.JOBS_CONTRACT.work_kind(kind).payload is jobs.JobPayload
+    check = queues.check_kind(job.backend)
+    assert check == f"training_check:{backend}"
+    assert queues.CHECKS_CONTRACT.work_kind(check).payload is jobs.CheckPayload
+    with pytest.raises(ValueError):
+        queues.JOBS_CONTRACT.work_kind(check)
+    with pytest.raises(ValueError):
+        queues.CHECKS_CONTRACT.work_kind(kind)
+
+
+@pytest.mark.unit
+def test_job_retries_reuse_the_id_from_before_the_protocol_move() -> None:
+    identity = {"key": "dataset-1"}
+    expected = "cd1ae8b37a0186a29d6eef2c8bd5f471263249d10f2a56cd19f432a7601382e2"
+    assert jobs.job_id_for("steps", "steps:base", identity, {"n": 3, "lr": 1e-5}) == expected
+    assert job_id_for("steps", "steps:base", identity, {"lr": 1e-5, "n": 3}) == expected

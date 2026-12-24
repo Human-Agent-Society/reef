@@ -21,7 +21,7 @@ def _write_stack(path: Path, run_dir: Path) -> None:
         yaml.safe_dump(
             {
                 "reef": {"run-dir": str(run_dir)},
-                "inference": {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"},
+                "inference": {"upstream-url": "http://127.0.0.1:9"},
             }
         )
     )
@@ -87,8 +87,10 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
             "command": [
                 sys.executable,
                 "-c",
-                "import os,time; from pathlib import Path; "
-                f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)",
+                (
+                    "import os,time; from pathlib import Path; "
+                    f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)"
+                ),
             ],
             "ready": "false",
             "ready_timeout": 60,
@@ -112,8 +114,9 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
         text=True,
     )
     try:
+        # write_text makes the file before it writes the PID: wait for the PID, not for the file.
         deadline = time.monotonic() + 10
-        while not pid_file.exists():
+        while not (pid_file.exists() and pid_file.read_text()):
             assert process.poll() is None
             assert time.monotonic() < deadline
             time.sleep(0.01)

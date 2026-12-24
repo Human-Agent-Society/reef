@@ -2,37 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Self
-
-from reef.core.config import config_option
-from reef.samples import ReportContext, ReportGrouping, ReportSamples, Samples
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.recipe_calls import RecipeCalls
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
-from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train.pipeline import TrainingPipeline
-from reef.train.sample2job import Jobs, JobsSettings
-from reef.train.types import JobData, Sample, TrajectorySample
-
-
-@dataclass(frozen=True)
-class ThresholdSettings(SampleAssemblySettings):
-    """The config of ``ThresholdSamples``: the sample assembly, and ``max_artifact_lag``, a non-negative int: the
-    artifacts that the scenario may have served after the one that made a sample, for the sample to train."""
-
-    max_artifact_lag: int = config_option(0, help="The artifacts that a sample may lag behind the served one.")
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import ReportContext, ReportGrouping, ReportSamples
+from reef.train.jobs.base import Jobs
 
 
 class ThresholdSamples(ReportSamples):
-    """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups.
-    A sample goes stale when it lags more than ``max_artifact_lag`` artifacts behind the served one."""
+    """One report becomes one sample, with no score filtering; every report by itself, or in ``grouping``'s groups."""
 
-    settings_type = ThresholdSettings
-    settings: ThresholdSettings
-
-    def is_stale(self, samples: Sequence[Sample], served: ServedArtifacts) -> bool:
-        return lags_behind(samples, served, self.settings.max_artifact_lag)
+    settings_type = SampleAssemblySettings
+    settings: SampleAssemblySettings
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
         return SampleAssembly(self.settings).build(context, context.require_score())
@@ -41,42 +27,35 @@ class ThresholdSamples(ReportSamples):
 class ThresholdJobData(Jobs):
     """Batch the tasks of ``ThresholdSamples`` as they come."""
 
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        record2sample: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, samples)
 
 
 def threshold_pipeline(
     context: PipelineContext,
+    stores: PipelineStores | None = None,
     *,
+    recipe_calls: RecipeCalls | None = None,
     buffer_size: int | None = None,
     job_samples: int | None = None,
     accept_multi_turn: bool = False,
     grouping: ReportGrouping | None = None,
     samples: Samples | None = None,
-    sample2job: Jobs | None = None,
+    jobs: Jobs | None = None,
     max_artifact_lag: int = 0,
 ) -> TrainingPipeline:
     """Every report by itself (or in ``grouping``'s groups), one sample each, batched by ``ThresholdJobData`` (or
-    ``sample2job``). ``samples`` replaces the ``ThresholdSamples`` class.
+    ``jobs``). ``samples`` replaces the ``ThresholdSamples`` class.
 
     ``job_samples`` is the job size of the default jobs class, and
-    ``max_artifact_lag`` is the lag bound of the default stage.
+    ``max_artifact_lag`` is the pipeline's staleness bound.
     """
-    settings = ThresholdSettings(accept_multi_turn_policy_samples=accept_multi_turn, max_artifact_lag=max_artifact_lag)
+    settings = SampleAssemblySettings(accept_multi_turn_policy_samples=accept_multi_turn)
     return TrainingPipeline(
         context,
+        stores=stores,
+        recipe_calls=recipe_calls,
         samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),
-        sample2job=ThresholdJobData(context, buffer_size, job_samples) if sample2job is None else sample2job,
+        jobs=ThresholdJobData(context, buffer_size, job_samples) if jobs is None else jobs,
+        max_artifact_lag=max_artifact_lag,
     )

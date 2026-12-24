@@ -15,14 +15,24 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.serving import serve_payload, take_inference_owner
 
-from reef.api.inference_service import InferenceReplica, ServedModelsCache, add_inference_routes
 from reef.artifact.artifact import Artifact
-from reef.core import RequestType
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.inference.interfaces import FixedEngineClients, InferenceHandler, InferenceStream
-from reef.storage.sql.coordination import memory_coordination
-from reef.storage.sql.sqlite import SQLiteScenarioStorage
+from reef.core.http.wire import ATTEMPT_HEADER, BINDING_HEADER, RECORD_HEADER
+from reef.core.serving import ServedArtifact
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import trained_turns
+from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, ScenarioModel
+from reef.inference.api.app import add_inference_routes
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import InferenceReplica
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
+from reef.protocol.base import JsonValue
+from reef.protocol.records import RequestType
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "reef-sampling"
 COMPLETION = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
@@ -33,14 +43,19 @@ CHUNKS = (
 
 
 class EchoHandler(InferenceHandler):
-    """An engine that answers every request and keeps each body that it receives."""
+    """Record each request payload in arrival order in ``received``.
 
-    def __init__(self) -> None:
+    ``completion`` is the JSON object returned by buffered inference. It defaults to ``COMPLETION``.
+    Streaming emits the fixed ``CHUNKS`` as server-sent events followed by ``[DONE]``.
+    """
+
+    def __init__(self, completion: dict[str, Any] = COMPLETION) -> None:
+        self.completion = completion
         self.received: list[dict[str, Any]] = []
 
     async def inference(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.received.append(payload)
-        return COMPLETION
+        return self.completion
 
     async def inference_stream(self, artifact: Artifact, path: str, payload: dict[str, Any]) -> InferenceStream:
         self.received.append(payload)
@@ -71,7 +86,12 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
-    replica = InferenceReplica(ServedModelsCache(coordination.served_models), storage, FixedEngineClients(handler))
+    replica = InferenceReplica(
+        ServedModelsCache(coordination.served_models),
+        coordination.serving_requests,
+        storage,
+        FixedEngineClients(handler),
+    )
     app = web.Application()
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
@@ -144,5 +164,128 @@ def test_by_default_the_engine_receives_and_the_record_holds_the_clients_body(tm
             assert response.status == 200
         assert handler.received == [{**body, "model": "engine-model"}]
         assert recorded_requests(storage) == [{**body, "artifact_id": "artifact-1"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("input_value", ["Look up Paris", [{"role": "user", "content": "Look up Paris"}]])
+def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str | list[dict[str, str]]) -> None:
+    completion = {
+        "id": "resp_1",
+        "object": "response",
+        "output": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Find the city."}]},
+            {"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": '{"city":"Paris"}'},
+        ],
+        "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
+    }
+    body = {"model": "client-model", "input": input_value}
+
+    async def run() -> None:
+        client, storage = replica_client(tmp_path, EchoHandler(completion))
+        async with client:
+            response = await client.post("/v1/responses", json=body, headers={"x-reef-scenario": SCENARIO})
+            assert response.status == 200
+            record_id = response.headers[RECORD_HEADER]
+
+        store = storage.open(SCENARIO)
+        try:
+            assert store.records.trajectory(SCENARIO, record_id) == (record_id,)
+            record = store.records.read(SCENARIO, record_id)
+            assert record is not None
+            assert record.payload == {**body, "artifact_id": "artifact-1", "response": completion}
+        finally:
+            store.close()
+
+        trajectory = make_trajectory([record]).trajectory
+        conversation, trained = trained_turns(trajectory)
+        assert trained == [1, 2]
+        assert conversation[0] == {"role": "user", "content": "Look up Paris"}
+        assert conversation[1]["reasoning_content"] == "Find the city."
+        (call,) = conversation[2]["tool_calls"]
+        assert call["id"] == "call_1"
+        assert call["function"] == {"name": "lookup", "arguments": {"city": "Paris"}}
+        assert trajectory["steps"][2]["metrics"] == {"prompt_tokens": 12, "completion_tokens": 8}
+
+    asyncio.run(run())
+
+
+class ConfigRecordingHandler(EchoHandler):
+    """Record, in call order, the serving config that each hook of a call gets: ``request_payload`` its argument, and
+    ``inference`` or ``inference_stream`` the ``InferenceArtifact.serving_config`` of the call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.configs: list[tuple[str, dict[str, JsonValue]]] = []
+
+    def request_payload(
+        self, payload: Mapping[str, Any], *, serving_config: Mapping[str, JsonValue]
+    ) -> dict[str, Any]:
+        self.configs.append(("request_payload", dict(serving_config)))
+        return dict(payload)
+
+    async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.configs.append(("inference", dict(artifact.serving_config)))
+        return await super().inference(artifact, path, payload)
+
+    async def inference_stream(
+        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
+    ) -> InferenceStream:
+        self.configs.append(("inference_stream", dict(artifact.serving_config)))
+        return await super().inference_stream(artifact, path, payload)
+
+
+SERVING_CONFIG = {"temperature": 0.6, "answer_check": "strict"}
+
+
+def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
+    """The inference routes of a scenario whose serving work published ``SERVING_CONFIG`` with its routes."""
+    coordination = memory_coordination()
+    table = coordination.served_models
+    lease = coordination.control_lease.acquire("control-1").number
+    coordination.serving_requests.request(SCENARIO, serve_payload("artifact-1"), control_lease_number=lease)
+    item = coordination.work_queue.take(SERVING_QUEUE, "worker", [SERVING_KIND])
+    served = ServedArtifact("artifact-1", "http://engine.invalid", "engine-model")
+    coordination.serving_requests.complete_request(
+        item,
+        "worker",
+        {ACTIVE: served, "artifact-1": served},
+        owner=take_inference_owner(coordination.work_queue, "worker"),
+        serving_config=SERVING_CONFIG,
+        stop_delay_seconds=0,
+    )
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    replica = InferenceReplica(
+        ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
+    )
+    app = web.Application()
+    add_inference_routes(app, replica)
+    return TestClient(TestServer(app))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("route", ["buffered", "stream", "attempt"])
+def test_the_call_gets_the_serving_config_that_request_payload_received(tmp_path: Path, route: str) -> None:
+    handler = ConfigRecordingHandler()
+    body = {"model": "client-model", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def run() -> None:
+        async with published_client(tmp_path, handler) as client:
+            if route == "attempt":
+                target = await (
+                    await client.get(f"/reef/scenarios/{SCENARIO}/inference/target?model=artifact-1")
+                ).json()
+                response = await client.post(
+                    f"/reef/scenarios/{SCENARIO}/artifacts/artifact-1/v1/chat/completions/attempt",
+                    json=body,
+                    headers={BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"},
+                )
+            else:
+                response = await post(client, {**body, "stream": True} if route == "stream" else body)
+            assert response.status == 200, await response.text()
+            await response.read()
+        call = "inference_stream" if route == "stream" else "inference"
+        assert handler.configs == [("request_payload", SERVING_CONFIG), (call, SERVING_CONFIG)]
 
     asyncio.run(run())

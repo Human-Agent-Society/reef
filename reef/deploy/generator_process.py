@@ -10,11 +10,12 @@ from pathlib import Path
 
 from aiohttp import web
 
-from reef.api.settings import ServiceSettings
-from reef.deploy.config_utils import DeployConfigError, load_config
+from reef.config.loading import load_config
+from reef.config.parsing import service_config_from_mapping
+from reef.config.settings import ServiceSettings
+from reef.core.errors import DeployConfigError
 from reef.deploy.generator import GeneratorSettings
 from reef.deploy.inference import local_server_url
-from reef.deploy.service_config import service_config_from_mapping
 from reef.samples.generator.designer import ReefDesigner
 from reef.samples.generator.server import (
     GeneratorServer,
@@ -51,17 +52,16 @@ def generator_server(settings: ServiceSettings, generator: GeneratorSettings) ->
         token=token,
         agent=generator.agent,
         agent_host=generator.agent_host,
-        environment=generator.environment,
+        environment=settings.task_sandbox_provider,
         concurrency=generator.concurrency,
     )
     return GeneratorServer(
         tasks_root=tasks_root,
         designer=designer,
-        checks=HarborChecks(harbor=generator.harbor, environment=generator.environment),
+        checks=HarborChecks(harbor=generator.harbor, environment=settings.task_sandbox_provider),
         rollouts=rollouts,
-        default_model=settings.upstream_model or settings.model_path,
         designer_model=generator.designer_model,
-        probes=readiness_probes(harbor=generator.harbor, environment=generator.environment),
+        probes=readiness_probes(harbor=generator.harbor, environment=settings.task_sandbox_provider),
         jobs=JobRunner(),
     )
 

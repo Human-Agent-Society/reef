@@ -9,6 +9,8 @@ updates.
 
 from __future__ import annotations
 
+import json
+import re
 import socket
 import sys
 import threading
@@ -16,14 +18,36 @@ import time
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, MutableMapping
-from dataclasses import asdict, replace
-from http.server import ThreadingHTTPServer
+from dataclasses import asdict, dataclass, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
-from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler
+from reef_client.provider_protocol import MODEL_CALL_ROUTES
+from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, build_handler
 
-from reef.core.errors import InternalError
-from reef.core.records_types import ROLLOUT_HEADER
+from reef.core.errors import InternalError, inference_aborted
+from reef.core.http.wire import ROLLOUT_HEADER
+
+#: URL prefix used by ``SharedCaptureProxy`` to isolate concurrent trials on one listening socket.
+TRIAL_ROUTE_PREFIX = "/t/"
+#: Allowed characters for trial route IDs.
+TRIAL_ID_PATTERN = re.compile(r"[A-Za-z0-9._~-]+")
+#: HTTP hop-by-hop headers stripped when forwarding through ``SharedCaptureProxy``.
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    }
+)
 
 
 class CaptureError(InternalError):
@@ -39,11 +63,6 @@ def wait_for_proxy(port: int, timeout_s: float = 5.0) -> bool:
         except OSError:
             time.sleep(0.05)
     return False
-
-
-#: The paths Reef serves inference on; a receipt rides on each. The proxy matches the path with its query, and
-#: the Anthropic SDK posts /v1/messages?beta=true under beta headers, so that form is listed.
-CAPTURE_PATHS = ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages?beta=true")
 
 
 class ProxyTags(MutableMapping[str, str]):
@@ -78,6 +97,50 @@ class ProxyTags(MutableMapping[str, str]):
         return len(self.tag_values)
 
 
+def call_answered(status: int, response: object, *, streamed: bool) -> bool:
+    """Whether a captured model call has a complete answer.
+
+    ``status`` is the HTTP status of the call. ``response`` is the body that the capture keeps: the JSON body of a
+    buffered answer, or the answer that a stream adds up to (``StreamFold``). ``streamed`` is true when the client
+    asked for a stream (``CapturedTurn.client_stream``). The call is answered exactly when ``status`` is 200,
+    ``response`` reports no engine abort (``inference_aborted``), ``streamed`` is false or ``response`` has no
+    top-level ``error``, and ``response`` holds the terminal field of its API:
+
+    - a chat completion: a nonempty ``choices`` list in which each choice has a nonempty ``finish_reason`` other
+      than ``error``;
+    - an Anthropic message (``type`` ``message``): a nonempty ``stop_reason``;
+    - an OpenAI response (``object`` ``response``): ``status`` ``completed``, or ``status`` ``incomplete`` with
+      ``incomplete_details``.
+
+    A stream sets these fields only in its terminal event: the last chunk of a chat completion, ``message_delta``
+    of a message, and ``response.completed`` or ``response.incomplete`` of a response. A stream that a closed
+    connection ends before that event is therefore not answered, although its status is 200. A stream that sends an
+    error event, before or after that event, is not answered either: the fold gives its answer the top-level
+    ``error``, and the OpenAI and Anthropic SDKs raise on that event. A buffered 200 body keeps the rule of its
+    terminal field, whatever else it holds. Any other body is not answered.
+    """
+    if status != 200 or not isinstance(response, Mapping) or inference_aborted(response):
+        return False
+    if streamed and response.get("error") is not None:
+        return False
+    choices = response.get("choices")
+    if isinstance(choices, list):
+        return bool(choices) and all(
+            isinstance(choice, Mapping)
+            and isinstance(choice.get("finish_reason"), str)
+            and choice["finish_reason"] not in ("", "error")
+            for choice in choices
+        )
+    if response.get("type") == "message":
+        return isinstance(response.get("stop_reason"), str) and bool(response["stop_reason"])
+    if response.get("object") == "response":
+        state = response.get("status")
+        return state == "completed" or (
+            state == "incomplete" and isinstance(response.get("incomplete_details"), Mapping)
+        )
+    return False
+
+
 class CaptureObserver(ABC):
     """Receives each call that a capture proxy captures, as it lands.
 
@@ -95,8 +158,9 @@ class TaggedStore(CaptureStore):
     """The capture store plus, per capture, the tags in force when it landed, so a trial's receipts are told apart.
     ``observer``, when set, gets each capture after it landed, with its bodies.
 
-    With ``keeps_bodies`` false, the store keeps a capture without its request body, and without its response body
-    when it answered 200: an error body stays, to name the failure. An agent's request carries the whole
+    Each capture that ``drain`` returns has the key ``answered``, the value of ``call_answered`` for the call. With
+    ``keeps_bodies`` false, the store keeps a capture without its request body, and without its response body when
+    the call is answered: the body of a failed call stays, to name the failure. An agent's request carries the whole
     conversation so far, so the kept bodies of one long rollout grow with the square of its calls."""
 
     def __init__(
@@ -110,14 +174,11 @@ class TaggedStore(CaptureStore):
         self.guard = threading.Lock()
 
     def add(self, turn: CapturedTurn) -> None:
-        kept = (
-            turn
-            if self.keeps_bodies
-            else replace(turn, request=None, response=None if turn.status == 200 else turn.response)
-        )
+        answered = call_answered(turn.status, turn.response, streamed=turn.client_stream)
+        kept = turn if self.keeps_bodies else replace(turn, request=None, response=None if answered else turn.response)
         with self.guard:
             super().add(kept)
-            self.tagged.append({**asdict(kept), "tags": dict(self.tag_values)})
+            self.tagged.append({**asdict(kept), "tags": dict(self.tag_values), "answered": answered})
         if self.observer is not None:
             self.observer.call_captured(turn)
 
@@ -160,9 +221,9 @@ class CaptureProxy:
     (``SSEAccumulator``), with every field that the stream carried. With ``is_unrecorded``, every call carries
     ``ROLLOUT_HEADER``: Reef keeps no record of it.
 
-    ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). With ``keeps_bodies`` false,
-    the captures that ``drain`` returns have no request body, and no response body when they answered 200
-    (``TaggedStore``)."""
+    ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). The captures that ``drain``
+    returns say whether the call is answered (``call_answered``). With ``keeps_bodies`` false, they have no request
+    body, and no response body when the call is answered (``TaggedStore``)."""
 
     def __init__(
         self,
@@ -184,7 +245,7 @@ class CaptureProxy:
             fixed["authorization"] = f"Bearer {token}"
         if is_unrecorded:
             fixed[ROLLOUT_HEADER] = "1"
-        self.config = ServeConfig(upstream=upstream, listen_port=0, capture_paths=CAPTURE_PATHS)
+        self.config = ServeConfig(upstream=upstream, listen_port=0, capture_paths=MODEL_CALL_ROUTES)
         #: The tag channel: the record keeps which snapshot (and which trial) answered, under ``metadata.tags``.
         self.tags: MutableMapping[str, str] = ProxyTags(self.config, fixed)
         for name, value in (tags or {}).items():
@@ -218,4 +279,209 @@ class CaptureProxy:
         return self.store.drain()
 
 
-__all__ = ["CAPTURE_PATHS", "CaptureError", "CaptureObserver", "CaptureProxy"]
+@dataclass(frozen=True)
+class TrialCaptureRoute:
+    """Per-trial routing entry held by ``SharedCaptureProxy``.
+
+    Values: ``upstream_root`` is the normalized ``scheme://netloc[/prefix]`` target URL; ``override_headers`` holds
+    headers enforced on every forwarded call (lower-case names checked when replacing client headers); ``store`` is
+    the trial's isolated ``TaggedStore``; ``capture_paths`` lists paths whose JSON exchanges are captured;
+    ``timeout_s`` bounds the upstream request in seconds.
+    Purpose: ``SharedCaptureProxy.register_trial`` creates one entry per active rollout, and the shared HTTP handler
+    reads it to forward and capture calls under ``/t/<trial_id>/...`` without starting a server per trial.
+    """
+
+    upstream_root: str
+    override_headers: Mapping[str, str]
+    store: TaggedStore
+    capture_paths: tuple[str, ...]
+    timeout_s: float = 7200.0
+
+
+class SharedCaptureProxy:
+    """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/...`` routes.
+
+    Values: ``listen_host`` is the bind address; ``routes`` maps active ``trial_id`` strings to
+    ``TrialCaptureRoute`` objects guarded by ``routes_lock``; ``server`` is the active ``CaptureProxyServer`` or None.
+    Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
+    trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
+    """
+
+    def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
+        self.listen_host = listen_host
+        self.routes: dict[str, TrialCaptureRoute] = {}
+        self.routes_lock = threading.Lock()
+        self.server: CaptureProxyServer | None = None
+        self.handler = self.build_shared_handler()
+
+    def build_shared_handler(self) -> type[BaseHTTPRequestHandler]:
+        proxy = self
+
+        class SharedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def handle_request(self) -> None:
+                split = urlsplit(self.path)
+                if self.command == "GET" and split.path == "/_captures":
+                    with proxy.routes_lock:
+                        active_trials = len(proxy.routes)
+                    Relay(self).reply_json(200, {"trials": active_trials})
+                    return
+                if not split.path.startswith(TRIAL_ROUTE_PREFIX):
+                    Relay(self).reply_error(404, "unknown capture route")
+                    return
+                trial_id, _, remainder = split.path[len(TRIAL_ROUTE_PREFIX) :].partition("/")
+                if not trial_id:
+                    Relay(self).reply_error(404, "missing trial id")
+                    return
+                with proxy.routes_lock:
+                    route = proxy.routes.get(trial_id)
+                if route is None:
+                    Relay(self).reply_error(404, f"unknown trial {trial_id!r}")
+                    return
+                forward_path = "/" + remainder
+                if split.query:
+                    forward_path += f"?{split.query}"
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length) if length else None
+                body_json: dict[str, Any] | None = None
+                if raw:
+                    try:
+                        parsed_body = json.loads(raw)
+                        if isinstance(parsed_body, dict):
+                            body_json = parsed_body
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        body_json = None
+                client_stream = bool(body_json is not None and body_json.get("stream") is True)
+                stream_options = body_json.get("stream_options") if body_json is not None else None
+                include_usage = bool(isinstance(stream_options, Mapping) and stream_options.get("include_usage"))
+                override_lower = {name.lower() for name in route.override_headers}
+                headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in HOP_BY_HOP_HEADERS and key.lower() not in override_lower
+                }
+                headers.update(route.override_headers)
+                if raw is not None:
+                    headers["Content-Length"] = str(len(raw))
+                request_route_path = urlsplit(forward_path).path
+
+                def record_exchange(exchange: Exchange) -> None:
+                    if request_route_path in route.capture_paths and body_json is not None:
+                        route.store.add(
+                            CapturedTurn(
+                                session_id="",
+                                path=forward_path,
+                                status=exchange.status,
+                                request=body_json,
+                                response=exchange.response,
+                                receipt=exchange.receipt,
+                                client_stream=client_stream,
+                                duration_s=exchange.duration_s,
+                            )
+                        )
+
+                Relay(self, timeout_s=route.timeout_s).forward(
+                    self.command,
+                    route.upstream_root + forward_path,
+                    raw,
+                    headers,
+                    client_stream=client_stream,
+                    include_usage=include_usage,
+                    on_exchange=record_exchange,
+                )
+
+            def do_GET(self) -> None:
+                self.handle_request()
+
+            def do_POST(self) -> None:
+                self.handle_request()
+
+            def do_PUT(self) -> None:
+                self.handle_request()
+
+            def do_DELETE(self) -> None:
+                self.handle_request()
+
+            def do_PATCH(self) -> None:
+                self.handle_request()
+
+        return SharedHandler
+
+    @property
+    def port(self) -> int:
+        if self.server is None:
+            raise CaptureError("the shared capture proxy is not running")
+        return int(self.server.server_address[1])
+
+    def start(self) -> None:
+        if self.server is not None:
+            return
+        server = CaptureProxyServer((self.listen_host, 0), self.handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.server = server
+        if not wait_for_proxy(self.port):
+            self.stop()
+            raise CaptureError("shared capture proxy failed to start")
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    def register_trial(
+        self,
+        trial_id: str,
+        *,
+        upstream: str,
+        scenario: str,
+        token: str | None = None,
+        tags: Mapping[str, str] | None = None,
+        is_unrecorded: bool = False,
+        observer: CaptureObserver | None = None,
+        keeps_bodies: bool = True,
+        timeout_s: float = 7200.0,
+    ) -> TaggedStore:
+        """Register ``trial_id`` and return its isolated ``TaggedStore``."""
+        if not TRIAL_ID_PATTERN.fullmatch(trial_id):
+            raise ValueError(f"invalid trial id for shared capture proxy: {trial_id!r}")
+        parsed = urlsplit(upstream)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"upstream must be an http or https URL, got {upstream!r}")
+        upstream_root = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        tag_values = dict(tags or {})
+        headers: dict[str, str] = {"x-reef-scenario": scenario}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        if is_unrecorded:
+            headers[ROLLOUT_HEADER] = "1"
+        for name, value in tag_values.items():
+            headers[f"x-reef-tag-{name}"] = value
+        store = TaggedStore(tag_values, observer, keeps_bodies=keeps_bodies)
+        route = TrialCaptureRoute(
+            upstream_root=upstream_root,
+            override_headers=headers,
+            store=store,
+            capture_paths=MODEL_CALL_ROUTES,
+            timeout_s=timeout_s,
+        )
+        with self.routes_lock:
+            if trial_id in self.routes:
+                raise ValueError(f"trial {trial_id!r} is already registered")
+            self.routes[trial_id] = route
+        return store
+
+    def unregister_trial(self, trial_id: str) -> list[dict[str, Any]]:
+        """Remove ``trial_id`` and return its captured turns."""
+        with self.routes_lock:
+            route = self.routes.pop(trial_id, None)
+        if route is None:
+            return []
+        return route.store.drain()
+
+
+__all__ = ["CaptureError", "CaptureObserver", "CaptureProxy", "SharedCaptureProxy", "TrialCaptureRoute"]

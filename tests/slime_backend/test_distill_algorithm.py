@@ -17,12 +17,15 @@ from typing import Any
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.trajectories import source_record_id
-from reef.train.objectives import RecipeObjectives
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
-from reef.train.slime_backend.loss_families import resolve_loss_family
-from reef.train.types import TrajectorySample
+from reef.core.trajectory.atif import source_record_id
+from reef.protocol.samples import TrajectorySample
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
 STUDENT_LOSS_MASK = [1, 1, 1]
@@ -57,12 +60,12 @@ class ToyAlgorithm(DistillAlgorithm):
 
 
 #: The recipe declaration that provides the toy family.
-TOY = RecipeObjectives(loss_families={"toydistill": f"{__name__}:ToyAlgorithm"})
+TOY = f"{__name__}:ToyAlgorithm"
 
 
 @pytest.fixture
 def toy_family():
-    return resolve_loss_family("toydistill", TOY)
+    return resolve_loss_family(TOY)
 
 
 def _sample() -> TrajectorySample:
@@ -235,7 +238,7 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
     # A sample without a weight of its own carries 1; a recipe's weight rides along.
     assert row == [*expected, 1.0]
     assert toy_family.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
-    data = to_slime_rollout_data(_payload(TEACHER_TOKENS), TOY)
+    data = to_slime_rollout_data(_payload(TEACHER_TOKENS), resolve_loss_family(TOY))
     assert data["loss"] == "toydistill"
     assert data["tokens"] == [STUDENT_TOKENS]
     assert data["response_lengths"] == [3]
@@ -252,40 +255,69 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
 
 
 @pytest.mark.unit
+def test_a_mixed_distillation_batch_uses_the_trainer_fallback(toy_family) -> None:
+    payload = _payload(TEACHER_TOKENS)
+    (recorded_row,) = payload["samples"]
+    missing_row = [*recorded_row]
+    missing_row[3] = []
+    payload["samples"] = [recorded_row, missing_row]
+    payload["rollout_ids"] = [0, 1]
+    payload["external_step_sizes"] = [2]
+
+    data = to_slime_rollout_data(payload, resolve_loss_family(TOY))
+
+    assert data["tokens"] == [STUDENT_TOKENS, STUDENT_TOKENS]
+    assert "rollout_log_probs" not in data
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("sample_weight", [-1.0, "1", None, float("nan"), True])
 def test_the_payload_rejects_an_invalid_sample_weight(toy_family, sample_weight: Any) -> None:
     with pytest.raises(ValueError, match="sample_weight"):
-        to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=sample_weight), TOY)
+        to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=sample_weight), resolve_loss_family(TOY))
 
 
 @pytest.mark.unit
 def test_the_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_response(toy_family) -> None:
     with pytest.raises(ValueError, match="end with the student's response ids"):
-        to_slime_rollout_data(_payload([9, 9, 1, 2, 4]), TOY)
+        to_slime_rollout_data(_payload([9, 9, 1, 2, 4]), resolve_loss_family(TOY))
     with pytest.raises(ValueError, match="carry a prompt"):
-        to_slime_rollout_data(_payload([1, 2, 3]), TOY)
+        to_slime_rollout_data(_payload([1, 2, 3]), resolve_loss_family(TOY))
     with pytest.raises(ValueError, match="sequence of integers"):
-        to_slime_rollout_data(_payload([9, "1", 2, 3]), TOY)
+        to_slime_rollout_data(_payload([9, "1", 2, 3]), resolve_loss_family(TOY))
     with pytest.raises(ValueError, match="must be \\[source_id"):
         to_slime_rollout_data(
-            {"samples": [["i1", [5, 1], [1], [-0.1], 0.0]], "rollout_ids": [0], "loss": "toydistill"}, TOY
+            {"samples": [["i1", [5, 1], [1], [-0.1], 0.0]], "rollout_ids": [0], "loss": "toydistill"},
+            resolve_loss_family(TOY),
         )
     with pytest.raises(ValueError, match="must omit advantages"):
-        to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), TOY)
+        to_slime_rollout_data(_payload(TEACHER_TOKENS, advantages=[1.0]), resolve_loss_family(TOY))
 
 
 @pytest.mark.unit
 def test_the_base_registers_no_family_and_imports_no_adapters() -> None:
     # The base is backend machinery: recipes build their families on it,
     # and it stays family-blind toward reef_adapters like the rest of the backend contract.
-    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "distill"
-    for path in sorted(package.rglob("*.py")):
+    package = Path(__file__).resolve().parents[2] / "reef" / "train" / "slime_backend" / "objectives" / "distill"
+    paths = sorted(package.rglob("*.py"))
+    assert paths
+    for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 assert "reef_adapters" not in node.module, path
-                assert node.module != "reef.train.slime_backend.loss_families", path
+                assert node.module != "reef.train.slime_backend.objectives.loss_families", path
             if isinstance(node, ast.Import):
                 assert all("reef_adapters" not in alias.name for alias in node.names), path
     with pytest.raises(Exception, match="unsupported Slime loss family 'distill'"):
         resolve_loss_family("distill")
+
+
+@pytest.mark.unit
+def test_distillation_rejects_per_token_loss_with_skipped_response_tokens() -> None:
+    algorithm = ToyAlgorithm()
+    args = SimpleNamespace(num_steps_per_rollout=1, calculate_per_token_loss=True)
+    algorithm.apply_driver_options(args, ToySettings(skip_response_tokens=2))
+
+    with pytest.raises(RuntimeError, match="cannot combine per-token loss with skipped response tokens"):
+        algorithm.validate_specific_args(args, "distillation")

@@ -16,15 +16,17 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.routing.routing_fakes import ControllerCase, FakeControl, FakeRuntime, opened, routing_dispatcher
 
-from reef.api.app import create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE
-from reef.api.settings import ServiceSettings
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.deploy import orchestrator
-from reef.routing.containers import ContainerEvent
-from reef.routing.deployment_controller import RoutingDeploymentController, RoutingDeploymentError
-from reef.routing.reef_lifecycle_client import LifecycleStatus, RoutingControlError
-from reef.routing.registry import DeploymentOwnership
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.deploy.stack import _Stack
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
+from reef.routing.managed.containers import ContainerEvent
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError
+from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError
+from reef.routing.managed.registry import DeploymentOwnership
+from reef.routing.managed.settings import RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 
@@ -40,8 +42,7 @@ def deployment_config(directory: Path, *, managed: bool = False) -> Path:
         yaml.safe_dump(
             {
                 "reef": reef,
-                "recipe": {"implementation": "recipe"},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -116,7 +117,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         deployment_id="test-managed", drain_timeout_seconds=0.03, finalization_timeout_seconds=0.03
     )
     controller = RoutingDeploymentController(
-        policy, ServiceSettings(recipe="base").routed_service(), runtime, registry_root=tmp_path / "registry"
+        policy, ServiceSettings().routed_service(), runtime, registry_root=tmp_path / "registry"
     )
     controller.registry.acquire()
     controller.directory = tmp_path / "generation"
@@ -158,7 +159,7 @@ def test_startup_stop_joins_slow_create_before_cleanup_and_second_signal_is_forc
         finally:
             released.set()
 
-    class RoutingOnlyStack(orchestrator._Stack):
+    class RoutingOnlyStack(_Stack):
         """The real stack with its routing controller but no processes."""
 
         def __init__(

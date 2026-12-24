@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Keep ``docs/reference/configuration-settings.rst`` equal to the settings that the code declares.
 
-The page lists every setting of a deployment config: its key, type, default and the ``help`` text of its
-declaration. This script writes the page from the declarations, so the page cannot differ from the code.
+The page lists the settings of the deployment file: the key, type and default of each one, and the ``help`` text of
+its declaration. This script writes the page from the declarations. ``OMITTED_KEYS`` names the declared keys that
+the page leaves out.
 
 Run ``python .github/scripts/check_settings_reference.py --write`` after you add or change a setting.
 Without ``--write``, the script fails when the page is stale, or when a settings class under ``reef`` is
@@ -25,31 +26,21 @@ from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 import reef
-from reef.api.settings import service_config_arguments
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
-from reef.deploy.deployment_config import deployment_config_arguments, public_name, translate_layout
-from reef.deploy.generator import GeneratorSettings
-from reef.evaluation.harness.settings import EvaluationSettings
+from reef.config.layout import deployment_config_arguments, translate_layout
+from reef.config.settings import service_config_arguments
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
+from reef.inference.local_engine import LocalEngineSettings
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
-from reef.recipe.base import WeightTrainingRecipe
-from reef.recipe.generated_tasks.samples import GeneratedTaskSettings
-from reef.recipe.sft.samples import SFTSettings
-from reef.routing.settings import RoutingDeploymentSettings
-from reef.samples.distill import DistillSamplesSettings
-from reef.samples.trajectories import TrajectorySettings
-from reef.storage.sql.data import PostgresDataStoreSettings
-from reef.storage.sql.postgres import PostgresStorageSettings
-from reef.train.harness_backend.agent.method import AgentMethodSettings
-from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.sample2job.base import JobsSettings
-from reef.train.sample2job.traces import TraceJobDataSettings
-from reef.train.tinker_backend.config import SpindleFullSettings, TinkerServiceSettings, TinkerSettings
+from reef.routing.managed.settings import RoutingDeploymentSettings
+from reef.train.harness_backend.settings import HarnessDeploymentSettings
+from reef.train.spindle_backend.settings import SpindleFullSettings
+from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "configuration-settings.rst"
@@ -75,7 +66,6 @@ class Table:
     With ``own_fields_only``, the block leaves out the fields that ``settings_type`` inherits, because
     another block lists them. ``omitted`` names the fields that a config cannot set, each with the reason.
     ``undeclared`` gives the help of a field that the class reads by hand and so declares without one.
-    With ``underscores``, the keys keep the underscores of the field names, for a section that refuses hyphens.
     """
 
     prefix: str
@@ -84,7 +74,6 @@ class Table:
     own_fields_only: bool = False
     omitted: Mapping[str, str] = dataclasses.field(default_factory=dict)
     undeclared: Mapping[str, str] = dataclasses.field(default_factory=dict)
-    underscores: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,7 +94,7 @@ MANAGED_TIMEOUTS = {
 SECTIONS = (
     Section(
         "Server",
-        ("reef", "harness"),
+        ("reef",),
         "The Reef server: its address, authentication and scenario limits.",
         (
             Table(
@@ -126,12 +115,10 @@ SECTIONS = (
         "Deployment storage. Select a built-in backend name or a plugin with ``module`` and ``config``.",
         (
             Table("storage.artifact-backend.config", GitLFSSettings, "With ``module: git_lfs``."),
-            Table("storage.record-backend.config", PostgresStorageSettings, "With ``module: postgres``."),
-            Table("storage.data-store.config", PostgresDataStoreSettings, "With ``module: postgres``."),
             Table(
                 "storage.artifact-sources[].config",
                 S3ReaderSettings,
-                "With ``module: reef.artifact.sources:S3Reader``.",
+                "With ``module: reef.plugins.artifact_backend:S3Reader``.",
             ),
         ),
     ),
@@ -144,6 +131,14 @@ SECTIONS = (
                 "inference.remote",
                 RemoteInferenceSettings,
                 "The remote inference component that runs the engines.",
+            ),
+            Table("inference.runtime", InferenceProxySettings, "With ``inference.runtime.type: inference_proxy``."),
+            Table("inference.runtime", TinkerInferenceSettings, "With ``inference.runtime.type: tinker``."),
+            Table(
+                "inference.runtime",
+                LocalEngineSettings,
+                "With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` "
+                "on a deployment that trains no weights.",
             ),
         ),
     ),
@@ -168,43 +163,18 @@ SECTIONS = (
         ),
     ),
     Section(
-        "Recipe",
-        ("recipe", "activation", "pipeline"),
-        "Recipe selection, artifact activation and pipeline stages.",
-        (
-            Table("recipe.config", WeightTrainingRecipe, "Every recipe has ``training-mode``."),
-            Table("recipe.runtime", InferenceProxySettings, "With ``recipe.runtime.type: inference_proxy``."),
-            Table("recipe.runtime", TinkerInferenceSettings, "With ``recipe.runtime.type: tinker``."),
-            Table(
-                "recipe.jobs",
-                JobsSettings,
-                "Every built-in jobs class that trains on records.",
-            ),
-            Table(
-                "recipe.jobs",
-                TraceJobDataSettings,
-                "The jobs classes ``TraceJobData`` and ``TrainTaskJobData`` of harness evolution.",
-                own_fields_only=True,
-            ),
-            Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
-            Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
-            Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
-            Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
-        ),
+        "Harness",
+        ("harness",),
+        "The harness that every scenario of the deployment evolves: the adapter, the models and the "
+        "coding agent. With this section, the deployment has a harness component, and a training service builds "
+        "the harness training component from it.",
+        (Table("harness", HarnessDeploymentSettings),),
     ),
     Section(
-        "Harness evolution",
-        (),
-        "The keys of ``recipe.config.evolution`` for ``reef.recipe.harness:HarnessEvolutionRecipe``.",
-        (
-            Table("recipe.config.evolution", EvolutionSettings),
-            Table("recipe.config.evolution.evaluation", EvaluationSettings),
-            Table(
-                "recipe.config.evolution.method.config",
-                AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
-            ),
-        ),
+        "Sandboxes",
+        ("sandbox",),
+        "Where tasks and agents run, one subsection for each purpose. Each subsection names a ``provider``, and a "
+        "harness subsection holds that provider's options beside it.",
     ),
     Section(
         "Evaluation",
@@ -212,21 +182,12 @@ SECTIONS = (
         "Evaluation service and Harbor task imports.",
     ),
     Section(
-        "Generator",
-        ("generator",),
-        "The generator process, which writes, checks and runs Harbor tasks.",
-        (Table("generator", GeneratorSettings),),
-    ),
-    Section(
         "Executors",
         (),
         "``execution.<role>`` selects a worker executor:\n\n"
-        "- ``services``: the Reef server and the other processes that ``reef serve`` starts, except the "
-        "generator.\n"
+        "- ``services``: the Reef server and the other processes that ``reef serve`` starts.\n"
         "- ``training``: Slime training workers.\n"
-        "- ``rollout``: serving engines.\n"
-        "- ``generator``: the generator process.\n"
-        "- ``evolution``: harness evaluation workers.\n\n"
+        "- ``rollout``: serving engines.\n\n"
         "Select a backend name, ``package.module:ClassName``, a profile under ``executors``, or an object "
         "with the keys below. Profiles accept the same keys.",
         (
@@ -239,24 +200,48 @@ SECTIONS = (
         ("observability",),
         "Experiment tracking and record tracing.",
         (
-            Table("observability.wandb", WandbSettings, "These keys take underscores only.", underscores=True),
-            Table("observability.tracing", TracingSettings, "These keys take underscores only.", underscores=True),
+            Table("observability.wandb", WandbSettings),
+            Table("observability.tracing", TracingSettings),
         ),
     ),
 )
 
+#: Declared top-level keys that the page leaves out, each with the reason.
+OMITTED_KEYS = {
+    "generator": "only a recipe class with GeneratedTaskSamples calls the generator process",
+    "reef.recipe-host": "it places the stages of a recipe class; a recipe directory runs in a round container",
+    "sandbox.harness-runs": "only the evaluation of a HarnessEvolutionRecipe starts these runs",
+    "training.manager": "it acts on scenarios in auto mode, which only a recipe class can set",
+}
+
 #: Top-level keys whose default the deploy layer takes from another key. The declared default applies only to
 #: a Python caller that builds the settings itself, so the page names the other key.
-DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
+DERIVED_DEFAULTS = {
+    "inference.retry-timeout-s": "``inference.timeout-s``",
+    "inference.upstream-api": "openai, else the first of ``inference.upstream-apis``",
+}
 
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
-    "reef.api.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
-    "reef.deploy.deployment_config.DeploymentSettings": "its fields are top-level keys of the reef section",
-    "reef.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
-    "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
+    "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
+    "reef.config.recipe_settings.RecipeSettings": "it configures a recipe class, not the deployment",
+    "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
+    "reef.control.recipe.base.Recipe": "the config of a recipe class",
+    "reef.control.recipe.base.WeightTrainingRecipe": "the config of a recipe class",
+    "reef.train.harness_backend.settings.EvolutionSettings": "the config of the recipe class HarnessEvolutionRecipe",
+    "reef.evaluation.harness.settings.EvaluationSettings": "the config of the recipe class HarnessEvolutionRecipe",
+    "reef.train.harness_backend.agent.method.AgentMethodSettings": "the options of one harness training method",
+    "reef.train.jobs.base.JobsSettings": "the config of a recipe's jobs class",
+    "reef.train.jobs.traces.TraceJobDataSettings": "the config of a recipe's jobs class",
+    "reef.samples.recorded.SampleAssemblySettings": "the config of a recipe's samples class",
+    "reef.samples.distill.DistillSamplesSettings": "the config of a recipe's samples class",
+    "reef.samples.distill.DemonstrationSettings": "the config of a recipe's samples class",
+    "reef.samples.trajectories.TrajectorySettings": "the config of a recipe's samples class",
+    "reef.samples.sft.SFTSettings": "the config of a recipe's samples class",
+    "reef.samples.generated_tasks.settings.GeneratedTaskSettings": "the config of a recipe's samples class",
+    "reef.deploy.generator.GeneratorSettings": "the fields of the generator section, which OMITTED_KEYS leaves out",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
-    "reef.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
+    "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
 }
 
 
@@ -274,7 +259,8 @@ def default_text(default: object) -> str:
     if isinstance(default, float) and default.is_integer():
         return str(int(default))
     if isinstance(default, str):
-        return default if default else "empty"
+        # A text of several lines stays on the row's one line, as a quoted string with its line breaks escaped.
+        return json.dumps(default) if "\n" in default else default or "empty"
     if isinstance(default, (tuple, list, dict)):
         return json.dumps(default)
     return str(default)
@@ -340,7 +326,7 @@ def table_rows(table: Table) -> list[str]:
         if default is dataclasses.MISSING and field.default_factory is not dataclasses.MISSING:
             default = field.default_factory()
         rows += row(
-            f"{table.prefix}.{field.name if table.underscores else field.name.replace('_', '-')}",
+            f"{table.prefix}.{field.name.replace('_', '-')}",
             type_name(hints[field.name]),
             default,
             field.metadata["config_help"] if declared else table.undeclared[field.name],
@@ -359,11 +345,17 @@ def lookup(config: object, path: tuple[str, ...]) -> object:
 
 
 def top_level_rows() -> dict[str, list[str]]:
-    """The rows of the top-level keys, by first segment, in declaration order."""
+    """The rows of the top-level keys, by first segment, in declaration order, without ``OMITTED_KEYS``."""
     seeds = translate_layout({})
     rows: dict[str, list[str]] = {}
-    for argument in (*service_config_arguments(), *deployment_config_arguments()):
-        key = public_name(argument)
+    arguments = (*service_config_arguments(), *deployment_config_arguments())
+    undeclared = set(OMITTED_KEYS) - {argument.public_name for argument in arguments}
+    if undeclared:
+        raise SettingsReferenceError(f"OMITTED_KEYS names no setting: {', '.join(sorted(undeclared))}")
+    for argument in arguments:
+        key = argument.public_name
+        if key in OMITTED_KEYS:
+            continue
         default = lookup(seeds, argument.path)
         if default is dataclasses.MISSING and not argument.required:
             default = argument.default
@@ -386,9 +378,12 @@ def render() -> str:
         "Settings reference",
         "==================",
         "",
-        "Deployment settings, types and defaults. Use each path as a ``reef serve`` flag, "
-        "such as ``--inference.model-path``. See `Configure a deployment <configuration.rst>`__ "
-        "for file layout and value syntax.",
+        (
+            "The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup, "
+            "with their types and defaults. A ``reef serve`` flag uses the same path, such as "
+            "``--inference.backend``. See `The deployment file <configuration.rst>`__ for the sections and the value "
+            "syntax."
+        ),
         "",
         "Keys accept hyphens or underscores unless stated otherwise.",
         "",
@@ -434,7 +429,7 @@ def check_coverage() -> None:
     missing = declared_settings_classes() - listed - set(EXCLUDED)
     if missing:
         raise SettingsReferenceError(
-            "these settings classes are not on the settings reference page; add a Table to SECTIONS, "
+            "these settings classes are not on the settings reference page; add a Table to a Section of SECTIONS, "
             f"or a reason to EXCLUDED: {', '.join(sorted(missing))}"
         )
 

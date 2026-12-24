@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -19,8 +20,9 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.routing.routing_fakes import routing_manifest
+from tests.support.polling import written_pid
 
-from reef.routing.containers import (
+from reef.routing.managed.containers import (
     BUILD_RECIPE_LABEL,
     IMAGE_BUILD_RECIPE,
     IMAGE_CACHE_TAG,
@@ -32,14 +34,14 @@ from reef.routing.containers import (
     ContainerEvent,
     ContainerInventory,
     ContainerState,
-    DockerComposeRuntime,
     DockerEventStream,
     GuardedCommand,
     image_build_arguments,
 )
-from reef.routing.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
-from reef.routing.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
-from reef.routing.settings import RoutingDeploymentSettings
+from reef.routing.managed.docker_compose import DockerComposeRuntime
+from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
+from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
+from reef.routing.managed.settings import RoutingDeploymentSettings
 
 pytestmark = pytest.mark.unit
 
@@ -177,6 +179,46 @@ def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwners
     runtime.remove(ownership, 1)
     mutation_commands = [command for command in runtime.commands if command[0] in ("unpause", "stop")]
     assert [command[0] for command in mutation_commands] == ["unpause", "stop"]
+
+
+def test_remove_unpauses_container_paused_after_initial_inspect(ownership: DeploymentOwnership) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", False),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [
+        ["unpause", "student-router"],
+        ["stop", "--time", "1", "student-router"],
+        ["container", "rm", "--force", "--volumes", "student-router"],
+    ]
+
+
+def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stopped(
+    ownership: DeploymentOwnership,
+) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", False, "none", False),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [["container", "rm", "--force", "--volumes", "student-router"]]
 
 
 def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwnership) -> None:
@@ -355,10 +397,38 @@ def fake_docker(directory: Path, **state: object) -> DockerComposeRuntime:
         "metadata": BUILD_METADATA,
     }
     (directory / "docker-state.json").write_text(json.dumps({**defaults, **state}))
+    program = directory / "fake_docker.py"
+    program.write_text(FAKE_DOCKER_PROGRAM)
     executable = directory / "docker"
-    executable.write_text(f"#!{sys.executable}\n{FAKE_DOCKER_PROGRAM}")
+    # Linux cuts a long interpreter path off in a ``#!`` line.
+    executable.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-IS', str(program)])} \"$@\"\n")
     executable.chmod(0o700)
     return DockerComposeRuntime(str(executable))
+
+
+class LocalImageAnswers(DockerComposeRuntime):
+    """The real runtime over ``fake_docker``'s state that runs only the image build as a process.
+
+    ``run`` logs its arguments in ``commands`` and answers in memory: ``image ls`` with ``listed`` or, for
+    ``--all``, ``inventory``; ``image inspect`` with the named image; ``buildx version`` with no output. Any other
+    command raises ``AssertionError``.
+    """
+
+    def __init__(self, directory: Path, **state: object) -> None:
+        super().__init__(fake_docker(directory, **state).docker_command)
+        self.state = json.loads((directory / "docker-state.json").read_text())
+        self.commands: list[list[str]] = []
+
+    def run(self, arguments: Sequence[str], timeout_seconds: float = 5, *, mutation: bool = False) -> str:
+        self.commands.append(list(arguments))
+        if arguments[:2] == ["image", "ls"]:
+            return "\n".join(self.state["inventory" if "--all" in arguments else "listed"])
+        if arguments[:2] == ["image", "inspect"]:
+            identity = self.state["images"][arguments[-1]]
+            return identity if isinstance(identity, str) else json.dumps(identity)
+        if arguments != ["buildx", "version"]:
+            raise AssertionError(f"the runtime runs {arguments}")
+        return ""
 
 
 def docker_calls(directory: Path) -> list[dict[str, list[str]]]:
@@ -537,17 +607,16 @@ def test_an_image_without_this_recipes_identity_is_refused_and_never_replaced(
     tmp_path: Path, state: dict[str, object], message: str
 ) -> None:
     docker = tmp_path / "docker"
-    runtime = fake_docker(docker, **state)
+    runtime = LocalImageAnswers(docker, **state)
     with pytest.raises(ContainerCommandError, match=message) as error:
         runtime.resolve_image(tmp_path / "build.log", 30, never_stop)
     assert "secret-marker" not in str(error.value)
-    calls = [call["arguments"] for call in docker_calls(docker)]
-    builds = [arguments for arguments in calls if arguments[:2] == ["buildx", "build"]]
     # A cached image that does not match is refused, not rebuilt over.
+    builds = docker_calls(docker)
     assert len(builds) == (0 if state.get("listed") else 1)
     if builds:
         # A build's image is found by its own digests only, never by the shared cache tag.
-        assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in calls
+        assert ["image", "inspect", "--format", IMAGE_IDENTITY_FORMAT, IMAGE_CACHE_TAG] not in runtime.commands
 
 
 def test_a_failed_inventory_after_a_build_is_a_daemon_failure_not_a_missing_image(tmp_path: Path) -> None:
@@ -600,10 +669,12 @@ def test_a_stop_request_ends_the_build_and_its_process_group(tmp_path: Path) -> 
     docker = tmp_path / "docker"
     runtime = fake_docker(docker, build="hang")
     started = time.monotonic()
+    build_pid = docker / "build.pid"
     with pytest.raises(InterruptedError):
-        runtime.resolve_image(tmp_path / "build.log", 60, lambda: (docker / "build.pid").exists())
+        # Stop once the build wrote its PID, not once the file exists: write_text makes the file first.
+        runtime.resolve_image(tmp_path / "build.log", 60, lambda: build_pid.exists() and bool(build_pid.read_text()))
     assert time.monotonic() - started < 15
-    wait_until_gone(int((docker / "build.pid").read_text()))
+    wait_until_gone(int(build_pid.read_text()))
     assert [call["arguments"][:2] for call in docker_calls(docker)][-1] == ["buildx", "build"]
 
 
@@ -717,11 +788,7 @@ def test_command_loses_owner_and_reaps_child(tmp_path: Path) -> None:
         ],
         30,
     )
-    deadline = time.monotonic() + 5
-    while not pid_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert pid_path.exists()
-    child_pid = int(pid_path.read_text())
+    child_pid = written_pid(pid_path)
     command.close()
     assert command.process.returncode != 0
     with pytest.raises(ProcessLookupError):
@@ -783,16 +850,14 @@ def test_a_failed_command_retires_a_descendant_that_ignores_sigterm(tmp_path: Pa
 
 def test_owner_sigkill_closes_lease_without_inheriting_lock(tmp_path: Path) -> None:
     command_pid = tmp_path / "command.pid"
-    controller_pid = tmp_path / "controller.pid"
     program = f"""
-import os, sys, time
-from reef.routing.containers import GuardedCommand
-from reef.routing.registry import DeploymentRegistry
+import sys, time
+from reef.routing.managed.containers import GuardedCommand
+from reef.routing.managed.registry import DeploymentRegistry
 from pathlib import Path
 registry = DeploymentRegistry("killed", root=Path({str(tmp_path)!r}))
 registry.acquire()
 command = GuardedCommand([sys.executable, "-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], 30)
-Path({str(controller_pid)!r}).write_text(str(os.getpid()))
 time.sleep(30)
 """
     controller = subprocess.Popen([sys.executable, "-c", program])
@@ -891,8 +956,8 @@ def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: Deploym
     program = f"""
 import sys
 from pathlib import Path
-from reef.routing.containers import DockerComposeRuntime
-from reef.routing.registry import DeploymentOwnership
+from reef.routing.managed.docker_compose import DockerComposeRuntime
+from reef.routing.managed.registry import DeploymentOwnership
 ownership =DeploymentOwnership({ownership.deployment_id!r}, {ownership.owner_id!r}, {ownership.generation!r}, Path({str(ownership.configuration_directory)!r}))
 DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], ownership, 30)
 """

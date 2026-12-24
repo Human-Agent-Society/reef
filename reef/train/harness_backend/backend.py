@@ -46,31 +46,30 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.core.evaluation import EvaluationResult, SelectionDecision, UpdateCandidate
-from reef.core.job_data import TaskSample, TrajectorySample
-from reef.core.requirements import MAX_REQUIRES, merge_requires
-from reef.evaluation.harness import (
-    EVALUATION_SIDES,
-    DecisionRecord,
-    EvaluationTasks,
-    HarnessCandidate,
-    HarnessCandidateEvaluator,
-    HarnessTaskEvaluator,
-    History,
-    RunRecord,
-)
+from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
+from reef.core.requirements import merge_requires
+from reef.evaluation.harness.evaluator import HarnessCandidate, HarnessCandidateEvaluator, HarnessTaskEvaluator
+from reef.evaluation.harness.history import DecisionRecord, History, RunRecord
+from reef.evaluation.harness.tasks import EvaluationTasks
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
-from reef.train.backend import ArtifactTextFiles, PreparedHarnessJob
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.protocol.training.requirements import MAX_REQUIRES
 from reef.train.harness_backend.calls import JobCalls, call_tokens
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.job_values import ArtifactTextFiles, PreparedHarnessJob
+from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.records import CALLS_FILE, JobRecord
 from reef.train.harness_backend.services import JobServices
+from reef.train.harness_backend.settings import JobLimits
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: The phases of a running job, in order; only an offline job, which rolls out train tasks, has the first.
 JOB_PHASES = ("running tasks", "proposing", "evaluating")
@@ -138,43 +137,14 @@ class JobProgress:
         )
 
 
-@dataclass(frozen=True)
-class JobLimits:
-    """The deployment's budgets for harness jobs.
-
-    Values: every count is an integer ≥ 0, where 0 turns its limit off.
-    ``max_steps`` caps automatic jobs; ``max_failure_streak`` skips
-    automatic jobs after that many rejections in a row;
-    ``max_model_calls_per_step`` caps one job's model calls;
-    ``max_runs_per_step`` caps the runs the method's
-    ``services.evaluate`` runs in one job.
-    Purpose: ``HarnessTrainingComponent`` builds it from ``evolution``; the
-    backend reads it in every job.
-    """
-
-    max_steps: int = 0
-    max_failure_streak: int = 0
-    max_model_calls_per_step: int = 0
-    max_runs_per_step: int = 0
-
-    def __post_init__(self) -> None:
-        for label, value in (
-            ("max_steps", self.max_steps),
-            ("max_failure_streak", self.max_failure_streak),
-            ("max_model_calls_per_step", self.max_model_calls_per_step),
-            ("max_runs_per_step", self.max_runs_per_step),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{label} must be an integer of at least 0 (0 turns the limit off)")
-
-
 class HarnessBackend(HarnessCandidateEvaluator):
     """Evolve one harness component: one candidate per job, evaluated against the head tree.
 
     Values: ``method`` is the deployment's ``HarnessAlgorithm``, the one part of a job that is not Reef's; methods never
     subclass the backend. ``models`` are the scenario's model bindings for every job. ``agent`` is the
     deployment's coding agent, ``None`` when it configured none or the method
-    does not run it. ``evaluator`` is ``None`` when the deployment configured
+    does not run it. ``multimodal`` is the deployment's multimodal gateway
+    settings, ``None`` for none. ``evaluator`` is ``None`` when the deployment configured
     no scorer; then no task runs. ``task_directories`` says
     that the tasks are Harbor task directories.
     Purpose: ``HarnessTrainingComponent.build_backend`` makes one per scenario
@@ -194,10 +164,12 @@ class HarnessBackend(HarnessCandidateEvaluator):
         limits: JobLimits,
         records: JobRecord,
         task_directories: bool,
+        multimodal: MultimodalSettings | None = None,
     ) -> None:
         self.descriptor = descriptor
         self.method = method
         self.agent = agent
+        self.multimodal = multimodal
         self.evaluator = evaluator
         self.tasks = tasks
         self.history = history
@@ -337,6 +309,7 @@ class HarnessBackend(HarnessCandidateEvaluator):
             job_calls=calls,
             max_runs=self.limits.max_runs_per_step,
             agent=self.agent,
+            multimodal=self.multimodal,
         )
         try:
             self.method.run(HarnessJob(workspace, services))
@@ -555,4 +528,4 @@ def require_harness_candidate(candidate: UpdateCandidate | None) -> HarnessCandi
     return candidate
 
 
-__all__ = ["JOB_PHASES", "HarnessBackend", "JobLimits", "JobProgress", "screened_requires"]
+__all__ = ["JOB_PHASES", "HarnessBackend", "JobProgress", "screened_requires"]

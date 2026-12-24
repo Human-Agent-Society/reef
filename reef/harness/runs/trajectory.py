@@ -32,8 +32,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from reef.core.errors import ReefError
 from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.protocol.base import ReefError
 
 
 class TrajectoryError(ReefError):
@@ -146,7 +146,8 @@ def harbor_atif(path: Path, layout: str, convert: Callable[[Path], Any]) -> tupl
 
 def chat_document(session_id: str, agent: str, model: Any, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """An ATIF document of OpenAI chat ``messages``, with the steps that Reef makes of recorded calls."""
-    from reef.core.atif_payloads import OPENAI_CHAT, folded_steps, message_entry
+    from reef.core.trajectory.atif_calls import folded_steps
+    from reef.core.trajectory.payloads import OPENAI_CHAT, message_entry
 
     return {
         "schema_version": "ATIF-v1.7",
@@ -176,7 +177,8 @@ def log_documents(
         for event in read_jsonl_file(file, f"{agent} session"):
             for kind, value in translate(event):
                 if kind == "header":
-                    model, system = value
+                    # dsh gives the model and the system prompt in two events.
+                    model, system = value[0] or model, value[1] or system
                     if system and not any(message["role"] == "system" for message in segments[-1]):
                         segments[-1].insert(0, {"role": "system", "content": system})
                 elif kind == "message":
@@ -225,10 +227,16 @@ def block_text(blocks: Any, kind: str = "text") -> str:
 def dsh_items(event: Mapping[str, Any]) -> list[LogItem]:
     """What one dsh session event is to the model (``log_documents``)."""
     data = event.get("data") or {}
+    # A message that replaces earlier ones is a tool result that dsh cut for space, or the text of a
+    # compaction/summary event. The system prompt is written again after a compaction.
+    is_replacement = isinstance(event.get("surfaceOp"), Mapping)
     match event.get("type"):
+        case "system/message":
+            return [("header", (None, block_text((data.get("message") or {}).get("content"))))]
         case "request/header":
-            header = data.get("header") or {}
-            return [("header", ((header.get("config") or {}).get("model"), header.get("system")))]
+            return [("header", (((data.get("header") or {}).get("config") or {}).get("model"), None))]
+        case "user/message" | "tool/result" if is_replacement:
+            return []
         case "user/message":
             return [("message", {"role": "user", "content": block_text(data.get("content"))})]
         case "assistant/message":
@@ -254,19 +262,9 @@ def dsh_items(event: Mapping[str, Any]) -> list[LogItem]:
                 message["reasoning_content"] = reasoning
             return [("message", {**message, **({"tool_calls": calls} if calls else {})})]
         case "tool/result":
-            blocks = (data.get("message") or {}).get("content") or []
-            return [
-                (
-                    "message",
-                    {
-                        "role": "tool",
-                        "tool_call_id": block.get("toolCallId"),
-                        "content": block_text(block.get("content")),
-                    },
-                )
-                for block in blocks
-                if isinstance(block, dict) and block.get("type") == "tool-result"
-            ]
+            result = data.get("message") or {}
+            content = block_text(result.get("content"))
+            return [("message", {"role": "tool", "tool_call_id": result.get("toolCallId"), "content": content})]
         case "compaction/summary":
             return [("compacted", block_text(data.get("summary")))]
     return []
@@ -511,9 +509,9 @@ class PythonSessionReader(TrajectoryReader):
 
     def to_atif(self, path: Path) -> tuple[dict[str, Any], ...]:
         """One document for each conversation of the program's calls, in the order of its first call."""
-        from reef.core.records_types import AgentRecord, RequestType
-        from reef.core.trajectories import make_trajectory
-        from reef.core.trajectory_index import conversations
+        from reef.core.trajectory.atif import make_trajectory
+        from reef.core.trajectory.index import conversations
+        from reef.protocol.records import AgentRecord, RequestType
 
         calls = [
             AgentRecord(f"python-call-{index}", "python", RequestType.INFERENCE, event, float(index))

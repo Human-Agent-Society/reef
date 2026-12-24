@@ -9,20 +9,26 @@ The modules follow these responsibilities:
   archival coordination. It keeps each scenario's settings through the
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
-  In a process that does not run control, its ``CommitFollower`` loads the
-  newer instance after control's commits, without the scenario's lock.
+  It mounts a scenario's own recipe (``ScenarioSettings.recipe``) and loads the scenario again with it.
+- ``access`` holds one loaded scenario under its lock at its newest commit
+  (``ScenarioAccess``), for the dispatcher and the parts of control beside it.
+  Outside control, it loads a newer instance after a commit or a change of the mounted recipe.
+  The background load runs without the scenario lock.
 - ``live_objects`` holds the runtime, the training components, the data store
   and the served endpoint that one process builds for the recipe
   (``LiveObjects``), and the functions that need both a recipe and one of
   those objects. A recipe is configuration and holds none of them.
-- ``factory`` writes a new scenario's root snapshot (the recipe's default
-  start, or an artifact item), opens storage, reconciles committed state, synchronizes and
-  activates the checkpoint, builds the trainer, and replays retained records.
+- ``harness_parts`` gives the adapter of a scenario's harness, and names the parts that an artifact changes and that
+  wait for a person's review.
+- ``registration`` selects a new scenario's starting model or artifact and writes its root snapshot.
+- ``factory_recovery`` resolves committed snapshots and restores repository and trainer state.
+- ``factory`` opens storage, selects the mounted or deployment recipe, builds the trainer and replays records.
   It returns a complete ``Scenario`` and closes owned resources on failure.
-- ``committer`` orders commits, activations, new training starts, retries, and artifact publication
-  around store settlement. Trainer state is exposed only after settlement.
+- ``commit_sequence`` orders changes and publishes commit status. ``commit_artifacts`` resolves snapshots and recovers training starts.
+  ``training_commits`` settles training jobs. ``artifact_changes`` applies imports, restores,
+  syncs and changes to serving or training selections.
 - ``snapshots`` queries snapshots, artifact content, and committed training metadata.
-  It shares the committer's publication lock. Writers take the operation lock
+  It shares the commit sequence's publication lock. Writers take the operation lock
   before the publication lock; readers never take the operation lock, so long
   training preparation does not block serving. ``history`` pages retained
   records and commits for the dispatcher.
@@ -36,16 +42,3 @@ its storage service; the dispatcher owns its lifecycle and each
 scenario owns one opened session. Artifact publication and recovery ordering
 remain in this package.
 """
-
-from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.committer import ScenarioCommitter
-from reef.control.scenario.registry import ScenarioRegistry
-from reef.control.scenario.scenario import Scenario, SnapshotNotRestorableError
-
-__all__ = [
-    "Scenario",
-    "ScenarioBinding",
-    "ScenarioCommitter",
-    "ScenarioRegistry",
-    "SnapshotNotRestorableError",
-]

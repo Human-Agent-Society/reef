@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import math
+import runpy
 import subprocess
 import sys
 import threading
@@ -235,12 +236,53 @@ def test_rejected_bootstrap_never_creates_an_archive(judge_endpoint, monkeypatch
     assert not (tmp_path / "verified-bootstrap-library.json").exists()
 
 
-def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [(None, ""), ([], ""), (["${EMPTY_TOKEN}", "${TEST_TOKEN:?}", "backup"], "expanded")],
+)
+def test_launcher_resolves_service_references_and_credentials(tmp_path, monkeypatch, capsys, tokens, expected):
     config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
-    config["training"]["options"]["global-batch-size"] = 999
+    config["reef"]["port"] = "${training.ready_timeout}"
+    if tokens is None:
+        config["reef"].pop("tokens")
+    else:
+        config["reef"]["tokens"] = tokens
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("EMPTY_TOKEN", raising=False)
+    monkeypatch.setenv("TEST_TOKEN", " expanded ")
+    monkeypatch.setenv("REEF_INFERENCE_HOST", "127.0.0.1")
+    script = str(EXAMPLE_DIR / "service_connection.py")
+    monkeypatch.setattr(sys, "argv", [script, str(path)])
+    runpy.run_path(script, run_name="__main__")
+    assert capsys.readouterr().out == f"http://127.0.0.1:3600\0{expected}\0"
+
+
+def test_launcher_sets_the_required_inference_host_before_checking_the_port(tmp_path, monkeypatch):
+    # run.sh calls python3: here the interpreter of the tests, also when its environment is not active.
+    for name, command in (("hostname", "echo 127.0.0.1"), ("python3", f'exec "{sys.executable}" "$@"')):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{command}\n")
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.delenv("REEF_INFERENCE_HOST", raising=False)
+    config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
+    config["reef"].update(port=0, tokens=["${REEF_INFERENCE_HOST:?}"])
     path = tmp_path / "serve.yaml"
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
+    monkeypatch.setenv("GUIDANCE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GUIDANCE_RECIPE_CONFIG", str(tmp_path / "unused.json"))
+    result = subprocess.run(["bash", EXAMPLE_DIR / "run.sh"], capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0
+    assert "set a fixed reef.port" in result.stderr
+
+
+def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
+    config = json.loads((EXAMPLE_DIR / "config.json").read_text())
+    config["job_parameters"]["options"]["global-batch-size"] = 999
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setenv("GUIDANCE_RECIPE_CONFIG", str(path))
     with pytest.raises(ValueError, match="global-batch-size"):
         RunConfig.load()
 
@@ -288,8 +330,8 @@ def test_constant_reward_step_can_commit_without_a_parameter_change():
                 "train/lora_b_l1": 0,
                 **metrics,
             },
-            position=TrainingPosition(3, 1, None),
-            served_artifact_id=None,
+            artifact_id="artifact-1",
+            position=TrainingPosition(3, 1, None, "artifact-1"),
         )
 
     args = {"expected_rollouts": 4, "actual_rollouts": 4, "retained_trajectories": 2, "lora_rank": 32}
@@ -337,8 +379,6 @@ def test_official_trimul_timing_parser_uses_microseconds():
 
 
 def test_trimul_modal_container_import_does_not_require_deployer_files(monkeypatch, tmp_path):
-    import runpy
-    import sys
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 

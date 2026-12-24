@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 from aiohttp import web
 
-from reef.api.assembly import default_served_url
-from reef.storage.sql.coordination import memory_coordination
+from reef.deploy.server.startup import default_served_url
 
 
 @pytest.mark.unit
@@ -62,19 +60,18 @@ def test_the_served_url_answers_for_a_real_bind(host: str) -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("tokens", [("admin",), ()])
 def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_alone(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, tokens: tuple[str, ...]
+    idle_dispatcher, monkeypatch: pytest.MonkeyPatch, tmp_path, tokens: tuple[str, ...]
 ) -> None:
     """The recipe's evaluation calls run candidate code: the service hands them a token of their own, which the app
     accepts on the evaluation routes alone, never a service token. With auth off there is none."""
-    from reef.api import assembly
-    from reef.api.settings import ServiceSettings
+    from reef.config.settings import ServiceSettings
+    from reef.deploy.server import startup as assembly
 
     seen: dict[str, object] = {}
 
     def build_dispatcher(settings, **kwargs):
         seen["recipe_token"] = kwargs["evaluation_token"]
-        # The artifact evaluations read the dispatcher's work queue.
-        return SimpleNamespace(queue=memory_coordination().work_queue)
+        return idle_dispatcher
 
     def create_app(dispatcher, **kwargs):
         seen["tokens"] = kwargs["tokens"]
@@ -83,7 +80,7 @@ def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_
 
     monkeypatch.setattr(assembly, "build_dispatcher", build_dispatcher)
     monkeypatch.setattr(assembly, "create_app", create_app)
-    assembly.build_app(ServiceSettings(recipe="recipe", agent_record_dir=str(tmp_path), tokens=tokens))
+    assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path), tokens=tokens))
     if tokens:
         assert isinstance(seen["recipe_token"], str) and seen["recipe_token"] not in tokens
         assert seen["evaluation_tokens"] == seen["recipe_token"] and seen["tokens"] == tokens

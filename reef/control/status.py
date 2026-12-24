@@ -9,10 +9,8 @@ from typing import Any
 from reef.control.scenario.live_objects import LiveObjects, weight_component_name
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.training_errors import TrainingErrors, error_text
-from reef.recipe.base import Recipe
-from reef.recipe.composite import CompositeRecipe
-from reef.train.jobs import JobLoopState
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +19,7 @@ class TrainingStatus:
     """Build the training status from the registry and the recorded errors; ``live`` holds the runtime that the
     serving status asks."""
 
-    def __init__(self, recipe: Recipe, live: LiveObjects, registry: ScenarioRegistry, errors: TrainingErrors) -> None:
-        self.recipe = recipe
+    def __init__(self, live: LiveObjects, registry: ScenarioRegistry, errors: TrainingErrors) -> None:
         self.live = live
         self.registry = registry
         self.errors = errors
@@ -34,22 +31,23 @@ class TrainingStatus:
         a log line, so callers must expect a status read to have effects.
         """
         preload_errors = self.registry.preload_errors
-        # One scenario's status failing stops the sweep: the recorded error goes
-        # out with whatever was collected before it.
+        # A scenario whose status fails is left out and named in the error; the other scenarios report. Each failure
+        # is logged once, while it lasts.
+        _, last_build_error = self.errors.snapshot()
+        logged = set((last_build_error or "").splitlines())
         scenarios: dict[str, dict[str, Any]] = {}
-        failed = False
+        failures: list[str] = []
         for scenario_name in self.registry.training_status_scenario_names:
             try:
                 block = self.scenario_status(scenario_name)
             except Exception as exc:
-                failed = True
-                if self.errors.set_status_build_error(f"{scenario_name}: {error_text(exc)}"):
+                failures.append(f"{scenario_name}: {error_text(exc)}")
+                if failures[-1] not in logged:
                     logger.exception("failed to build training status for scenario %r", scenario_name)
-                break
+                continue
             if block is not None:
                 scenarios[scenario_name] = block
-        if not failed:
-            self.errors.set_status_build_error(None)
+        self.errors.set_status_build_error("\n".join(failures) or None)
         errors = self.training_errors()
         return {
             "error": "\n".join(errors) or None,
@@ -80,14 +78,14 @@ class TrainingStatus:
         # The stepping trainer's status is read once and reported again in its component block.
         stepping_pipeline_status = stepping_trainer.pipeline_status()
         pipeline = dict(stepping_pipeline_status)
-        if "manual" in stepping_trainer.pipeline.supported_training_modes:
+        if "manual" in stepping_trainer.pipeline.facts.training_modes:
             pipeline["pending_requests"] = current.pending_requests()
         block: dict[str, Any] = {
-            **current.commit_status,
+            **current.commits.commit_status,
             # The artifact that answers the scenario's requests now: the one that served_models names.
             "served_artifact_id": current.served_artifact_id(),
             "job_data_ready": job_data_ready,
-            "training_mode": stepping_trainer.pipeline.training_mode,
+            "training_mode": stepping_trainer.pipeline.context.training_mode,
             "pipeline": pipeline,
             "inference_admission": runtime.inference_admission_status if runtime is not None else None,
             # Each component's active artifact and training start, by artifact_id.
@@ -96,7 +94,7 @@ class TrainingStatus:
         if stepping_trainer.job_loop is not None:
             # The jobs the trainer waits on.
             state = JobLoopState.from_dict(stepping_trainer.state)
-            backend = stepping_trainer.job_loop.component.name
+            backend = stepping_trainer.job_loop.component.facts.name
             block["training_jobs"] = [{**job.to_dict(), "backend": backend} for job in state.jobs]
             block["finished_jobs"] = state.finished_jobs
         if runtime is not None and runtime.per_scenario_adapters:
@@ -104,11 +102,16 @@ class TrainingStatus:
         if len(current.trainers) > 1:
             # Each component's trainer commits on its own; report each one beside the scenario-wide commit number.
             components: dict[str, Any] = {}
+            latest = {
+                record.component: record
+                for record in current.snapshot_queries.records()
+                if record.operation == "training"
+            }
             for component_trainer in current.trainers:
-                last = current.last_commit_for(component_trainer.component)
+                last = latest.get(component_trainer.component)
                 components[str(component_trainer.component)] = {
                     "job_data_ready": component_trainer.trainer.job_data_ready(),
-                    "training_mode": component_trainer.trainer.pipeline.training_mode,
+                    "training_mode": component_trainer.trainer.pipeline.context.training_mode,
                     "pipeline": dict(
                         stepping_pipeline_status
                         if component_trainer.trainer is stepping_trainer
@@ -136,22 +139,19 @@ class TrainingStatus:
         return errors
 
     def serving_status(self) -> dict[str, Any]:
-        """The adapter residency that the runtime of the recipe's weights reports, under the recipe's name.
+        """The adapter residency that the runtime of the deployment's weights reports, as
+        ``{"adapters": residency}`` (``InferenceRuntime.adapter_residency_status``).
 
-        The reader asks the runtime (``InferenceRuntime.adapter_residency_status``). A weight recipe's block is
-        ``{"adapters": residency}``; a composite's holds that block under the name of its weight component. The
-        result is empty for a recipe that trains no weights and for a runtime that reports no residency. A
+        The result is empty for a deployment that trains no weights and for a runtime that reports no residency. A
         runtime that raises gives ``{"error": text}``.
         """
-        component = weight_component_name(self.recipe)
         runtime = self.live.runtime
-        if component is None or runtime is None:
+        if weight_component_name(self.live) is None or runtime is None:
             return {}
         try:
             residency = runtime.adapter_residency_status()
         except Exception as exc:
-            return {self.recipe.name: {"error": error_text(exc)}}
+            return {"error": error_text(exc)}
         if residency is None:
             return {}
-        status: dict[str, Any] = {"adapters": residency}
-        return {self.recipe.name: {component: status} if isinstance(self.recipe, CompositeRecipe) else status}
+        return {"adapters": residency}

@@ -9,7 +9,8 @@ import pytest
 from reef.harness.adapters import available_adapters, get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.sync import TOKEN_PLACEHOLDER, TreeMerge, import_files, layer_install, merge_lines, merge_trees
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 COMMAND = "---\ndescription: Ship the change.\n---\n\nRun the tests and commit.\n"
@@ -128,6 +129,8 @@ def test_a_layer_installs_the_artifact_as_the_agents_plugin_with_the_token_off_t
         )
     if adapter == "opencode":
         assert layer.env["OPENCODE_CONFIG"] == "/home/a/install/opencode/opencode.json"
+        # A session skips npm's audit of the install opencode makes before it loads the plugin, as a run does.
+        assert layer.env["npm_config_audit"] == "false"
     if adapter == "pi":
         assert "plugin/extensions/reef-provider/index.ts" in layer.files
     # The run defaults stay in runs: a layer never opens every permission of the person's agent.

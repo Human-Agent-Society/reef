@@ -24,7 +24,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
-from reef.core.errors import ReefError
 from reef.evaluation.harness.history import RUNS_DIR
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
@@ -32,7 +31,9 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import AgentGateway, AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv, headless_env, launch_agent, read_session
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.protocol.base import ReefError
 from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, Services
 from reef.train.harness_backend.workspace import Workspace
 
@@ -195,6 +196,7 @@ def run_agent(
             model=binding.model,
             api=binding.api,
             max_output_tokens=binding.max_output_tokens,
+            context_window=binding.context_window,
             metadata=binding.metadata,
         )
         rules = "\n\n".join(text for text in (fill(PROTOCOL, workspace), tree.files.get("rules.md", "")) if text)
@@ -251,7 +253,6 @@ def keep_session(descriptor: AdapterDescriptor, home: Path, target: Path) -> Non
 __all__ = [
     "AGENT_HOME",
     "SESSION_FILE",
-    "AgentExecution",
     "AgentRun",
     "CheckTool",
     "EvaluateTool",

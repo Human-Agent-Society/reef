@@ -15,6 +15,8 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
+from reef.protocol.base import JsonValue
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
 
 #: The OpenAI chat sampling options that the engines take, and SGLang's name of each.
@@ -40,6 +42,38 @@ REQUEST_OPTIONS = frozenset(
 )
 #: The response tokens of a request that names no limit.
 DEFAULT_MAX_TOKENS = 1024
+#: How SGLang words its 400 for a prompt that, alone or with its response limit, does not fit the engine's context.
+ENGINE_CONTEXT_REFUSALS = ("is longer than the model's context length", "exceeds the model's maximum context length")
+
+
+class TrialEngineChat(RolloutChat):
+    """One trial's engine connection and sampler options.
+
+    The options have nonempty SGLang parameter names and finite JSON values. If present, max_new_tokens
+    is null or a positive integer. The trial keeps the JSON sent at construction, so later changes
+    by the rollout manager cannot change model calls already assigned to this trial. ``context_refused`` is True
+    exactly when the call that this trial answered last got the context refusal of ``context_refusal``, whose error
+    ``code`` is ``CONTEXT_LENGTH_EXCEEDED_CODE``; it is False before the first call. For an agent that makes its calls
+    one after another, as Terminus 2 does, the call answered last is the rollout's last call.
+    """
+
+    def __init__(self, chat: EngineChat, sampling_params: Mapping[str, JsonValue]) -> None:
+        if not isinstance(chat, EngineChat) or not isinstance(sampling_params, Mapping):
+            raise TypeError("A trial chat needs an engine chat and a mapping of sampler options.")
+        if any(not isinstance(name, str) or not name for name in sampling_params):
+            raise ValueError("Each trial sampling option needs a nonempty name.")
+        limit = sampling_params.get("max_new_tokens")
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("Trial max_new_tokens must be a positive integer or None.")
+        self.chat = chat
+        self.sampling_json = json.dumps(dict(sampling_params), allow_nan=False)
+        self.context_refused = False
+
+    def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
+        """Forward the request to the shared engine with this trial's recorded sampler options."""
+        status, body = self.chat.answer(path, payload, sampling_params=json.loads(self.sampling_json))
+        self.context_refused = status == 400 and body["error"].get("code") == CONTEXT_LENGTH_EXCEEDED_CODE
+        return status, body
 
 
 class EngineChat(RolloutChat):
@@ -48,14 +82,21 @@ class EngineChat(RolloutChat):
     ``router_url`` is the engines' router. ``model_path`` is the model directory whose tokenizer and chat template
     render each request; the tokenizer loads at the first call. ``timeout_s`` is a positive bound on one call,
     in seconds. ``topk_logprobs`` is 0, or the positive number of the engines' top log-probs to record at each
-    response token, for score centering. ``distribution`` holds SGLang's ``temperature``, ``top_p`` and ``top_k`` of
-    the distribution that the trainer reads: each call samples it, whatever the agent asks. ``max_response_tokens``
-    is a positive bound on the response tokens of one call, or None. Each answer is a chat completion whose
+    response token, for score centering. ``distribution`` supplies the job's sampling defaults for ``temperature``,
+    ``top_p`` and ``top_k``. These override the agent's values. A trial can override each default. ``max_response_tokens``
+    is a positive bound on the response tokens of one call, or None. ``max_context_tokens`` is a positive bound on the
+    prompt and response tokens of one call together (``rollouts.rollout_context_tokens``), or None. A call whose
+    rendered prompt has at least that many tokens gets the 400 of ``context_refusal`` and reaches no engine; another
+    call's response limit is at most the rest of that context. An engine's 400 that refuses a prompt for a tighter
+    context of its own (``ENGINE_CONTEXT_REFUSALS``) gets the same answer. Each answer is a chat completion whose
     ``training`` block holds the prompt and response token IDs, the response's loss mask and sampled log-probs,
     ``runtime_load_id``, the weights the engines hold for the job, the engines' ``weight_version`` when they give it,
     and with ``topk_logprobs`` the heads ``topk_indices`` and ``topk_log_probs``, one list of ``topk_logprobs`` per
     response token. Another path gets 404, a request outside text system, user and assistant messages (or with ``n``
     other than 1) 400, an engine error status its own status, and an unusable engine answer 502.
+
+    ``template_kwargs`` supplies the job's renderer defaults. A request may override individual template keys.
+    The request token limit remains bounded by the job and trial limits and by the rest of the context.
     """
 
     def __init__(
@@ -67,7 +108,9 @@ class EngineChat(RolloutChat):
         runtime_load_id: str,
         distribution: Mapping[str, float | int],
         max_response_tokens: int | None = None,
+        max_context_tokens: int | None = None,
         topk_logprobs: int = 0,
+        template_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         if not router_url or not model_path or not runtime_load_id:
             raise ValueError("EngineChat needs a router URL, a model path and a runtime load ID")
@@ -77,6 +120,8 @@ class EngineChat(RolloutChat):
             raise ValueError("EngineChat.distribution must hold temperature, top_p and top_k")
         if max_response_tokens is not None and max_response_tokens <= 0:
             raise ValueError("EngineChat.max_response_tokens must be positive or None")
+        if max_context_tokens is not None and (type(max_context_tokens) is not int or max_context_tokens <= 0):
+            raise ValueError("EngineChat.max_context_tokens must be a positive int or None")
         if isinstance(topk_logprobs, bool) or not isinstance(topk_logprobs, int) or topk_logprobs < 0:
             raise ValueError("EngineChat.topk_logprobs must be a non-negative int")
         self.topk_logprobs = topk_logprobs
@@ -86,6 +131,8 @@ class EngineChat(RolloutChat):
         self.runtime_load_id = runtime_load_id
         self.distribution = dict(distribution)
         self.max_response_tokens = max_response_tokens
+        self.max_context_tokens = max_context_tokens
+        self.template_kwargs = dict(template_kwargs or {})
         # The model's Hugging Face tokenizer, loaded at the first call.
         self.tokenizer: Any = None
 
@@ -121,27 +168,47 @@ class EngineChat(RolloutChat):
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode(errors="replace")[:400]
 
-    def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
+    def answer(
+        self, path: str, payload: Any, *, sampling_params: Mapping[str, Any] | None = None
+    ) -> tuple[int, Mapping[str, Any]]:
         if path != CHAT_COMPLETIONS_PATH:
             return 404, {"error": {"message": f"no route {path}"}}
+        trial = dict(sampling_params or {})
+        trial_limit = trial.pop("max_new_tokens", None)
         try:
-            messages, sampling, template_kwargs = chat_request(payload)
+            messages, sampling, template_kwargs = chat_request(
+                payload, default_max_tokens=trial_limit if trial_limit is not None else DEFAULT_MAX_TOKENS
+            )
         except ValueError as exc:
             return 400, {"error": {"message": str(exc)}}
         sampling.update(self.distribution)
-        if self.max_response_tokens is not None:
-            sampling["max_new_tokens"] = min(sampling["max_new_tokens"], self.max_response_tokens)
+        sampling.update(
+            {name: value for name, value in trial.items() if value is not None and (name != "stop" or value)}
+        )
+        for limit in (self.max_response_tokens, trial_limit):
+            if limit is not None:
+                sampling["max_new_tokens"] = min(sampling["max_new_tokens"], limit)
+        try:
+            prompt = self.render(messages, {**self.template_kwargs, **template_kwargs})
+        except (ValueError, TypeError) as exc:
+            return 400, {"error": {"message": f"the chat template cannot render the request: {exc}"}}
+        if self.max_context_tokens is not None:
+            # The prompt as the engines get it, with its template options and prefill, leaves this much for the reply.
+            room = self.max_context_tokens - len(prompt)
+            if room <= 0:
+                return context_refusal(
+                    f"{len(prompt)} prompt tokens fill the rollout context of {self.max_context_tokens} tokens"
+                )
+            sampling["max_new_tokens"] = min(sampling["max_new_tokens"], room)
         request: dict[str, Any] = {"sampling_params": sampling, "return_logprob": True}
         if self.topk_logprobs:
             request["top_logprobs_num"] = self.topk_logprobs
         try:
-            prompt = self.render(messages, template_kwargs)
-        except (ValueError, TypeError) as exc:
-            return 400, {"error": {"message": f"the chat template cannot render the request: {exc}"}}
-        try:
             status, answer = self.generate({**request, "input_ids": prompt})
         except (OSError, ValueError) as exc:
             return 502, {"error": {"message": f"the rollout engines failed: {exc}"}}
+        if status == 400 and any(refusal in str(answer) for refusal in ENGINE_CONTEXT_REFUSALS):
+            return context_refusal(f"the rollout engines answered 400: {answer}")
         if status != 200:
             return status, {"error": {"message": f"the rollout engines answered {status}: {answer}"}}
         try:
@@ -178,7 +245,23 @@ class EngineChat(RolloutChat):
         }
 
 
-def chat_request(payload: Any) -> tuple[list[dict[str, str]], dict[str, Any], dict[str, Any]]:
+def context_refusal(detail: str) -> tuple[int, Mapping[str, Any]]:
+    """The 400 of a call whose prompt fills the context, an OpenAI error of code ``CONTEXT_LENGTH_EXCEEDED_CODE``.
+
+    The code is what ``TrialEngineChat`` reads. The message is ``CONTEXT_LENGTH_EXCEEDED`` and then ``detail``: the
+    wording that agents and LiteLLM match to a full context, as on Tinker's sampler, not to a call to send again.
+    """
+    error = {
+        "message": f"{CONTEXT_LENGTH_EXCEEDED} {detail}",
+        "type": "invalid_request_error",
+        "code": CONTEXT_LENGTH_EXCEEDED_CODE,
+    }
+    return 400, {"error": error}
+
+
+def chat_request(
+    payload: Any, *, default_max_tokens: int = DEFAULT_MAX_TOKENS
+) -> tuple[list[dict[str, str]], dict[str, Any], dict[str, Any]]:
     """The messages, SGLang sampling parameters and chat template options of an OpenAI text chat request.
 
     Raise ``ValueError`` for a request outside text system, user and assistant messages, with another option,
@@ -202,7 +285,7 @@ def chat_request(payload: Any) -> tuple[list[dict[str, str]], dict[str, Any], di
         )
     ):
         raise ValueError("the rollout engines answer non-empty text system, user and assistant messages")
-    maximum = payload.get("max_completion_tokens", payload.get("max_tokens", DEFAULT_MAX_TOKENS))
+    maximum = payload.get("max_completion_tokens", payload.get("max_tokens", default_max_tokens))
     if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= 0:
         raise ValueError("max_tokens must be a positive int")
     sampling = {"max_new_tokens": maximum}
@@ -234,7 +317,8 @@ def generated(answer: Any) -> tuple[list[int], list[float], str]:
         log_probs.append(float(pair[0]))
         tokens.append(pair[1])
     reason = meta.get("finish_reason")
-    finish = "length" if isinstance(reason, dict) and reason.get("type") == "length" else "stop"
+    finish_type = reason.get("type") if isinstance(reason, dict) else reason
+    finish = finish_type if finish_type in ("abort", "length") else "stop"
     return tokens, log_probs, finish
 
 
