@@ -6,6 +6,7 @@ import dataclasses
 import pickle
 import sys
 import types
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -449,7 +450,8 @@ def test_colocated_retract_queue_is_idle_only_for_paused_gpu_operations(schedule
 def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> None:
     # An SGLang whose scheduler has no weight updater pauses and flushes in the same way.
     del scheduler.weight_updater
-    queue = scheduler.grammar_manager.grammar_queue = [object()]
+    request = SimpleNamespace(grammar=Future())
+    queue = scheduler.grammar_manager.grammar_queue = [request]
     scheduler.pause_generation(pause("in_place"))
     assert scheduler.flush_cache() is False
     scheduler.pause_generation(pause("retract"))
@@ -459,7 +461,8 @@ def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> No
     scheduler.gpu_busy = False
     assert scheduler.flush_cache() is True
     assert not scheduler.cache
-    assert scheduler.grammar_manager.grammar_queue is queue and len(queue) == 1
+    assert scheduler.grammar_manager.grammar_queue is queue
+    assert not request.grammar.done()
 
     scheduler.idle_error = True
     with pytest.raises(RuntimeError, match="idle check failed"):
@@ -468,3 +471,6 @@ def test_retract_flush_preserves_pending_grammar_and_gpu_guards(scheduler) -> No
     scheduler.idle_error = False
     scheduler.continue_generation(SimpleNamespace())
     assert scheduler.is_fully_idle() is False
+    assert queue == [request]
+    request.grammar.set_result("compiled grammar")
+    assert request.grammar.result() == "compiled grammar"
