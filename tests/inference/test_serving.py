@@ -1289,28 +1289,32 @@ def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(
 
     monkeypatch.setattr(engines, "stage_weight_files", held_stage)
     try:
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
             newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
             try:
                 assert sending.wait(5)
+                last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+                assert lock.contended.wait(5)
+                assert not last.done()
                 if later == "release":
                     # The release pauses the engines at once and does not wait for the files.
                     pool.submit(runtime.release_checkpoint).result(timeout=5)
                     assert not newer.done() and engines.events[-1] == "pause"
-                else:
-                    last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
-                    assert lock.contended.wait(5)
-                    assert not last.done()
             finally:
                 release.set()
             if later == "release":
-                with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
-                    newer.result(timeout=5)
+                for ended in (newer, last):
+                    with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
+                        ended.result(timeout=5)
             else:
                 newer.result(timeout=5)
                 last.result(timeout=5)
         assert runtime.served_artifact("w2", "math") is None
         assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
         assert engines.events[-1] == ("pause" if later == "release" else "resume")
+        if later == "release":
+            runtime.activate_checkpoint(second, scenario="math")
+            assert runtime.served_artifact("w2", "math") is not None
+            assert engines.events[-1] == "resume"
     finally:
         runtime.shutdown()
