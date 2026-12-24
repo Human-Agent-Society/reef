@@ -13,6 +13,7 @@ import math
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponse, ServerTimeoutError, web
@@ -28,6 +29,7 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import lazy_stream
 from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -42,7 +44,7 @@ from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedAttempt
 from reef.inference.api.streaming import stream_record
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.types import InferenceStream
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.observability.operations import OperationMetrics
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingDecision
@@ -335,19 +337,47 @@ def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Pat
     asyncio.run(run())
 
 
+class DelegatingTarget(HttpInferenceHandler):
+    """Give each call to a second HTTP handler, which gets no connections; a stream only when it is read."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.inner = HttpInferenceHandler(url)
+
+    async def post_json(
+        self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
+    ) -> dict[str, Any]:
+        return await self.inner.post_json(path, payload, artifact=artifact)
+
+    async def post_stream(
+        self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
+    ) -> InferenceStream:
+        return lazy_stream(self.inner.post_stream(path, payload, artifact=artifact))
+
+
 @pytest.mark.unit
-def test_routed_calls_share_the_apps_provider_connections_until_it_stops(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target_type", [HttpInferenceHandler, DelegatingTarget])
+def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
+    tmp_path: Path, target_type: type[HttpInferenceHandler]
+) -> None:
     async def run() -> None:
         transports: list[object] = []
 
         async def upstream(request: web.Request) -> web.Response:
             transports.append(request.transport)
+            if (await request.json()).get("stream"):
+                return web.Response(
+                    body=b'data: {"choices": [{"index": 0, "delta": {"content": "ok"}}]}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
             return web.json_response(
                 {"choices": [{"index": 0, "message": {"content": "ok"}, "finish_reason": "stop"}]}
             )
 
         async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, url)
+            adapter = replace(adapter, handlers={name: target_type(url) for name in adapter.handlers})
             dispatcher = routing_dispatcher(tmp_path)
             try:
                 async with running_router(adapter.snapshot) as router:
@@ -360,20 +390,24 @@ def test_routed_calls_share_the_apps_provider_connections_until_it_stops(tmp_pat
                     )
                     connections = app[REQUEST_HANDLING_KEY].routed.connections
                     async with TestClient(TestServer(app)) as client:
-                        for _ in range(2):
+                        for stream in (False, True, False):
                             response = await client.post(
                                 "/v1/chat/completions",
                                 headers=routing_headers(),
-                                json={"model": "auto", "messages": [{"role": "user", "content": "x"}]},
+                                json={
+                                    "model": "auto",
+                                    "messages": [{"role": "user", "content": "x"}],
+                                    "stream": stream,
+                                },
                             )
-                            assert response.status == 200
+                            assert response.status == 200 and "ok" in await response.text()
                         session = connections.session
                         assert session is not None and session.connector is not None
                         assert session.connector.limit == 4
                     assert session.closed and connections.session is None
             finally:
                 dispatcher.close()
-        assert len(transports) == 2 and transports[0] is transports[1]
+        assert len(transports) == 3 and len(set(transports)) == 1
 
     asyncio.run(run())
 

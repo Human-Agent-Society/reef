@@ -12,6 +12,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
@@ -804,6 +805,66 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
         finally:
             storage.close()
             coordinator.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_handler_that_wraps_an_http_handler_reuses_the_provider_connections(tmp_path: Path) -> None:
+    """The wrapper keeps the default ``use_connections``, which does nothing."""
+
+    async def check() -> None:
+        transports: list[asyncio.Transport | None] = []
+
+        async def complete(request: web.Request) -> web.Response:
+            transports.append(request.transport)
+            body = await request.json()
+            if body["messages"][0]["content"] == "error":
+                return web.json_response({"error": "test rejection"}, status=400)
+            if body["stream"]:
+                return web.Response(
+                    body=b'data: {"choices":[{"delta":{"content":"4"}}]}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine_app = web.Application()
+        engine_app.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        number = coordination.control_lease.acquire("control-1").number
+        try:
+            async with TestServer(engine_app) as engine:
+                url = str(engine.make_url("/"))
+                coordination.served_models.write(
+                    ScenarioModel("math", ACTIVE),
+                    ServedArtifact("artifact-1", url, "math-v1"),
+                    control_lease_number=number,
+                )
+                inner = HttpInferenceHandler(url)
+                for handler in (DelegatingHandler(inner), LazyStreamHandler(inner)):
+                    app = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=TOKEN)
+                    transports.clear()
+                    async with TestClient(TestServer(app)) as client:
+                        for text, stream, status in (
+                            ("first", False, 200),
+                            ("stream", True, 200),
+                            ("error", False, 400),
+                            ("another stream", True, 200),
+                            ("last", False, 200),
+                        ):
+                            response = await client.post(
+                                "/v1/chat/completions",
+                                headers=HEADERS,
+                                json={"messages": [{"role": "user", "content": text}], "stream": stream},
+                            )
+                            assert response.status == status, await response.text()
+                            assert ("[DONE]" in await response.text()) is stream
+                    assert len(transports) == 5 and len(set(transports)) == 1, type(handler).__name__
+        finally:
+            storage.close()
+            coordination.close()
 
     asyncio.run(check())
 

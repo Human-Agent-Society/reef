@@ -71,6 +71,11 @@ class InferenceHandler(Plugin, ABC):
     def use_connections(self, connections: ProviderConnections) -> None:
         """Send the later HTTP calls of this handler through ``connections``, the inference service's shared session
         (``ProviderConnections``). The default does nothing: a handler that sends no HTTP calls of its own ignores it.
+
+        A handler that gives its calls to an ``HttpInferenceHandler`` needs no override. That handler uses the
+        service's session when it got no connections itself, until the call ends and its stream is read
+        (``ProviderConnections.while_call_runs``). This holds on the service's event loop only. To use other
+        connections, open them and give them to the inner handler with its ``use_connections``: they come first.
         """
 
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:

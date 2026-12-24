@@ -213,10 +213,11 @@ class HttpInferenceHandler(InferenceHandler):
     whose body is not one JSON object raises ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``,
     since the provider failed and not the caller.
     ``connections`` is the inference service's shared session (``ProviderConnections``, set by ``use_connections``),
-    or None. A call goes through that session when it is open on the running event loop, else through a session that
-    the call makes and closes. Each call keeps its own timeout of ``timeout_s`` seconds. A call on an idle connection
-    of the shared pool that fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers
-    arrive is sent once more (``send``); no call is sent again after its headers arrived.
+    or None. A call goes through that session when it is open on the running event loop, else through the session of
+    ``REQUEST_PROVIDER_CONNECTIONS`` when that one is, else through a session that the call makes and closes. Each
+    call keeps its own timeout of ``timeout_s`` seconds. A call on an idle connection of the shared pool that fails
+    with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent once more
+    (``send``); no call is sent again after its headers arrived.
     ``inference_stream`` owns its provider response, and a session of its own, until it returns: on any failure or
     cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
