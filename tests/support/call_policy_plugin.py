@@ -11,9 +11,15 @@ from reef.plugins.inference_runtime import InferenceArtifact, UpstreamCallPolicy
 
 
 class CallLimit(UpstreamCallPolicy):
-    """Run at most ``limit`` calls at once, and refuse any other call with a 429."""
+    """Run at most ``limit`` calls at once, and refuse any other call with a 429.
+
+    ``limit`` is an integer of 0 or more; 0 refuses every call. ``active`` is the number of calls in their scope,
+    from 0 to ``limit``.
+    """
 
     def __init__(self, limit: int) -> None:
+        if limit < 0:
+            raise ValueError("limit must be 0 or more")
         self.limit = limit
         self.active = 0
         # One handler can serve several event loops, in more than one thread.
@@ -38,10 +44,13 @@ class CallLimit(UpstreamCallPolicy):
 
 
 class RecordingPolicy(UpstreamCallPolicy):
-    """Keep what the handler tells a policy.
+    """Keep what the handler tells a policy, for the calls of one event loop.
 
-    ``entries`` counts the calls that asked to start, ``active`` the calls inside their scope, and ``exits`` has for
-    each call that left its scope the exception that the exit got, or None. An entry waits until ``free`` is set.
+    ``entries`` is the number of calls that asked to start, 0 or more. ``active`` is the number of calls inside their
+    scope, from 0 to ``entries``. ``exits`` has one element for each call that left its scope, in the order of the
+    exits: the exception that the exit got, or None. The list is empty before the first exit. So
+    ``active + len(exits) <= entries``, with equality when no entry waits or was cancelled. An entry waits until
+    ``free`` is set; it is set at the start.
     """
 
     def __init__(self) -> None:

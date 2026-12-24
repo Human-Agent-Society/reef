@@ -267,7 +267,8 @@ class UpstreamChunks(AsyncIterator[bytes]):
     """The body of one open provider response, in chunks as they arrive.
 
     Values: ``content`` reads the body. ``idle_timeout_s`` is None or the positive seconds that one read waits for the
-    next bytes. ``failure`` is the error that the last read raised, or None.
+    next bytes. ``failure`` is the error that the last read raised, or None. The constructor refuses any other
+    ``idle_timeout_s``.
     Purpose: ``HttpInferenceHandler.post_stream`` gives it as the ``chunks`` of the stream, and the stream's ``close``
     gives ``failure`` to the ``UpstreamCallPolicy``.
 
@@ -277,6 +278,8 @@ class UpstreamChunks(AsyncIterator[bytes]):
     """
 
     def __init__(self, content: aiohttp.StreamReader, idle_timeout_s: float | None) -> None:
+        if idle_timeout_s is not None and not 0 < idle_timeout_s < math.inf:
+            raise ValueError("idle_timeout_s must be None or a positive finite number")
         self.content = content
         self.idle_timeout_s = idle_timeout_s
         self.failure: Exception | None = None

@@ -25,6 +25,7 @@ from reef.inference.http import (
     HttpInferenceHandler,
     ProviderRequestHeaders,
     UpstreamCallPolicy,
+    UpstreamChunks,
     UpstreamRequestHeaders,
     retry_after_seconds,
 )
@@ -292,6 +293,12 @@ def test_an_http_handler_refuses_a_timeout_that_is_not_positive(timeout_s: float
 def test_an_http_handler_refuses_an_optional_limit_that_is_not_positive_and_finite(name: str, seconds: float) -> None:
     with pytest.raises(ValueError, match=f"{name} must be None or a positive finite number"):
         HttpInferenceHandler("https://provider.example", **{name: seconds})
+
+
+@pytest.mark.parametrize("seconds", [0.0, -1.0, float("nan"), float("inf")])
+def test_the_chunks_of_a_stream_refuse_an_idle_limit_that_is_not_positive_and_finite(seconds: float) -> None:
+    with pytest.raises(ValueError, match="idle_timeout_s must be None or a positive finite number"):
+        UpstreamChunks(aiohttp.streams.EmptyStreamReader(), seconds)
 
 
 @pytest.mark.parametrize(
@@ -840,7 +847,12 @@ def test_a_call_policy_that_suppresses_the_error_of_a_call_fails_the_call(stream
 
 
 class CurrentTokenHeaders(UpstreamRequestHeaders):
-    """Send the credential ``token`` as it is now, and the session key of the call. ``calls`` counts the questions."""
+    """Send the credential ``token`` as it is now, and the session key of the call.
+
+    ``token`` is the current credential, a string that the test changes; it starts as ``"expired"``. ``calls`` is the
+    number of times that the handler asked for headers, 0 or more. ``headers`` adds 1 to ``calls`` and returns
+    ``Authorization: Bearer <token>`` and ``x-session``, the session key of the call or an empty string.
+    """
 
     def __init__(self) -> None:
         self.token = "expired"

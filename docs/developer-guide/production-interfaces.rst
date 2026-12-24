@@ -494,7 +494,8 @@ base URL. These arguments of its constructor control each call:
      - Limits the silence of an open stream. It counts after the response headers only, and never for a call without
        a stream: such a call is silent until the generation ends. Some providers send the headers before the first
        token, so set a limit above the longest wait for that token. After a timeout, the stream of the client ends with
-       a connection error.
+       a connection error. When Reef converts the call to the dialect of the client, the stream ends with an error
+       event of that dialect instead, and without its terminal event.
    * - ``allow_redirects``
      - ``True``
      - ``False`` refuses a redirect with a 502. No other address then gets the request and its headers.
@@ -510,9 +511,15 @@ gets the error that ended the call, or none. This policy limits the calls that r
 .. code:: python
 
    class CallLimit(UpstreamCallPolicy):
-       """Run at most ``limit`` calls at once, and refuse any other call with a 429."""
+       """Run at most ``limit`` calls at once, and refuse any other call with a 429.
+
+       ``limit`` is an integer of 0 or more; 0 refuses every call. ``active`` is the number of calls in their scope,
+       from 0 to ``limit``.
+       """
 
        def __init__(self, limit: int) -> None:
+           if limit < 0:
+               raise ValueError("limit must be 0 or more")
            self.limit = limit
            self.active = 0
            # One handler can serve several event loops, in more than one thread.
