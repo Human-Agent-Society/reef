@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import pickle
+import pkgutil
 import sys
 import types
+from collections.abc import Callable
 from concurrent.futures import Future
+from enum import Enum
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -237,6 +242,44 @@ def test_native_sglang_plugin_is_explicitly_gated(monkeypatch: pytest.MonkeyPatc
     assert installed == ["runtime_load_ids", "colocated"]
 
 
+def hook_registry_module() -> types.ModuleType:
+    """A module with the part of SGLang's ``sglang.srt.plugins.hook_registry`` that Reef's plugin uses.
+
+    Where SGLang is installed, the module is SGLang's own file, which imports only the standard library, so these
+    tests run Reef's hooks through SGLang's ``HookRegistry``. Elsewhere, ``HookRegistry.register`` replaces the
+    method at a dotted path by a function that calls the ``AROUND`` hook with the method and the call's arguments,
+    as SGLang's ``_wrap_fn`` does. SGLang replaces the method later, in ``apply_hooks``.
+    """
+    sglang = importlib.util.find_spec("sglang")
+    for directory in () if sglang is None else sglang.submodule_search_locations or ():
+        path = Path(directory, "srt", "plugins", "hook_registry.py")
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("sglang_hook_registry", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+    class HookType(Enum):
+        AROUND = "around"
+
+    class HookRegistry:
+        @classmethod
+        def register(cls, target: str, hook: Callable[..., object], hook_type: HookType) -> None:
+            assert hook_type is HookType.AROUND
+            owner_path, name = target.rsplit(".", 1)
+            owner = pkgutil.resolve_name(owner_path)
+            original = getattr(owner, name)
+            setattr(owner, name, lambda *args, **kwargs: hook(original, *args, **kwargs))
+
+        @classmethod
+        def apply_hooks(cls) -> None:
+            return
+
+    module = types.ModuleType("hook_registry")
+    module.HookRegistry, module.HookType = HookRegistry, HookType
+    return module
+
+
 @pytest.fixture
 def scheduler(monkeypatch: pytest.MonkeyPatch):
     """An SGLang scheduler with its weight updater, after both parts of the plugin changed their classes.
@@ -330,12 +373,22 @@ def scheduler(monkeypatch: pytest.MonkeyPatch):
             "EndWeightUpdateReqInput": SimpleNamespace,
         },
     }
+    hook_registry = hook_registry_module()
+    contents["plugins.hook_registry"] = {
+        "HookRegistry": hook_registry.HookRegistry,
+        "HookType": hook_registry.HookType,
+    }
+    # The registry finds a hooked method from its dotted path, through each package of the path.
+    for package in ("sglang", "sglang.srt", "sglang.srt.managers"):
+        monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
     for name, attributes in contents.items():
         module = types.ModuleType(f"sglang.srt.{name}")
         vars(module).update(attributes)
         monkeypatch.setitem(sys.modules, module.__name__, module)
     install_runtime_load_id_updates()
     install_colocated_retract_offload()
+    # SGLang's ``load_plugins`` applies the hooks after it ran the plugin.
+    hook_registry.HookRegistry.apply_hooks()
     return Scheduler()
 
 
@@ -391,6 +444,25 @@ def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -
         ("continue", None),
     ]
     assert scheduler.weight_updater._weight_update_in_progress is False
+
+
+@pytest.mark.unit
+def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(scheduler) -> None:
+    updater = scheduler.weight_updater
+    scheduler.pause_generation(pause("retract"))
+    updater.update_weights_from_distributed(update("engine:1"))
+    assert updater._weight_update_in_progress is True
+    updater.release_memory_occupation(SimpleNamespace())
+    scheduler.continue_generation(SimpleNamespace())
+    # The release ends the session that the plugin opened, and the resume does not end it again.
+    assert updater.calls == [
+        ("pause", "retract"),
+        ("begin", "all"),
+        ("distributed", "engine:1"),
+        ("end", None),
+        ("release", None),
+        ("continue", None),
+    ]
 
 
 @pytest.mark.unit
