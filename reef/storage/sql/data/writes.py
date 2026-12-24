@@ -16,7 +16,7 @@ from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.trajectory.atif_calls import call_shape
-from reef.core.trajectory.index import ParentCandidate, call_key
+from reef.core.trajectory.index import ParentCandidate, RecentRequestValues, call_key
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
@@ -38,7 +38,7 @@ from reef.storage.data.metadata import (
 from reef.storage.data.segments import SegmentLine
 from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
@@ -89,7 +89,8 @@ class ItemWrites:
     ``item_deletes`` are the uses, sets, call totals and deletes that a write changes in its transaction. ``waiting``
     maps each group of concurrent creates, an owner and the set of the scenarios of its items, to its creates that wait
     for a transaction, in the order they came; ``group_lock`` guards it. A group has a key only while a create of it
-    waits or writes.
+    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create hashes
+    only the messages that a model call adds to its conversation (``RecentRequestValues``).
 
     Purpose: ``SQLDataStore`` delegates ``create``, ``replace_trajectories``, ``update``, ``replace_task``,
     ``replace_trajectory`` and ``scenario_generation`` of ``DataStore`` to it. Concurrent creates of one group share
@@ -111,6 +112,7 @@ class ItemWrites:
         self.item_deletes = item_deletes
         self.group_lock = Lock()
         self.waiting: dict[tuple[str, frozenset[str]], list[PendingCreate]] = {}
+        self.request_values = RecentRequestValues()
 
     def prepare_create(self, owner: str, items: Sequence[NewItem], generation: str | None) -> PendingCreate:
         """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
@@ -122,8 +124,8 @@ class ItemWrites:
         places: dict[str, SegmentLine] = {}
         partition = self.database.partition(owner)
         if partition is not None:
-            with self.database.transaction() as connection:
-                existing = self.database.rows(connection, owner, item_ids)
+            with self.database.transaction(read_only=True) as connection:
+                existing = self.database.rows(connection, owner, item_ids, content=False)
             new = [
                 (item.item_id, canonical_json(item.content))
                 for item, metadata, _ in prepared
@@ -145,7 +147,7 @@ class ItemWrites:
             content = dict(item.content) if isinstance(item.content, Mapping) else None
             place = places.get(item.item_id)
             payload = content["payload"] if content is not None and metadata["kind"] == "record" else None
-            key = None if payload is None else call_key(payload)
+            key = None if payload is None else call_key(payload, self.request_values)
             shape = None if payload is None else call_shape(payload)
             if content is not None and shape is not None:
                 content["payload"] = {}
@@ -336,10 +338,7 @@ class ItemWrites:
             # back all inserts of this batch.
             kept = [item_id for item_id in values if item_id not in sequences]
             stored_rows = self.database.rows(connection, owner, kept) if kept else {}
-            stored = {
-                item.item_id: item
-                for item in self.database.stored_items(connection, owner, list(stored_rows.values()), content=False)
-            }
+            stored = {item.item_id: item for item in stored_items(list(stored_rows.values()))}
             for item, _, digest in prepared:
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
                 if digest != row["digest"]:

@@ -53,9 +53,9 @@ from reef.core.http.web import service_application
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
 from reef.data.worker import DataExport
-from reef.deploy import build_app
 from reef.deploy.orchestrator import load_service_settings
 from reef.deploy.server.scenario_reads import ScenarioReads
+from reef.deploy.server.services import build_app
 from reef.deploy.server.startup import build_artifact_backend, build_data_store, build_dispatcher, build_task_files
 from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.registry import RuntimeRegistry

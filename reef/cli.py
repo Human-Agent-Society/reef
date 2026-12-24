@@ -66,25 +66,30 @@ def main(argv=None):
         sys.exit(2)
 
     from reef.core.errors import DeployConfigError
-    from reef.deploy.orchestrator import DeployStartupError
-    from reef.deploy.orchestrator import main as _serve_main
-    from reef.deploy.recipe_cli import main as _recipe_main
-    from reef.deploy.token_cli import main as _token_main
 
+    # Each branch imports its own command. Only ``serve`` needs the service stack, which is slow to import.
     try:
         if cmd == "recipe":
-            _recipe_main(rest)
+            from reef.deploy.recipe_cli import main as recipe_main
+
+            recipe_main(rest)
         elif cmd == "token":
-            _token_main(rest)
+            from reef.deploy.token_cli import main as token_main
+
+            token_main(rest)
         else:
-            _serve_main(rest)
+            from reef.deploy.orchestrator import DeployStartupError
+            from reef.deploy.orchestrator import main as serve_main
+
+            try:
+                serve_main(rest)
+            except DeployStartupError as exc:
+                print(f"[reef] ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
     except DeployConfigError as exc:
         # Deploy config errors are typed library errors; the CLI owns the exit.
         print(f"[reef] ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
-    except DeployStartupError as exc:
-        print(f"[reef] ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
 
 
 if __name__ == "__main__":

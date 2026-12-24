@@ -127,6 +127,7 @@ def test_reef_engine_carries_lora_server_args_across_ray_process() -> None:
         prefix_sharing=False,
         executor="auto",
         executor_options={},
+        inference_timeout_s=300,
         environ={},
     )
     config = pickle.loads(pickle.dumps(SGLangSettings(**values)))

@@ -98,7 +98,6 @@ any-annotation|reef/protocol/reports.py|7
 any-annotation|reef/protocol/samples/__init__.py|2
 any-annotation|reef/protocol/training/modalities.py|1
 any-annotation|reef/routing/managed/policy.py|1
-any-annotation|reef/samples/recorded.py|1
 any-annotation|reef/storage/data/metadata.py|3
 any-annotation|reef/storage/scenario/commits.py|2
 any-annotation|reef/train/deployment.py|1
@@ -274,6 +273,7 @@ suppression|reef/deploy/server/startup.py|1
 suppression|reef/execution/executor/base.py|1
 suppression|reef/execution/processes.py|1
 suppression|reef/execution/sandbox/config.py|2
+suppression|reef/harness/harbor/event_loops.py|2
 suppression|reef/harness/runners/native/serve.py|1
 suppression|reef/harness/runs/trajectory.py|1
 suppression|reef/inference/chat_conversion.py|1
@@ -286,7 +286,7 @@ suppression|reef/train/slime_backend/objectives/distill/objective.py|2
 suppression|reef/train/slime_backend/objectives/loss_families.py|1
 suppression|reef/train/slime_backend/objectives/opsd/worker.py|3
 suppression|reef/train/slime_backend/reef_adapters/megatron/bridges/qwen3_5.py|1
-suppression|reef/train/slime_backend/rollouts.py|3
+suppression|reef/train/slime_backend/rollouts.py|1
 suppression|reef/train/tinker_backend/objectives/__init__.py|1
 suppression|tests/api/harness/test_harness_jobs.py|2
 suppression|tests/api/inference/test_inference_service.py|3
@@ -295,7 +295,6 @@ suppression|tests/api/test_auth.py|2
 suppression|tests/api/test_recipe_round_evaluations.py|1
 suppression|tests/artifact/test_artifact_sources.py|1
 suppression|tests/artifact/test_custom_repository_backend.py|1
-suppression|tests/artifact/test_reef_git_lfs.py|1
 suppression|tests/artifact/test_scenario_components.py|2
 suppression|tests/control/test_evaluation_activation_order.py|10
 suppression|tests/control/test_job_loop.py|5
@@ -360,7 +359,7 @@ suppression|tests/support/native_serve.py|2
 suppression|tests/support/round_scripts.py|1
 suppression|tests/support/script_process.py|7
 suppression|tests/support/stored_checkpoints.py|3
-suppression|tests/tinker_backend/test_tinker_client.py|3
+suppression|tests/tinker_backend/test_tinker_client.py|2
 suppression|tests/tinker_backend/test_tinker_objectives.py|1
 suppression|tests/tinker_backend/test_tinker_weights.py|1
 suppression|tests/train/test_harbor_step_deadline.py|2
@@ -473,7 +472,7 @@ underscore-name|reef/harness/runners/native/serve_types.py|15
 underscore-name|reef/harness/runs/model_binding.py|2
 underscore-name|reef/harness/runs/trajectory.py|1
 underscore-name|reef/inference/api/streaming.py|1
-underscore-name|reef/inference/chat.py|26
+underscore-name|reef/inference/chat.py|22
 underscore-name|reef/inference/chat_streaming.py|21
 underscore-name|reef/inference/contracts.py|2
 underscore-name|reef/inference/engines/control.py|18
@@ -522,7 +521,7 @@ underscore-name|reef/train/slime_backend/reef_adapters/worker_hooks.py|12
 underscore-name|reef/train/slime_backend/resources.py|12
 underscore-name|reef/train/slime_backend/rollout_state.py|1
 underscore-name|reef/train/spindle_backend/component.py|2
-underscore-name|reef/train/tinker_backend/client.py|21
+underscore-name|reef/train/tinker_backend/client.py|19
 underscore-name|reef/train/tinker_backend/component.py|7
 underscore-name|tests/api/harness/test_vendor_install.py|5
 underscore-name|tests/api/inference/test_inference_stream_relay.py|3

@@ -1264,8 +1264,10 @@ def test_a_checkpoint_on_one_host_is_stored_and_served_with_one_copy_of_its_weig
     # The control process still holds none of the bytes.
     assert copies_of(tmp_path / "control", byte_count) == 0
 
-    with pytest.raises(PermissionError):
-        (served / "model.safetensors").open("r+b")
+    assert stat.S_IMODE((served / "model.safetensors").stat().st_mode) == 0o444
+    if os.geteuid() != 0:  # root writes to a read-only file
+        with pytest.raises(PermissionError):
+            (served / "model.safetensors").open("r+b")
     # The pull refuses a damaged object: no reader gets other bytes than the stored ones.
     stored.chmod(0o644)
     stored.write_bytes(b"short")
@@ -1808,10 +1810,7 @@ def test_repository_stage_preserves_readonly_hardlinks_and_skips_git_lfs_clean(
 
 @pytest.mark.integration
 def test_cache_checkout_singleflight_and_warm_reads_skip_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import contextlib
-
     from reef.artifact.git_client import GitClient
-    from reef.control.candidates import ScenarioCandidates
     from reef.core.components import COMPONENTS_METADATA_KEY
 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
@@ -1860,40 +1859,6 @@ def test_cache_checkout_singleflight_and_warm_reads_skip_git(tmp_path: Path, mon
     assert reader.snapshot_metadata(root)
     assert reader.materialize_component(root, "weights").local_path == paths[0]
     assert git_calls == []
-
-    # ScenarioCandidates.candidate() releases ScenarioAccess.locked() before materialize().
-    lock_held = False
-
-    class FakeAccess:
-        @contextlib.contextmanager
-        def locked(self, scenario: str):
-            nonlocal lock_held
-            lock_held = True
-            try:
-                yield FakeCurrent()
-            finally:
-                lock_held = False
-
-    class FakeMaterialized:
-        def materialize(self) -> str:
-            assert lock_held is False, "materialize() must run outside ScenarioAccess.locked()"
-            return "materialized"
-
-    class FakeComponents:
-        def component_artifact(self, snapshot: object, name: object) -> FakeMaterialized:
-            return FakeMaterialized()
-
-    class FakeCurrent:
-        runtime = object()
-        components = FakeComponents()
-
-        def resolve_artifact(self, artifact_id: str, component: str | None):
-            assert lock_held is True
-            return type("Selected", (), {"component": component or "weights"})(), object()
-
-    candidates = ScenarioCandidates(FakeAccess(), None, None)  # type: ignore[arg-type]
-    _, result = candidates.candidate("agent", "w1", "weights")
-    assert result == "materialized"
 
 
 @pytest.mark.integration

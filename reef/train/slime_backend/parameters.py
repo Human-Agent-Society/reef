@@ -195,7 +195,15 @@ DATASET_SCHEMA: dict[str, Any] = {
     },
 }
 HARBOR_SCHEMA: dict[str, Any] = harbor_rollout_schema(
-    description="How to run the Harbor rollouts of a task job's tasks."
+    description="How to run the Harbor rollouts of a task job's tasks.",
+    extra_properties={
+        "max_failed_fraction": {
+            "type": ["number", "null"],
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1,
+            "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
+        },
+    },
 )
 
 

@@ -109,7 +109,8 @@ class RoundLoop(IntervalWorker):
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
     directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
-    loaded scenario runs each ``step_seconds``, a positive number. ``manifests`` keeps the manifest of each recipe
+    loaded scenario runs each ``step_seconds``, a positive number, and at once after a decision and when the watcher
+    of the shared store sees a trial that ran to its end (``wake``). ``manifests`` keeps the manifest of each recipe
     source that a step read, by digest: the bytes of a digest never change. ``ended`` is set by the first
     ``begin_stop`` or ``stop`` and never cleared, under ``lifecycle_lock`` with ``start``: a loop that began to stop
     never starts again, since control lost its lease and another instance runs the rounds now.
@@ -451,6 +452,8 @@ class RoundLoop(IntervalWorker):
         rounds.write_summary(summary)
         rounds.write_carry(result.carry)
         rounds.advance(record, "decided")
+        # The next step opens the next round. It starts now, not after the interval.
+        self.wake()
 
 
 __all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundKeepsActiveError", "RoundLoop"]

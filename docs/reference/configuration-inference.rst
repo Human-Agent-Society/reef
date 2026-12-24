@@ -209,6 +209,15 @@ prefix but keep ``router-``. On the command line:
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.
 - A flag such as ``--inference.options.mem-fraction-static`` changes one option. A whole object, such as
   ``--inference.options '{}'``, replaces all options.
+- With SGLang, ``router-*`` options set the router in front of the engines, such as
+  ``router-balance-abs-threshold: 64`` in the deployment file. Set a whole number there, without quotes: a single
+  flag of the command line gives text, and the router refuses it. Reef sets these when you do not:
+
+  - With several engines, the router sends a request to the engine that holds its prompt prefix. It takes the engine with
+    the fewest requests when the loads differ by more than ``router-balance-abs-threshold`` (10) and
+    ``router-balance-rel-threshold`` (1.2). Without a prefix cache, it always takes the engine with the fewest requests.
+  - ``router-request-timeout-secs`` is 14400, or 60 seconds more than ``inference.timeout-s`` when that is longer. Keep
+    it above the time of your longest generation, also of one whose client gave up.
 - External KV stores are not supported.
 - For prefix caching of SGLang adapter snapshots, the adapters need adapter-specific cache keys.
 

@@ -1,10 +1,12 @@
 """Control's watcher of the shared store: job progress and requests that other processes add.
 
 In the split layout, the training service runs jobs in other processes. Control learns of them from the store alone:
-each round, ``StoreChangesWatcher`` reads the changed items of the jobs, training request and serving queues. A new
-training request wakes the scenario's local workers, which build its job; a job that saved a checkpoint or ended wakes
-them too, so they commit it without waiting for their next poll. In the one-process layout the same events also arrive
-in process; a second wake changes nothing.
+each round, ``StoreChangesWatcher`` reads the changed items of the jobs, training request, serving, job checks and
+recipe rounds queues. A new training request wakes the scenario's local workers, which build its job; an answered job
+check, or a job that saved a checkpoint or ended, wakes them too, so they submit or commit it without waiting for
+their next poll. A recipe round's trial that ran to its end wakes the round loop, which decides the round. In the
+one-process layout the same events, except the answer of a check and the end of a trial, also arrive in process; a
+second wake changes nothing.
 """
 
 from __future__ import annotations
@@ -17,8 +19,10 @@ from threading import Lock
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_QUEUE
-from reef.core.work.training import JOBS_QUEUE
+from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, CheckMetadata
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
 from reef.storage.coordination.work_queue import WorkQueue
@@ -27,6 +31,10 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioSettings
 
 logger = logging.getLogger(__name__)
+
+#: The recipe rounds that one round of the watcher reads at most. The item of a round holds the files that it carries,
+#: up to 2 MiB, and the first rounds of a control process read every round that the queue still holds.
+ROUNDS_PER_READ = 20
 
 
 class StoreChanges(ABC):
@@ -136,15 +144,23 @@ class StoreChangesWatcher(IntervalWorker):
     """Reads the work queues for changes that other processes make.
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` is the work queue; ``changes`` is called for each
-    change; ``interval_seconds`` is the time between rounds. ``jobs_sequence`` holds the newest ``changed_sequence``
-    read from the jobs queue, and ``request_sequence`` the newest one read from the training request queue.
+    change; ``round_loop`` is the worker that decides recipe rounds, which a trial's result wakes; ``interval_seconds``
+    is the time between rounds of the watcher. ``jobs_sequence`` holds the newest ``changed_sequence`` read from the
+    jobs queue, ``checks_sequence`` from the job checks queue, ``rounds_sequence`` from the recipe rounds queue, and
+    ``request_sequence`` from the training request queue.
     ``serving_sequence`` tracks startup completions that snapshot training's wait.
 
     Purpose: the dispatcher of a control instance runs it.
     """
 
     def __init__(
-        self, registry: ScenarioRegistry, queue: WorkQueue, changes: StoreChanges, *, interval_seconds: float = 1.0
+        self,
+        registry: ScenarioRegistry,
+        queue: WorkQueue,
+        changes: StoreChanges,
+        round_loop: IntervalWorker,
+        *,
+        interval_seconds: float = 1.0,
     ) -> None:
         super().__init__(
             thread_name="reef-store-changes",
@@ -154,13 +170,18 @@ class StoreChangesWatcher(IntervalWorker):
         self.registry = registry
         self.queue = queue
         self.changes = changes
+        self.round_loop = round_loop
         self.jobs_sequence = 0
+        self.checks_sequence = 0
+        self.rounds_sequence = 0
         self.request_sequence = 0
         self.serving_sequence = 0
 
     def run_round(self) -> None:
         """One round: report the scenarios whose jobs saved a checkpoint or ended, then those with new training
-        requests or published routes.
+        requests or published routes, then those whose job checks have an answer. Last, wake the round loop when a
+        recipe round's trial ran to its end. A round reads all the changes of the other queues, and one page of the
+        job checks and one of the recipe rounds.
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
@@ -187,6 +208,25 @@ class StoreChangesWatcher(IntervalWorker):
             ):
                 self.changes.wake_training(scenario)
             self.serving_sequence = changed[-1].changed_sequence
+        # The job checks and the recipe rounds come last, and a round reads one page of each. The workers that wait for
+        # them also poll, but an idle trainer waits for a training request or a published route: a long history of
+        # these two queues, or a read of them that raises, must not hold back those wakes or the stop of the watcher.
+        if changed := self.queue.read_changes(CHECKS_QUEUE, self.checks_sequence):
+            # Control changes the item each time it asks, and marks an answer that it read. Only an unread answer
+            # wakes it, so that its own changes do not.
+            for scenario in sorted(
+                {item.scenario for item in changed if item.final and not CheckMetadata.of(item).answer_read}
+            ):
+                self.changes.wake_training(scenario)
+            self.checks_sequence = changed[-1].changed_sequence
+        if changed := self.queue.read_changes(RECIPE_ROUNDS_QUEUE, self.rounds_sequence, limit=ROUNDS_PER_READ):
+            for item in changed:
+                trial_result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+                # A failed trial wakes nothing: the next attempt waits for the loop's interval, so that a short outage
+                # of the sandboxes does not use up every attempt of the round.
+                if trial_result is not None and trial_result.error is None:
+                    self.round_loop.wake()
+            self.rounds_sequence = changed[-1].changed_sequence
 
 
 __all__ = ["StoreChanges", "StoreChangesWatcher"]

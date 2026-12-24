@@ -73,7 +73,8 @@ class HeldCycle:
     """Holds or fails the cycle in which a harness trainer submits a job that the training service accepted.
 
     ``attempts`` counts those cycles. With ``blocks``, a cycle sets ``submitting`` and waits for ``release``, under the
-    scenario's cycle lock. With ``fails``, it then raises ``ValueError("queue away")``, a refusal that is not repeated.
+    scenario's cycle lock. With ``fails``, it then raises ``ValueError("queue away")``: a refusal of the job,
+    which fails its request at once.
     """
 
     def __init__(self) -> None:

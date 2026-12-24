@@ -1652,8 +1652,9 @@ that called a model:
        The agent's last reply with text. The call with which a harness titles its session does not count.
 
    ``verifier_calls`` : list
-       The first 16 model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each ``{"label":
-       string or null, "reply": string or null}``.
+       The first 16 `model calls that the task's verifier wrote
+       <http-api-evaluation.rst#calls-that-a-verifier-writes>`__, each ``{"label": string or null, "reply": string or
+       null}``.
 
    ``messages`` : list or null
        Only with ``messages=true``: the conversation of the agent's last answered call, oldest message first, then its
@@ -1696,7 +1697,7 @@ that called a model:
 - A harness that starts a new conversation, such as after it compacted a long one, shows the last one alone.
 - When retention or a person removed the last call, ``messages`` has the newest one that Reef still keeps.
 - Reef does not keep the output that a verifier prints. A verifier that explains its reward writes a line to
-  ``calls.jsonl``.
+  `calls.jsonl <http-api-evaluation.rst#calls-that-a-verifier-writes>`__.
 
 Read the files of an artifact
 -----------------------------

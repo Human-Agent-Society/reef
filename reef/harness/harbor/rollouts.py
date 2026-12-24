@@ -106,6 +106,7 @@ class ReefEvalLab(TaskLab):
 
     ``build_environment`` runs Harbor's ``install_only`` trial of its nop agent: Harbor starts the task's
     environment, sets up the agent, which does nothing, and stops the environment.
+    Several threads of one process can run trials at the same time, each on its own event loop.
     """
 
     def __init__(self, work_dir: Path) -> None:
@@ -126,6 +127,10 @@ class ReefEvalLab(TaskLab):
             raise TaskRolloutError(
                 "running rollouts needs reef-eval, a dependency of reef-infra; reinstall reef-infra"
             ) from exc
+        # litellm takes a second or more to import, so a process imports it with its first trial.
+        from reef.harness.harbor.event_loops import use_rollout_loops
+
+        use_rollout_loops()
         # A Lab binds its asyncio primitives to the loop of its first use, so every rollout gets its own Lab.
         # reef-eval types each override by name; the caller's mapping passes through as it is.
         options: dict[str, Any] = dict(overrides)

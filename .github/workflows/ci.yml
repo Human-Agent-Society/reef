@@ -402,6 +402,7 @@ jobs:
               "reef-eval",
               "sqlalchemy",
               "tenacity",
+              "tokenizers",
               "tomli-w",
           }
           assert core == expected_core, core
@@ -473,7 +474,7 @@ jobs:
       - run: |
           python -c "
           import importlib.util
-          import reef, reef.deploy
+          import reef, reef.assembly
           import reef_client
           import reef.core.recipe_rounds.manifest
           assert importlib.util.find_spec('reef.train.slime_backend') is not None

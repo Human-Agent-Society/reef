@@ -23,23 +23,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import os
 import threading
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from harbor.environments.docker.docker import DockerEnvironment
-from litellm.litellm_core_utils import logging_worker
-from litellm.litellm_core_utils.logging_worker import LoggingWorker
-
-from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
+from reef.core.tasks.harbor import primary_reward
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.harness.harbor.event_loops import end_rollout_loop, use_rollout_loops
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, trial_exception_type
 from reef.observability.wandb import release_console_writes
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
@@ -51,22 +49,24 @@ from reef.train.slime_backend.objectives.native import (
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
-    TASK_ROLLOUTS_FILE,
     SampleFields,
     TaskJobSource,
     TaskRolloutResult,
+    append_rollout_row,
     apply_fields,
     assembled_fields,
     removed_fields,
 )
-from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, rollout_assembly, rollout_sample
+from reef.train.task_rollouts import (
+    NO_VERIFIER_REWARD_ERROR,
+    ChatEndpoint,
+    TrainingRolloutRunner,
+    rollout_assembly,
+    rollout_sample,
+)
 
 logger = logging.getLogger(__name__)
 
-#: How often a rollout that waits for a lock of another loop looks again.
-LOCK_POLL_SECONDS = 0.2
-#: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
-LOGGING_FLUSH_SECONDS = 10.0
 #: The Slime generate function of a task job's prompts.
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollout"
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
@@ -134,117 +134,51 @@ def check_task_job_options(args: SlimeArguments) -> None:
         )
 
 
-class LoopFreeLock:
-    """A lock that a coroutine on any event loop can take: one holder at a time, across the session's threads.
+def sandbox_exception_cause(exc: Exception) -> str:
+    """Return the ``ROLLOUT_FAILURE_CAUSES`` name for a raised sandbox or rollout exception."""
+    exception_name = type(exc).__name__
+    if exception_name in SANDBOX_CAPACITY_ERRORS:
+        return "sandbox_capacity"
+    if exception_name in SANDBOX_REQUEST_ERRORS:
+        return "sandbox_start_failed"
+    return OTHER_FAILURE_CAUSE
 
-    Values: ``lock`` is the ``threading.Lock`` that it holds. Purpose: a waiter polls it without blocking its loop's
-    thread, so a cancel of the waiting rollout ends the wait at once.
+
+def training_rollout_failure_cause(rollout: TaskRollout) -> str:
+    """Return the ``ROLLOUT_FAILURE_CAUSES`` name explaining why an unscored ``TaskRollout`` failed.
+
+    Checks captured model call failures in the order of ``training_rollout``, then the Harbor trial exception
+    recorded in ``rollout.trial_uri``, then missing verifier rewards, and otherwise returns ``OTHER_FAILURE_CAUSE``.
     """
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-
-    async def __aenter__(self) -> None:
-        while not self.lock.acquire(blocking=False):  # noqa: ASYNC110  # threading.Lock across event loops
-            await asyncio.sleep(LOCK_POLL_SECONDS)
-
-    async def __aexit__(self, *_: object) -> None:
-        self.lock.release()
-
-
-class LoopFreeLocks(dict[str, LoopFreeLock]):
-    """Harbor's image build locks, one ``LoopFreeLock`` for each image, whatever lock Harbor offers.
-
-    Harbor's ``DockerEnvironment`` keeps one ``asyncio.Lock`` for each image name in the whole process
-    (``_image_build_locks``), so that one build of an image runs at a time. An ``asyncio.Lock`` binds itself to the first
-    loop that waits on it, and a session runs each rollout on a loop of its own (``on_own_loop``): a second rollout of a
-    task whose image builds, on another loop, raised "is bound to a different event loop" and gave no sample.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.guard = threading.Lock()
-
-    def setdefault(self, key: str, default: object = None) -> LoopFreeLock:
-        with self.guard:
-            return super().setdefault(key, LoopFreeLock())
-
-
-def use_loop_free_build_locks() -> None:
-    """Give Harbor's Docker environments ``LoopFreeLocks`` for their image builds, once in the process."""
-    if not isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks):
-        DockerEnvironment._image_build_locks = LoopFreeLocks()
-
-
-class ThreadLoggingWorker(LoggingWorker):
-    """litellm's logging worker of the process, that queues each callback on a ``LoggingWorker`` of the calling thread.
-
-    Values: ``workers`` maps the ident of each thread that queued a callback to that thread's own ``LoggingWorker``.
-    Purpose: litellm queues the success callback of each model call on ``GLOBAL_LOGGING_WORKER``, one worker for the
-    whole process. Its queue and worker task belong to one event loop, and it moves them to the loop of each new caller.
-    A session runs rollouts on loops of their own threads at the same time (``on_own_loop``), so the loops took the
-    queue from each other: litellm logged "is bound to a different event loop", "cannot reuse already awaited
-    coroutine" and "Task was destroyed but it is pending!", and lost callbacks. A thread runs its loops one after
-    another, and litellm's worker supports that.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.workers: dict[int, LoggingWorker] = {}
-        self.guard = threading.Lock()
-
-    def ensure_initialized_and_enqueue(
-        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
-    ) -> None:
-        """Queue ``async_coroutine`` on the worker of the calling thread. litellm passes ``on_discard`` with a success
-        callback that holds a sync callback back; the worker calls it when it drops the coroutine unrun."""
-        thread = threading.get_ident()
-        with self.guard:
-            if thread not in self.workers:
-                self.workers[thread] = LoggingWorker()  # each LoggingWorker registers a flush at exit
-            worker = self.workers[thread]
-        worker.ensure_initialized_and_enqueue(async_coroutine, on_discard)
-
-    def thread_worker(self) -> LoggingWorker | None:
-        """The ``LoggingWorker`` of the calling thread, or None when the thread queued no callback."""
-        with self.guard:
-            return self.workers.get(threading.get_ident())
-
-
-def end_rollout_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """End ``loop``, the loop of one rollout, on the thread that ran it.
-
-    First the logging callbacks that the rollout's model calls queued on this thread's worker run, for up to
-    ``LOGGING_FLUSH_SECONDS``: the worker's task belongs to the loop, so a callback that is still queued when the loop
-    closes never runs. Then the tasks that the rollout left (an agent or an SDK can leave some) are cancelled, and the
-    loop closes.
-    """
-    worker = logging_worker.GLOBAL_LOGGING_WORKER
-    thread_worker = worker.thread_worker() if isinstance(worker, ThreadLoggingWorker) else None
-    if thread_worker is not None:
-        try:
-            loop.run_until_complete(asyncio.wait_for(thread_worker.flush(), LOGGING_FLUSH_SECONDS))
-        except TimeoutError:
-            logger.warning(
-                "the logging callbacks of a rollout did not end within %s seconds; the rest are dropped",
-                LOGGING_FLUSH_SECONDS,
-            )
-    left = asyncio.all_tasks(loop)
-    for leftover in left:
-        leftover.cancel()
-    if left:
-        loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
-    loop.run_until_complete(loop.shutdown_asyncgens())
-    loop.close()
-
-
-def use_thread_logging_workers() -> None:
-    """Give litellm a ``ThreadLoggingWorker`` as its logging worker of the process, once in the process.
-
-    litellm's completion imports ``GLOBAL_LOGGING_WORKER`` from its module at each call, so the replacement takes effect.
-    """
-    if not isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker):
-        logging_worker.GLOBAL_LOGGING_WORKER = ThreadLoggingWorker()  # type: ignore[misc]  # replaced on purpose
+    statuses = rollout.model_call_statuses
+    for status in reversed(statuses):
+        if status == 402:
+            return "provider_credit"
+        if status == 401:
+            return "provider_access"
+    if statuses and statuses[-1] == 403:
+        return "provider_access"
+    if statuses and statuses[-1] == 429:
+        return "provider_throttled"
+    if statuses and statuses[-1] >= 500:
+        return "provider_unavailable"
+    if rollout.aborted_calls:
+        return "provider_unavailable"
+    if statuses and statuses[-1] == 200 and not rollout.model_calls_answered[-1]:
+        return "provider_unavailable"
+    try:
+        exception_type = trial_exception_type(rollout.trial_uri)
+    except (OSError, ValueError, KeyError, TypeError):
+        exception_type = None
+    if exception_type in SANDBOX_CAPACITY_ERRORS:
+        return "sandbox_capacity"
+    if exception_type in SANDBOX_REQUEST_ERRORS:
+        return "sandbox_start_failed"
+    if exception_type in TRIAL_EXCEPTION_CAUSES:
+        return TRIAL_EXCEPTION_CAUSES[exception_type]
+    if rollout.error == NO_VERIFIER_REWARD_ERROR or (rollout.rewards and primary_reward(rollout.rewards) is None):
+        return "verifier_failed"
+    return OTHER_FAILURE_CAUSE
 
 
 class HarborRolloutSession:
@@ -259,8 +193,8 @@ class HarborRolloutSession:
     ``close`` closes the chat endpoint and lets the threads end when their work ends.
 
     ``builds`` maps each remote task path to the current build attempt on Slime's event loop. Each entry holds
-    the nonnegative index of the prompt group that started the attempt and its future. The future returns an empty
-    string on success or a nonempty error string on failure. ``built`` starts an attempt for a new path and shares
+    the nonnegative index of the prompt group that started the attempt and its future. The future returns ``("", None)``
+    on success or ``(error, cause)`` on failure. ``built`` starts an attempt for a new path and shares
     every pending attempt. It keeps successful attempts for the session. After a failed or cancelled attempt, only a
     group with a larger index can replace it. Cancelling a waiter leaves the shared attempt running.
 
@@ -271,33 +205,27 @@ class HarborRolloutSession:
         self, source: TaskJobSource, *, chat: EngineChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
         settings = source.harbor
-        use_loop_free_build_locks()  # each rollout runs on a loop of its own
-        use_thread_logging_workers()  # and the loops of the session's threads run at the same time
+        # Each rollout runs on a loop of its own, and the loops of the session's threads run at the same time. A lab of
+        # the deployment that runs Harbor's trials itself needs this as much as reef-eval's lab, which also installs it.
+        use_rollout_loops()
         release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.chat = chat
         self.top_k = top_k
         self.assembly = rollout_assembly(settings)
-        self.results_path = Path(source.job_directory) / TASK_ROLLOUTS_FILE
+        self.results_directory = Path(source.job_directory)
         self.results_lock = threading.Lock()
         self.threads = ThreadPoolExecutor(max_workers=settings.concurrency, thread_name_prefix="task-rollout")
-        self.builds: dict[Path, tuple[int, asyncio.Future[str]]] = {}
+        self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
-        self.runner = TaskRolloutRunner(
-            reef_url=self.endpoint.url,
-            scenario=ROLLOUT_SCENARIO,
+        self.runner = TrainingRolloutRunner(
+            settings,
+            self.endpoint,
             model=model,
             work_dir=Path(source.job_directory) / "rollouts",
-            agent=settings.agent if settings.agent is not None else TRAINING_AGENT,
-            agent_host=settings.agent_host,
-            environment=settings.sandbox,
-            is_reporting=False,
-            is_unrecorded=True,
-            verifier_timeout_reward=settings.verifier_timeout_reward,
             lab=lab,
-            concurrency=settings.concurrency,
-            task_images=task_images_from_environ(settings.sandbox, os.environ),
+            agent=TRAINING_AGENT,
         )
 
     def close(self) -> None:
@@ -308,40 +236,44 @@ class HarborRolloutSession:
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
     ) -> SampleFields:
         """One rollout of ``task``, called on Slime's event loop."""
-        build_error = await self.built(task_path, group_index)
+        build_error, build_cause = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
                 task,
                 group_index,
                 removed_fields(f"the environment of {task} did not start: {build_error}", self.top_k),
                 None,
+                cause=build_cause or "sandbox_start_failed",
             )
         return await self.on_own_loop(self.rollout(task, task_path, group_index, sampling_params))
 
-    async def built(self, task_path: Path, group_index: int) -> str:
-        """Wait for the shared build of the task's remote environment: "", or the error that stopped it.
+    async def built(self, task_path: Path, group_index: int) -> tuple[str, str | None]:
+        """Wait for the shared build of the task's remote environment: ``("", None)``, or ``(error, cause)``.
 
         Two concurrent rollouts of one task must not build its environment together, which E2B refuses. A task with
         prepared images has nothing to build (``TaskRolloutRunner.builds_environment_first``). A group with a larger
         index than the group that started a failed or cancelled build starts a new build.
         """
         if not self.runner.builds_environment_first(task_path):
-            return ""
+            return "", None
         attempt = self.builds.get(task_path)
         if attempt is None or (
-            group_index > attempt[0] and attempt[1].done() and (attempt[1].cancelled() or attempt[1].result())
+            group_index > attempt[0] and attempt[1].done() and (attempt[1].cancelled() or attempt[1].result()[0])
         ):
             attempt = group_index, asyncio.ensure_future(self.on_own_loop(self.build(task_path)))
             self.builds[task_path] = attempt
         # An aborted rollout must not cancel a build that other rollouts wait for.
         return await asyncio.shield(attempt[1])
 
-    async def build(self, task_path: Path) -> str:
+    async def build(self, task_path: Path) -> tuple[str, str | None]:
         try:
-            return await self.runner.build_task_environment(task_path, asyncio.Semaphore(1))
+            error = await self.runner.build_task_environment(task_path, asyncio.Semaphore(1))
         # Harbor and the provider's SDK raise their own types, and one task's build must not stop the other tasks.
         except Exception as exc:
-            return str(exc) or type(exc).__name__
+            return str(exc) or type(exc).__name__, sandbox_exception_cause(exc)
+        if error:
+            return error, "sandbox_start_failed"
+        return "", None
 
     async def rollout(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
@@ -350,15 +282,27 @@ class HarborRolloutSession:
         try:
             # The trial's own chat records how the rollout's last call ended, apart from the session's other rollouts.
             trial = TrialEngineChat(self.chat, sampling_params or {})
-            with ChatEndpoint(trial) as endpoint:
+            with ChatEndpoint(trial, self.endpoint.captures) as endpoint:
                 rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:
             logger.warning("a rollout of task %s failed", task, exc_info=True)
-            return self.finish(task, group_index, removed_fields(f"the rollout raised: {exc!r}", self.top_k), None)
+            return self.finish(
+                task,
+                group_index,
+                removed_fields(f"the rollout raised: {exc!r}", self.top_k),
+                None,
+                cause=sandbox_exception_cause(exc),
+            )
         rollout = task_rollouts.training_rollout(rollout)
         if rollout.reward is None:
-            return self.finish(task, group_index, removed_fields(rollout.error, self.top_k), None)
+            return self.finish(
+                task,
+                group_index,
+                removed_fields(rollout.error, self.top_k),
+                None,
+                cause=training_rollout_failure_cause(rollout),
+            )
         reward = rollout.reward
         sample = rollout_sample(rollout, task, self.assembly, self.source.job_id)
         fields = (
@@ -368,23 +312,34 @@ class HarborRolloutSession:
         )
         if fields is None:
             if reward is None:
-                error = "the verifier returned no finite primary reward"
+                error = NO_VERIFIER_REWARD_ERROR
             else:
                 error = rollout.error or "the rollout's model calls do not assemble into a sample"
             return self.finish(task, group_index, removed_fields(error, self.top_k), reward)
         return self.finish(task, group_index, fields, reward)
 
-    def finish(self, task: str, group_index: int, fields: SampleFields, reward: float | None) -> SampleFields:
+    def finish(
+        self,
+        task: str,
+        group_index: int,
+        fields: SampleFields,
+        reward: float | None,
+        cause: str | None = None,
+    ) -> SampleFields:
         """Append the rollout's result and return ``fields`` unchanged.
 
         Store None for a failed trial or a completed trial without a verifier score. A scored trial retains its
-        numeric reward even when its tokens could not be assembled into a sample.
+        numeric reward even when its tokens could not be assembled into a sample. When ``fields.remove_sample`` is
+        False, ``cause`` must be None.
         """
         result = TaskRolloutResult(
-            self.source.token, task, group_index, reward, not fields.remove_sample, fields.error
+            self.source.token, task, group_index, reward, not fields.remove_sample, fields.error, cause
         )
-        with self.results_lock, open(self.results_path, "a", encoding="utf-8") as results:
-            results.write(json.dumps(asdict(result)) + "\n")
+        result_record = asdict(result)
+        if result.cause is None:
+            result_record.pop("cause", None)
+        with self.results_lock:
+            append_rollout_row(self.results_directory, result_record)
         return fields
 
     async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:

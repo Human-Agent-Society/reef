@@ -563,6 +563,22 @@ def test_harness_training_backend_does_not_require_gpu_dependencies() -> None:
     )
 
 
+def test_client_commands_do_not_load_the_service_stack() -> None:
+    # A client command calls a running Reef over HTTP, or signs a token. Only ``reef serve`` runs the services.
+    _assert_isolated_import(
+        "import sys\n"
+        "from reef.cli import main\n"
+        "for command in ('token', 'recipe'):\n"
+        "    try:\n"
+        "        main([command, '--help'])\n"
+        "    except SystemExit as stopped:\n"
+        "        assert stopped.code == 0, command\n"
+        "    assert f'reef.deploy.{command}_cli' in sys.modules\n"
+        "    stack = ('reef.config.settings', 'reef.control', 'reef.train', 'reef.deploy.orchestrator', 'sqlalchemy')\n"
+        "    assert not [name for name in sys.modules if name.startswith(stack)], command\n"
+    )
+
+
 def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
     _assert_isolated_import(
         "import sys\n"
