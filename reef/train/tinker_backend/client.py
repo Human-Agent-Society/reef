@@ -130,8 +130,17 @@ class TinkerClient(ABC):
     def close(self) -> None: ...
 
 
-def post_request(sdk: Any, holder: Any, path: str, body: Mapping[str, Any], response_type: Any) -> Any:
+def post_request(
+    sdk: Any,
+    holder: Any,
+    path: str,
+    body: Mapping[str, Any],
+    response_type: Any,
+    *,
+    timeout_seconds: float | None = None,
+) -> Any:
     """Post ``body`` to the service at ``path`` through the SDK's session ``holder``; return the request's result.
+    ``TimeoutError`` after ``timeout_seconds`` (None waits).
 
     The Tinker SDK has no call for Spindle's full-parameter requests, so they go through the SDK's own connection
     pool and request future, as ``spindle.client.create_full_training_client`` sends them. ``response_type`` is
@@ -148,14 +157,15 @@ def post_request(sdk: Any, holder: Any, path: str, body: Mapping[str, Any], resp
             response_type, holder, future, request_start_time=started, request_type=path.rsplit("/", 1)[-1]
         ).result_async()
 
-    return holder.run_coroutine_threadsafe(send()).result()
+    return holder.run_coroutine_threadsafe(send()).result(timeout=timeout_seconds)
 
 
-def create_full_training_client(sdk: Any, service: Any, base_model: str) -> Any:
+def create_full_training_client(sdk: Any, service: Any, base_model: str, *, timeout_seconds: float | None) -> Any:
     """A new training client of all the parameters of ``base_model`` on the Spindle service of ``service``.
 
     Spindle extends Tinker's ``create_model`` with ``parameterization: {"type": "full"}``, which the Tinker SDK
-    cannot send.
+    cannot send. The model can wait for its engine, so its creation has no time limit, as in the SDK's own calls.
+    A model whose description cannot be read within ``timeout_seconds`` is unloaded before the error is raised.
     """
     holder = service.holder
     model_seq_id = holder.get_training_client_id()
@@ -164,19 +174,41 @@ def create_full_training_client(sdk: Any, service: Any, base_model: str) -> Any:
     )
     body = {**request.model_dump(exclude_none=True, mode="json"), "parameterization": {"type": "full"}}
     response = post_request(sdk, holder, "/api/v1/create_model", body, sdk.types.CreateModelResponse)
-    return sdk.TrainingClient(holder, model_seq_id=model_seq_id, model_id=response.model_id)
+    # The SDK's own calls that create a training client read the model's description in the same way.
+    training_clients = importlib.import_module("tinker.lib.public_interfaces.training_client")
+    try:
+        info = holder.run_coroutine_threadsafe(training_clients.fetch_training_info(holder, response.model_id)).result(
+            timeout=timeout_seconds
+        )
+    except BaseException:
+        # The caller gets no client, so it cannot unload the model, which holds its engine.
+        unload_model(sdk, holder, response.model_id, timeout_seconds=timeout_seconds)
+        raise
+    return sdk.TrainingClient(holder, model_seq_id=model_seq_id, model_id=response.model_id, info=info)
 
 
-def unload_model(sdk: Any, trainer: Any) -> None:
-    """Unload ``trainer``'s model from the service, which frees the engine that a full-parameter model holds alone.
+def unload_model(sdk: Any, holder: Any, model_id: str, *, timeout_seconds: float | None) -> None:
+    """Unload the model ``model_id`` from the service, which frees the engine that a full-parameter model holds alone.
 
     Spindle keeps a model until it is unloaded or, on a deployment, until its session is idle for a while; a
-    scoped run never reclaims it, so its next model would wait for the engine.
+    scoped run never reclaims it, so its next model would wait for the engine. An unload that fails, or that takes
+    longer than ``timeout_seconds``, is a warning and no error, so that it changes no job's result.
     """
-    request = sdk.types.UnloadModelRequest(model_id=trainer.model_id)
-    post_request(
-        sdk, trainer.holder, "/api/v1/unload_model", request.model_dump(mode="json"), sdk.types.UnloadModelResponse
-    )
+    request = sdk.types.UnloadModelRequest(model_id=model_id)
+    expired = importlib.import_module("tinker.lib.retryable_exception").RetryableException
+    try:
+        post_request(
+            sdk,
+            holder,
+            "/api/v1/unload_model",
+            request.model_dump(mode="json"),
+            sdk.types.UnloadModelResponse,
+            timeout_seconds=timeout_seconds,
+        )
+    except (sdk.TinkerError, TimeoutError, ValueError, expired) as exc:
+        # The SDK raises ``ValueError`` for each status of the request's result that it does not retry, and
+        # ``RetryableException`` for status 410, an expired result. So each status of the service is a warning here.
+        logger.warning("could not unload full-parameter model %s: %s", model_id, exc)
 
 
 class TinkerSDKClient(TinkerClient):
@@ -238,7 +270,9 @@ class TinkerSDKClient(TinkerClient):
     def _new_model(self, service: Any) -> Any:
         """A new training client of the base model: an untrained LoRA, or all the parameters with their own weights."""
         if self._lora_rank is None:
-            return create_full_training_client(self._sdk, service, self._model)
+            return create_full_training_client(
+                self._sdk, service, self._model, timeout_seconds=self._config.train_timeout_s
+            )
         return service.create_lora_training_client(base_model=self._model, rank=self._lora_rank, seed=self._seed)
 
     def _check_info(self, info: Any, path: str) -> None:
@@ -328,13 +362,12 @@ class TinkerSDKClient(TinkerClient):
         return step_metrics
 
     def _release_trainer(self, service: Any, trainer: Any | None, status: str) -> None:
-        if trainer is not None and self._lora_rank is None:
-            try:
-                unload_model(self._sdk, trainer)
-            except (self._sdk.APIError, TimeoutError) as exc:
-                # The checkpoint is saved; a deployment reclaims the idle model later, so the job stands.
-                logger.warning("could not unload full-parameter model %s: %s", trainer.model_id, exc)
-        close_service(self._sdk, service, status, timeout_s=self._config.train_timeout_s)
+        try:
+            if trainer is not None and self._lora_rank is None:
+                # The SDK gives a restored model as a future. Its attributes raise the error of a failed load.
+                unload_model(self._sdk, trainer.holder, trainer.model_id, timeout_seconds=self._config.train_timeout_s)
+        finally:
+            close_service(self._sdk, service, status, timeout_s=self._config.train_timeout_s)
 
     def train(
         self,

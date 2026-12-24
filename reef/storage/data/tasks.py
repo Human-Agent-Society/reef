@@ -20,7 +20,7 @@ and a plugin reference selects another subclass of :class:`TaskFileStore`.
 A client that writes a task directory into the task file store itself computes
 the digest with :class:`TaskDirectoryDigest`, one file at a time, in the order of
 ``task_file_order``. Every client checks a task's files against the same limits
-(``task_limit_errors``): ``MAX_TASK_FILE_BYTES`` for one file,
+(``task_limit_errors``, or ``TaskLimitChecker`` while it reads an archive): ``MAX_TASK_FILE_BYTES`` for one file,
 ``MAX_TASK_DIRECTORY_ENTRIES`` for the entries of one directory, and
 ``MAX_TASK_FILES`` for the files of one task.
 
@@ -236,6 +236,12 @@ class TaskStoreReads(ABC):
     @abstractmethod
     def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
         """Return the published tasks in generation and candidate order, optionally of one split."""
+
+    def generations_and_tasks(
+        self, *, split: SplitName | None = None
+    ) -> tuple[tuple[GenerationState, ...], tuple[StoredTask, ...]]:
+        """Return ``(generations(), tasks(split=split))``; remote readers fetch both in one request."""
+        return self.generations(), self.tasks(split=split)
 
     @abstractmethod
     def documents(self) -> Mapping[str, str]:

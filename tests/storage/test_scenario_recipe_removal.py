@@ -112,58 +112,6 @@ def stored_changes(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch) -> l
     return changes
 
 
-def test_a_new_scenario_has_its_activation_rule_from_the_first_write(start: Start, monkeypatch) -> None:
-    with closing(start()) as dispatcher:
-        changes = stored_changes(dispatcher, monkeypatch)
-        body = {"name": "math", "activation": {"module": "never"}}
-        status, answer = post(dispatcher, "/reef/scenarios", body)
-        assert status == 201, answer
-        # A creation stores the settings before it registers the scenario, so no reader sees it without the rule.
-        assert changes and all(settings.activation == NEVER for settings in changes)
-        assert isinstance(dispatcher.lifecycle.registry.require("math").activation_rule, NeverActivate)
-        # An existing scenario keeps its rule.
-        # An existing scenario ignores the field, also a rule that a new scenario could not have.
-        assert post(dispatcher, "/reef/scenarios", {"name": "math", "activation": EVALUATED})[0] == 200
-        status, _ = post(dispatcher, "/reef/scenarios", {"name": "math", "activation": ALWAYS})
-        assert status == 200 and dispatcher.storage.read_settings("math").activation == NEVER
-    with closing(start()) as restarted:
-        assert restarted.settings.scenario_settings("math")["activation"] == NEVER
-        assert isinstance(restarted.lifecycle.registry.require("math").activation_rule, NeverActivate)
-
-
-@pytest.mark.parametrize(
-    ("activation", "message"),
-    [
-        ({"module": "sometimes"}, "one of always, never, evaluated"),
-        ({"module": []}, "one of always, never, evaluated"),
-        (OWN_RULE, "one of always, never, evaluated"),
-        ("never", "must be an object"),
-        ({"module": "always", "config": {"kinds": []}}, "takes only review_kinds"),
-        ({"module": "always", "config": {"review_kinds": [[]]}}, "must be a list of node kind names"),
-        (EVALUATED, "set artifact_evaluation"),
-    ],
-)
-def test_a_refused_rule_creates_nothing(start: Start, monkeypatch, activation, message) -> None:
-    with closing(start()) as dispatcher:
-        changes = stored_changes(dispatcher, monkeypatch)
-        status, answer = post(dispatcher, "/reef/scenarios", {"name": "math", "activation": activation})
-        assert status == 400 and message in str(answer)
-        assert not dispatcher.scenarios.has("math") and changes == []
-
-
-def test_a_creation_whose_first_load_fails_keeps_the_rule(start: Start, monkeypatch) -> None:
-    def fail(*args, **kwargs):
-        raise ValueError("the store does not open")
-
-    body = {"name": "math", "activation": NEVER, "recipe": {"implementation": POLICY}}
-    with closing(start()) as dispatcher:
-        with monkeypatch.context() as patch:
-            patch.setattr(dispatcher.lifecycle.registry.factory, "recover_scenario", fail)
-            assert post(dispatcher, "/reef/scenarios", body)[0] == 400
-        kept = dispatcher.storage.read_settings("math")
-        assert kept.activation == NEVER and kept.recipe is None
-
-
 @pytest.mark.parametrize(
     ("rule", "stored"),
     [

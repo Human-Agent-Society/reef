@@ -26,7 +26,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker
@@ -92,7 +91,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
     component = SavingComponent(batches, DefaultStart())
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
     # The test steps the rounds itself, with its own loop over the recipe's source.
     dispatcher.lifecycle.round_loop.stop()
     served = Served(create_app(dispatcher, tokens=TOKEN))

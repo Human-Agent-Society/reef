@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 from tests.recipes.autoenvscaling.rounds import RECIPE, SEEDS, Rounds, ScoringLab
+from tests.support.harbor_tasks import DOCUMENT
 from tests.support.script_stops import Stop
-from tests.support.task_service_stubs import DOCUMENT
 
 from recipes.beta.autoenvscaling.recipe.src import limits
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
