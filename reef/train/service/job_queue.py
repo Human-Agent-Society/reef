@@ -59,6 +59,7 @@ from reef.observability.base import (
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 from reef.train.component import (
     JobCheckPendingError,
     ScenarioRoot,
@@ -301,9 +302,14 @@ def cancel_scenario_jobs(queue: WorkQueue, scenario: str) -> int:
     """Cancel every training job of ``scenario`` that has not ended, also a job that a trainer added to the queue
     and whose submission no commit recorded yet; return how many. Control's cleanup of a deleted scenario calls it
     (``DeletedScenarioCleanup``), so that no job of the scenario keeps running and stores a checkpoint or its record
-    files after the scenario is gone."""
+    files after the scenario is gone. An error can leave later jobs open, and the next cleanup cancels them."""
     unended = queue.items(JOBS_QUEUE, scenario=scenario, states=OPEN_STATES, payload=False)
-    return queue.cancel_items(JOBS_QUEUE, [item.id for item in unended], SCENARIO_DELETED_ERROR)
+    # One call for each batch that the SQL store cancels in one transaction. A remote queue sends one request for each
+    # call, and the Data Service holds the change counter of every queue until its request ends.
+    return sum(
+        queue.cancel_items(JOBS_QUEUE, batch, SCENARIO_DELETED_ERROR)
+        for batch in batches((item.id for item in unended), IN_LIST_SIZE)
+    )
 
 
 def cancel_request_jobs(queue: WorkQueue, scenario: str, request_id: str) -> dict[str, JsonValue] | None:

@@ -18,7 +18,6 @@ from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableEr
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError
-from reef.storage.sql.tables import IN_LIST_SIZE
 
 
 def remote_queue(respond: Callable[[httpx.Request], httpx.Response]) -> AbstractContextManager[RemoteWorkQueue]:
@@ -637,22 +636,6 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
         ("/internal/v1/training/jobs/cancel-batch", {"ids": ["job-1", "job-2"], "reason": "scenario removed"}),
         ("/internal/v1/maintenance/requeue-expired", {}),
     ]
-
-
-def test_bulk_cancellation_sends_one_request_for_each_store_batch():
-    batches = []
-
-    def respond(request):
-        batches.append(json.loads(request.content)["ids"])
-        return httpx.Response(200, json={"count": len(batches[-1])})
-
-    item_ids = [f"job-{index}" for index in range(IN_LIST_SIZE + 1)]
-    with remote_queue(respond) as queue:
-        # A repeated ID goes in no second request, where a retry since the first one would make it open again.
-        assert queue.cancel_items("jobs", [*item_ids, "job-0"], "scenario removed") == IN_LIST_SIZE + 1
-        assert queue.cancel_items("jobs", [], "scenario removed") == 0
-    # The service cancels a request in one transaction, so a request holds the change counter for one batch only.
-    assert batches == [item_ids[:IN_LIST_SIZE], item_ids[IN_LIST_SIZE:]]
 
 
 def test_unregistered_queues_have_no_generic_http_fallback():

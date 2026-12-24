@@ -53,6 +53,7 @@ from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
+from reef.train.service import job_queue as job_queue_module
 from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
     UNASKED_CHECK_ERROR,
@@ -1459,6 +1460,25 @@ def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_canc
     assert {(item.state, item.cancelled, item.error) for item in stored} == {("failed", True, SCENARIO_DELETED_ERROR)}
     assert queue.read(JOBS_QUEUE, "ended") == ended and queue.read(JOBS_QUEUE, "elsewhere").state == "queued"
     assert cancel_scenario_jobs(queue, "s") == 0
+
+
+@pytest.mark.unit
+def test_the_jobs_of_a_scenario_are_cancelled_one_store_batch_at_a_time(monkeypatch):
+    """A remote queue sends one request for each call, and the Data Service holds its lock for the whole request."""
+    queue = memory_coordination().work_queue
+    for job_id in ("a", "b", "c"):
+        queue.append(NewWork(JOBS_QUEUE, job_id, "s", job_kind("steps"), JobPayload.of(job(job_id)).to_json()))
+    calls: list[list[str]] = []
+    original_cancel_items = queue.cancel_items
+
+    def recorded_cancel_items(name, item_ids, error):
+        calls.append(list(item_ids))
+        return original_cancel_items(name, item_ids, error)
+
+    monkeypatch.setattr(queue, "cancel_items", recorded_cancel_items)
+    monkeypatch.setattr(job_queue_module, "IN_LIST_SIZE", 2)
+    assert cancel_scenario_jobs(queue, "s") == 3
+    assert calls == [["a", "b"], ["c"]]
 
 
 @pytest.mark.unit
