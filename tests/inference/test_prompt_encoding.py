@@ -15,7 +15,17 @@ from reef.inference.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder
 
 tokenizers = pytest.importorskip("tokenizers")
 
-from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers, processors, trainers
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+    processors,
+    trainers,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -164,15 +174,42 @@ def test_a_model_that_is_not_a_fixed_function_or_an_unserializable_step_gets_no_
         def pre_tokenize(self, text):
             text.split(lambda index, part: [part])
 
+        def normalize(self, text):
+            pass
+
     custom = trained()
     custom.pre_tokenizer = pre_tokenizers.PreTokenizer.custom(PythonStep())
     assert pipeline_encoder(custom) is None
+    nested = trained()
+    nested.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Digits(), pre_tokenizers.Sequence([pre_tokenizers.PreTokenizer.custom(PythonStep())])]
+    )
+    assert pipeline_encoder(nested) is None
+    normalized = trained(normalizers.Sequence([normalizers.NFC(), normalizers.Normalizer.custom(PythonStep())]))
+    assert pipeline_encoder(normalized) is None
+
+
+def test_a_decoder_written_in_python_keeps_the_encoder_and_still_decodes() -> None:
+    class PythonDecoder:
+        def decode_chain(self, tokens):
+            return [token.upper() for token in tokens]
+
+    tokenizer = trained()
+    tokenizer.decoder = decoders.Decoder.custom(PythonDecoder())
+    ids = tokenizer.encode("the user", add_special_tokens=False).ids
+    decoded = tokenizer.decode(ids)
+    encoder = pipeline_encoder(tokenizer)
+    assert encoder is not None and encoder.encode("the user") == ids
+    assert tokenizer.decode(ids) == decoded and decoded.isupper()
 
 
 class OtherFlagBackend:
     """A ``tokenizers.Tokenizer`` that serializes its added tokens with ``normalized=False`` and matches ``<think>``
     after it normalizes the text. ``tokenizers`` 0.22 does so when the token was added first with ``normalized=True``.
     """
+
+    pre_tokenizer = None
+    decoder = None
 
     def __init__(self) -> None:
         self.tokenizer = trained(
@@ -292,11 +329,12 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
     tokenizer.connection_lock = threading.Lock()
     supplied = SGLangInferenceHandler("http://unused", model_path="", tokenizer=tokenizer)
     assert supplied._render_prompt({"messages": messages}) == handler._render_prompt({"messages": messages})
-    assert supplied.prompt_encoder is None and supplied.require_decoding_tokenizer() is tokenizer
+    supplied.load_tokenizers()
+    assert supplied.prompt_encoder is None and supplied.decoding_tokenizer is tokenizer
 
     class OtherEncode(transformers.PreTrainedTokenizerFast):
-        def _encode_plus(self, *args, **kwargs):
-            return super()._encode_plus(*args, **kwargs)
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
 
     assert prompt_encoding.prompt_encoder(OtherEncode.from_pretrained(tmp_path)) is None
     assert prompt_encoding.prompt_encoder(transformers.AutoTokenizer.from_pretrained(tmp_path)) is not None

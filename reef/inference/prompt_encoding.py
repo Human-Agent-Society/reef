@@ -27,9 +27,12 @@ import sys
 import threading
 from array import array
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from itertools import groupby
+from collections.abc import Callable, Mapping, Sequence
+from itertools import count, groupby
 from typing import Any
+
+import tokenizers
+from tokenizers import Tokenizer, normalizers, pre_tokenizers
 
 #: The memory that one encoder keeps for texts and their token IDs. English text takes about 8 bytes per token.
 CACHE_BYTES = 64 * 1024 * 1024
@@ -144,7 +147,7 @@ class PromptEncoder:
     Purpose: ``TokenNativeChatHandler`` keeps one for its tokenizer, and encodes each rendered prompt with it.
     """
 
-    def __init__(self, backend: Any) -> None:
+    def __init__(self, backend: Tokenizer) -> None:
         self.backend = backend
         self.added_token_ids: dict[str, int] = {
             token.content: token_id
@@ -205,15 +208,13 @@ class PromptEncoder:
         return sys.getsizeof(text) + sys.getsizeof(ids) + DICTIONARY_ENTRY_BYTES
 
 
-def cuts_follow_flags(backend: Any, added_tokens: Sequence[Mapping[str, Any]]) -> bool:
+def cuts_follow_flags(backend: Tokenizer, added_tokens: Sequence[Mapping[str, Any]]) -> bool:
     """Whether step 1 of the module docstring matches each of ``added_tokens`` with ``normalized=False``, and no other.
 
     ``backend`` is a ``tokenizers.Tokenizer``, and ``added_tokens`` are the added tokens that it serializes. Since
     version 0.23 the library matches by the flags that it serializes. Before, a token that is added again with another
     flag keeps the match of its first flag, and the library serializes the second one. ``transformers`` adds a token
     again when ``tokenizer.json`` and ``tokenizer_config.json`` disagree."""
-    import tokenizers
-
     if tuple(int(number) for number in tokenizers.__version__.split(".")[:2]) >= (0, 23):
         # The check below would change the text that these versions decode for some added tokens.
         return True
@@ -228,15 +229,31 @@ def cuts_follow_flags(backend: Any, added_tokens: Sequence[Mapping[str, Any]]) -
     )
 
 
-def pipeline_encoder(backend: Any) -> PromptEncoder | None:
-    """The encoder of a ``tokenizers.Tokenizer``, or None when ``cuts_keep_ids`` or ``cuts_follow_flags`` refuses it or
-    it has no added token to cut at. The encoder takes ``backend`` over: it turns off truncation and padding, which a
-    tokenizer file can set and a chat render does not use."""
-    try:
-        pipeline = json.loads(backend.to_str())
-    except Exception:
-        # The library raises a plain Exception for a pipeline with a step that is written in Python.
+def is_python_step(step: normalizers.Normalizer | pre_tokenizers.PreTokenizer | None) -> bool:
+    """Whether the normalizer or pre-tokenizer ``step`` is, or holds, a step written in Python (``custom``). The library
+    cannot serialize such a step, and gives it the type of the base class."""
+    if isinstance(step, (normalizers.Sequence, pre_tokenizers.Sequence)):
+        members = []
+        for index in count():
+            try:
+                members.append(step[index])
+            except IndexError:
+                return any(is_python_step(member) for member in members)
+    return type(step) in (normalizers.Normalizer, pre_tokenizers.PreTokenizer)
+
+
+def pipeline_encoder(backend: Tokenizer) -> PromptEncoder | None:
+    """The encoder of ``backend``, or None when it has a normalizer or pre-tokenizer written in Python, when
+    ``cuts_keep_ids`` or ``cuts_follow_flags`` refuses it, or when it has no added token to cut at. The encoder takes
+    ``backend`` over: it turns off truncation and padding, which a tokenizer file can set and a chat render does not
+    use."""
+    if is_python_step(backend.normalizer) or is_python_step(backend.pre_tokenizer):
         return None
+    # An encode does not use the decoder, and the library cannot serialize a decoder that is written in Python.
+    decoder = backend.decoder
+    backend.decoder = None
+    pipeline = json.loads(backend.to_str())
+    backend.decoder = decoder
     added_tokens = pipeline["added_tokens"]
     if all(token["normalized"] for token in added_tokens) or not cuts_keep_ids(pipeline):
         return None
@@ -247,16 +264,17 @@ def pipeline_encoder(backend: Any) -> PromptEncoder | None:
     return PromptEncoder(backend)
 
 
-def prompt_encoder(tokenizer: Any) -> PromptEncoder | None:
+def prompt_encoder(tokenizer: object) -> PromptEncoder | None:
     """The encoder for the prompts that ``tokenizer.apply_chat_template`` renders, or None for a tokenizer that needs
     the full encode: one that is not a ``transformers`` fast tokenizer with the library's own encode, or one that
     ``pipeline_encoder`` refuses. The encoder takes ``tokenizer`` over, which may then only decode."""
     from transformers import PreTrainedTokenizerFast
 
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        return None
     tokenizer_type = type(tokenizer)
     if (
-        not isinstance(tokenizer, PreTrainedTokenizerFast)
-        or tokenizer_type.apply_chat_template is not PreTrainedTokenizerFast.apply_chat_template
+        tokenizer_type.apply_chat_template is not PreTrainedTokenizerFast.apply_chat_template
         or tokenizer_type.__call__ is not PreTrainedTokenizerFast.__call__
         or tokenizer_type._encode_plus is not PreTrainedTokenizerFast._encode_plus
         or tokenizer.split_special_tokens
@@ -265,10 +283,11 @@ def prompt_encoder(tokenizer: Any) -> PromptEncoder | None:
     return pipeline_encoder(tokenizer.backend_tokenizer)
 
 
-def shapes_only_text(tokenizer: Any, template_arguments: Mapping[str, Any]) -> bool:
-    """Whether ``template_arguments`` of ``tokenizer.apply_chat_template`` change only the text that it renders.
+def shapes_only_text(apply_chat_template: Callable[..., object], template_arguments: Mapping[str, Any]) -> bool:
+    """Whether ``template_arguments`` of the method ``apply_chat_template`` of a tokenizer change only the text that it
+    renders.
 
     An argument that the method declares itself, such as ``truncation``, can change the encode too. Each other
     argument is a variable of the template."""
-    declared = inspect.signature(tokenizer.apply_chat_template).parameters.keys()
+    declared = inspect.signature(apply_chat_template).parameters.keys()
     return (declared - TEXT_ARGUMENTS).isdisjoint(template_arguments)

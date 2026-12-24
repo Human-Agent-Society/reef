@@ -501,7 +501,8 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
     ) -> AsyncIterator[bytes]:
         """Forward vLLM's incremental token events as client frames, then record the exact sample."""
         capture = VLLMStreamCapture()
-        decoder = IncrementalTokenDecoder(self.require_decoding_tokenizer(), self.decoding_lock)
+        self.load_tokenizers()
+        decoder = IncrementalTokenDecoder(self.decoding_tokenizer, self.decoding_lock)
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
         path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
 
