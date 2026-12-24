@@ -147,6 +147,8 @@ class ScenarioSettings:
             raise ValueError("scenario settings activation must be an object or null")
         if not isinstance(self.activation_from_recipe, bool):
             raise ValueError("scenario settings activation_from_recipe must be a boolean")
+        if self.activation_from_recipe and (self.activation is None or self.recipe is not None):
+            raise ValueError("scenario settings activation_from_recipe requires an activation and no recipe")
         if self.owner is not None:
             check_owner(self.owner)
         if not isinstance(self.serving_config, ServingConfig):

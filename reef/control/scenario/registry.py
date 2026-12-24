@@ -619,10 +619,9 @@ class ScenarioRegistry:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             self.check_recipe(scenario, recipe)
             settings = self.storage.read_settings(scenario)
-            changed = replace(settings, recipe=recipe)
-            if settings.activation_from_recipe:
-                # The rule of the recipe that the scenario mounted before gives way to the rule of this one.
-                changed = replace(changed, activation=None, activation_from_recipe=False)
+            # The rule of the recipe that the scenario mounted before gives way to the rule of this one.
+            activation = None if settings.activation_from_recipe else settings.activation
+            changed = replace(settings, recipe=recipe, activation=activation, activation_from_recipe=False)
             return self.replace_recipe(scenario, settings, changed)
 
     def replace_recipe(self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings) -> Scenario:
