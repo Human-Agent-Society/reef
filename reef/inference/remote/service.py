@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import io
 import json
 import math
 import os
+import queue
 import tarfile
-import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any, BinaryIO, Self
 from urllib.parse import urlencode
 
@@ -22,6 +24,7 @@ from reef.inference.deployment import InferenceConnection, InferenceResources, I
 from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -32,6 +35,124 @@ UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
 def read_upload_chunks(upload: BinaryIO) -> Iterator[bytes]:
     while chunk := upload.read(UPLOAD_STREAM_CHUNK_BYTES):
         yield chunk
+
+
+class UploadAbortedError(ReefError):
+    """Raised inside the tar producer thread when the HTTP upload stops reading early."""
+
+
+class TarQueueWriter(io.RawIOBase):
+    """Buffered writer that pushes tar bytes onto a bounded queue for streaming HTTP upload.
+
+    Values: ``chunk_queue`` carries non-empty ``bytes`` chunks, ``None`` for EOF, or an ``Exception`` on failure.
+    ``stop_event`` stops a blocked ``put`` when the reader closes early. ``buffer`` accumulates up to
+    ``UPLOAD_STREAM_CHUNK_BYTES`` before flushing a chunk to ``chunk_queue``.
+    Purpose: ``TarUploadStream`` gives one ``tarfile.open(..., mode="w|")`` writer thread a sequential sink that
+    never stages a temporary ``.tar`` file on disk.
+    """
+
+    def __init__(self, chunk_queue: queue.Queue[bytes | Exception | None], stop_event: threading.Event) -> None:
+        self.chunk_queue = chunk_queue
+        self.stop_event = stop_event
+        self.buffer = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        view = memoryview(data)
+        if not view:
+            return 0
+        self.buffer.extend(view)
+        while len(self.buffer) >= UPLOAD_STREAM_CHUNK_BYTES:
+            chunk = bytes(self.buffer[:UPLOAD_STREAM_CHUNK_BYTES])
+            self.buffer = self.buffer[UPLOAD_STREAM_CHUNK_BYTES:]
+            self.emit(chunk)
+        return len(view)
+
+    def flush(self) -> None:
+        if self.buffer:
+            chunk = bytes(self.buffer)
+            self.buffer.clear()
+            self.emit(chunk)
+
+    def emit(self, chunk: bytes) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.chunk_queue.put(chunk, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+        raise UploadAbortedError("tar upload stopped before finishing")
+
+
+class TarUploadStream:
+    """Stream a weight directory as a tar archive from one producer thread to an HTTP iterator.
+
+    Values: ``directory`` is the directory archived with ``dereference=True`` so symlinked Hugging Face cache
+    files ship their bytes. ``chunk_queue`` holds at most 8 buffered chunks between producer and consumer.
+    ``stop_event`` interrupts the producer on early close. ``producer`` is the background thread started once by
+    ``iter_chunks``.
+    Purpose: ``RemoteInferenceBackend.load_weight_files`` uploads weight directories without writing a ``.tar``
+    file on disk.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.chunk_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=8)
+        self.stop_event = threading.Event()
+        self.producer: threading.Thread | None = None
+
+    def put_terminal(self, value: Exception | None) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.chunk_queue.put(value, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def produce(self) -> None:
+        writer = TarQueueWriter(self.chunk_queue, self.stop_event)
+        try:
+            # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
+            # archive holds the files themselves, since the component refuses a link that leaves its directory.
+            with tarfile.open(fileobj=writer, mode="w|", dereference=True) as tar:
+                for entry in sorted(self.directory.iterdir()):
+                    if self.stop_event.is_set():
+                        return
+                    tar.add(entry, arcname=entry.name)
+            writer.flush()
+            self.put_terminal(None)
+        except UploadAbortedError:
+            return
+        except Exception as exc:
+            self.put_terminal(exc)
+
+    def iter_chunks(self) -> Iterator[bytes]:
+        if self.producer is None:
+            self.producer = threading.Thread(target=self.produce, name="reef-tar-upload", daemon=True)
+            self.producer.start()
+        try:
+            while True:
+                item = self.chunk_queue.get()
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        while True:
+            try:
+                self.chunk_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self.producer is not None and self.producer is not threading.current_thread():
+            self.producer.join()
+            self.producer = None
 
 
 class RemoteControl:
@@ -97,15 +218,21 @@ class RemoteControl:
         payload: Mapping[str, Any] | None = None,
         upload: BinaryIO | None = None,
         upload_bytes: int = 0,
+        upload_stream: Iterator[bytes] | None = None,
         query: Mapping[str, str] | None = None,
         timeout_s: float = CONTROL_TIMEOUT_S,
     ) -> Any:
-        """Send one control request with a JSON ``payload`` or a streamed ``upload`` of ``upload_bytes``."""
+        """Send one control request with a JSON ``payload``, a sized ``upload``, or a chunked ``upload_stream``."""
+        if upload is not None and upload_stream is not None:
+            raise ValueError("pass either upload or upload_stream, not both")
         headers = {"Authorization": f"Bearer {self.token}"}
         if self.owner_sequence is not None:
             headers[OWNER_SEQUENCE_HEADER] = str(self.owner_sequence)
         content: bytes | Iterator[bytes] | None = None
-        if upload is not None:
+        if upload_stream is not None:
+            content = upload_stream
+            headers["Content-Type"] = "application/x-tar"
+        elif upload is not None:
             content = read_upload_chunks(upload)
             headers.update({"Content-Type": "application/x-tar", "Content-Length": str(upload_bytes)})
         elif payload is not None:
@@ -214,15 +341,11 @@ class RemoteInferenceBackend(InferenceBackend):
         if self.service.settings.shared_filesystem:
             self.control.call(*remote.WEIGHTS, query={**query, "path": str(files.path.resolve())})
             return
-        with tempfile.TemporaryFile() as archive:
-            # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
-            # archive holds the files themselves, since the component refuses a link that leaves its directory.
-            with tarfile.open(fileobj=archive, mode="w", dereference=True) as tar:
-                for entry in sorted(files.path.iterdir()):
-                    tar.add(entry, arcname=entry.name)
-            size = archive.tell()
-            archive.seek(0)
-            self.control.call(*remote.WEIGHTS, upload=archive, upload_bytes=size, query=query)
+        stream = TarUploadStream(files.path)
+        try:
+            self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
+        finally:
+            stream.close()
 
 
 class RemoteInferenceService(InferenceService):
@@ -362,12 +485,15 @@ class RemoteInferenceService(InferenceService):
         return RemoteInferenceBackend(self.control, self)
 
     def check_health(self) -> None:
-        if self.engines_lost():
+        if not self.started or self.closed:
+            raise RuntimeError("remote inference service is not running")
+        answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        if remote.engines_lost(answer, self.instance):
             raise RuntimeError("the remote inference component restarted and runs none of this service's engines")
-        if self.request_pinning:
-            answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
-            if answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False:
-                raise RuntimeError("the inference component needs binding recovery")
+        if self.request_pinning and (
+            answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False
+        ):
+            raise RuntimeError("the inference component needs binding recovery")
 
     def poll(self) -> None:
         self.check_health()

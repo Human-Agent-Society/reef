@@ -815,3 +815,51 @@ def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch
     send(ChatBackend(), path)
     (exchange,) = exchanges
     assert exchange.http_client is None
+
+
+def test_messages_provider_call_closes_http_client_and_skips_to_thread_after_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reef.inference import chat_conversion
+
+    dialects.load_litellm()
+    created_clients: list[Any] = []
+    real_async_client = chat_conversion.httpx.AsyncClient
+
+    def tracked_client(*args: Any, **kwargs: Any) -> Any:
+        client = real_async_client(*args, **kwargs)
+        created_clients.append(client)
+        return client
+
+    def fail_to_thread(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("send() must not call asyncio.to_thread after LiteLLM is loaded")
+
+    class MessagesHandler(InferenceHandler):
+        native_apis = frozenset({"anthropic"})
+
+        async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": payload["model"],
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            }
+
+        async def inference_stream(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> Any:
+            raise AssertionError("unexpected stream")
+
+    monkeypatch.setattr(chat_conversion.httpx, "AsyncClient", tracked_client)
+    monkeypatch.setattr(chat_conversion.asyncio, "to_thread", fail_to_thread)
+    call = chat_conversion.MessagesProviderCall(
+        MessagesHandler(),
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+        model_name="m",
+        serving_config={},
+    )
+    reply = asyncio.run(call.send(artifact()))
+    assert reply["choices"][0]["message"]["content"] == "ok"
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed
