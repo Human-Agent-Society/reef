@@ -398,12 +398,14 @@ class LocalTrainingWorkers:
                 if repeated is not None:
                     raise repeated from exc
                 raise
-            if result is None:
-                return False
-            if current.trainer_for(component).submitted_request_id is not None:
-                # The submission succeeded: a later failure of the request starts its time again.
+            trainer = current.trainer_for(component)
+            if trainer.job_check_waits or trainer.submitted_request_id is not None:
+                # The submission succeeded, or it only waits for the check of its job: a later failure of the request
+                # starts its time again.
                 with self.lock:
                     self.failed_submissions.pop((scenario, component), None)
+            if result is None:
+                return False
             pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must

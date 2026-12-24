@@ -1010,6 +1010,33 @@ def test_an_error_of_a_store_that_lasts_fails_the_request_and_the_next_one_runs(
 
 
 @pytest.mark.unit
+def test_a_submission_that_reaches_its_check_starts_the_retry_time_again(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two short errors with a good attempt between them are not one error that lasts."""
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    queue_request(loaded(dispatcher), "t1", request_id="r1")
+    workers = manual_cycles(dispatcher, monkeypatch)
+
+    def refuse(*args: object, **options: object) -> None:
+        raise OSError("the store does not answer")
+
+    def fail_once() -> None:
+        with monkeypatch.context() as patched:
+            patched.setattr(SampleStore, "listed", refuse)
+            with pytest.raises(SubmissionRepeatedError, match="'r1' stays queued"):
+                workers.process_step("math")
+
+    fail_once()
+    [(key, (_, first_failure))] = workers.failed_submissions.items()
+    workers.failed_submissions[key] = ("r1", first_failure - SUBMISSION_RETRY_SECONDS)
+    assert workers.process_step("math") is False
+    assert dispatcher.lifecycle.registry.get_or_create("math").trainer.job_check_waits
+    fail_once()
+
+
+@pytest.mark.unit
 def test_a_restart_records_the_accepted_job_without_the_stores_of_its_data(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
