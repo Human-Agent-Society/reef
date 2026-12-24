@@ -114,10 +114,12 @@ def call_view(record: AgentRecord) -> dict[str, Any] | None:
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """File a training request of the scenario, as ``POST /reef/train`` does, and answer ``{request_id}``.
 
-    ``body`` is ``{key, sets?, objective?, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text``
+    ``body`` is ``{key, sets?, objective, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text``
     are those of a training request, which has no ``sets`` when its text alone gives the job its input (a harness
     method such as ``reefine``); ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
-    ``parameters.objective``, which must be one of the run's ``objectives`` when it is given. ``session`` and
+    ``parameters.objective``. The request must name it in one of the two places, and it must be one of the run's
+    ``objectives``: a backend picks the algorithm of a job without one itself. ``parameters.harness`` is refused: it
+    names a method and classes to import, which the run's ``objectives`` do not cover. ``session`` and
     ``artifact_id`` are empty: the request comes from no person's session. The request's ``component`` is the target of
     the run's recipe (``RecipeRun.target``), so the job trains it, whatever else the scenario trains. The text defaults to one of the run and
     the key, the same in every round, so a later round can repeat the call.
@@ -144,6 +146,9 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
         if parameters.get("objective", objective) != objective:
             raise ValueError("objective and parameters.objective name two objectives")
         parameters = {**parameters, "objective": require_text(objective, "objective")}
+    named = require_text(parameters.get("objective"), "objective")
+    if "harness" in parameters:
+        raise ValueError("a train action takes no parameters.harness: objective names the method")
     request: dict[str, JsonValue] = {
         "session": "",
         "artifact_id": "",
@@ -159,8 +164,7 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     fingerprint = fingerprint_of({"key": key, **request})
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, "train")
-        named = parameters.get("objective")
-        if named is not None and named not in run.objectives:
+        if named not in run.objectives:
             raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
         rounds = scenario_recipe_rounds(current, credential.run_id)
         filed = rounds.filed_request(key)

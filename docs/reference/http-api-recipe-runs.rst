@@ -1303,12 +1303,12 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
        Weight training requires it. Leave the key out when the text is the job's input, as for the harness method
        ``reefine``; an empty list is refused.
 
-   ``objective`` : string : the recipe's
+   ``objective`` : string : required
        A built-in objective of the training backend, such as ``sft``. It must be in ``permissions.objectives``. Reef
-       stores it as ``parameters.objective``.
+       stores it as ``parameters.objective``, and you can give it there instead.
 
    ``parameters`` : object : {}
-       The other job parameters, as in ``POST /reef/train``.
+       The other job parameters, as in ``POST /reef/train``. ``harness`` is refused.
 
    ``train_from`` : string : the training start
        The artifact that the job starts from.
@@ -1325,7 +1325,8 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 
    400
        A request that ``POST /reef/train`` refuses, such as an empty set, or a ``target`` that the scenario does not
-       train. Or two different objectives in ``objective`` and ``parameters.objective``.
+       train. Or no objective, two different objectives in ``objective`` and ``parameters.objective``, or
+       ``parameters.harness``.
    403
        ``round_forbidden``: an objective that ``permissions.objectives`` does not list.
    409

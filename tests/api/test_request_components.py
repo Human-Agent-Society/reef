@@ -50,6 +50,8 @@ ROUND = "/reef/scenarios/s/rounds/v1"
 REQUEST = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
 #: The fields of a request that trains the harness.
 HARNESS_REQUEST = {"parameters": {"objective": "reefine"}, "component": "harness"}
+#: The objective of a round's train action for each target.
+OBJECTIVES = {"weights": "sft", "harness": "reefine"}
 #: A method or an algorithm by its reference: either backend could have it.
 REFERENCE = "tests.support.harness_jobs:IdleMethod"
 
@@ -155,7 +157,7 @@ async def start_run(client: TestClient, dispatcher: Dispatcher, sources: Directo
     manifest = f"schema: reef.recipe/1\nname: demo\nversion: '1'\ntarget: {target}\nsrc: {{entry: src/run.sh, timeout_sec: 60}}\n"
     data = tar_gz(
         {
-            "recipe.yml": f"{manifest}permissions: {{actions: [train]}}\n".encode(),
+            "recipe.yml": f"{manifest}permissions: {{actions: [train], objectives: [{OBJECTIVES[target]}]}}\n".encode(),
             "environment/Dockerfile": b"FROM python:3.12-slim\n",
             "src/run.sh": b"#!/bin/bash\n",
         }
@@ -178,7 +180,7 @@ def test_the_train_action_of_a_round_trains_the_target_of_its_recipe(tmp_path: P
 
     async def check(client: TestClient, dispatcher: Dispatcher) -> None:
         run_id = await start_run(client, dispatcher, deployment.sources, target)
-        body = {"key": "job", "sets": [{"name": "pick"}]}
+        body = {"key": "job", "sets": [{"name": "pick"}], "objective": OBJECTIVES[target]}
         for _ in range(2):
             filed = await client.post(f"{ROUND}/train", headers=bearer(run_id, "src"), json=body)
             assert filed.status == 200, await filed.text()
