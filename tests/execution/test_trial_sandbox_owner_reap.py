@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -103,15 +102,22 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
     assert stopped == 2
 
 
-def test_reap_trial_sandboxes_stops_what_it_found_when_the_listing_fails_later() -> None:
+def test_reap_trial_sandboxes_stops_what_it_found_when_a_later_page_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    e2b = pytest.importorskip("e2b")
     trial_meta = {TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE, TRIAL_OWNER_METADATA_KEY: "svc-a"}
+    killed: list[str] = []
 
-    class FailingListing(_FakeSandboxClient):
-        def list_by_owner(self, owner: str) -> Iterator[Any]:
-            yield SimpleNamespace(sandbox_id="sbx-1", metadata=trial_meta)
-            raise RuntimeError("the listing failed")
+    class Pages:
+        has_next, read = True, 0
 
-    client = FailingListing([])
-    with pytest.raises(RuntimeError, match="the listing failed"):
-        reap_trial_sandboxes("svc-a", client=client)
-    assert client.killed == ["sbx-1"]
+        def next_items(self) -> list[SimpleNamespace]:
+            self.read += 1
+            if self.read == 2:
+                raise RuntimeError("the second page failed")
+            return [SimpleNamespace(sandbox_id="sbx-1", metadata=trial_meta)]
+
+    monkeypatch.setattr(e2b.Sandbox, "list", staticmethod(lambda query=None, **options: Pages()))
+    monkeypatch.setattr(e2b.Sandbox, "kill", staticmethod(lambda sandbox_id, **options: killed.append(sandbox_id)))
+    with pytest.raises(RuntimeError, match="the second page failed"):
+        reap_trial_sandboxes("svc-a")
+    assert killed == ["sbx-1"]

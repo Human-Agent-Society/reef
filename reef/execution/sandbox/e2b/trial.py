@@ -26,6 +26,7 @@ import shlex
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, override
@@ -606,8 +607,9 @@ class TrialSandboxClient(ABC):
     """Lists and stops trial sandboxes for orphan reaping."""
 
     @abstractmethod
-    def list_by_owner(self, owner: str) -> list[Any]:
-        """Return running or paused sandboxes tagged with ``reef_owner == owner``."""
+    def list_by_owner(self, owner: str) -> Iterable[Any]:
+        """Give the running or paused sandboxes tagged with ``reef_owner == owner``. The reaper stops each sandbox
+        when it comes, so a listing that reads pages gives each page when it reads it."""
 
     @abstractmethod
     def kill(self, sandbox_id: str) -> bool:
@@ -615,7 +617,7 @@ class TrialSandboxClient(ABC):
 
 
 class _E2BTrialSandboxClient(TrialSandboxClient):
-    def list_by_owner(self, owner: str) -> list[Any]:
+    def list_by_owner(self, owner: str) -> Iterator[Any]:
         from e2b import Sandbox, SandboxQuery, SandboxState
 
         query = SandboxQuery(
@@ -625,11 +627,9 @@ class _E2BTrialSandboxClient(TrialSandboxClient):
             },
             state=[SandboxState.RUNNING, SandboxState.PAUSED],
         )
-        found: list[Any] = []
         paginator = Sandbox.list(query=query)
         while paginator.has_next:
-            found.extend(paginator.next_items())
-        return found
+            yield from paginator.next_items()
 
     def kill(self, sandbox_id: str) -> bool:
         from e2b import Sandbox
