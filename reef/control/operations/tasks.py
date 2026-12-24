@@ -20,9 +20,9 @@ from typing import Any
 from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.samples.service.records import TrainerRecords
 from reef.storage.data.local_tasks import task_limit_errors
 from reef.storage.data.tasks import TaskStoreReads, check_task_store_name
+from reef.storage.scenario.record_items import scenario_records_named
 
 #: The most tasks in one upload.
 MAX_TASKS_PER_UPLOAD = 1000
@@ -186,7 +186,7 @@ MAX_RECORD_READS = 100
 
 
 def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequence[str]) -> dict[str, Any]:
-    """The records ``record_ids`` of ``scenario`` as its trainers read them again (``TrainerRecords.read_many``): a
+    """The records ``record_ids`` of ``scenario`` as its trainers read them again (``scenario_records_named``): a
     record of the scenario, else a record item of another scenario that it uses. ``{scenario, records}``, each record
     as ``AgentRecord.to_json``, in the order of ``record_ids``, without the IDs that the scenario no longer holds. It
     reads from a session of the scenario's storage and does not load the scenario. Raise ``ScenarioNotFoundError``
@@ -202,7 +202,7 @@ def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequ
         found = (
             session.records.read_many(scenario, ids)
             if samples is None
-            else TrainerRecords(session.records, samples).read_many(ids)
+            else scenario_records_named(session.records, samples.data, samples.owner, scenario, ids)
         )
         return {
             "scenario": scenario,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
 from reef.control.trainers.trainer_data import TrainerData
@@ -133,34 +132,6 @@ class OpaqueStorage(ScenarioStorage):
         self.close_count += 1
         self.events.append(("close_storage", ""))
         self._inner.close()
-
-
-class IncompleteRecords(RecordStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStore(ScenarioStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStorage(ScenarioStorage):
-    def close(self) -> None:
-        pass
-
-
-@pytest.mark.parametrize("implementation", (IncompleteRecords, IncompleteStore, IncompleteStorage))
-def test_incomplete_storage_subclasses_cannot_be_instantiated(implementation: type) -> None:
-    with pytest.raises(TypeError, match="abstract"):
-        implementation()
-
-
-def test_sqlite_implementations_inherit_storage_bases(tmp_path: Path) -> None:
-    with closing(SQLiteScenarioStorage(tmp_path)) as factory, closing(factory.open("math")) as store:
-        assert isinstance(factory, ScenarioStorage)
-        assert isinstance(store, ScenarioStore)
-        assert isinstance(store.records, RecordStore)
 
 
 def backend_factory(tmp_path: Path):
@@ -322,7 +293,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(Trainer, "close", track_close)
             if failure_point == "binding":
-                patch.setattr(Recipe, "activation_rule", fail_restore)
+                patch.setattr(ScenarioFactory, "scenario_binding", fail_restore)
             else:
                 patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):

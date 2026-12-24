@@ -64,15 +64,17 @@ class ScenarioRequestError(ReefError, ValueError):
 def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str | None, str | None, bool, str | None]:
     """Validate the creation body and return name, owner, artifact, component, serving flag and model.
 
-    The service separately checks authorization, the mounted ``recipe`` and the ``recipe_run`` to start.
+    The service separately checks authorization, the mounted ``recipe``, the ``activation`` rule and the
+    ``recipe_run`` to start.
     """
     unknown = sorted(
-        set(payload) - {"name", "owner", "artifact_id", "component", "serves", "recipe", "recipe_run", "model"}
+        set(payload)
+        - {"name", "owner", "artifact_id", "component", "serves", "activation", "recipe", "recipe_run", "model"}
     )
     if unknown:
         raise ScenarioRequestError(
             f"unknown keys {unknown}: a scenario is created from name, owner, artifact_id, component, "
-            "serves, recipe, recipe_run and model; artifact_id names the artifact item of the owner that a new "
+            "serves, activation, recipe, recipe_run and model; artifact_id names the artifact item of the owner that a new "
             "scenario starts from, and model the model that it serves"
         )
     name = payload.get("name")

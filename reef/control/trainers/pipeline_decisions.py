@@ -16,6 +16,7 @@ from reef.control.recipe.interface.decisions import (
     MarkStale,
     ProcessTrajectories,
     PutState,
+    RecipeAnswer,
     RecipeDecision,
     RequestSamples,
     RequestTraining,
@@ -121,7 +122,7 @@ class PipelineDecisions:
         if self.pending_tasks or self.refresh_pending:
             self.carry_out(tuple(self.pending_tasks))
 
-    def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
+    def carry_out(self, decisions: Sequence[RecipeAnswer]) -> None:
         """Carry out the recipe's decisions, in order; ``StartJob`` is the caller's.
 
         The decisions that make samples store them here:

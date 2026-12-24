@@ -383,6 +383,19 @@ def used_records_named(
     }
 
 
+def scenario_records_named(
+    records: RecordStore, data: DataStore, owner: str, scenario: str, record_ids: Sequence[str]
+) -> dict[str, AgentRecord]:
+    """Each record of ``record_ids`` that ``scenario`` holds now, by ID: a record of the scenario
+    (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
+    (``used_records_named``)."""
+    found = records.read_many(scenario, record_ids)
+    others = [record_id for record_id in record_ids if record_id not in found]
+    if not others:
+        return found
+    return {**found, **used_records_named(data, owner, scenario, others)}
+
+
 def read_as(item: StoredItem, scenario: str) -> AgentRecord:
     if item.content is None:
         raise ValueError(f"record item {item.item_id!r} was read without its content")
@@ -689,6 +702,7 @@ __all__ = [
     "run_call_summary",
     "run_session_calls",
     "run_session_trajectories",
+    "scenario_records_named",
     "stored_evaluation_call",
     "used_record",
     "used_records",

@@ -198,6 +198,14 @@ def started_instance(answer: object, *, pinned: bool) -> str:
     return answer["instance"]
 
 
+def adapter_loads_while_serving(answer: object) -> bool:
+    """Whether the component that gave this start answer loads and unloads adapters while its engines generate.
+
+    A component of an earlier Reef names no such field and refuses these loads.
+    """
+    return isinstance(answer, Mapping) and answer.get("adapter_loads_while_serving") is True
+
+
 def engines_lost(answer: object, instance: str | None) -> bool:
     """Whether the health reply names another process or reports stopped engines."""
     if not isinstance(answer, Mapping) or not isinstance(answer.get("engines"), bool):

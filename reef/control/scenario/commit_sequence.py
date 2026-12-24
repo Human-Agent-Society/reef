@@ -12,6 +12,7 @@ from reef.artifact.repository import Repository
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource
+from reef.core.trainer_stores import TrainerStores
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStore
 
@@ -56,6 +57,7 @@ class CommitSequence:
         root_artifacts: ArtifactSelection,
         commit_number: int,
         recovered_head_record: CommitRecord | None,
+        stores: TrainerStores | None = None,
     ) -> None:
         if type(commit_number) is not int or commit_number < 0:
             raise ValueError("commit_number must be non-negative")
@@ -78,6 +80,7 @@ class CommitSequence:
             publication_lock=self.publication_lock,
             root_source=root_source,
             root_artifacts=root_artifacts,
+            stores=stores,
         )
         records = (
             (() if recovered_head_record is None else (recovered_head_record,))

@@ -16,6 +16,7 @@ from hashlib import sha256
 from typing import Any, Literal
 
 from reef.core.serving_config import ServingConfig
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
@@ -96,7 +97,9 @@ class ScenarioSettings:
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
     ``None`` follows the deployment's ``activation`` section. The scenario
-    registry checks the rule before it stores it. ``owner`` is the data store
+    registry checks the rule before it stores it. ``activation_from_recipe`` is true when ``activation`` is the
+    rule that the scenario kept from a recipe that it no longer mounts: a recipe that it mounts later applies its own
+    rule in its place. It is false for a rule that a client gave. ``owner`` is the data store
     owner whose items the scenario uses (RFC #1028), a name that passes
     ``check_owner``. It is ``None`` only for a scenario that the data sync has
     not opened yet; the first open sets it. ``serving_config`` is the serving fields that the scenario sets over
@@ -119,6 +122,7 @@ class ScenarioSettings:
 
     artifact_evaluation: Mapping[str, object] | None = None
     activation: Mapping[str, object] | None = None
+    activation_from_recipe: bool = False
     owner: str | None = None
     owner_change_step: Literal["reload", "copy"] | None = None
     serving_config: ServingConfig = field(default_factory=ServingConfig)
@@ -144,6 +148,10 @@ class ScenarioSettings:
             raise ValueError("scenario settings artifact_evaluation must be an object or null")
         if self.activation is not None and not isinstance(self.activation, Mapping):
             raise ValueError("scenario settings activation must be an object or null")
+        if not isinstance(self.activation_from_recipe, bool):
+            raise ValueError("scenario settings activation_from_recipe must be a boolean")
+        if self.activation_from_recipe and (self.activation is None or self.recipe is not None):
+            raise ValueError("scenario settings activation_from_recipe requires an activation and no recipe")
         if self.owner is not None:
             check_owner(self.owner)
         if not isinstance(self.serving_config, ServingConfig):
@@ -314,6 +322,16 @@ class ScenarioStorage(ABC):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         """Replace the scenario's settings durably; the caller serializes writers of one scenario. Raise
         ``ScenarioDeletedError`` for a scenario that ``archive`` archived."""
+
+    def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
+        """The ``TrainerStores`` that ``keep_trainer_stores`` stored for ``scenario``, or None. A storage that does
+        not store them always answers None: control then decides them from the commit history at each load."""
+        return None
+
+    def keep_trainer_stores(self, scenario: str, stores: TrainerStores) -> TrainerStores:
+        """Store ``stores`` for ``scenario`` when it has none, in one atomic write, and return the stored value: the
+        first one of several processes. ``write_settings`` leaves it as it is."""
+        return stores
 
     @abstractmethod
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:

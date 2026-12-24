@@ -26,7 +26,7 @@ from urllib.parse import quote
 import pytest
 from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
-from tests.support.polling import became_true
+from tests.support.polling import became_true, wait_until
 from tests.support.records import inference
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
@@ -286,8 +286,19 @@ class ReefineRounds:
         return self.rounds()[-1]
 
     def serve(self, artifact_id: str) -> None:
-        """Serve ``artifact_id``, as a person does."""
-        self.call("POST", "/reef/scenarios/s/update", {"served": {artifact_id: 100}})
+        """Serve ``artifact_id``, as a person does. Reef refuses it while the result of a job waits for its commit, so
+        the person tries again."""
+
+        def served() -> bool:
+            try:
+                self.call("POST", "/reef/scenarios/s/update", {"served": {artifact_id: 100}})
+            except urllib.error.HTTPError as error:
+                if error.code != 409:
+                    raise
+                return False
+            return True
+
+        wait_until(served, message=f"Reef does not serve {artifact_id}")
 
     def made(self) -> str:
         """The newest harness that a job made."""
