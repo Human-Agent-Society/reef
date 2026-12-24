@@ -163,6 +163,7 @@ class ClassicRecipe(RecipeAlgorithm):
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
         #: The ``sampling_artifacts`` of each sample that was untrained at the last judgment (``judge``), by ID.
+        #: Reef does not change the content of a recipe's sample after the pipeline stores it, so the IDs stay true.
         self.sample_artifacts: dict[str, frozenset[str | None]] = {}
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
         self.skipped: set[str] = set()

@@ -185,7 +185,12 @@ def test_new_served_artifacts_mark_the_samples_that_lag_behind_as_the_pipeline_d
 
 @dataclass
 class ReadCountingControl(MemoryControl):
-    """A memory control that keeps the IDs of the samples whose content the recipe read (``reads``)."""
+    """A memory control that keeps the IDs of the samples whose content the recipe read.
+
+    ``reads`` holds one sample ID for each read, in the order of the reads. An ID comes again when the recipe reads
+    that sample again. It is empty before the first read. ``samples`` adds the requested IDs before it reads, so a
+    read that fails is counted too.
+    """
 
     reads: list[str] = field(default_factory=list)
 
