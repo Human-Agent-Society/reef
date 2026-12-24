@@ -21,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from numbers import Real
 from pathlib import Path
-from threading import RLock
+from threading import RLock, current_thread
 from typing import Any, Literal
 
 from reef.core.artifact_selection import ArtifactSelection
@@ -292,7 +292,7 @@ class WandbExperimentTracker(ExperimentTracker):
         A thread of the pool reads the files at once (``prepare_checkpoint``). The versions of one name are logged in
         the order of their commits by one pool task at a time (``log_versions``): a version waits for the read of each
         earlier version of its name, and a failed read logs nothing. No thread waits for a read, and the submitting
-        thread logs nothing."""
+        thread logs nothing: a pool thread that ends a read logs the ready versions of its name itself."""
         name = checkpoint_artifact_name(event)
         with self._lock:
             if self.closed:
@@ -312,13 +312,20 @@ class WandbExperimentTracker(ExperimentTracker):
                     if not entries:
                         self.pending_uploads.pop(run_id, None)
 
+        submitting_thread = current_thread()
+
         def start_logging(_: object) -> None:
             with self._lock:
                 queue = self.upload_queues.get(name)
                 if name in self.logging_names or not queue or not queue[0].prepared.done():
                     return
                 self.logging_names.add(name)
-            executor.submit(self.log_versions, name)
+            if current_thread() is submitting_thread:
+                # The read ended before this callback was added, so the callback runs here: the pool logs.
+                executor.submit(self.log_versions, name)
+            else:
+                # The pool thread that ended the read logs at once, so no other read can delay a ready version.
+                self.log_versions(name)
 
         upload.logged.add_done_callback(cleanup)
         upload.prepared.add_done_callback(start_logging)
