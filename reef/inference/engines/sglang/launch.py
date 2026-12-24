@@ -108,6 +108,29 @@ class SGLangCluster:
         self.routers: list[Any] = []
         self.endpoint: str | None = None
 
+    def router_defaults(self) -> dict[str, Any]:
+        """The router options that place requests on more than one engine, by their ``RouterArgs`` names. The
+        deployment's ``router_options`` replace them.
+
+        The router sends a request to the engine that holds its prompt prefix. It takes the engine with the fewest
+        requests instead when the busiest one has more than ``balance_abs_threshold`` requests above it, and more than
+        ``balance_rel_threshold`` times its number. The router's own values, 64 and 1.5, leave the other engines idle
+        while agent sessions with one system prompt run up to 65 requests. Engines that share prefixes get the values
+        that Slime sets for this router. Engines without a prefix cache gain nothing from the prefix, so each request
+        goes to the engine with the fewest requests. The router's ``power_of_two`` policy does not start before the
+        engines register.
+        """
+        if self.config.engine_count == 1:
+            return {}
+        if self.config.options["disable_radix_cache"]:
+            return {"policy": "cache_aware", "balance_abs_threshold": 0, "balance_rel_threshold": 1.0}
+        return {
+            "policy": "cache_aware",
+            "model_path": self.config.model_path,
+            "balance_abs_threshold": 10,
+            "balance_rel_threshold": 1.2,
+        }
+
     def _router(self) -> tuple[str, int]:
         from dataclasses import fields
 
@@ -115,10 +138,12 @@ class SGLangCluster:
 
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
-        options = {key: value for key, value in self.config.router_options.items() if key in names}
-        if not self.config.options.get("disable_radix_cache") and self.config.engine_count > 1:
-            options.setdefault("policy", "cache_aware")
-            options.setdefault("model_path", self.config.model_path)
+        # A router version without one of these options does not get it.
+        options = {
+            key: value
+            for key, value in {**self.router_defaults(), **self.config.router_options}.items()
+            if key in names
+        }
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
             host, probed_port = node_address_and_port(start_port=start_port)

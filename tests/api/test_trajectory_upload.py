@@ -6,16 +6,17 @@ import asyncio
 import json
 
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.request_training import request_body
+from tests.support.runtime_stubs import RecordedJob
 from tests.support.trajectory_uploads import (
     DATA,
+    HEADERS,
     TOKEN,
-    RecordOnlyJobData,
-    RenderingSamples,
-    UploadRecipe,
     atif,
     dispatcher_for,
     served,
     trajectory_lines,
+    upload_live,
     upload_trajectories,
 )
 
@@ -28,11 +29,11 @@ from reef.storage.data.queries import ItemFilter
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
-async def wait_for_batches(recipe: UploadRecipe, count: int) -> None:
+async def wait_for_batches(batches: list[RecordedJob], count: int) -> None:
     async with asyncio.timeout(20):
-        while len(recipe.batches) < count:
+        while len(batches) < count:
             await asyncio.sleep(0.01)
-    assert len(recipe.batches) == count
+    assert len(batches) == count
 
 
 async def create_scenario(client: TestClient) -> None:
@@ -50,7 +51,14 @@ def sample_ids(dispatcher: Dispatcher) -> list[str]:
 
 
 def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
-    recipe = UploadRecipe()
+    batches: list[RecordedJob] = []
+
+    async def train(client: TestClient, name: str, *item_ids: str) -> None:
+        """Put the uploaded ``item_ids`` in the trajectory set ``name``, and train that set."""
+        patch = {"ids": list(item_ids), "patch": {"trajectory_sets": [name]}}
+        assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
+        response = await client.post("/reef/train", headers=HEADERS, json=request_body(name))
+        assert response.status == 200, await response.text()
 
     async def create_and_train(dispatcher: Dispatcher) -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -60,7 +68,8 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
             body = await response.json()
             assert [item["id"] for item in body["items"]] == ["t1", "t2"]
             assert body["items"][0]["metadata"]["scenarios"] == {"s": "train"}
-            await wait_for_batches(recipe, 1)
+            await train(client, "day-1", "t1", "t2")
+            await wait_for_batches(batches, 1)
 
             # A retry after training changes nothing. The same ID with another trajectory conflicts.
             response = await upload_trajectories(client, AUTH, "t1")
@@ -74,29 +83,31 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
             response = await upload_trajectories(client, AUTH, "t3", "t4")
             assert response.status == 201, await response.text()
             await create_scenario(client)
-            await wait_for_batches(recipe, 2)
+            await train(client, "day-2", "t3", "t4")
+            await wait_for_batches(batches, 2)
 
     # The repository outlives the restart, as the scenario's training start is one of its snapshots.
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    dispatcher = dispatcher_for(tmp_path, recipe, factory)
+    dispatcher = dispatcher_for(tmp_path, factory=factory, live=upload_live(batches))
     try:
         asyncio.run(create_and_train(dispatcher))
         assert dispatcher.lifecycle.registry.get_or_create("s").records.count("s") == 0
     finally:
         dispatcher.close()
-    dispatcher = dispatcher_for(tmp_path, recipe, factory)
+    dispatcher = dispatcher_for(tmp_path, factory=factory, live=upload_live(batches))
     try:
         asyncio.run(create_after_restart(dispatcher))
     finally:
         dispatcher.close()
 
-    first, second = recipe.batches
+    first, second = batches
     assert first.samples == (TrajectorySample(atif("t1")), TrajectorySample(atif("t2")))
     assert second.samples == (TrajectorySample(atif("t3")), TrajectorySample(atif("t4")))
 
 
-def test_a_scenario_uses_a_trajectory_only_through_a_recipe_that_accepts_uploaded_trajectories(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(batch_stage=RecordOnlyJobData))
+def test_a_scenario_uses_a_trajectory_only_through_a_job_class_that_accepts_uploaded_trajectories(tmp_path):
+    # A deployment that trains nothing builds no job data.
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
         await create_scenario(client)
@@ -110,7 +121,7 @@ def test_a_scenario_uses_a_trajectory_only_through_a_recipe_that_accepts_uploade
 
 
 def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     def line(**fields) -> bytes:
         return json.dumps({**atif("t"), **fields}).encode() + b"\n"
@@ -149,26 +160,8 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
     served(dispatcher, check)
 
 
-def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_samples(tmp_path):
-    recipe = UploadRecipe(task_stage=RenderingSamples)
-    dispatcher = dispatcher_for(tmp_path, recipe)
-
-    async def check(client: TestClient) -> None:
-        await create_scenario(client)
-        # The write does not render the trajectories: the pipeline skips "bad" when it reads it.
-        response = await upload_trajectories(client, AUTH, "t1", "bad", "t2")
-        assert response.status == 201, await response.text()
-        await wait_for_batches(recipe, 1)
-
-    served(dispatcher, check)
-    (batch,) = recipe.batches
-    assert [sample.trajectory["session_id"] for sample in batch.samples] == ["t1", "t2"]
-    training = {"tokens": [1, 2], "loss_mask": [1], "rollout_log_probs": []}
-    assert [sample.training for sample in batch.samples] == [training, training]
-
-
 def test_an_item_that_leaves_a_scenario_leaves_its_samples_and_the_item_stays(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         # Items that name no scenario, or a scenario that does not exist yet, wait in the data store.

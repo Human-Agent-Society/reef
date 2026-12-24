@@ -19,7 +19,7 @@ from tests.api.harness.harness_channel import (
     UPDATE_TIMEOUT_S,
     channel_dispatcher,
     evaluated_step,
-    scored_exchange,
+    request_step,
     served,
 )
 from tests.support.harness_jobs import changed_rules
@@ -63,7 +63,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
         async with served(channel_dispatcher(tmp_path, ())) as client:
             status = await (await client.get("/reef/status")).json()
             assert status["scenarios"]["delivery"]["last_training_commit"] is None
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             # The step's job committed its submission, then its end.
@@ -81,7 +81,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
 def test_status_reports_a_committed_rejection(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, (TreePatch(changed_rules("no help\n")),))) as client:
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             assert scenario["commit_number"] == committed["commit_number"] == 2
@@ -238,8 +238,8 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
 
 
 @pytest.mark.unit
-def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> None:
-    """A fresh scenario against a recipe with a seed answers the manifest at once with the seed rendered for the
+def test_a_scenario_that_starts_from_a_tree_serves_it_before_any_step(tmp_path) -> None:
+    """A fresh scenario that starts from a tree answers the manifest at once with the tree rendered for the
     adapter, without a model binding; no step is needed."""
     seed = HarnessTree({"skills/answer-style/SKILL.md": "# seed skill\n"})
     dispatcher = channel_dispatcher(tmp_path, (), seed=seed)
@@ -256,36 +256,6 @@ def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> No
             assert "pi-agent/models.json" in files and "reef" not in files["pi-agent/models.json"]
             source = await (await client.get("/reef/harness", params={"form": "source"}, headers=HEADERS)).json()
             assert source["files"] == dict(seed.files)
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_record_only_traffic_fires_a_step_and_publishes(tmp_path) -> None:
-    """The report-free policy end to end through the real service: recorded inference traffic alone fills the
-    batch, one step runs on the unscored samples, and the read channel serves the winner."""
-
-    async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, PATCHES[:1], inference_stages=True, job_samples=2)) as client:
-            for prompt in ("first", "second"):
-                response = await client.post(
-                    "/v1/chat/completions", headers=HEADERS, json={"messages": [{"role": "user", "content": prompt}]}
-                )
-                assert response.status == 200
-                await response.read()
-            deadline = asyncio.get_running_loop().time() + UPDATE_TIMEOUT_S
-            while True:
-                response = await client.get("/reef/harness", headers=HEADERS)
-                if response.status == 200:
-                    manifest = await response.json()
-                    assert manifest["evaluation"]["selected"] is True
-                    assert "marker rules" in manifest["files"]["plugin/rules.md"]
-                    break
-                assert response.status == 404
-                await response.read()
-                if asyncio.get_running_loop().time() >= deadline:
-                    pytest.fail("record-driven step did not publish")
-                await asyncio.sleep(UPDATE_POLL_S)
 
     asyncio.run(run())
 

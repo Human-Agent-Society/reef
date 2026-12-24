@@ -20,7 +20,6 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.cli import main as cli_main
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, run_recipe
@@ -84,7 +83,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     live = live_objects(UploadComponent([], DefaultStart()), runtime)
     dispatcher = dispatcher_for(
-        tmp_path, Recipe(), live=replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
+        tmp_path, live=replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
     )
     dispatcher.lifecycle.round_loop.stop()
 
@@ -151,15 +150,8 @@ def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> No
 
 
 @pytest.mark.unit
-def test_a_mix_up_of_the_two_forms_of_a_recipe_names_the_right_command(tmp_path: Path) -> None:
+def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -> None:
     server = ReefServer("http://127.0.0.1:9", TOKEN)
-    mounted = tmp_path / "mounted"
-    mounted.mkdir()
-    file = mounted / "recipe.yaml"
-    file.write_text("recipe: {implementation: recipe}\n")
-    for given in (mounted, file):
-        with pytest.raises(DeployConfigError, match=f"run: reef scenario mount SCENARIO {file}$"):
-            run_recipe(server, "s", given)
     directory = recipe_directory(tmp_path)
     with pytest.raises(DeployConfigError, match=f"manifest of a recipe directory: give the directory, {directory}$"):
         run_recipe(server, "s", directory / "recipe.yml")

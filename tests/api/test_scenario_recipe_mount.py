@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import AcceptsOnlyRule
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.harness_jobs import evolution_config
+from tests.support.harness_recipes import evolution_config
 from tests.support.polling import async_wait_until
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
@@ -151,7 +151,8 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             # The scenario runs the record-only recipe again.
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
-            assert settings["effective_activation"] == {"module": "always", "config": {}}
+            # It keeps the rule of the recipe as its own.
+            assert settings["activation"] == settings["effective_activation"] == {"module": "never", "config": {}}
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}

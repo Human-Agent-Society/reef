@@ -18,7 +18,7 @@ import time
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, MutableMapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +27,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, build_handler
 
 from reef.core.errors import InternalError, inference_aborted
-from reef.core.http.wire import ROLLOUT_HEADER
+from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
 
 #: URL prefix used by ``SharedCaptureProxy`` to isolate concurrent trials on one listening socket.
 TRIAL_ROUTE_PREFIX = "/t/"
@@ -76,7 +76,7 @@ class ProxyTags(MutableMapping[str, str]):
 
     def publish(self) -> None:
         # A fresh dict per change: a handler reads config.override_headers whole per request, never a torn one.
-        tagged = {f"x-reef-tag-{name}": value for name, value in self.tag_values.items()}
+        tagged = {f"{TAG_HEADER_PREFIX}{name}": value for name, value in self.tag_values.items()}
         self.config.override_headers = {**self.fixed, **tagged}
 
     def __getitem__(self, name: str) -> str:
@@ -158,10 +158,11 @@ class TaggedStore(CaptureStore):
     """The capture store plus, per capture, the tags in force when it landed, so a trial's receipts are told apart.
     ``observer``, when set, gets each capture after it landed, with its bodies.
 
-    Each capture that ``drain`` returns has the key ``answered``, the value of ``call_answered`` for the call. With
-    ``keeps_bodies`` false, the store keeps a capture without its request body, and without its response body when
-    the call is answered: the body of a failed call stays, to name the failure. An agent's request carries the whole
-    conversation so far, so the kept bodies of one long rollout grow with the square of its calls."""
+    Each capture that ``drain`` returns has the fields of its ``CapturedTurn``, with the turn's own bodies and no copy
+    of them, its ``tags``, and ``answered``, the value of ``call_answered`` for the call. With ``keeps_bodies`` false,
+    the store keeps a capture without its request body, and without its response body when the call is answered: the
+    body of a failed call stays, to name the failure. An agent's request carries the whole conversation so far, so the
+    kept bodies of one long rollout grow with the square of its calls."""
 
     def __init__(
         self, tags: Mapping[str, str], observer: CaptureObserver | None = None, *, keeps_bodies: bool = True
@@ -178,7 +179,7 @@ class TaggedStore(CaptureStore):
         kept = turn if self.keeps_bodies else replace(turn, request=None, response=None if answered else turn.response)
         with self.guard:
             super().add(kept)
-            self.tagged.append({**asdict(kept), "tags": dict(self.tag_values), "answered": answered})
+            self.tagged.append({**vars(kept), "tags": dict(self.tag_values), "answered": answered})
         if self.observer is not None:
             self.observer.call_captured(turn)
 
@@ -210,7 +211,57 @@ class CaptureProxyServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-class CaptureProxy:
+def forwarded_headers(
+    scenario: str, token: str | None, tags: Mapping[str, str], *, is_unrecorded: bool
+) -> dict[str, str]:
+    """The headers that a capture proxy sets on every call it forwards, in place of the agent's own: the scenario,
+    the bearer ``token`` when there is one, ``ROLLOUT_HEADER`` for a call that Reef keeps no record of, and each of
+    ``tags`` as ``x-reef-tag-<name>``."""
+    headers = {SCENARIO_HEADER: scenario}
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    if is_unrecorded:
+        headers[ROLLOUT_HEADER] = "1"
+    return {**headers, **{f"{TAG_HEADER_PREFIX}{name}": value for name, value in tags.items()}}
+
+
+class BaseCaptureProxy:
+    """The listening socket of a capture proxy: a free port of ``listen_host`` from ``start`` to ``stop``.
+
+    Values: ``handler`` answers the requests of the proxy, ``GET /_captures`` too, which ``start`` waits for. ``server``
+    is the running ``CaptureProxyServer``, or None while the proxy does not run. Purpose: the base of ``CaptureProxy``
+    and ``SharedCaptureProxy``.
+    """
+
+    def __init__(self, handler: type[BaseHTTPRequestHandler], listen_host: str) -> None:
+        self.handler = handler
+        self.listen_host = listen_host
+        self.server: CaptureProxyServer | None = None
+
+    @property
+    def port(self) -> int:
+        if self.server is None:
+            raise CaptureError("the capture proxy is not running")
+        return int(self.server.server_address[1])
+
+    def start(self) -> None:
+        """Start the server, unless it runs. Raise ``CaptureError`` when it does not answer."""
+        if self.server is not None:
+            return
+        self.server = CaptureProxyServer((self.listen_host, 0), self.handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        if not wait_for_proxy(self.port):
+            self.stop()
+            raise CaptureError("capture proxy failed to start")
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+class CaptureProxy(BaseCaptureProxy):
     """The capture proxy between an agent and Reef, in process.
 
     Forwards to ``upstream`` with ``x-reef-scenario`` and the token, tags every
@@ -239,40 +290,14 @@ class CaptureProxy:
     ) -> None:
         self.upstream = upstream
         self.scenario = scenario
-        self.listen_host = listen_host
-        fixed: dict[str, str] = {"x-reef-scenario": scenario}
-        if token:
-            fixed["authorization"] = f"Bearer {token}"
-        if is_unrecorded:
-            fixed[ROLLOUT_HEADER] = "1"
         self.config = ServeConfig(upstream=upstream, listen_port=0, capture_paths=MODEL_CALL_ROUTES)
         #: The tag channel: the record keeps which snapshot (and which trial) answered, under ``metadata.tags``.
-        self.tags: MutableMapping[str, str] = ProxyTags(self.config, fixed)
-        for name, value in (tags or {}).items():
-            self.tags[name] = value
+        self.tags: MutableMapping[str, str] = ProxyTags(
+            self.config, forwarded_headers(scenario, token, {}, is_unrecorded=is_unrecorded)
+        )
+        self.tags.update(tags or {})
         self.store = TaggedStore(self.tags, observer, keeps_bodies=keeps_bodies)
-        self.handler = build_handler(self.config, self.store)
-        self.server: CaptureProxyServer | None = None
-
-    @property
-    def port(self) -> int:
-        if self.server is None:
-            raise CaptureError("the capture proxy is not running")
-        return int(self.server.server_address[1])
-
-    def start(self) -> None:
-        server = CaptureProxyServer((self.listen_host, 0), self.handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.server = server
-        if not wait_for_proxy(self.port):
-            self.stop()
-            raise CaptureError("capture proxy failed to start")
-
-    def stop(self) -> None:
-        if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
+        super().__init__(build_handler(self.config, self.store), listen_host)
 
     def drain(self) -> list[dict[str, Any]]:
         """The captures since the last drain or publish, each with the tags in force when it landed."""
@@ -298,21 +323,18 @@ class TrialCaptureRoute:
     timeout_s: float = 7200.0
 
 
-class SharedCaptureProxy:
+class SharedCaptureProxy(BaseCaptureProxy):
     """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/...`` routes.
 
-    Values: ``listen_host`` is the bind address; ``routes`` maps active ``trial_id`` strings to
-    ``TrialCaptureRoute`` objects guarded by ``routes_lock``; ``server`` is the active ``CaptureProxyServer`` or None.
+    Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
     trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
     """
 
     def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
-        self.listen_host = listen_host
         self.routes: dict[str, TrialCaptureRoute] = {}
         self.routes_lock = threading.Lock()
-        self.server: CaptureProxyServer | None = None
-        self.handler = self.build_shared_handler()
+        super().__init__(self.build_shared_handler(), listen_host)
 
     def build_shared_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
@@ -411,28 +433,6 @@ class SharedCaptureProxy:
 
         return SharedHandler
 
-    @property
-    def port(self) -> int:
-        if self.server is None:
-            raise CaptureError("the shared capture proxy is not running")
-        return int(self.server.server_address[1])
-
-    def start(self) -> None:
-        if self.server is not None:
-            return
-        server = CaptureProxyServer((self.listen_host, 0), self.handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.server = server
-        if not wait_for_proxy(self.port):
-            self.stop()
-            raise CaptureError("shared capture proxy failed to start")
-
-    def stop(self) -> None:
-        if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
-
     def register_trial(
         self,
         trial_id: str,
@@ -454,17 +454,10 @@ class SharedCaptureProxy:
             raise ValueError(f"upstream must be an http or https URL, got {upstream!r}")
         upstream_root = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
         tag_values = dict(tags or {})
-        headers: dict[str, str] = {"x-reef-scenario": scenario}
-        if token:
-            headers["authorization"] = f"Bearer {token}"
-        if is_unrecorded:
-            headers[ROLLOUT_HEADER] = "1"
-        for name, value in tag_values.items():
-            headers[f"x-reef-tag-{name}"] = value
         store = TaggedStore(tag_values, observer, keeps_bodies=keeps_bodies)
         route = TrialCaptureRoute(
             upstream_root=upstream_root,
-            override_headers=headers,
+            override_headers=forwarded_headers(scenario, token, tag_values, is_unrecorded=is_unrecorded),
             store=store,
             capture_paths=MODEL_CALL_ROUTES,
             timeout_s=timeout_s,

@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
-from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
-from tests.support.samples_service import make_samples
-from tests.support.trainers import give_requests
+from tests.support.request_training import add_trajectories, give_requests, request_trainer
+from tests.support.runtime_stubs import RecordingComponent
+from tests.support.samples import open_sample_store
 
-from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer import Trainer
-from reef.control.training_requests import TrainingRequestQueue
+from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork
 from reef.core.work.training_requests import (
@@ -27,10 +26,8 @@ from reef.core.work.training_requests import (
     training_request_kind,
 )
 from reef.protocol.base import MessageError
-from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.records import RecordConflictError
-from reef.train.jobs.base import Jobs
 
 
 def request(request_id: str, text: str | None = None) -> TrainingRequest:
@@ -78,33 +75,42 @@ def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_s
     assert [request.id for request in other.queued()] == ["elsewhere"]
 
 
+def test_a_waiting_request_keeps_only_the_later_ones_of_its_component() -> None:
+    queue = memory_coordination().work_queue
+    training_requests = TrainingRequestQueue(queue).of("s")
+    components = {"w1": "weights", "h1": "harness", "none1": None, "h2": "harness", "w2": "weights", "h3": "harness"}
+    for name, component in components.items():
+        training_requests.file(replace(request(name), component=component))
+    assert {training_requests.get(name).serial_key for name in components} == {"s", "s/weights", "s/harness"}
+    training_requests.settle({"h1", "h2", "w2"})
+    # The requests that wait stay queued in their order, and no worker holds them.
+    assert [item.id for item in training_requests.queued()] == ["w1", "none1", "w2", "h3"]
+    waiting = [training_requests.get(name) for name in ("w1", "none1", "w2", "h3")]
+    # A worker that stops while it holds a request costs it an attempt, so a settle takes none that waits.
+    assert {(item.state, item.attempt_count, item.changed_sequence == item.created_sequence) for item in waiting} == {
+        ("queued", 0, True)
+    }
+    # Nothing can finish, so a settle changes no item: it would wake control again.
+    changed = queue.read_changes(TRAINING_REQUESTS_QUEUE, 0)
+    training_requests.settle({"w2"})
+    assert queue.read_changes(TRAINING_REQUESTS_QUEUE, 0) == changed
+    # A new control on the same queue goes on.
+    TrainingRequestQueue(queue).of("s").settle({"w1", "w2", "none1", "h3"})
+    assert training_requests.queued() == ()
+
+
 def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_consumed() -> None:
-    class RequestJobData(Jobs):
-        supported_training_modes = frozenset({"manual"})
-        reads_requests = True
-
-        def make_job_data(self, samples, data_id):
-            return JobData(data_id, samples)
-
-    records = memory_records("s")
+    session, samples = open_sample_store(None, "s")
     component = RecordingComponent()
-    trainer = Trainer.build(
-        "s",
-        records,
-        pipeline_factory=lambda context, stores: TrainingPipeline(
-            context, stores=stores, jobs=RequestJobData(context, None, 1)
-        ),
-        job_loop=JobLoop(component, scenario="s"),
-        training_mode="manual",
-        root=STUB_ROOT,
-    )
+    trainer = request_trainer("s", component, samples)
     training_requests = TrainingRequestQueue(memory_coordination().work_queue).of("s")
     try:
-        training_requests.file(request("one"))
-        training_requests.file(request("two"))
+        for name in ("one", "two"):
+            add_trajectories(samples, "s", name)
+            body = {"text": name, "session": "s-1", "artifact_id": "r-1", "samples": [name]}
+            training_requests.file(TrainingRequest.from_json(body, request_id=name))
         give_requests(training_requests, trainer)
         assert len(trainer.pipeline.requests.queued) == 2
-        make_samples(trainer)
         # The commit that submits a job consumes its request; the job's end is the next commit.
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
         trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
@@ -118,7 +124,7 @@ def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_cons
         assert trainer.pipeline.requests.queued == {}
     finally:
         trainer.close()
-        records.close()
+        session.close()
 
 
 def test_a_new_pipeline_reads_a_stored_request_failure_and_a_consumed_request_leaves_with_it() -> None:
@@ -197,3 +203,17 @@ def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_f
     training_requests.file(request("two"))
     training_requests.cancel("two")
     assert training_requests.failures() == {"one": "RuntimeError: poison method", "two": REQUEST_CANCELLED_ERROR}
+
+
+def test_two_settles_of_one_request_leave_the_next_request_alone(monkeypatch) -> None:
+    queue = memory_coordination().work_queue
+    training_requests = TrainingRequestQueue(queue).of("s")
+    for name in ("one", "two"):
+        training_requests.file(request(name))
+    listed = training_requests.queued_items()
+    TrainingRequestQueue(queue).of("s").settle({"one"})
+    # The second settle read the queue before the first one finished the request.
+    monkeypatch.setattr(ScenarioTrainingRequests, "queued_items", lambda requests: listed)
+    training_requests.settle({"one"})
+    waiting = training_requests.get("two")
+    assert (waiting.state, waiting.attempt_count) == ("queued", 0)

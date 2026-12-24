@@ -20,12 +20,11 @@ from reef.core.work.inference import (
     ServeRequest,
     automatic_retry_count,
 )
-from reef.execution.workers import IntervalWorker
+from reef.execution.workers import IntervalWorker, check_grace_seconds
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import clock
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +178,12 @@ class ServedModelsPublisher(IntervalWorker):
         process drain."""
         return
 
+    def drain(self, grace_seconds: float) -> bool:
+        """Return True at once: the publisher takes no item, and it renews the control lease until ``stop``, while the
+        other workers of the process drain."""
+        check_grace_seconds(grace_seconds)
+        return True
+
     def stop(self) -> None:
         """End the thread, wait for each publish that runs, then release the control lease that this instance
         holds."""
@@ -252,7 +257,7 @@ class ServedModelsPublisher(IntervalWorker):
             if desired is None:
                 return
             # The read above can take long.
-            moment = clock(now)
+            moment = self.coordination.work_queue.current_time() if now is None else now
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0

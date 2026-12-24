@@ -220,19 +220,17 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
     assert len(steps.metrics["adaptive_betas"]) == 2
 
 
-def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_class():
-    # A recipe names its algorithm classes, so the recipe's import loads their modules. They load no SDK and no torch.
+def test_a_built_in_objective_resolves_in_a_process_without_the_sdk_and_torch():
+    # Control resolves the objective of a job, and has no SDK and no torch.
     subprocess.run(
         [
             sys.executable,
             "-c",
             (
                 "import sys\n"
-                "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipe = recipe_class_for('tests.support.step_recipe:StepRecipe')\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
-                "algorithm = resolve_objective(recipe.default_parameters('tinker')['trajectory']['objective'])\n"
+                "algorithm = resolve_objective('tttd')\n"
                 "algorithm.validate_scheduling(StepScheduling())\n"
                 "assert type(algorithm).__name__ == 'TttdTinkerAlgorithm'\n"
                 "assert not {'torch', 'ray', 'slime', 'tinker'} & sys.modules.keys()\n"

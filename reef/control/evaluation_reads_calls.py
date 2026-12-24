@@ -9,6 +9,7 @@ from typing import Any
 from reef.control.evaluation_trajectories import (
     StoredCalls,
     attempt_trajectories,
+    conversation_positions,
     iter_attempt_trajectories,
     verifier_trajectory,
 )
@@ -183,15 +184,36 @@ class EvaluationCallReads:
         return StoredCalls(*place, items) if items else ()
 
     def calls_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        caller: Caller = "agent",
+        *,
+        conversations: bool = False,
     ) -> list[dict[str, JsonValue]] | None:
         """The summaries of the kept calls of ``caller`` of rollout ``(task_index, repeat)`` of one evaluation as JSON,
         in attempt and then index order; None when ``scenario`` has no evaluation ``evaluation_id``. It reads no
-        content."""
+        content.
+
+        With ``conversations``, each summary also has ``conversation``: the number of the call's conversation in its
+        attempt, as in ``extra.reef.evaluation`` of the trajectories that Reef stitches from the calls, or null for a
+        call in none, which failed or which a retry replaced. A store that keeps no links needs the content for it."""
         if self.get(scenario, evaluation_id) is None:
             return None
-        calls = rollout_call_metadata(self.call_store(scenario), scenario, evaluation_id, task_index, repeat, caller)
-        return [summary.to_json() for _, summary in calls]
+        place = self.call_store(scenario)
+        calls = rollout_call_metadata(place, scenario, evaluation_id, task_index, repeat, caller)
+        views = [summary.to_json() for _, summary in calls]
+        if conversations and place is not None:
+            stored = StoredCalls(*place, tuple(item for item, _ in calls))
+            for view in views:
+                view["conversation"] = None
+            for groups in conversation_positions(scenario, evaluation_id, stored).values():
+                for conversation, positions in enumerate(groups):
+                    for position in positions:
+                        views[position]["conversation"] = conversation
+        return views
 
     def call_json(
         self,
@@ -216,18 +238,31 @@ class EvaluationCallReads:
         return stored_evaluation_call(item).to_json()
 
     def trajectories_json(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
+        self,
+        scenario: str,
+        evaluation_id: str,
+        task_index: int,
+        repeat: int,
+        caller: Caller = "agent",
+        *,
+        chosen: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]] | None:
         """The trajectories of ``caller`` of each attempt of rollout ``(task_index, repeat)`` of one evaluation, in
         attempt order; None when ``scenario`` has no evaluation ``evaluation_id``. A rollout that the queue does not
         hold has none. The agent's trajectories are stitched from its calls (``attempt_trajectories``). In each
         attempt, the verifier's trajectories are the files that it wrote (``verifier_trajectory``), in name order, and
-        then the trajectories stitched from its calls."""
+        then the trajectories stitched from its calls.
+
+        ``chosen`` is ``(attempt, conversation)``: only the trajectory stitched from the calls of this conversation, or
+        none when the attempt has no such conversation. It reads no other conversation."""
         if self.get(scenario, evaluation_id) is None:
             return None
         item = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
         if item is None:
             return []
+        if chosen is not None:
+            calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, caller, attempt=chosen[0])
+            return list(iter_attempt_trajectories(scenario, evaluation_id, item, calls, caller, chosen=chosen))
         if caller == "agent":
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
         rollout = rollout_of(item)

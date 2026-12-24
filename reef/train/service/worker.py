@@ -18,7 +18,7 @@ What only the component can answer, control asks through the ``training_checks``
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
 - ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null;
-- ``id`` is ``job:<job ID>`` for a job check, so control finds the check of a job in the queue,
+- ``id`` is ``JobCheckPayload.item_id`` for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
   ``metadata["answer_read"]`` is true once control read it.
@@ -75,8 +75,7 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -385,7 +384,7 @@ class TrainingJobWorker(QueueWorker):
             or current.worker_id != self.worker_id
             or (current.created_sequence, current.attempt_count) != (item.created_sequence, item.attempt_count)
             or current.lease_expires_at is None
-            or current.lease_expires_at < time.time()
+            or current.lease_expires_at < self.queue.current_time()
         ):
             raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
 
@@ -510,7 +509,7 @@ class TrainingCheckWorker(QueueWorker):
                 self.backends.forget_scenario(item.scenario)
             return CheckResult(None).to_json()
         asked_at = CheckMetadata.of(item).asked_at
-        if time.time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
+        if self.queue.current_time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
         if isinstance(check, JobCheckPayload):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
@@ -528,10 +527,16 @@ class TrainingCheckWorker(QueueWorker):
 
 
 def discard_ended_content(
-    queue: WorkQueue, backends: ArtifactBackend, *, ended_before: float, give_up_before: float
+    queue: WorkQueue,
+    backends: ArtifactBackend,
+    *,
+    ended_before: float,
+    give_up_before: float,
+    held: Collection[str] = (),
 ) -> tuple[str, ...]:
     """Discard the stored content of every checkpoint of the job items that ended before ``ended_before``
     (seconds), and return the IDs of those items that must stay because their content could not be discarded.
+    ``held`` names the items that stay with their content; the result does not name them.
 
     These are the items that ``WorkMaintenance.delete_final`` deletes next. The names are those that the training worker
     wrote into the item before it stored each checkpoint (``STORED_CONTENT_KEY``), so the content of a checkpoint
@@ -542,7 +547,7 @@ def discard_ended_content(
     """
     kept: list[str] = []
     for item in queue.items(JOBS_QUEUE, states=FINAL_STATES, payload=False):
-        if not item.final or item.ended_at is None or item.ended_at >= ended_before:
+        if not item.final or item.ended_at is None or item.ended_at >= ended_before or item.id in held:
             continue
         names: tuple[str, ...] = ()
         try:

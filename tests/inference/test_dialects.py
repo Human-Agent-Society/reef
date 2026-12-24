@@ -365,10 +365,12 @@ def test_a_refusal_of_the_backend_is_raised_unchanged_after_one_call(path, strea
     "ending",
     [
         ConnectionResetError("reset"),
+        # The read of a stream that went silent for longer than ``stream_idle_timeout_s``.
+        TimeoutError("the provider's stream sent nothing for 0.3 seconds"),
         b'data: {"error": {"message": "engine died"}}\n\n',
         None,
     ],
-    ids=["transport", "error-frame", "no-done"],
+    ids=["transport", "silent", "error-frame", "no-done"],
 )
 def test_a_stream_that_fails_ends_with_an_error_and_without_a_terminal_event(path, ending):
     backend = ChatBackend(frames=[*answer_chunks()[:5], *([] if ending is None else [ending])])
@@ -379,10 +381,11 @@ def test_a_stream_that_fails_ends_with_an_error_and_without_a_terminal_event(pat
 
 
 @BOTH
-def test_a_stream_that_fails_before_its_first_frame_raises_the_backends_error(path):
-    lost = ConnectionResetError("reset")
+# A silent read before the first frame raises TimeoutError, which the model routes answer with 504.
+@pytest.mark.parametrize("lost", [ConnectionResetError("reset"), TimeoutError("silent")], ids=["reset", "silent"])
+def test_a_stream_that_fails_before_its_first_frame_raises_the_backends_error(path, lost):
     backend = ChatBackend(frames=[lost])
-    with pytest.raises(ConnectionResetError) as raised:
+    with pytest.raises(type(lost)) as raised:
         stream(backend, path)
     assert raised.value is lost and backend.closed == 1
 

@@ -12,7 +12,6 @@ from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.recipe.rounds.models import RoundResume
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -64,7 +63,7 @@ def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, st
 
 def open_loop(tmp_path: Path, manifest: bytes):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
     dispatcher.lifecycle.round_loop.stop()
     dispatcher.lifecycle.registry.get_or_create("s")
@@ -111,9 +110,12 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
             dispatcher, RoundTrialResult(None, check, pack_carry({PurePosixPath("/work/notes"): notes}))
         )
         assert first.round == 0 and first.config == {"lr": 1e-5} and first.history == ()
+        assert not loop.woken.is_set()
         loop.step_scenario("s")
         assert activation.served == [("s", candidate, None)]
         assert rounds.current().stage == "decided"
+        # The loop's thread opens the next round now, not after its interval.
+        assert loop.woken.is_set()
 
         # The next round opens with the decided round's summary and its carried files.
         loop.step_scenario("s")

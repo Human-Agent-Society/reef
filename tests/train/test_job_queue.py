@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,7 +30,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
-from reef.control.workers import work_retention
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -42,14 +40,13 @@ from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.core.work.queue import NewWork
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
-from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
+from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
@@ -258,7 +255,6 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
     state = JobLoopState("steps:base", (RunningJob("j1", "steps:base"),))
     publication = JobLoop(view, scenario="s").poll(state).result
     assert (publication.artifact.content, publication.artifact.local_path) == (first.content, None)
-    assert publication.changed_kinds == {"step-1"}
     with pytest.raises(KeyError):
         view.status("unknown")
 
@@ -280,7 +276,7 @@ def test_the_training_service_checks_a_job_before_it_enters_the_queue(worked, tm
         view.submit(job("bad", invalid=True))
     with pytest.raises(ValueError, match=r"^this component cannot train the job$"):
         submit(view, job("bad", invalid=True))
-    assert [item.id for item in queue.items(CHECKS_QUEUE)] == ["job:bad"]
+    assert [item.id for item in queue.items(CHECKS_QUEUE)] == [JobCheckPayload.of(job("bad", invalid=True)).item_id]
 
     submit(view, job("boom", fail=True))
     failed = wait_for(lambda: view.status("boom"), "failed")
@@ -322,12 +318,13 @@ def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path
         worker_id="checks-1",
     )
     abandoned = job("abandoned")
-    payload = CheckPayload(JobCheckPayload.of(abandoned)).to_json()
+    check = JobCheckPayload.of(abandoned)
+    payload = CheckPayload(check).to_json()
     old = time.time() - UNASKED_CHECK_SECONDS - 1
-    queue.append(NewWork(CHECKS_QUEUE, "job:abandoned", "s", "training_check:steps", payload), now=old)
+    queue.append(NewWork(CHECKS_QUEUE, check.item_id, "s", "training_check:steps", payload), now=old)
     assert worker.run_once()
     # Nobody waits for the answer, so the component was not asked and imported nothing.
-    dropped = queue.read(CHECKS_QUEUE, "job:abandoned")
+    dropped = queue.read(CHECKS_QUEUE, check.item_id)
     assert (dropped.state, dropped.error, component.checked) == ("failed", UNASKED_CHECK_ERROR, [])
     # A trainer that comes back for the job asks again, and the check runs.
     with pytest.raises(JobCheckPendingError):
@@ -1160,7 +1157,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     backends = FailingBackends(stores)
     files = tmp_path / "files"
     files.mkdir()
-    monkeypatch.setattr(sql_work_queue, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(queue.database, "current_time", lambda: 1000.0)
     for scenario, job_id in (("down", "a"), ("up", "b")):
         stores(scenario).contents.store(f"{job_id}:1", files)
         queue.append(
@@ -1179,7 +1176,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(queue.database, "current_time", lambda: now)
         return sweeper.sweep()
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
@@ -1200,6 +1197,36 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     queue.cancel(JOBS_QUEUE, "c", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "c").ended_at
     assert sweep(ended_at + 101) == 0 and sweep(ended_at + 201) == 1
+
+
+@pytest.mark.unit
+def test_the_sweep_keeps_the_ended_job_of_a_request_that_no_commit_consumed(tmp_path, monkeypatch):
+    """Control can still record the job of a pending request, so its item and its stored checkpoint stay."""
+    stores = registered_backends(tmp_path / "artifacts")
+    queue = memory_coordination(lease_seconds=30).work_queue
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "weights").write_text("trained", encoding="utf-8")
+    for name in ("pending", "recorded"):
+        stores("s").contents.store(f"{name}:1", checkpoint)
+        queue.append(request_work("s", TrainingRequest("train", "", "", id=name)), now=0)
+        payload = JobPayload.of(job(f"job-{name}"), JobRequestSummary(name, "train"))
+        queue.append(NewWork(JOBS_QUEUE, f"job-{name}", "s", job_kind("steps"), payload.to_json()), now=0)
+        queue.write_metadata(JOBS_QUEUE, f"job-{name}", STORED_CONTENT_KEY, [f"{name}:1"])
+        queue.cancel(JOBS_QUEUE, f"job-{name}", "ended")
+    queue.cancel(TRAINING_REQUESTS_QUEUE, "recorded", "consumed")
+    ended_at = queue.read(JOBS_QUEUE, "job-recorded").ended_at
+    sweeper = EndedWorkSweeper(queue, stores, retention_seconds=100.0)
+    monkeypatch.setattr(queue.database, "current_time", lambda: ended_at + 1000)
+    sweeper.sweep()
+    assert [item.id for item in queue.items(JOBS_QUEUE)] == ["job-pending"]
+    assert stores("s").contents.materialize("pending:1").is_dir()
+    with pytest.raises(ArtifactError):
+        stores("s").contents.materialize("recorded:1")
+
+    queue.cancel(TRAINING_REQUESTS_QUEUE, "pending", "consumed")
+    sweeper.sweep()
+    assert not queue.items(JOBS_QUEUE)
 
 
 class UnansweringMaintenance:

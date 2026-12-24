@@ -220,6 +220,10 @@ class RemoteInferenceServer:
                     group.pins.enabled = True
                     group.pins.layout = start.weight_layout
                     group.pins.drain_timeout_s = start.drain_timeout_s
+                    # SGLang keys its prefix cache by adapter, and its load and unload leave the other adapters alone.
+                    group.pins.changes_adapters_while_serving = (
+                        start.weight_layout == "adapter" and backend_name == "sglang"
+                    )
                 try:
                     await control_call(group, partial(group.start_stack, backend_name, config, num_gpus))
                     self.control.check_owner(request, group)
@@ -230,7 +234,14 @@ class RemoteInferenceServer:
             except BaseException:
                 group.settle_reserved_gpus()
                 raise
-        return web.json_response({"ok": True, "instance": self.instance_id, "request_pinning": pinning})
+        return web.json_response(
+            {
+                "ok": True,
+                "instance": self.instance_id,
+                "request_pinning": pinning,
+                "adapter_loads_while_serving": pinning and group.pins.changes_adapters_while_serving,
+            }
+        )
 
     async def stop_engines(self, request: web.Request) -> web.StreamResponse:
         group = self.control.authorized_group(request)

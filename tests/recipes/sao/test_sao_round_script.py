@@ -1,8 +1,6 @@
 """The round script of the SAO recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
-The script takes the next scored rollouts that are not stale and registers the last call of each. The first test
-checks that its job holds the samples of the job that Reef's built-in SAO classes make
-(``tests/control/recipe/data/sao.recipe.yaml``) on the same records.
+The script takes the next scored rollouts that are not stale and registers the last call of each.
 """
 
 from __future__ import annotations
@@ -11,8 +9,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import yaml
-from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
@@ -23,12 +19,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SAO = REPO_ROOT / "recipes" / "sao"
 RECIPE = SAO / "recipe"
 EXAMPLE = SAO / "examples" / "imo_answerbench"
-BUILT_IN = REPO_ROOT / "tests" / "control" / "recipe" / "data" / "sao.recipe.yaml"
-
-
-def rollouts(samples) -> list[tuple[str, float]]:
-    """The reply and the reward of each sample, sorted."""
-    return sorted((sample.trajectory["steps"][-1]["message"], trajectory_reward(sample)) for sample in samples)
 
 
 def accept_rollout(reef: ServedReef, name: str, score: object, version: str, response: dict = REPLY) -> None:
@@ -40,33 +30,24 @@ def accept_rollout(reef: ServedReef, name: str, score: object, version: str, res
 
 
 @pytest.mark.integration
-def test_a_round_trains_the_samples_that_the_built_in_classes_train(
-    reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_round_trains_each_scored_rollout_with_its_reward_and_the_time_of_its_call(
+    reef: ServedReef, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("REEF_TOKEN", "token")
-    monkeypatch.setenv("SAO_RECIPE_API_URL", "http://172.17.0.1:8900")
-    recipe = yaml.safe_load(BUILT_IN.read_text())
-    recipe["recipe"]["jobs"]["job-samples"] = 3
-    path = tmp_path / "recipe.yaml"
-    path.write_text(yaml.safe_dump(recipe))
-    reference = offline_pipeline(EXAMPLE / "serve.yaml", path)
-    for index, score in enumerate((1.0, 0.0, 0.5)):
-        receipt = reference.call(
-            [{"role": "user", "content": f"Problem {index}?"}], f"Answer {index}.", artifact_id="v1"
-        )
-        reference.report([receipt], score=score)
-    job = reference.next_job()
-    assert job is not None
-
-    for record in reference.records.values():
-        reef.dispatcher.records.accept_record(replace(record, scenario="s"))
+    scores = {"a": 1.0, "b": 0.0, "c": 0.5}
+    for name, score in scores.items():
+        accept_rollout(reef, name, score, "v1")
     run_round(tmp_path, reef, "sao", {"job_samples": 3}, serving_artifact="v1")
-    made = reef.wait_for_job()
-    assert rollouts(made.samples) == rollouts(job.data.samples)
+
+    job = reef.wait_for_job()
+    trained = {sample.trajectory["trajectory_id"]: sample for sample in job.samples}
+    assert {name: trajectory_reward(sample) for name, sample in trained.items()} == {
+        f"i-{name}": score for name, score in scores.items()
+    }
     # The time of each rollout's call, from which sao reports how long a rollout waited.
-    times = [{sample.training["rollout_created_at"] for sample in data} for data in (made.samples, job.data.samples)]
-    assert times[0] == times[1] and None not in times[0]
-    assert len(made.samples) == 3
+    records = reef.dispatcher.lifecycle.registry.require("s").records
+    for name, sample in trained.items():
+        called = records.read("s", name)
+        assert called is not None and sample.training["rollout_created_at"] == called.created_at
 
 
 @pytest.mark.integration

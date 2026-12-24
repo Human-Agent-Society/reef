@@ -94,11 +94,7 @@ class JobData:
         return value
 
     def request_to_dict(self) -> dict[str, Any] | None:
-        """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request.
-
-        A caller that names the data without its samples, such as the identity of a training job
-        (``reef.control.trainers.job_loop.JobLoop.job_id``), reads the request with it and holds no sample.
-        """
+        """The training request as JSON values, as ``to_dict`` holds it under ``request``; None without a request."""
         if self.request is None:
             return None
         return {"id": self.request.id, **self.request.to_json()}

@@ -9,9 +9,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
+from tests.support.harbor_tasks import task_for
 from tests.support.sample_entries import request_entries
 from tests.support.samples import open_sample_store
-from tests.support.task_service_stubs import StandInGenerator, task_for
+from tests.support.task_service_stubs import StandInGenerator
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores

@@ -6,56 +6,25 @@ import asyncio
 import io
 import json
 import tarfile
-from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import IdleMethod, configured_live, evolution_config, harness_recipe
-from tests.support.harness_service import harness_dispatcher, mode_mount
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_service import harness_dispatcher as harness_jobs_dispatcher
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served
 
 from reef.control.api.app import create_app
 from reef.control.operations.tasks import unpack_task_archive
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.loading import load_recipe
-from reef.control.recipe.stages import PipelineSettings
-from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.training import JOBS_QUEUE
-from reef.protocol.training.job_data import JobData
-from reef.samples.base import NoSamples
 from reef.storage.data.item_kinds import task_partition
 from reef.storage.data.queries import ItemFilter
-from reef.train.jobs.base import Jobs
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 GZIP = {**AUTH, "Content-Type": "application/gzip"}
-
-
-class TaskReadingJobData(Jobs):
-    accepts_imported_tasks = True
-
-    @classmethod
-    def from_config(cls, config, *, context, samples, environ):
-        return cls(context, None, None)
-
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
-
-
-class RecordOnlyJobData(TaskReadingJobData):
-    accepts_imported_tasks = False
-
-
-def task_recipe(jobs: type[Jobs] = TaskReadingJobData) -> Recipe:
-    """A recipe that trains nothing, whose jobs class is ``jobs``."""
-    return Recipe(
-        pipeline_stages=PipelineSettings(samples=PluginReference(NoSamples, {}), jobs=PluginReference(jobs, {}))
-    )
 
 
 def tasks_url(split: str | None = "train", scenario: str = "s", **metadata: object) -> str:
@@ -101,7 +70,7 @@ def entry(name: str, kind: bytes = tarfile.REGTYPE, size: int = 1, link: str = "
 
 
 def test_task_items_join_the_split_and_a_retry_changes_nothing(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
         await create_scenario(client)
@@ -137,7 +106,7 @@ def test_task_items_join_the_split_and_a_retry_changes_nothing(tmp_path: Path) -
 
 
 def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_nothing(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
         await create_scenario(client)
@@ -166,9 +135,8 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
     served(dispatcher, check)
 
 
-def test_a_train_use_needs_a_mounted_recipe_that_reads_imported_tasks_or_no_mounted_recipe(tmp_path: Path) -> None:
-    _, live = harness_recipe(tmp_path, IdleMethod())
-    dispatcher = harness_dispatcher(tmp_path, task_recipe(RecordOnlyJobData), live)
+def test_a_scenario_without_a_recipe_takes_train_tasks_and_trains_nothing_on_its_own(tmp_path: Path) -> None:
+    dispatcher = harness_jobs_dispatcher(tmp_path, harness_jobs(tmp_path, IdleMethod())[1])
     benchmarks = "/reef/namespaces/s/scenarios/s/benchmarks"
 
     async def check(client: TestClient) -> None:
@@ -176,68 +144,22 @@ def test_a_train_use_needs_a_mounted_recipe_that_reads_imported_tasks_or_no_moun
         stored = await client.post(tasks_url(None, benchmarks=["practice"]), headers=GZIP, data=archive(tmp_path, "p"))
         assert stored.status == 201, await stored.text()
 
-        # The harness scenario mounts no recipe: the scripts of a recipe run use the tasks, and nothing trains.
+        # The scripts of a recipe run use the tasks, and nothing trains without a request.
         held = await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"})
         assert held.status == 200, await held.text()
         direct = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
         assert direct.status == 201, await direct.text()
-        samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
-        assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
         current = dispatcher.lifecycle.registry.require("s")
-        assert not any(each.trainer.trains for each in current.trainers)
+        samples = dispatcher.storage.sample_store("s", current.store)
+        assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
+        assert [each.trainer.pipeline.context.training_mode for each in current.trainers] == ["manual"]
         assert dispatcher.coordination.work_queue.items(JOBS_QUEUE, scenario="s") == ()
-
-        dispatcher.settings.set_recipe("s", mode_mount("manual"))
-        for refused in (
-            await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "u")),
-            await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"}),
-        ):
-            assert refused.status == 400
-            assert "does not train on imported tasks" in await refused.text()
-        assert dispatcher.data.store.read("s", "u") is None
-        # Artifact evaluations run the eval split, so it takes tasks whatever the recipe trains on.
-        evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "u"))
-        assert evaluated.status == 201
-
-    served(dispatcher, check)
-
-
-OFFLINE_STAGE = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTaskJobData"}}}
-
-
-@pytest.mark.parametrize(
-    ("pipeline", "published"),
-    [(OFFLINE_STAGE, ["task-a"]), ({}, [])],
-    ids=["offline-runs", "traces-only"],
-)
-def test_a_harness_scenario_takes_a_train_upload_when_its_stage_trains_imported_tasks(
-    tmp_path: Path, pipeline: dict, published: list[str]
-) -> None:
-    """Only the offline stage trains imported tasks, so only it takes a train upload when the scenario mounts the
-    recipe, even when the evaluation reads the imported eval split. An eval upload is open to every recipe, because an evaluation runs it.
-    """
-    evaluation = {"tasks": [], "imported_tasks": True}
-    config = {**evolution_config(evaluation=evaluation, state_dir=str(tmp_path / "state")), **pipeline}
-    # In manual mode no train task starts a step while the test runs.
-    recipe = load_recipe(HarnessEvolutionRecipe, config, {})
-    dispatcher = harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), configured_live(recipe))
-
-    async def check(client: TestClient) -> None:
-        await create_scenario(client)
-        dispatcher.settings.set_recipe("s", mode_mount("manual"))
-        response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "task-a"))
-        assert response.status == (201 if published else 400), await response.text()
-        held_out = archive(tmp_path, "held-out", port=9100)
-        assert (await client.post(tasks_url("eval"), headers=GZIP, data=held_out)).status == 201
-        samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
-        assert [task.sample_id for task in samples.imported_tasks(split="train")] == published
-        assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["held-out"]
 
     served(dispatcher, check)
 
 
 def test_an_invalid_task_create_is_refused_and_stores_nothing(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
     good = archive(tmp_path, "task-a")
 
     async def check(client: TestClient) -> None:
@@ -275,7 +197,7 @@ def test_an_invalid_task_create_is_refused_and_stores_nothing(tmp_path: Path) ->
 def test_a_body_over_the_archive_setting_is_refused_and_a_task_over_a_file_limit_is_not_unpacked(
     tmp_path: Path, monkeypatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
     monkeypatch.setattr("reef.storage.data.local_tasks.MAX_TASK_DIRECTORY_ENTRIES", 2)
 
     async def run() -> None:
@@ -343,7 +265,7 @@ def test_an_archive_is_refused_before_more_than_its_limit_unpacks(tmp_path: Path
 
 
 def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
     digests = {
         name: stored_task(dispatcher, tmp_path, name, port) for name, port in (("task-b", 9000), ("task-a", 9001))
     }
@@ -398,7 +320,7 @@ def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store
 
 
 def test_a_task_items_files_are_replaced_by_reference_to_the_files_in_the_task_file_store(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe())
+    dispatcher = dispatcher_for(tmp_path)
     created, replaced, other = (
         stored_task(dispatcher, tmp_path, name, port)
         for name, port in (("task-a", 9000), ("task-a", 9001), ("task-b", 9002))

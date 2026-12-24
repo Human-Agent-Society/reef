@@ -22,10 +22,10 @@ from tests.support.harness_jobs import (
     build_harness_backend,
     changed_rules,
     harness_backend,
-    harness_recipe,
+    harness_jobs,
     head_of,
     marker_score,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 from tests.support.trajectories import recorded_trajectory
@@ -239,7 +239,6 @@ def test_the_workspace_holds_the_head_the_material_and_the_step_record(tmp_path:
         "format": "text",
         "renders": "plugin/rules.md",
         "holds": "the instructions that Reef's extension adds to pi's system prompt in every session",
-        "review": False,
     }
     job_dir = Path(result.metrics["step_record"])
     assert job_dir == (tmp_path / "harness" / "demo" / "harness" / "steps" / "1").resolve()
@@ -304,9 +303,9 @@ def test_a_refused_evaluate_call_adds_no_candidate(
             refusals.append(f"{type(exc).__name__}: {exc}")
         return
 
-    recipe, live = harness_recipe(tmp_path, step, max_runs_per_step=1, evaluation={} if scored else {"policy": "none"})
-    recipe, live = (recipe, live) if scored else rebuilt_recipe(recipe, live, scorer=None)
-    backend = build_harness_backend(recipe, live, "demo")
+    jobs, live = harness_jobs(tmp_path, step, max_runs_per_step=1, evaluation={} if scored else {"policy": "none"})
+    live = live if scored else rebuilt_live(live, jobs.settings, scorer=None)
+    backend = build_harness_backend(jobs, live, "demo")
     result = backend_step(backend, data(1), HarnessState().to_json())
     assert len(refusals) == 1 and refusals[0].startswith(refusal)
     # The history holds the head alone, and no run completed.
@@ -448,9 +447,9 @@ def test_task_runs_use_the_components_state_directory_unless_the_worker_is_remot
         raise harness_runner.TaskRunError("stand-in")
 
     monkeypatch.setattr(harness_runner, "run_harbor_task", fake_run)
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: MARKER)
+    jobs, live = harness_jobs(tmp_path, lambda workspace, services: MARKER)
     settings = ExecutorSettings(backend=backend_name)
-    backend = build_harness_backend(*rebuilt_recipe(recipe, live, worker_executor=settings))
+    backend = build_harness_backend(jobs, rebuilt_live(live, jobs.settings, worker_executor=settings))
     try:
         assert backend.evaluator is not None
         # The pool starts no worker here, so the test makes the worker of a slot from its spec.

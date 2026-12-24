@@ -8,7 +8,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference import wait_for_inference
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.serving import wait_for_serving
@@ -18,7 +17,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
@@ -134,7 +132,6 @@ def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> Non
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name="qwen")),
             ).start()
         ) as dispatcher:
             scenario = dispatcher.lifecycle.registry.get_or_create("math")
@@ -161,7 +158,6 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name="sft")),
             ).start()
         ) as dispatcher:
             dispatcher.lifecycle.registry.get_or_create("roleplay")

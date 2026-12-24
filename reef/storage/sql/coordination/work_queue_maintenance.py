@@ -10,7 +10,7 @@ from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, up
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
-from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, clock
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
 from reef.storage.sql.tables import batches
@@ -43,42 +43,46 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
 
     def has_expired(self, *, now: float | None = None) -> bool:
         """Whether at least one held work item's lease has expired, checked without acquiring ``WORK_SEQUENCE``."""
+        moment = self.database.moment(now)
         with self.database.read() as connection:
-            return connection.execute(self.any_expired, {"look_moment": clock(now)}).first() is not None
+            return connection.execute(self.any_expired, {"look_moment": moment}).first() is not None
 
     @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
         """Recover expired leases, optionally bounding the transaction for a REST response."""
         if limit is not None and limit < 1:
             raise ValueError("the recovery limit must be positive")
-        moment = clock(now)
+        moment = self.database.moment(now)
         # As in ``take``: no write lock when no lease expired.
         with self.database.read() as connection:
             if connection.execute(self.any_expired, {"look_moment": moment}).first() is None:
                 return ()
-        query = select(self.table).where(
-            self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
-        )
-        if limit is not None:
-            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
-        if self.database.locks_rows:
-            query = query.with_for_update(skip_locked=True)
-        requeue_item = (
-            update(self.table)
-            .where(
-                self.table.c.queue == bindparam("expired_queue"), self.table.c.item_id == bindparam("expired_item_id")
-            )
-            .values(
-                changed_sequence=bindparam("requeue_sequence"),
-                changed_at=moment,
-                state=bindparam("next_state"),
-                error=LEASE_EXPIRED_ERROR,
-                worker_id=None,
-                lease_expires_at=None,
-                ended_at=bindparam("end_time"),
-            )
-        )
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            # The estimate of the time can have changed while this call waited for the counter.
+            moment = self.database.moment(now)
+            query = select(self.table).where(
+                self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
+            )
+            if limit is not None:
+                query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
+            if self.database.locks_rows:
+                query = query.with_for_update(skip_locked=True)
+            requeue_item = (
+                update(self.table)
+                .where(
+                    self.table.c.queue == bindparam("expired_queue"),
+                    self.table.c.item_id == bindparam("expired_item_id"),
+                )
+                .values(
+                    changed_sequence=bindparam("requeue_sequence"),
+                    changed_at=moment,
+                    state=bindparam("next_state"),
+                    error=LEASE_EXPIRED_ERROR,
+                    worker_id=None,
+                    lease_expires_at=None,
+                    ended_at=bindparam("end_time"),
+                )
+            )
             changed = []
             for row in connection.execute(query).mappings().all():
                 item = item_from_row(row)

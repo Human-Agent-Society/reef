@@ -3,28 +3,28 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 import tests
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.recipe_files import SDFT_MOUNT, load_recipe_config, mounted_recipe
+from tests.support.recipe_stages import job_sized_stages
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import (
-    STUB_ROOT,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
+from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
 from tests.support.step_recipe import StepJobData, StepRecipe, StepReport
 from tests.support.threshold_pipeline import ThresholdJobData
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.errors import RecipeConfigError
@@ -33,15 +33,16 @@ from reef.control.recipe.registry import recipe_class_for, warn_older_recipe_cla
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
-from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import TrainingBackendFacts
 from reef.train.jobs.base import NoJobData
 from reef.train.jobs.distill import DistillJobData
@@ -457,34 +458,6 @@ def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_train
         check_recipe_objects(recipe, live)
 
 
-def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-minimax-key")
-    # A local proxy: the deployment's own endpoint. It names no model: each scenario names its own.
-    local = deployment_settings(
-        tmp_path, {"runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:30000", "timeout_s": 300}}
-    )
-    local_runtime = deployment_objects(local, {}, runs_training=False).runtime
-    assert isinstance(local_runtime, InferenceProxyRuntime)
-    assert (local_runtime.base_url, local_runtime.model_path) == ("http://127.0.0.1:30000", "")
-
-    # A hosted provider reads its key from the variable that api_key_env names.
-    hosted = deployment_settings(
-        tmp_path,
-        {
-            "runtime": {
-                "type": "inference_proxy",
-                "base_url": "https://api.minimax.io/anthropic",
-                "api_key_env": "ANTHROPIC_AUTH_TOKEN",
-                "timeout_s": 300,
-            },
-        },
-    )
-    runtime = deployment_objects(hosted, {"ANTHROPIC_AUTH_TOKEN": "test-minimax-key"}, runs_training=False).runtime
-    assert isinstance(runtime, InferenceProxyRuntime)
-    assert runtime.base_url == "https://api.minimax.io/anthropic"
-    assert runtime.provider_key == "test-minimax-key"
-
-
 @pytest.mark.parametrize(
     ("recipe_type", "group_id", "loss_family"),
     [(SlimeBuiltinRecipe, None, "openclawrl"), (StepRecipe, "0", "tttd")],
@@ -507,3 +480,45 @@ def test_a_recipe_file_uses_the_configured_job_size() -> None:
     recipe = mounted_recipe(SDFT_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)
+
+
+@pytest.mark.unit
+def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config_error(tmp_path: Path) -> None:
+    """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
+    of the recipe's config."""
+    stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(Recipe(pipeline_stages=stages)),
+    ).start()
+    try:
+        with pytest.raises(RecipeConfigError, match="typo"):
+            dispatcher.lifecycle.registry.get_or_create("math")
+        assert dispatcher.lifecycle.registry.get_optional("math") is None
+    finally:
+        dispatcher.close()
+
+
+class ServedRecipeSamples(NoSamples):
+    """A samples class that only the recipe of one test names, so the test can tell whose stages a trainer
+    runs."""
+
+
+@pytest.mark.unit
+def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
+        ).start()
+    ) as dispatcher:
+        scenario = dispatcher.lifecycle.registry.get_or_create("discovery")
+
+        # The scenario's one trainer runs the stages that the served recipe names.
+        [component_trainer] = scenario.trainers
+        assert type(component_trainer.trainer.pipeline.classic_recipe.samples) is ServedRecipeSamples

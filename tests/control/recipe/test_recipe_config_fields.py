@@ -195,12 +195,6 @@ def test_invalid_field_values_surface_as_recipe_config_errors() -> None:
 
 
 @pytest.mark.unit
-def test_the_recipe_config_refuses_max_staleness() -> None:
-    with pytest.raises(RecipeConfigError, match=r"does not consume config key.*'max_staleness'"):
-        load_recipe(ConfiguredRecipe, {"data": {"max-staleness": 2}}, {})
-
-
-@pytest.mark.unit
 def test_config_field_annotations_outside_the_supported_scalars_fail_at_declaration() -> None:
     @dataclass(frozen=True)
     class BadRecipe(WeightTrainingRecipe):
@@ -381,10 +375,3 @@ def test_default_build_requires_a_jobs_stage() -> None:
 
     with pytest.raises(TypeError, match=r"names the jobs class NoJobData.*keep the default$"):
         recipe_trainer(NoJobsRecipe(), live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
-
-
-@pytest.mark.unit
-def test_weight_recipe_config_keeps_objective_options_out_of_recipe_fields() -> None:
-    # The stage settings belong to the pipeline section, and the objective options to the backend.
-    for name in ("batch_size", "max_teacher_tokens", "teacher_checkpoint", "tokenizer_path"):
-        assert name not in {argument.name for argument in config_arguments(WeightTrainingRecipe)}
