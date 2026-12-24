@@ -272,6 +272,8 @@ def aggregate_sse_text(body: str) -> str | None:
     text = StreamedText()
     for event in stream_events([body.encode()]):
         text.add(event)
+        if text.has_tool_use:
+            return None
     return text.text
 
 
