@@ -648,7 +648,8 @@ def test_bulk_cancellation_sends_one_request_for_each_store_batch():
 
     item_ids = [f"job-{index}" for index in range(IN_LIST_SIZE + 1)]
     with remote_queue(respond) as queue:
-        assert queue.cancel_items("jobs", item_ids, "scenario removed") == IN_LIST_SIZE + 1
+        # A repeated ID goes in no second request, where a retry since the first one would make it open again.
+        assert queue.cancel_items("jobs", [*item_ids, "job-0"], "scenario removed") == IN_LIST_SIZE + 1
         assert queue.cancel_items("jobs", [], "scenario removed") == 0
     # The service cancels a request in one transaction, so a request holds the change counter for one batch only.
     assert batches == [item_ids[:IN_LIST_SIZE], item_ids[IN_LIST_SIZE:]]

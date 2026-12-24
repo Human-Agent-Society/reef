@@ -604,7 +604,7 @@ class RemoteWorkQueue(WorkQueue):
                     },
                 )
             )
-            for batch in batches(item_ids)
+            for batch in batches(dict.fromkeys(item_ids))
         )
 
     def relabel_failed(
