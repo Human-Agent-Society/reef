@@ -366,11 +366,12 @@ class DockerComposeRuntime(ContainerRuntime):
     def inspect_socket_path(self) -> Path | None:
         """The Docker daemon socket that the CLI uses, or None when inspection must run the CLI.
 
-        A replaced ``run``, on the instance or on a class, keeps inspection on ``run``. A Docker context that
+        A replaced ``run``, on the instance or on a class, or a Docker command other than ``docker``, keeps
+        inspection on ``run``: that command can reach another daemon. A Docker context that
         ``DOCKER_CONTEXT`` selects, or without ``DOCKER_HOST`` the current context of the CLI configuration, can
         name another daemon, so inspection then also runs the CLI, as mutations do.
         """
-        if type(self).run is not CLI_RUN or "run" in self.__dict__:
+        if type(self).run is not CLI_RUN or "run" in self.__dict__ or self.docker_command != "docker":
             return None
         if os.environ.get("DOCKER_CONTEXT") or self.compose_environment.get("DOCKER_CONTEXT"):
             return None

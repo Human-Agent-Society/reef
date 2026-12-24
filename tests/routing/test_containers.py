@@ -1228,6 +1228,10 @@ def test_inspect_runs_the_cli_for_a_replaced_run_or_a_selected_docker_context(
         assert runtime.inspect_socket_path() == socket_path
         patched.setattr(DockerComposeRuntime, "run", lambda *args, **kwargs: "")
         assert runtime.inspect_socket_path() is None
+    # A wrapper command can reach another daemon than ``DOCKER_HOST`` names.
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+    assert DockerComposeRuntime("/usr/local/bin/docker-wrapper").inspect_socket_path() is None
+    monkeypatch.delenv("DOCKER_HOST")
     # ``docker context use`` writes the current context to the CLI configuration, not to the environment.
     (config_directory / "config.json").write_text(json.dumps({"currentContext": "colima"}))
     assert runtime.inspect_socket_path() is None

@@ -25,6 +25,8 @@ class _StubRun:
         self.summary: dict[str, object] = {}
         self.artifacts: list[object] = []
         self.finished = False
+        # The order of artifact logging and finishing, which a test of close reads.
+        self.calls: list[str] = []
         # An offline run has no page yet; an online run gives its page.
         self.url: str | None = None
 
@@ -37,9 +39,11 @@ class _StubRun:
         self.logged.append((dict(metrics), step))
 
     def log_artifact(self, artifact) -> None:
+        self.calls.append("log_artifact")
         self.artifacts.append(artifact)
 
     def finish(self) -> None:
+        self.calls.append("finish")
         self.finished = True
 
 
@@ -787,6 +791,8 @@ def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_lock
     assert not closer.is_alive()
     assert client.runs[0].finished
     assert len(client.runs[0].artifacts) == 1
+    # close drains the upload before it finishes the run, whenever the closer thread runs.
+    assert client.runs[0].calls == ["log_artifact", "finish"]
 
     # Idle run and scenario locks are reclaimed once unreferenced.
     lock_ref = tracker._run_lock("ephemeral-run")
