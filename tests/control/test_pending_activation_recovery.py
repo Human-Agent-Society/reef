@@ -340,7 +340,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
 
 
 def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_returns_updated_items(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
@@ -359,7 +359,8 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     monkeypatch.setattr(dispatcher.lifecycle.registry, "require", tracked_require)
     results = assemble_evaluations(dispatcher).results
     results.fail_stopped()
-    assert loaded_calls == []
+    # A scan that failed loads nothing either, and only the log tells.
+    assert loaded_calls == [] and "could not fail the stopped evaluations" not in caplog.text
 
     dispatcher.lifecycle.create_scenario("active")
     item_id = rollout_item_id("e-wait", 0, 0)

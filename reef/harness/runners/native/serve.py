@@ -554,7 +554,10 @@ class Server(ServeState, ArtifactUpdateListener):
         except (ServeError, ArtifactClientError) as exc:
             self._log_mount_failure(pending.artifact_id, pending.source, exc)
             if isinstance(exc, ArtifactClientError) and exc.timed_out and pending.artifact_id is not None:
-                self._watch.forget(pending.artifact_id)
+                # A newer mount can land during the fetch, which holds no turn lock. The next poll must not undo it.
+                with self._state_lock:
+                    if pending.generation > self._mounted_generation:
+                        self._watch.forget(pending.artifact_id)
             return {"mounted": False, **pending.identity, "error": str(exc)}
         return manifest, tree
 

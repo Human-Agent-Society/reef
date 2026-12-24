@@ -1114,6 +1114,34 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_
         assert server.artifact_id == "r1"
 
 
+def test_a_fetch_that_times_out_after_a_newer_mount_landed_does_not_undo_that_mount(
+    tmp_path: Path, reef: FakeReef
+) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
+        wait_until(lambda: server._watch._announced == "r1")
+        reef.publish("r2", {**RULES, **tool_files("shout")})
+        fetching, landed = threading.Event(), threading.Event()
+        fetch = server.client.fetch
+
+        def slow_first_fetch(artifact_id: Any) -> Any:
+            if artifact_id == "r2" and not fetching.is_set():
+                fetching.set()
+                assert landed.wait(5.0)
+                raise ArtifactClientError("timed out", timed_out=True)
+            return fetch(artifact_id)
+
+        server.client.fetch = slow_first_fetch  # type: ignore[method-assign]
+        watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
+        watch.start()
+        assert fetching.wait(5.0)
+        assert server.mount("r1")["mounted"] is True
+        landed.set()
+        watch.join(5.0)
+        server._watch._consider("r2", "poll")
+        assert server.artifact_id == "r1"
+
+
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})
