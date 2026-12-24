@@ -10,6 +10,7 @@ from reef.inference.chat_streaming import (
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
     sse_failure,
+    sse_frame,
     stream_error_frame,
 )
 
@@ -145,3 +146,19 @@ def test_load_litellm_caches_loaded_module(monkeypatch) -> None:
     first = dialects_module.load_litellm()
     second = dialects_module.load_litellm()
     assert first is second and first == (fake_litellm, marker)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("event", "compact", "expected"),
+    [
+        (None, False, b'data: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        (None, True, b'data: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+        ("delta", False, b'event: delta\ndata: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        ("delta", True, b'event: delta\ndata: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+    ],
+)
+def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
+    event: str | None, compact: bool, expected: bytes
+) -> None:
+    assert sse_frame({"a": [1, "\u00e9"], "b": None}, event=event, compact=compact) == expected

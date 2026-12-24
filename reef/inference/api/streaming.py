@@ -12,7 +12,13 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import is_error_event, is_terminal_sse_payload, parse_sse_payload, payload_failure
+from reef.inference.chat_streaming import (
+    is_error_event,
+    is_terminal_sse_payload,
+    parse_sse_payload,
+    payload_failure,
+    sse_frame,
+)
 from reef.inference.types import InferenceStream
 
 UNSET_AGGREGATED_TEXT = object()
@@ -82,8 +88,7 @@ def _rewritten_sse_frame(frame: bytes, payload: dict[str, Any]) -> bytes:
     head = [line for line in lines if not line.startswith("data:")]
     while head and not head[-1]:
         head.pop()
-    data = f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
-    return ("\n".join([*head, data]) + "\n\n").encode()
+    return "".join(f"{line}\n" for line in head).encode() + sse_frame(payload, compact=True)
 
 
 def receipt_sse_events(
@@ -104,7 +109,7 @@ def receipt_sse_events(
     if path == "/v1/chat/completions":
         base = {"object": "chat.completion.chunk", **chat_identity}
         metadata = {**base, "choices": [], "reef": reef}
-        return (f"data: {json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(), terminal)
+        return (sse_frame(metadata, compact=True), terminal)
 
     if path == "/v1/messages":
         try:
@@ -114,10 +119,7 @@ def receipt_sse_events(
         if not isinstance(payload, dict):
             payload = {"type": "message_stop"}
         payload["reef"] = reef
-        return (
-            b"event: message_stop\n"
-            + f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(),
-        )
+        return (sse_frame(payload, event="message_stop", compact=True),)
 
     if path == "/v1/responses":
         try:
@@ -127,10 +129,7 @@ def receipt_sse_events(
         if not isinstance(payload, dict):
             return (terminal,)
         payload["reef"] = reef
-        return (
-            f"event: {payload.get('type')}\n".encode()
-            + f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(),
-        )
+        return (sse_frame(payload, event=str(payload.get("type")), compact=True),)
 
     return (terminal,)
 

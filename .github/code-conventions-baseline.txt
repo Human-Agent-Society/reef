@@ -471,7 +471,7 @@ underscore-name|reef/harness/runs/model_binding.py|2
 underscore-name|reef/harness/runs/trajectory.py|1
 underscore-name|reef/inference/api/streaming.py|1
 underscore-name|reef/inference/chat.py|22
-underscore-name|reef/inference/chat_streaming.py|21
+underscore-name|reef/inference/chat_streaming.py|20
 underscore-name|reef/inference/contracts.py|2
 underscore-name|reef/inference/engines/control.py|18
 underscore-name|reef/inference/engines/recovery.py|1

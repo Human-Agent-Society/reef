@@ -138,14 +138,21 @@ async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[st
         yield decode_event(payload)
 
 
-def _sse_data(event: Mapping[str, Any]) -> bytes:
-    """One OpenAI-style SSE frame: a bare ``data:`` line."""
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+def sse_frame(data: object, *, event: str | None = None, compact: bool = False) -> bytes:
+    """One Server-Sent Events frame: an ``event:`` line when ``event`` is given, one ``data:`` line with ``data`` as
+    JSON, and the empty line that ends the frame.
+
+    ``compact`` writes the JSON without a space after each separator. A caller keeps the form that its frames had:
+    clients and records hold these bytes.
+    """
+    name = "" if event is None else f"event: {event}\n"
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":") if compact else None)
+    return f"{name}data: {encoded}\n\n".encode()
 
 
 def _sse_event(event: Mapping[str, Any]) -> bytes:
     """One Anthropic-style SSE frame: the event type names the payload's ``type``."""
-    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+    return sse_frame(event, event=event["type"])
 
 
 def stream_error_frame(path: str, message: str) -> bytes:
@@ -156,7 +163,7 @@ def stream_error_frame(path: str, message: str) -> bytes:
     """
     if path == "/v1/messages":
         return _sse_event({"type": "error", "error": {"type": "api_error", "message": message}})
-    return _sse_data({"error": {"type": "server_error", "message": message}})
+    return sse_frame({"error": {"type": "server_error", "message": message}})
 
 
 def _new_call_id() -> str:
@@ -295,7 +302,7 @@ class _OpenAIChunkWriter(_StreamWriter):
     def _chunk(self, delta: Mapping[str, Any], **choice_fields: Any) -> bytes:
         finish_reason = choice_fields.pop("finish_reason", None)
         choice = {"index": 0, "delta": delta, "finish_reason": finish_reason, **choice_fields}
-        return _sse_data({**self._common, "choices": [choice]})
+        return sse_frame({**self._common, "choices": [choice]})
 
     def start(self) -> list[bytes]:
         return [self._chunk({"role": "assistant"})]
@@ -326,9 +333,9 @@ class _OpenAIChunkWriter(_StreamWriter):
         if "token_ids" in choice:
             closing["token_ids"] = choice["token_ids"]
         prompt = {"prompt_token_ids": response["prompt_token_ids"]} if "prompt_token_ids" in response else {}
-        frames = [_sse_data({**self._common, **prompt, "choices": [closing]})]
+        frames = [sse_frame({**self._common, **prompt, "choices": [closing]})]
         if self.include_usage:
-            frames.append(_sse_data({**self._common, "choices": [], "usage": response["usage"]}))
+            frames.append(sse_frame({**self._common, "choices": [], "usage": response["usage"]}))
         frames.append(b"data: [DONE]\n\n")
         return frames
 
@@ -606,6 +613,7 @@ __all__ = [
     "is_terminal_sse_payload",
     "parse_sse_payload",
     "remaining_tool_arguments",
+    "sse_frame",
     "sse_json_events",
     "stream_error_frame",
     "without_json_whitespace",
