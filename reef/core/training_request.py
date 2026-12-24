@@ -214,6 +214,12 @@ class TrainingRequest(LearningRequest, Message):
         }
         return {sample_id: count for sample_id, count in counts.items() if count > 1}
 
+    @property
+    def trained_count(self) -> int:
+        """The number of rows of a job that trains every named sample, each as often as the request asks."""
+        repeats = self.repeated_samples
+        return sum(repeats.get(sample_id, 1) for sample_id in self.samples)
+
     @classmethod
     def from_command(cls, body: Mapping[str, Any], *, request_id: str = "") -> tuple[Self, tuple[TrainingSource, ...]]:
         """Parse a public or recipe command. Only persisted messages can contain resolved input IDs."""

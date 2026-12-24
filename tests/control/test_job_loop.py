@@ -147,6 +147,24 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
 
 
 @pytest.mark.unit
+def test_a_request_names_one_job_whatever_changes_between_two_submissions(component):
+    loop = loop_with(component)
+    state = JobLoopState("fake:base")
+
+    def job_id(request_id: str, state: JobLoopState, name: str = "one", parameters=PARAMETERS) -> str:
+        request = TrainingRequest("prefer tests", "session-1", "artifact-1", id=request_id)
+        return loop.job_id(state, state.start, replace(batch(name), request=request), parameters)
+
+    first = job_id("r1", state)
+    assert first == job_id("r1", JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED))
+    assert first == job_id("r1", JobLoopState("fake:other"), "two", {"learning_rate": 0.5})
+    assert first != job_id("r2", state)
+    beside = JobLoop(component, scenario=loop.scenario, scenario_component="harness")
+    request = TrainingRequest("prefer tests", "session-1", "artifact-1", id="r1")
+    assert first != beside.job_id(state, "fake:base", replace(batch(), request=request), PARAMETERS)
+
+
+@pytest.mark.unit
 def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
     """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
     names the job. So the identity hashes the rows' key, and no string of the rows is ever built."""

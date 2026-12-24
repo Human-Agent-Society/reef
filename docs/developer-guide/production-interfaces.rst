@@ -676,6 +676,11 @@ process: the subclass names only its factory.
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+   * - ``TrainingComponent.accepted_job(job_id)``
+     - No
+     - Before control's trainer submits a job
+     - The ``JobPayload`` of the job that the component accepted under this ID, or ``None``. Control's queue implements
+       it, so the component of a backend keeps the default, ``None``
    * - ``TrainingComponent.run_scope``
      - No
      - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run
@@ -755,7 +760,7 @@ The arguments and results:
      - Meaning
    * - ``job_id``
      - ``str``
-     - The ID. A retry of the same job has the same one.
+     - The ID. A retry of the same job has the same one. A training request has one job ID for each component
    * - ``backend``
      - ``str``
      - The name of the backend
@@ -820,6 +825,11 @@ A finished job without checkpoints makes no version.
    * - ``submit``
      - ``RuntimeError``
      - The component is closed
+   * - ``submit``
+     - Any other error
+     - The component may have the job or not, so the caller submits the same job again. Control's trainer does so for
+       10 minutes after the first error, and then fails the training request. The training worker, which gives a
+       queued job to the backend's component, does not use this time: the error ends its attempt at the job.
    * - ``status``
      - ``KeyError``
      - The component never got this job

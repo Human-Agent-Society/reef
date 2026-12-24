@@ -28,8 +28,9 @@ from reef.artifact.artifact import Artifact
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
-from reef.core.work.jobs import job_id_for
+from reef.core.work.jobs import job_id_for, request_job_id
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore
@@ -54,10 +55,11 @@ class RunningJob:
     Values: ``job_id`` is the job's non-empty ID. ``start`` is the non-empty start that the job trains from, as the
     training component reads it. ``checkpoints_handled`` is the number of its saved checkpoints that the trainer
     committed, a non-negative int. ``train_from`` is the non-empty ID of the artifact that the job's request named as
-    its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job
-    with its own start whose checkpoints never activate automatically. ``cancelled`` is true for a job that continued
-    the training start before the start changed (``JobLoop.started_from``): control cancelled it at the component,
-    publishes none of its checkpoints any more, and commits its end as failed once the component reports it ended.
+    its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job with its
+    own start whose checkpoints never activate automatically. ``cancelled`` is true for a job that continued the
+    training start before the start changed (``JobLoop.started_from``, ``JobLoop.submit``): control cancelled it at the
+    component, publishes none of its checkpoints any more, and commits its end as failed once the component reports it
+    ended.
     Purpose: ``JobLoop`` makes the value; ``JobLoopState`` holds it.
     """
 
@@ -189,10 +191,13 @@ class JobCommit:
     """One commit that a job loop gives its trainer.
 
     Values: ``result`` is the ``TrainingCommit`` whose ``state`` is the next ``JobLoopState`` as a dict.
+    ``trains_whole_request`` is true for a submission that recorded a job with other rows than the data that the
+    trainer reserved: the job trains every sample that its request names, so the commit consumes all of them.
     Purpose: ``JobLoop.submit``, ``poll``, ``publish`` and ``end`` make it; the trainer commits ``result``.
     """
 
     result: TrainingCommit
+    trains_whole_request: bool = False
 
 
 class JobLoop:
@@ -270,34 +275,37 @@ class JobLoop:
         start: str,
         data: JobData,
         parameters: Mapping[str, Any],
-        directory: JobDataRef | None = None,
+        rows_key: str | None = None,
     ) -> str:
-        """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the job's ordinal
-        (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
-        parameters that the recipe and the request give.
+        """The ID of the job that ``state``'s trainer submits next.
 
-        The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the hash, although ``submit``
-        sends them with the job: a change of the deployment's defaults must not make a resubmission a second job.
+        The job of a request is named by the backend, the scenario, the component and the request's ID alone
+        (``request_job_id``). A request has one job for each component, whatever changed between two submissions, so a
+        repeated submission finds the job that the component accepted before.
 
-        Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
-        differ, or they run at the same time for two requests. A resubmission after the service restarts names the
-        same job, so the component does not run it twice.
+        The ID of an automatic job is a hash of the scenario, the start, the key of the data's rows, the parameters
+        that the recipe gives, and the job's ordinal (``state.finished_jobs``). Two automatic jobs of one trainer never
+        share an ID, even with the same data from the same start, and a repeated submission names the same job, also
+        after the service restarts. The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the
+        hash, although ``submit`` sends them with the job: a change of the deployment's defaults must not make a
+        resubmission a second job.
 
-        ``job_data_key`` stands for the rows: it is their content hash, so data with equal rows keeps one ID. It
-        reads one row at a time, and the rows themselves never enter the hashed string. A request can name tens of
-        thousands of trajectories, whose content is gigabytes, and this runs in the control process.
-
-        ``directory`` is the job data directory that the pipeline wrote for ``data``, for data that names written
-        samples and holds none. Its key is the key of those rows, so the ID means the same.
+        ``rows_key`` is the ``job_data_key`` of ``data``, or None to compute it. It stands for the rows: it is their
+        content hash, so data with equal rows keeps one ID. It reads one row at a time, and the rows themselves never
+        enter the hashed string: their content can be gigabytes, and this runs in the control process.
         """
+        backend = self.component.facts.name
+        if data.request is not None:
+            return request_job_id(backend, self.scenario, self.scenario_component, data.request.id)
         # The data's number is process-local, so the key of its rows names the data.
         identity = {
             "scenario": self.scenario,
             "job": state.finished_jobs,
-            "samples": job_data_key(data) if directory is None else directory.key,
-            "request": data.request_to_dict(),
+            "samples": job_data_key(data) if rows_key is None else rows_key,
+            # An automatic job has no request. The key stays, so that the IDs of the queued jobs stay the same.
+            "request": None,
         }
-        return job_id_for(self.component.facts.name, start, identity, parameters)
+        return job_id_for(backend, start, identity, parameters)
 
     def accepts_job(self, state: JobLoopState, *, continues: bool) -> bool:
         """Whether ``submit`` takes one more job now; ``continues`` is whether the job continues the training start.
@@ -325,17 +333,26 @@ class JobLoop:
 
         A job whose request names a start gives the artifact's ID as ``train_from`` and what the component imported
         of it as ``start``. Any other job gives neither, and continues ``state.start``. The job runs under
-        ``job_id``. ``parameters``
-        is the mapping that the pipeline's jobs class gives for
-        ``data``, which encodes as JSON; the job trains with the component's own defaults of the data's kind under
-        them (``TrainingBackendFacts.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
+        ``job_id``. ``parameters`` is the mapping that the pipeline's jobs class gives for ``data``, which encodes as
+        JSON; the job trains with the component's own defaults of the data's kind under them
+        (``TrainingBackendFacts.job_defaults``). The loop writes ``data`` as the job's data directory first, or takes
         ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
-        artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
-        when ``accepts_job`` is false, and when the component refuses the job. Raise ``ReefError`` when another
-        scenario holds the process's training (``bind_training``): the job is not written or submitted. Raise
-        ``JobCheckPendingError`` while the component waits for the check of the job: a later call with the same rows, start and parameters names
-        the same job and submits it, and its data directory is written once.
+        artifact of the training start, for the job listing of a job that continues it, or None.
+
+        When the component accepted a job of this ID before (``TrainingComponent.accepted_job``), such as one whose
+        answer was lost, the loop submits nothing and records that job, in any state, with the start that it has. A job
+        that continues a training start that changed since is cancelled, as ``started_from`` does for a recorded job.
+
+        The data of a request is built again for each submission, so the accepted job can have other rows, for example
+        after a sample left the scenario. When it has a row for each sample that the request names, the result says
+        so (``JobCommit.trains_whole_request``). Otherwise nothing tells which samples it trains, and the call raises
+        ``ValueError``.
+
+        Raise ``ValueError`` when ``accepts_job`` is false, and when the component refuses the job. Raise
+        ``ReefError`` when another scenario holds the process's training (``bind_training``): the job is not written
+        or submitted. Raise ``JobCheckPendingError`` while the component waits for the check of the job: a later call
+        names the same job and submits it, and the data directory of the same rows is written once.
         """
         if (start is None) != (train_from is None):
             raise ValueError("a job names its start and the start's artifact together, or neither")
@@ -350,22 +367,25 @@ class JobLoop:
         # A scenario starts to train, and binds the training, with its first job.
         self.bind_training()
         backend = self.component.facts.name
-        job_id = self.job_id(state, start, data, parameters, directory)
-        running = RunningJob(job_id, start, train_from=train_from, isolated=request is not None and request.isolated)
-        kind = data.sample_kind
-        # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
-        # as a harness step, has no kind and takes none.
-        job_parameters = (
-            parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters)
-        )
-        job = self.waiting_job
-        if job is None or job.job_id != job_id:
-            job = TrainingJob(
+        rows_key = job_data_key(data) if directory is None else directory.key
+        job_id = self.job_id(state, start, data, parameters, rows_key)
+        accepted, cancelled = self.component.accepted_job(job_id), False
+        other_rows = accepted is not None and accepted.data["key"] != rows_key
+        if accepted is None:
+            waiting = self.waiting_job
+            if directory is None and waiting is not None and waiting.data.key == rows_key:
+                directory = waiting.data
+            elif directory is None:
+                directory = self.data_store.job_directories.write(data)
+            # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
+            # as a harness step, has no kind and takes none.
+            kind = data.sample_kind
+            self.waiting_job = TrainingJob(
                 job_id,
                 backend,
                 start,
-                self.data_store.job_directories.write(data) if directory is None else directory,
-                job_parameters,
+                directory,
+                parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters),
                 scenario=self.scenario,
                 request_id=None if request is None else request.id,
                 component=self.scenario_component,
@@ -373,13 +393,26 @@ class JobLoop:
                 train_from_artifact_id=train_from if train_from is not None else train_from_artifact_id,
                 model=self.scenario_model,
             )
-        self.waiting_job = job
-        self.component.submit(job)
+            self.component.submit(self.waiting_job)
+        elif other_rows and not (
+            isinstance(request, TrainingRequest) and accepted.sample_count == request.trained_count
+        ):
+            raise ValueError(
+                f"job {job_id} was accepted before with other samples, and Reef does not know which samples of the "
+                "request it trains"
+            )
+        elif accepted.start != start:
+            start, cancelled = accepted.start, train_from is None
+            if cancelled:
+                self.component.cancel(job_id)
         self.waiting_job = None
+        isolated = request is not None and request.isolated
+        running = RunningJob(job_id, start, train_from=train_from, isolated=isolated, cancelled=cancelled)
         submitted = replace(state, jobs=(*state.jobs, running))
         event: dict[str, Any] = {"job_id": job_id, "backend": backend, "event": "submitted"}
         return JobCommit(
-            TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id)
+            TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id),
+            trains_whole_request=other_rows,
         )
 
     def job_status(self, job_id: str) -> JobStatus:
