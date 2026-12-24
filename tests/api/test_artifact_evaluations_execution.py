@@ -638,8 +638,11 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
     sweeper.retention_seconds = 100.0
 
     def sweep_at(now: float) -> set[str]:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
-        sweeper.sweep()
+        # The queue's clock is an hour ahead of this process's clock, which gives an evaluation its end.
+        with monkeypatch.context() as patched:
+            patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+            patched.setattr(queue.database, "current_time", lambda: now + 3600)
+            sweeper.sweep()
         return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
 
     async def run() -> None:

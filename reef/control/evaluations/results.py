@@ -283,7 +283,7 @@ class EvaluationResults:
                 item = stopped
         error = f"{SERVER_FAILURE}{item.error}"
         self.clear_wait_marks(scenario, evaluation_id, error)
-        failed = store.fail(evaluation_id, error=error, finished_at=now)
+        failed = store.fail(evaluation_id, error=error, finished_at=time.time())
         self.keep_progress(scenario, store, failed)
         return True
 
@@ -601,7 +601,7 @@ class EvaluationResults:
                             and not self.reads.templates(stored.evaluation_id, scenario, payload=False)
                         ):
                             if self.reads.preparation(stored.evaluation_id) is not None:
-                                self.settle_after(scenario, stored.evaluation_id, time.time())
+                                self.settle_after(scenario, stored.evaluation_id, self.reads.queue.current_time())
                                 continue
                             evaluations.fail(
                                 stored.evaluation_id,

@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,7 +30,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
-from reef.control.workers import work_retention
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -49,7 +47,6 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
@@ -1157,7 +1154,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     backends = FailingBackends(stores)
     files = tmp_path / "files"
     files.mkdir()
-    monkeypatch.setattr(sql_work_queue, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(queue.database, "current_time", lambda: 1000.0)
     for scenario, job_id in (("down", "a"), ("up", "b")):
         stores(scenario).contents.store(f"{job_id}:1", files)
         queue.append(
@@ -1176,7 +1173,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(queue.database, "current_time", lambda: now)
         return sweeper.sweep()
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.

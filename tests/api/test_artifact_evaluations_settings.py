@@ -860,8 +860,10 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 first = await taken(queue)
                 assert len(queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)) == 1
                 # The endpoint is still needed even after its own queue retention window.
-                monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
-                dispatcher.lifecycle.sweeper.sweep()
+                with monkeypatch.context() as patched:
+                    patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
+                    patched.setattr(queue.database, "current_time", lambda: time.time() + 1000000)
+                    dispatcher.lifecycle.sweeper.sweep()
                 assert evaluations.reads.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
                 evaluations.run_again("s", evaluation_id, "resume")
@@ -878,13 +880,17 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("queue_ahead_seconds", [-3600.0, 0.0, 3600.0])
 def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout(
-    dispatcher_stack, tmp_path, monkeypatch
+    dispatcher_stack, tmp_path, monkeypatch, queue_ahead_seconds
 ):
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
     runtime.serve_error = "server refused the weights"
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
+    # The queue's clock can differ from the clock of this process, which gives an evaluation its start and end.
+    queue_database = dispatcher.coordination.work_queue.database
+    monkeypatch.setattr(queue_database, "current_time", lambda: time.time() + queue_ahead_seconds)
 
     async def run():
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))

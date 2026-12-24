@@ -109,7 +109,7 @@ class EndedWorkSweeper(IntervalWorker):
             except Exception:
                 logger.exception("could not clean up the deleted scenarios")
         try:
-            ended_before = time.time() - self.retention_seconds
+            ended_before = self.queue.current_time() - self.retention_seconds
             kept = discard_ended_content(
                 self.queue,
                 self.backends,
@@ -129,12 +129,14 @@ class EndedWorkSweeper(IntervalWorker):
 
     def kept_evaluation_items(self, ended_before: float) -> dict[str, list[str]]:
         """The rollout, template and dedicated serving items that must stay, by queue: those of each evaluation that has an item that
-        ended before ``ended_before`` and that is queued or running, or that ended at or after ``ended_before``.
+        ended before ``ended_before`` (time of the queue) and that is queued or running, or that ended within the
+        retention. This process's clock, which gives an evaluation its ``finished_at``, decides the last one.
 
         The items of an evaluation that its scenario no longer holds, or of a deleted scenario, go. An evaluation
         whose scenario cannot be read keeps its items for the next sweep."""
         if self.scenarios is None:
             return {}
+        evaluation_ended_before = time.time() - self.retention_seconds
         # The items of each evaluation, by scenario, and the evaluations that have an item to delete.
         evaluation_items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         expired: set[tuple[str, str]] = set()
@@ -171,7 +173,7 @@ class EndedWorkSweeper(IntervalWorker):
                 continue
             for evaluation in stored:
                 if evaluation is not None and (
-                    evaluation.finished_at is None or evaluation.finished_at >= ended_before
+                    evaluation.finished_at is None or evaluation.finished_at >= evaluation_ended_before
                 ):
                     kept.extend(items_by_evaluation[evaluation.evaluation_id])
         return {

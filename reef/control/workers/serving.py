@@ -473,7 +473,7 @@ class ServingWorker(QueueWorker):
             start = self.candidate_starts.get(key) if key is not None else None
             if start is not None and item.created_at < start[0]:
                 return start[1].to_json()
-            began = time.time()
+            began = self.queue.current_time()
             try:
                 with serving_work(
                     lease_lost,

@@ -75,7 +75,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import replace
@@ -510,7 +509,7 @@ class TrainingCheckWorker(QueueWorker):
                 self.backends.forget_scenario(item.scenario)
             return CheckResult(None).to_json()
         asked_at = CheckMetadata.of(item).asked_at
-        if time.time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
+        if self.queue.current_time() - (item.created_at if asked_at is None else asked_at) > UNASKED_CHECK_SECONDS:
             raise ItemFailedError(UNASKED_CHECK_ERROR)
         if isinstance(check, JobCheckPayload):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
