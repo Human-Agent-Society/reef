@@ -353,8 +353,7 @@ class QueueWorker(ServiceWorker):
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
-        self.next_requeue_at: float = 0.0
-        self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=min(4, self.slots))
+        self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=self.slots)
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -494,26 +493,22 @@ class QueueWorker(ServiceWorker):
         now = time.monotonic()
         self.last_poll_at = now
         try:
-            if now >= self.next_requeue_at:
-                interval = max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
-                schedule = requeue_schedule_for(self.queue.maintenance)
-                with schedule.lock:
-                    if now >= schedule.next_at:
-                        schedule.next_at = now + interval
-                        self.next_requeue_at = schedule.next_at
-                        should_requeue = True
-                    else:
-                        self.next_requeue_at = schedule.next_at
-                        should_requeue = False
-                if should_requeue:
-                    try:
-                        self.requeue_expired()
-                    except Exception:
-                        # A scan that failed did not recover anything: let this worker and its siblings retry it.
-                        with schedule.lock:
-                            schedule.next_at = 0.0
-                        self.next_requeue_at = 0.0
-                        raise
+            interval = max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
+            schedule = requeue_schedule_for(self.queue.maintenance)
+            with schedule.lock:
+                if now >= schedule.next_at:
+                    schedule.next_at = now + interval
+                    should_requeue = True
+                else:
+                    should_requeue = False
+            if should_requeue:
+                try:
+                    self.requeue_expired()
+                except Exception:
+                    # A scan that failed did not recover anything: let this worker and its siblings retry it.
+                    with schedule.lock:
+                        schedule.next_at = 0.0
+                    raise
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,

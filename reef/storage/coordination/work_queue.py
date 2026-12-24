@@ -601,6 +601,21 @@ class LeaseEntry:
     in_flight: bool = False
 
 
+@dataclass
+class RenewalDispatch:
+    """One scheduled lease renewal handed to ``ThreadPoolExecutor.submit``.
+
+    Values: ``entry`` is the ``LeaseEntry`` marked in flight. ``claimed`` becomes True once ``run_dispatch`` starts
+    executing. ``aborted`` becomes True if ``submit()`` raises before ``run_dispatch`` claims execution.
+    Purpose: ``LeasePool`` coordinates failure rollback so a raised ``submit()`` that still queued the callable
+    in CPython never double-decrements ``in_flight_count``.
+    """
+
+    entry: LeaseEntry
+    claimed: bool = False
+    aborted: bool = False
+
+
 class LeasePool:
     """Extends the leases of all active items for one worker with bounded concurrent renewal I/O.
 
@@ -724,50 +739,107 @@ class LeasePool:
                 self.in_flight_count -= 1
                 self.wakeup.notify_all()
 
+    def run_dispatch(self, dispatch: RenewalDispatch) -> None:
+        """Run one submitted renewal unless failure rollback already aborted it before start."""
+        with self.wakeup:
+            if dispatch.aborted:
+                return
+            dispatch.claimed = True
+        self.renew(dispatch.entry)
+
     def run(self) -> None:
         current = threading.current_thread()
-        while True:
-            due: list[LeaseEntry] = []
-            executor: ThreadPoolExecutor | None = None
-            with self.wakeup:
-                if not self.entries and self.in_flight_count == 0:
-                    if self.thread is current:
-                        self.thread = None
-                    detached = self.executor
-                    self.executor = None
-                    break
-                if not self.entries:
-                    self.wakeup.wait()
-                    continue
-                now = time.monotonic()
-                waiting_entries = [entry for entry in self.entries.values() if not entry.in_flight]
-                if not waiting_entries:
-                    self.wakeup.wait()
-                    continue
-                earliest = min(entry.next_due for entry in waiting_entries)
-                if earliest > now:
-                    self.wakeup.wait(timeout=earliest - now)
-                    continue
-                for entry in waiting_entries:
-                    if entry.next_due <= now:
-                        entry.in_flight = True
-                        self.in_flight_count += 1
-                        due.append(entry)
-                if self.max_concurrency > 1 and due:
-                    if self.executor is None:
-                        self.executor = ThreadPoolExecutor(
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        detached: ThreadPoolExecutor | None = None
+        try:
+            while True:
+                due: list[LeaseEntry] = []
+                executor: ThreadPoolExecutor | None = None
+                need_executor = False
+                with self.wakeup:
+                    if not self.entries and self.in_flight_count == 0:
+                        if self.thread is current:
+                            self.thread = None
+                        detached = self.executor
+                        self.executor = None
+                        break
+                    if not self.entries:
+                        self.wakeup.wait()
+                        continue
+                    now = time.monotonic()
+                    waiting_entries = [entry for entry in self.entries.values() if not entry.in_flight]
+                    if not waiting_entries:
+                        self.wakeup.wait()
+                        continue
+                    earliest = min(entry.next_due for entry in waiting_entries)
+                    if earliest > now:
+                        self.wakeup.wait(timeout=earliest - now)
+                        continue
+                    for entry in waiting_entries:
+                        if entry.next_due <= now:
+                            entry.in_flight = True
+                            self.in_flight_count += 1
+                            due.append(entry)
+                    if self.max_concurrency > 1 and due:
+                        if self.executor is None:
+                            need_executor = True
+                        else:
+                            executor = self.executor
+                if need_executor:
+                    try:
+                        created = ThreadPoolExecutor(
                             max_workers=self.max_concurrency,
                             thread_name_prefix=f"reef-lease-io-{self.worker_id}",
                         )
-                    executor = self.executor
-            if executor is None:
-                for entry in due:
-                    self.renew(entry)
-            else:
-                for entry in due:
-                    executor.submit(self.renew, entry)
-        if detached is not None:
-            detached.shutdown(wait=False)
+                    except Exception:
+                        logger.exception("could not create lease renewal executor for %s", self.worker_id)
+                        retry_due = time.monotonic() + retry_wait_seconds
+                        with self.wakeup:
+                            for entry in due:
+                                entry.in_flight = False
+                                self.in_flight_count -= 1
+                                if entry.token in self.entries:
+                                    entry.next_due = retry_due
+                            self.wakeup.notify_all()
+                        continue
+                    extra: ThreadPoolExecutor | None = None
+                    with self.wakeup:
+                        if self.executor is None:
+                            self.executor = created
+                            executor = created
+                        else:
+                            executor = self.executor
+                            extra = created
+                    if extra is not None:
+                        extra.shutdown(wait=False)
+                if executor is None:
+                    for entry in due:
+                        self.renew(entry)
+                else:
+                    for entry in due:
+                        dispatch = RenewalDispatch(entry=entry)
+                        try:
+                            executor.submit(self.run_dispatch, dispatch)
+                        except Exception:
+                            logger.exception("could not schedule lease renewal for %s", entry.item.id)
+                            with self.wakeup:
+                                if not dispatch.claimed:
+                                    dispatch.aborted = True
+                                    entry.in_flight = False
+                                    self.in_flight_count -= 1
+                                    if entry.token in self.entries:
+                                        entry.next_due = time.monotonic() + retry_wait_seconds
+                                    self.wakeup.notify_all()
+        finally:
+            with self.wakeup:
+                if self.thread is current:
+                    self.thread = None
+                if detached is None and self.executor is not None:
+                    detached = self.executor
+                    self.executor = None
+                self.wakeup.notify_all()
+            if detached is not None:
+                detached.shutdown(wait=False)
 
 
 __all__ = [

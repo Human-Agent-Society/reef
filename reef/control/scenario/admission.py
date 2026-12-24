@@ -86,6 +86,8 @@ class ScenarioLimits(ScenarioAdmission):
         self.max_scenarios = max_scenarios
 
     def needs_registered_count(self) -> bool:
+        if type(self).check_creation is not ScenarioLimits.check_creation:
+            return True
         return self.max_scenarios is not None
 
     def check_creation(self, scenario: str, *, registered_count: int) -> None:

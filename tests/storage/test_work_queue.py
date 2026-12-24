@@ -2370,9 +2370,155 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordinatio
     queue = open_coordination().queue
     first = ScanningWorker(queue, "w-a", fails=True)
     second = ScanningWorker(queue, "w-b", fails=False)
-    with pytest.raises(OSError, match="the scan failed"):
-        first.run_once()
+    entered = threading.Event()
+    release = threading.Event()
+    original_requeue = first.requeue_expired
+
+    def blocking_requeue() -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+        original_requeue()
+
+    first.requeue_expired = blocking_requeue  # type: ignore[method-assign]
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            first.run_once()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    assert entered.wait(timeout=2.0)
+    # Sibling polls while first's scan is still running (so shared next_at is in the future).
+    assert second.run_once() is False
+    assert second.requeue_calls == 0
+    release.set()
+    thread.join(timeout=2.0)
+    assert len(errors) == 1 and isinstance(errors[0], OSError)
+    first.stop()
+    # After first fails and stops, second immediately retries on its very next poll.
     assert second.run_once() is False
     assert (first.requeue_calls, second.requeue_calls) == (1, 1)
-    first.stop()
     second.stop()
+
+
+@pytest.mark.unit
+def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination, monkeypatch) -> None:
+    from reef.execution.workers import QueueWorker
+
+    class IdleWorker(QueueWorker):
+        def run_item(self, item, lease_lost):
+            return {"ok": True}
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.3)
+    worker = IdleWorker(queue, "jobs", ("job",), worker_id="w-5", poll_seconds=0.05, slots=5)
+    assert worker.lease_pool.max_concurrency == 5
+    items = queue.append_many([NewWork("jobs", f"s-{i}", "s", "job", {}) for i in range(5)])
+    claims = [queue.take("jobs", "w-5", ["job"]) for _ in items]
+    claim_list = [claim for claim in claims if claim is not None]
+    assert len(claim_list) == 5
+
+    stalled_ids = {claim.id for claim in claim_list[:4]}
+    all_four_blocked = threading.Event()
+    blocked_count = 0
+    blocked_lock = threading.Lock()
+    release_four = threading.Event()
+    fifth_renewed = threading.Event()
+    original_extend = queue.extend_lease
+
+    def wrapped_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
+        nonlocal blocked_count
+        if item_id in stalled_ids:
+            with blocked_lock:
+                blocked_count += 1
+                if blocked_count == 4:
+                    all_four_blocked.set()
+            release_four.wait(timeout=5.0)
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        if item_id == claim_list[4].id:
+            fifth_renewed.set()
+        return result
+
+    monkeypatch.setattr(queue, "extend_lease", wrapped_extend)
+    try:
+        with (
+            worker.lease_pool.extend(claim_list[0]),
+            worker.lease_pool.extend(claim_list[1]),
+            worker.lease_pool.extend(claim_list[2]),
+            worker.lease_pool.extend(claim_list[3]),
+            worker.lease_pool.extend(claim_list[4]),
+        ):
+            assert all_four_blocked.wait(timeout=2.0)
+            assert fifth_renewed.wait(timeout=2.0)
+    finally:
+        release_four.set()
+        assert worker.lease_pool.close(timeout=2.0) is True
+        worker.stop()
+
+
+@pytest.mark.unit
+def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination, monkeypatch) -> None:
+    from reef.storage.coordination import work_queue as work_queue_module
+    from reef.storage.coordination.work_queue import LeasePool
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.25)
+    queue.append(NewWork("jobs", "r-1", "s", "job", {}))
+    claim = queue.take("jobs", "w1", ["job"])
+    assert claim is not None
+
+    real_executor_cls = work_queue_module.ThreadPoolExecutor
+    constructor_calls = 0
+    submit_calls = 0
+    queued_dispatches: list[tuple] = []
+    renewed = threading.Event()
+    original_extend = queue.extend_lease
+
+    def tracked_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        renewed.set()
+        return result
+
+    monkeypatch.setattr(queue, "extend_lease", tracked_extend)
+
+    class FlakyExecutor:
+        def __init__(self, *args, **kwargs) -> None:
+            self.inner = real_executor_cls(*args, **kwargs)
+
+        def submit(self, fn, *args, **kwargs):
+            nonlocal submit_calls
+            submit_calls += 1
+            if submit_calls == 1:
+                raise RuntimeError("can't start new thread")
+            if submit_calls == 2:
+                # Simulate CPython queueing the callable before raising on thread start.
+                queued_dispatches.append((fn, args, kwargs))
+                raise RuntimeError("queued before failure")
+            return self.inner.submit(fn, *args, **kwargs)
+
+        def shutdown(self, wait: bool = True) -> None:
+            self.inner.shutdown(wait=wait)
+
+    def flaky_executor_factory(*args, **kwargs):
+        nonlocal constructor_calls
+        constructor_calls += 1
+        if constructor_calls == 1:
+            raise RuntimeError("executor init failed")
+        return FlakyExecutor(*args, **kwargs)
+
+    monkeypatch.setattr(work_queue_module, "ThreadPoolExecutor", flaky_executor_factory)
+    pool = LeasePool(queue, "w1", max_concurrency=2)
+    with pool.extend(claim):
+        assert renewed.wait(timeout=3.0)
+        assert constructor_calls >= 2
+        assert submit_calls >= 3
+        # Invoking the late-started queued callable after rollback must be a no-op (no double decrement).
+        assert len(queued_dispatches) == 1
+        fn, args, kwargs = queued_dispatches[0]
+        fn(*args, **kwargs)
+    assert pool.close(timeout=2.0) is True
+    assert pool.in_flight_count == 0
+    assert pool.thread is None

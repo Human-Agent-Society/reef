@@ -403,6 +403,30 @@ def test_registry_skips_list_registrations_when_admission_ignores_count(
         registry.get_or_create("gamma")
         assert seen_counts == [1]
         assert list_calls == 2
+
+        # A ScenarioLimits subclass overriding check_creation inherits count listing unless it opts out.
+        subclass_counts: list[int] = []
+
+        class CustomLimits(ScenarioLimits):
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = CustomLimits(max_scenarios=None)
+        registry.get_or_create("delta")
+        assert subclass_counts == [2]
+        assert list_calls == 3
+
+        class OptOutLimits(ScenarioLimits):
+            def needs_registered_count(self) -> bool:
+                return False
+
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = OptOutLimits(max_scenarios=None)
+        registry.get_or_create("epsilon")
+        assert subclass_counts == [2, 0]
+        assert list_calls == 3
     finally:
         dispatcher.close()
 
