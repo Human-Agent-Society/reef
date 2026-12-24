@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.control.api.app import create_app
@@ -32,6 +33,19 @@ def idle_dispatcher(tmp_path):
     opened.lifecycle.registry.get_or_create("s")
     yield opened
     opened.close()
+
+
+@pytest.fixture
+def broken(dispatcher):
+    """A stored samples config that no longer loads, on the unloaded scenario ``s``."""
+    config = {"weights": {"max_staleness": 1}}
+    settings = dispatcher.storage.read_settings("s")
+    dispatcher.storage.write_settings("s", replace(settings, samples_config=config))
+    with dispatcher.lifecycle.registry.lock_for("s"):
+        dropped = dispatcher.lifecycle.registry.unload("s")
+    assert dropped is not None
+    dropped.close()
+    return config
 
 
 def lag(dispatcher) -> int | None:
@@ -98,15 +112,8 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
     assert lag(dispatcher) == 2
 
 
-def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, monkeypatch):
+def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, broken, monkeypatch):
     # A stored config that fails to load on an unloaded scenario enters replace_refused_samples_config.
-    settings = dispatcher.storage.read_settings("s")
-    broken = {"weights": {"max_staleness": 1}}
-    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        dropped = dispatcher.lifecycle.registry.unload("s")
-    assert dropped is not None
-    dropped.close()
 
     real_require = dispatcher.lifecycle.registry.require
     calls = 0
@@ -125,16 +132,9 @@ def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, monkeyp
     assert dispatcher.storage.read_settings("s").samples_config == broken
 
 
-def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher, monkeypatch):
+def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher, broken, monkeypatch):
     # If _resolve publishes the replacement and lifecycle.scenario_loaded raises, both storage and
     # the registry must roll back so a same-value retry cannot return the unpersisted instance.
-    settings = dispatcher.storage.read_settings("s")
-    broken = {"weights": {"max_staleness": 1}}
-    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        dropped = dispatcher.lifecycle.registry.unload("s")
-    assert dropped is not None
-    dropped.close()
 
     # Keep the existing training binding check explicit: s holds the weights training of a one-scenario deployment.
     slot = dispatcher.lifecycle.registry.training_slot
@@ -161,14 +161,7 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     assert lag(dispatcher) == 2
 
 
-def test_repair_unloads_published_instance_when_restore_write_fails(dispatcher, monkeypatch):
-    settings = dispatcher.storage.read_settings("s")
-    broken = {"weights": {"max_staleness": 1}}
-    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        dropped = dispatcher.lifecycle.registry.unload("s")
-    assert dropped is not None
-    dropped.close()
+def test_repair_unloads_published_instance_when_restore_write_fails(dispatcher, broken, monkeypatch):
 
     def fail_on_loaded(instance):
         raise RuntimeError("lifecycle hook failed")
@@ -191,14 +184,7 @@ def test_repair_unloads_published_instance_when_restore_write_fails(dispatcher, 
     assert dispatcher.lifecycle.registry.get_optional("s") is None
 
 
-def test_repair_preserves_load_error_when_close_fails(dispatcher, monkeypatch):
-    settings = dispatcher.storage.read_settings("s")
-    broken = {"weights": {"max_staleness": 1}}
-    dispatcher.storage.write_settings("s", replace(settings, samples_config=broken))
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        dropped = dispatcher.lifecycle.registry.unload("s")
-    assert dropped is not None
-    dropped.close()
+def test_repair_preserves_load_error_when_close_fails(dispatcher, broken, monkeypatch):
 
     published = []
 
@@ -287,7 +273,8 @@ def test_set_samples_config_rollback_defers_close_while_local_cycle_runs(dispatc
     finally:
         cycle_lock.release()
     dispatcher.lifecycle.local_workers.close_replaced_instances("s")
-    assert len(closed) == 1
+    # The training worker can take the released cycle lock first. It then closes the instance after its cycle.
+    assert became_true(lambda: len(closed) == 1)
     assert not dispatcher.lifecycle.local_workers.instance_change_pending("s")
 
 
