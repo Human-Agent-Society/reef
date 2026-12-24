@@ -26,6 +26,8 @@ WorkState = Literal["queued", "assigned", "running", "finished", "failed"]
 WORK_STATES: tuple[WorkState, ...] = ("queued", "assigned", "running", "finished", "failed")
 FINAL_STATES: frozenset[str] = frozenset({"finished", "failed"})
 HELD_STATES: frozenset[str] = frozenset({"assigned", "running"})
+#: The states that are not final: the item waits for a worker, or a worker holds it.
+OPEN_STATES: frozenset[str] = frozenset({"queued"}) | HELD_STATES
 #: The metadata key of a work item that a worker gave back because its work found no capacity of a service that it
 #: needs (``WorkQueue.give_back`` with ``deferred``): the number of such give-backs, a positive int. An item without
 #: the key, such as one that an earlier Reef gave back, has the count 0.
@@ -371,6 +373,7 @@ __all__ = [
     "HELD_STATES",
     "MAX_LOG_LINES",
     "MAX_LOG_MESSAGE",
+    "OPEN_STATES",
     "RUN_SCOPE",
     "WORK_STATES",
     "AnyWorkKind",
