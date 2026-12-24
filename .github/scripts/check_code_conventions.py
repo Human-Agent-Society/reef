@@ -97,12 +97,20 @@ def is_bare_any(annotation: ast.expr | None) -> bool:
     )
 
 
+def always_raises(statements: list[ast.stmt]) -> bool:
+    """Whether every path through ``statements`` meets a raise: directly, or in both branches of an ``if``."""
+    return any(
+        isinstance(statement, ast.Raise)
+        or (isinstance(statement, ast.If) and always_raises(statement.body) and always_raises(statement.orelse))
+        for statement in statements
+    )
+
+
 def is_broad(handler: ast.ExceptHandler) -> bool:
     caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     names = {node.id for node in caught if isinstance(node, ast.Name)}
     is_wide = handler.type is None or bool(names & {"Exception", "BaseException"})
-    # Only a raise that every path reaches lets no error go: a raise below a condition does not.
-    return is_wide and not any(isinstance(statement, ast.Raise) for statement in handler.body)
+    return is_wide and not always_raises(handler.body)
 
 
 def assigned_names(target: ast.expr) -> Iterator[str]:
