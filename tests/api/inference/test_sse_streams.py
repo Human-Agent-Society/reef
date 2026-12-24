@@ -249,6 +249,24 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
     assert "message" not in skipped
 
 
+def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
+    # An integer with more digits than Python converts, and arrays nested deeper than the stack, make json raise
+    # ValueError and RecursionError. Such a payload is forwarded, and the payloads around it still count.
+    frames = (
+        b'data: {"n": ' + b"1" * 5000 + b'}\ndata: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n\n',
+        b"data: " + b"[" * 100000 + b"\n\n",
+        b'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    )
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=False)
+    for frame in frames:
+        asyncio.run(relay.feed(frame))
+    assert relay.terminal == frames[-1] and relay.error is None
+    assert sink.written == list(frames[:-1])
+    assert relay.aggregated_text == "AB"
+
+
 class WrittenFrames(web.StreamResponse):
     """The client's stream of a relay under test: it keeps each write, and sends none."""
 

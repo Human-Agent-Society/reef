@@ -20,6 +20,10 @@ RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplet
 
 UNSET_SSE_PAYLOAD = object()
 
+#: What ``json.loads`` raises for SSE data that it cannot read: ``ValueError`` for text that is not JSON and for an
+#: integer with more digits than Python converts, and ``RecursionError`` for arrays or objects nested too deep.
+JSON_READ_ERRORS = (ValueError, RecursionError)
+
 
 def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UNSET_SSE_PAYLOAD) -> str | None:
     """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
@@ -33,7 +37,7 @@ def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UN
     if payload is UNSET_SSE_PAYLOAD:
         try:
             parsed: object = json.loads(frame_data(frame))
-        except ValueError:
+        except JSON_READ_ERRORS:
             return None
     else:
         parsed = payload
@@ -62,12 +66,12 @@ def payload_failure(parsed: object) -> str | None:
 
 
 def parse_sse_payload(data: str) -> dict[str, Any] | None:
-    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, or non-objects."""
+    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, unreadable data, or non-objects."""
     if not data or data == SSE_DONE:
         return None
     try:
         payload = json.loads(data)
-    except json.JSONDecodeError:
+    except JSON_READ_ERRORS:
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -87,16 +91,38 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
     return False
 
 
+def sse_payloads(frame: bytes) -> list[str]:
+    """The payloads of one SSE ``frame``: ``frame_payloads``, also for data of several lines that json cannot read.
+
+    ``frame_payloads`` reads data of several lines as one JSON value first, and raises when json cannot read it
+    (``JSON_READ_ERRORS``). The data is then read again with each integer kept as text, so that its digits do not
+    count. Data that is one JSON value stays one payload, which parses to None, so a line inside it is never an event
+    of its own. Other data is read line by line, as ``frame_payloads`` reads it. Data nested too deep to read is one
+    payload, because where its values end is not known.
+    """
+    try:
+        return frame_payloads(frame)
+    except JSON_READ_ERRORS:
+        data = frame_data(frame)
+    try:
+        json.loads(data, parse_int=str)
+    except json.JSONDecodeError:
+        return data.split("\n")
+    except RecursionError:
+        return [data]
+    return [data]
+
+
 def frame_ends_stream(path: str, frame: bytes) -> bool:
     """Whether the SSE ``frame`` tells a client of the route ``path`` that its stream is over.
 
-    True when the frame names the ``error`` event, or when one of its payloads (``frame_payloads``) reports a failure
+    True when the frame names the ``error`` event, or when one of its payloads (``sse_payloads``) reports a failure
     (``payload_failure``) or is the terminal event of ``path`` (``is_terminal_sse_payload``). A stream that ends with
     no such frame was cut.
     """
     if is_error_event(frame):
         return True
-    for data in frame_payloads(frame):
+    for data in sse_payloads(frame):
         payload = parse_sse_payload(data)
         if payload_failure(payload) is not None or is_terminal_sse_payload(path, data, payload):
             return True
@@ -615,6 +641,7 @@ __all__ = [
     "remaining_tool_arguments",
     "sse_frame",
     "sse_json_events",
+    "sse_payloads",
     "stream_error_frame",
     "without_json_whitespace",
 ]
