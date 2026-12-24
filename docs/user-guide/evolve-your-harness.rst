@@ -239,7 +239,8 @@ own, so ``reef.propose`` makes the child serve:
        artifact = archive.candidates[step["candidate"]].artifact
        search.proposed = {"round": reef.round.round, "artifact": artifact, "head": head}
        search.save()
-       return propose(search)
+       reef.propose(artifact)
+       return False
 
 A child that is not better stays in the archive, so it can still be a parent. A client pulls the new version with
 ``GET /reef/harness``.
@@ -270,19 +271,15 @@ When a step fails
    * - The run's ``state`` is ``failed``
      - A round failed three times. The run's ``reason`` has the error. Correct the cause, then start the run again.
    * - The run is ``finished`` before the budget is spent
-     - Read its ``reason``: it names the setting to correct, or says that a version waits for a person. Correct it,
-       then start the run again. A new run starts its search from the harness that serves.
+     - Read its ``reason``: it names the setting to correct. Correct it, then start the run again. A new run
+       starts its search from the harness that serves.
    * - No new version serves
      - No child had a higher mean on the validation tasks. The harness that serves stays.
 
 Before you use it
 -----------------
 
-- A child that is better serves at once. To review it first, list the kinds of file in ``review_kinds`` of the
-  scenario's `activation rule <operate.rst#hold-new-versions-back>`__: a child that changes one of them
-  stays in the artifact list until a person activates it, and the search goes on from the harness that serves. The
-  version that adds ``base_rules`` to a harness without rules waits too, and the run then ends. Activate that version,
-  then start the run again.
+- A child that is better serves at once.
 - The reflection prompt holds the texts of the runs as they are, so use tasks that you trust.
 - GEPA rewrites only the text files of the harness, and never its config or code.
 - GEPA's merge of two candidates is not implemented, so each child comes from one parent.

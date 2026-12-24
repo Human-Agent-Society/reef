@@ -13,8 +13,8 @@ from typing import Any, Self
 import pytest
 from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
 from tests.support.coordination import memory_coordination
+from tests.support.harbor_tasks import task_for
 from tests.support.samples import sample_store
-from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core.plugins import class_reference
@@ -290,6 +290,53 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
         assert generator_state(store).read("note") == "kept"
 
 
+def test_task_training_needs_items_for_room_and_combined_store_read(tmp_path: Path) -> None:
+    from reef.samples.generated_tasks.pool import PoolReviewRule, TrainingPool
+    from reef.samples.generated_tasks.training import SingleUseTraining
+    from reef.storage.scenario.data_service import ServiceTaskStoreReads, StaticDataServiceCredentials
+    from reef.testing.generated_tasks import generated_task_store
+
+    single = SingleUseTraining(2)
+    assert single.needs_items_for_room({"t1"}) is False
+    assert single.needs_items_for_room({"t1", "t2"}) is True
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        pool = TrainingPool("s", store, 4, PoolReviewRule())
+        assert pool.needs_items_for_room({"t1", "t2", "t3", "t4"}) is False
+
+    calls: list[str] = []
+
+    class EmptyStoreReads(ServiceTaskStoreReads):
+        def read(self, route: str, **query: str) -> Mapping[str, Any]:
+            calls.append(route)
+            return {"generations": [], "tasks": []}
+
+    reader = EmptyStoreReads("https://data.example", StaticDataServiceCredentials("token"), "s", "generated-tasks")
+    assert reader.generations_and_tasks(split="train") == ((), ())
+    assert calls == [""]
+
+
+def test_a_task_store_snapshot_refuses_generations_and_tasks_that_no_store_has(tmp_path: Path) -> None:
+    import asyncio
+
+    from reef.samples.generated_tasks.samples import SnapshotTaskStoreReads
+    from reef.storage.data.tasks import TaskStoreError
+    from reef.testing.generated_tasks import generated_task_store, run_generation
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        asyncio.run(run_generation("s", store, CountedGenerator(1), description="shell tasks"))
+        (state,), (stored,) = store.generations_and_tasks()
+        train = replace(stored, split="train")
+        assert SnapshotTaskStoreReads(store, (state,), (train,), {}).tasks(split="train") == (train,)
+        for generations, tasks, problem in (
+            ((state, state), (), "out of order"),
+            ((state,), (replace(stored, split="eval"),), "another split"),
+            ((state,), (train, train), "two train tasks"),
+        ):
+            with pytest.raises(TaskStoreError, match=problem):
+                SnapshotTaskStoreReads(store, generations, tasks, {})
+
+
 def test_assigned_split_reuses_source_cache_across_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from reef.samples.generated_tasks import generation as generation_module
     from reef.testing.generated_tasks import generated_task_store, run_generation
@@ -308,9 +355,12 @@ def test_assigned_split_reuses_source_cache_across_calls(tmp_path: Path, monkeyp
         monkeypatch.setattr(generation_module, "read_harbor_task", counting_read)
         cache: dict[str, tuple[str, ...]] = {}
         stored = store.tasks()[0]
-        new_task = original_read(store.path(stored.files_digest))
-        new_task = new_task.__class__(
-            **{**new_task.__dict__, "name": "harbor-new-task", "source_agent_record_ids": ("fresh-src",)}
+        from dataclasses import replace
+
+        new_task = replace(
+            original_read(store.path(stored.files_digest)),
+            name="harbor-new-task",
+            source_agent_record_ids=("fresh-src",),
         )
         generation_module.assigned_split(store, new_task, seed=0, eval_fraction=0.2, source_cache=cache)
         first_reads = len(reads)

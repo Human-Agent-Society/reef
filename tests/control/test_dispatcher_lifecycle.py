@@ -55,7 +55,7 @@ def test_preloaded_training_waits_for_control_start(
         coordination=memory_coordination(),
         hold_local_cycles=hold_local_cycles,
     ) as dispatcher:
-        # Each scenario has a trainer of its own.
+        # Each scenario has a trainer for each of its two components.
         dispatcher.lifecycle.registry.get_or_create("math")
         dispatcher.lifecycle.registry.get_or_create("code")
         assert not dispatcher.lifecycle.local_workers.workers
@@ -67,7 +67,7 @@ def test_preloaded_training_waits_for_control_start(
             if hold_local_cycles:
                 dispatcher.open_local_cycles()
             assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 2
+            assert len(dispatcher.lifecycle.local_workers.workers) == 4
             return
         if hold_local_cycles:
             dispatcher.start()
@@ -92,7 +92,7 @@ def test_preloaded_training_waits_for_control_start(
         if hold_local_cycles:
             dispatcher.open_local_cycles()
             assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 2
+            assert len(dispatcher.lifecycle.local_workers.workers) == 4
         else:
             assert dispatcher.closed
             assert dispatcher.lifecycle.publisher is not None

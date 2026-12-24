@@ -10,7 +10,8 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportGrouping, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import ReportGrouping, ReportSamples
 from reef.train.jobs.base import Jobs
 
 

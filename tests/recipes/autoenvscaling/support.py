@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.support.task_service_stubs import DOCUMENT
+from tests.support.harbor_tasks import DOCUMENT
 
 from reef.core.tasks.harbor import HarborTask
 

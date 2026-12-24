@@ -11,9 +11,7 @@ is decided for it (``reef.control.recipe.rounds.loop``), or when a person activa
 
 from __future__ import annotations
 
-from reef.control.recipe.interface.decisions import Activate, KeepInactive
-from reef.control.recipe.interface.events import ArtifactEvaluated, ArtifactMade
-from reef.core.activation import ActivationRule
+from reef.core.activation import Activate, ActivationRule, ArtifactEvaluated, ArtifactMade, KeepInactive
 from reef.core.http.records import ROUND_REQUEST_PREFIX, ROUND_SOURCE_PREFIX
 from reef.evaluation.activation import EvaluatedActivation
 

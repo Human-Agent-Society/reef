@@ -367,6 +367,7 @@ def assemble_dispatcher(
         served_models=coordination.served_models,
         training_requests=TrainingRequestQueue(queue),
         recipes=recipes,
+        runs_control=services.runs_control,
     )
     lifecycle = DispatcherLifecycle(
         factory,

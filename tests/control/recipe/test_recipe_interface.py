@@ -9,13 +9,10 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import recorded_trajectory
 
-from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface.algorithm import RecipeFacts, RecipeProgress, SampleSummary
 from reef.control.recipe.interface.decisions import (
-    Activate,
     CallModel,
     GenerateTasks,
-    KeepInactive,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
@@ -35,8 +32,6 @@ from reef.control.recipe.interface.decisions import (
     decision_from_json,
 )
 from reef.control.recipe.interface.events import (
-    ArtifactEvaluated,
-    ArtifactMade,
     CallFinished,
     CommandGiven,
     JobEnded,
@@ -52,13 +47,11 @@ from reef.control.recipe.interface.events import (
     event_from_json,
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
-from reef.control.recipe.rounds.training import round_request_id
-from reef.core.activation import MadeArtifact
+from reef.core.activation import Activate, ArtifactEvaluated, ArtifactMade, KeepInactive, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import MadeSet, SetToMake
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobOutcome
@@ -103,7 +96,7 @@ EVENTS = [
     JobEnded(
         "job-3", JobOutcome("job-3", "slime", "finished"), request_id="recipe:0::step:1", recipe_call_id="step:1"
     ),
-    ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
+    ArtifactMade("artifact-2", MadeArtifact("harness")),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
     ArtifactMade("artifact-4", MadeArtifact("weights"), "request-1"),
@@ -175,16 +168,6 @@ def test_an_unknown_kind_is_refused():
         event_from_json({"kind": "nothing"})
     with pytest.raises(ValueError, match="unknown recipe decision kind"):
         decision_from_json({"kind": "nothing"})
-
-
-@pytest.mark.unit
-def test_a_job_plan_names_each_sample_once_and_a_patch_replaces_a_trajectory_alone():
-    with pytest.raises(ValueError, match="names each sample once"):
-        JobPlan((JobPlanEntry("sample-1"), JobPlanEntry("sample-1")))
-    with pytest.raises(ValueError, match="no sample of an entry"):
-        JobPlan((JobPlanEntry("sample-1"),), left_out=("sample-1",))
-    with pytest.raises(ValueError, match="sets nothing else in it"):
-        SamplePatch({"reward": 1.0}, trajectory={"steps": []})
 
 
 @pytest.mark.unit
@@ -298,49 +281,6 @@ def test_a_sample_summary_reads_back_from_its_json_and_refuses_an_unknown_origin
     assert SampleSummary.from_json(json.loads(json.dumps(summary.to_json()))) == summary
     with pytest.raises(ValueError, match="origin is recipe, upload or imported"):
         SampleSummary("s", "task", None, "elsewhere")
-
-
-@pytest.mark.unit
-def test_a_plan_writes_the_job_data_of_the_stored_samples_with_their_groups_and_patches():
-    first = recorded_trajectory("call-1", {}, 1.0)
-    second = recorded_trajectory("call-2", {}, 0.0)
-    plan = JobPlan(
-        (
-            JobPlanEntry("b", patch=SamplePatch({"reward": 0.5}, ("call-9",))),
-            JobPlanEntry("a", group="job-group"),
-        )
-    )
-    data = plan.job_data({"a": first, "b": second}, {"a": None, "b": "stored-group"}, "demo:data:1")
-    assert data.data_id == "demo:data:1"
-    assert data.samples[0].metadata["reward"] == 0.5
-    assert data.samples[0].source_agent_record_ids == ("call-9",)
-    assert data.samples[0].group_id == "stored-group"
-    assert data.samples[1] == replace(first, group_id="job-group")
-
-
-@pytest.mark.unit
-def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides():
-    made = ArtifactMade("s:commit:3", MadeArtifact("weights"))
-    assert ScenarioActivation(AlwaysActivate()).handle(made) == Activate("s:commit:3")
-    assert ScenarioActivation(NeverActivate()).handle(made) == KeepInactive("s:commit:3")
-    evaluated = ScenarioActivation(EvaluatedActivation(0.6))
-    assert evaluated.reads_scores() and evaluated.handle(made) == KeepInactive("s:commit:3")
-    # The evaluated activation reads the mean by the request's weighting, not the plain mean of the rollouts (1.0).
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.5)) == KeepInactive("a1")
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, 0.7)) == Activate("a1")
-    assert evaluated.handle(ArtifactEvaluated("a1", EVALUATION, None)) == KeepInactive("a1")
-    # One of the two rollouts of EVALUATION has a score: a required share of 0.5 activates, and a higher one does not.
-    event = ArtifactEvaluated("a1", EVALUATION, 0.7)
-    assert ScenarioActivation(EvaluatedActivation(0.6, 0.5)).handle(event) == Activate("a1")
-    assert ScenarioActivation(EvaluatedActivation(0.6, 0.75)).handle(event) == KeepInactive("a1")
-    # The rule has no say in what a recipe round trained; it decides on the artifact of any other request.
-    for request_id, decision in ((round_request_id("0" * 32, "job"), KeepInactive), ("request-1", Activate)):
-        assert ScenarioActivation(AlwaysActivate()).handle(replace(made, request_id=request_id)) == decision(
-            "s:commit:3"
-        )
-        assert evaluated.handle(replace(event, request_id=request_id)) == decision("a1")
-    with pytest.raises(ValueError, match="mean_score is a finite number or None"):
-        ArtifactEvaluated("a1", EVALUATION, float("nan"))
 
 
 @pytest.mark.unit

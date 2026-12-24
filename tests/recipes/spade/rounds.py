@@ -17,17 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
+from tests.support.harbor_tasks import DOCUMENT
 from tests.support.held_jobs import HeldComponent, task_name
 from tests.support.runtime_stubs import live_objects
 from tests.support.script_process import run_script
 from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import DOCUMENT
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
@@ -43,10 +42,10 @@ from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.samples.generator.designer import SYSTEM_PROMPT
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "spade" / "recipe"
+SYSTEM_PROMPT = (RECIPE / "src" / "prompts" / "system.md").read_text(encoding="utf-8").removesuffix("\n")
 SCENARIO = "spade"
 TOKEN = "service-token"
 
@@ -139,7 +138,7 @@ class Rounds:
         # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
         self.runtime = runtime = LoadingRuntime()
         self.designer = runtime.handler = DesignerHandler(replies)
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, runtime))
+        self.dispatcher = dispatcher_for(tmp_path, live=live_objects(self.component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(

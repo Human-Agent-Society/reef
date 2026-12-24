@@ -109,6 +109,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         serves: bool = True,
         recipe: Mapping[str, Any] | None = None,
         owner: str | None = None,
+        activation: Mapping[str, object] | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
@@ -118,7 +119,8 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
         written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``), and
-        has the owner ``owner``, checked under the lock (``ScenarioRegistry.check_owner_change``). The check
+        has the owner ``owner``, checked under the lock (``ScenarioRegistry.check_owner_change``), and the activation
+        rule ``activation``, which the caller checks first (``DispatcherSettings.creation_activation``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
         ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
@@ -126,7 +128,13 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         with self.registry.lock_for(scenario):
             created = not self.registry.directory.has(scenario)
             current = self.registry.get_or_create(
-                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe, owner=owner
+                scenario,
+                start,
+                allow_implicit_creation=True,
+                serves=serves,
+                recipe=recipe,
+                owner=owner,
+                activation=activation,
             )
         if current is None:
             raise RuntimeError("scenario creation returned no scenario")
@@ -248,6 +256,11 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         workers keep the failure until the samples come and the next cycle runs."""
         if self.access.runs_control:
             self.work.request_samples(instance, "reload")
+
+    def trainers_resumed(self, instance: Scenario) -> None:
+        """Wake the workers of ``instance`` in the process that runs control."""
+        if self.access.runs_control:
+            self.local_workers.wake(instance)
 
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""

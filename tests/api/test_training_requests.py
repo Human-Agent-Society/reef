@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import closing
 from threading import Event
 
 import pytest
@@ -15,7 +14,8 @@ from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import UNCHANGED, changed_rules, harness_jobs
 from tests.support.harness_service import catalog, create_harness_scenario, harness_dispatcher
 from tests.support.polling import became_true
-from tests.support.records import item_records, memory_records
+from tests.support.records import item_records
+from tests.support.request_training import give_requests
 from tests.support.runtime_stubs import (
     STUB_ROOT,
     RecordingComponent,
@@ -25,18 +25,13 @@ from tests.support.runtime_stubs import (
     live_objects,
 )
 from tests.support.serving import wait_for_serving
-from tests.support.trainers import give_requests
 from tests.support.trajectory_uploads import atif
 
 from reef.artifact.sources import DirectorySource
-from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.operations.recipe_calls import RecipeCallRunner
-from reef.control.recipe.interface.decisions import RequestTraining
-from reef.control.recipe.interface.events import CallFinished
+from reef.control.api.app import create_app
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.training_request import TrainingRequest
@@ -49,7 +44,6 @@ from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.traces import TraceJobData
-from reef.train.service.job_queue import scenario_jobs
 
 
 def commit_running_job(trainer):
@@ -742,28 +736,6 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
         assert polled.is_set() and not step.is_alive(), "the step waited for the commit lock"
 
 
-def test_a_request_whose_submission_raises_is_skipped_and_not_submitted_again(tmp_path):
-    training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
-    component = SubmitRaisesForRequestOne(tmp_path / "checkpoints")
-    with closing(memory_records("s")) as records, closing(request_trainer(component, records)) as trainer:
-        for receipt in ("one", "two"):
-            training_requests.file(request(receipt))
-        give_requests(training_requests, trainer)
-        with pytest.raises(RuntimeError, match="submit failed"):
-            advance_job(trainer.jobs)
-        # What the dispatcher does when a request's step raises.
-        assert trainer.fail_pending_request("RuntimeError: submit failed")
-        result = advance_job(trainer.jobs)
-        assert result.metrics["skipped"] == "request failed"
-        assert result.metrics["error"] == "RuntimeError: submit failed"
-        prepared = trainer.jobs.prepare_commit(result)
-        assert prepared.consumed_ids == frozenset({"one"})
-        trainer.jobs.settle_commit(prepared)
-        give_requests(training_requests, trainer)
-        assert advance_job(trainer.jobs) is not None
-        assert component.submit_texts == ["one", "two"]
-
-
 def test_recovery_replays_pending_requests_but_not_committed_ones(tmp_path):
     training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
     data, backend = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None)), RecordingComponent()
@@ -787,28 +759,6 @@ def test_recovery_replays_pending_requests_but_not_committed_ones(tmp_path):
     assert [batch.request_id for batch in backend.batches] == ["committed", "pending"]
     recovered.close()
     data.close()
-
-
-def test_a_request_without_samples_trains_alone():
-    training_requests = ScenarioTrainingRequests(memory_coordination().work_queue, "s")
-    backend = RecordingComponent()
-    with closing(memory_records("s")) as records, closing(request_trainer(backend, records)) as trainer:
-        assert advance_job(trainer.jobs) is None
-        training_requests.file(request("alone"))
-        give_requests(training_requests, trainer)
-        result = advance_job(trainer.jobs)
-        assert result is not None
-        batch = backend.batches[0]
-        assert (batch.data_id, batch.request_id, batch.samples) == ("s:request:alone", "alone", ())
-        prepared = trainer.jobs.prepare_commit(result)
-        assert prepared.consumed_ids == frozenset({"alone"})
-        assert prepared.metrics["training_request"]["id"] == "alone"
-        trainer.jobs.settle_commit(prepared)
-        commit_running_job(trainer)
-        give_requests(training_requests, trainer)
-        assert training_requests.get("alone").final
-        assert advance_job(trainer.jobs) is None
-        assert trainer.pipeline.context.training_mode == "manual"
 
 
 def test_two_queued_requests_train_oldest_first_one_per_step():
@@ -920,73 +870,3 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     ), component.submitted
     # A second cancel changes nothing.
     assert asyncio.run(cancel("two")) == (200, {"scenario": "s", "request_id": "two", "queued": False, "job": None})
-
-
-def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_path, open_dispatcher):
-    component = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = open_dispatcher(live_objects(component))
-    scenario = dispatcher.lifecycle.registry.get_or_create("s")
-    upload(dispatcher, "a")
-    calls = RecipeCalls()
-    runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
-    trainer = scenario.trainer.pipeline.store.trainer
-    select_set(dispatcher, "round-data", "a")
-    body = {"text": "round 1", "session": "", "artifact_id": "", "sets": [{"name": "round-data", "scenario": "s"}]}
-    with pytest.raises(ValueError, match="select training data with sets"):
-        RequestTraining("bad", {**body, "samples": ["t1"]})
-    call = RecipeCall("s", trainer, RequestTraining("round-1", body))
-    ends: list[tuple[str | None, str | None]] = []
-    pipeline = scenario.trainer.pipeline
-    give_end = pipeline.job_ended
-
-    def keep_end(outcome, request_id=None, artifact_id=None):
-        ends.append((request_id, artifact_id))
-        give_end(outcome, request_id, artifact_id)
-
-    pipeline.job_ended = keep_end
-
-    runner.make(call)
-    runner.make(call)
-    accepted = CallFinished("round-1", result={"request_id": call.key, "samples": 1})
-    assert calls.take("s", trainer) == [accepted, accepted], "the same call again gets the answer of the first"
-    assert became_true(lambda: [job.request_id for job in component.submitted] == [call.key])
-
-    # The recipe gets the job's end with the request that the job answered and the artifact that it made.
-    assert became_true(lambda: bool(ends))
-    assert ends == [(call.key, dispatcher.artifacts.list_artifacts("s")[0]["artifact_id"])]
-    [job] = scenario_jobs(dispatcher.coordination.work_queue, "s")
-    assert job["request"]["id"] == call.key
-    assert job["sources"] == [{"kind": "set", "name": "round-data", "scenario": "s", "count": 1}]
-
-    runner.make(RecipeCall("s", trainer, RequestTraining("round-2", {**body, "train_from": "no-such-artifact"})))
-    [refused] = calls.take("s", trainer)
-    assert refused.call_id == "round-2" and "train_from names no artifact of the scenario" in refused.error
-    runner.make(RecipeCall("none", trainer, RequestTraining("round-3", body)))
-    [unknown] = calls.take("none", trainer)
-    assert "unknown scenario" in unknown.error
-
-
-def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tmp_path):
-    _, live = harness_jobs(tmp_path, lambda workspace, services: None)
-    with closing(harness_dispatcher(tmp_path, live, hold_local_cycles=True)) as dispatcher:
-        first = dispatcher.lifecycle.registry.get_or_create("first")
-        second = dispatcher.lifecycle.registry.get_or_create("second")
-        calls = RecipeCalls()
-        runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
-        decision = RequestTraining("step-0-0", train_body("train"))
-        old_id = "recipe:0::step-0-0"
-        dispatcher.records.accept_request(first.name, decision.request, request_id=old_id)
-
-        for scenario in (first, second):
-            call = RecipeCall(scenario.name, "", decision)
-            runner.make(call)
-            runner.make(call)
-            request_id = old_id if scenario is first else call.key
-            accepted = CallFinished(decision.call_id, result={"request_id": request_id, "samples": 0})
-            assert calls.take(scenario.name, "") == [accepted, accepted]
-            assert [queued.id for queued in scenario.training_requests.queued()] == [request_id]
-            expired = RecipeCall(scenario.name, "", RequestTraining(decision.call_id, decision.request, deadline=0))
-            runner.make(expired)
-            runner.make(expired)
-            assert scenario.training_requests.failures() == {request_id: "cancelled by request"}
-            assert not calls.take(scenario.name, "")

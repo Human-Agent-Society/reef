@@ -1,6 +1,7 @@
 """Each commit that publishes a checkpoint reports its new artifacts, which control evaluates automatically."""
 
 import contextlib
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -228,6 +229,40 @@ def test_automatic_evaluation_skips_a_component_that_an_earlier_commit_made(eval
     assert accepted == ["artifact:new"]
 
 
+def test_a_new_artifact_waits_for_a_change_of_the_settings_that_can_be_refused(
+    evaluation_scenario, idle_dispatcher, monkeypatch
+) -> None:
+    kept = automatic_settings(False)
+    evaluations, settings = evaluation_scenario(LockedScenario(artifact_rows=(NEW_ARTIFACT_ROW,)), kept)
+    accepted: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        evaluations.admission,
+        "accept",
+        lambda scenario, artifact_id, settings, state: accepted.append(settings.to_json()),
+    )
+    new = NewArtifact("s", "art:new", "model", "storage:2")
+    worker = threading.Thread(target=evaluations.automatic.evaluate_new, args=(new,))
+    registry = idle_dispatcher.lifecycle.registry
+    lock_for = registry.lock_for
+    at_lock = threading.Event()
+
+    def reported_lock(name: str, *, blocking: bool = True):
+        if threading.current_thread() is worker:
+            at_lock.set()
+        return lock_for(name, blocking=blocking)
+
+    monkeypatch.setattr(registry, "lock_for", reported_lock)
+    with lock_for("s"):
+        # A recipe removal stored its settings, and its load is refused: it puts the old ones back.
+        settings.artifact_evaluation = None
+        worker.start()
+        # Without the lock, the worker reads the refused settings, returns, and never comes here.
+        assert at_lock.wait(10) and accepted == []
+        settings.artifact_evaluation = kept
+    worker.join(10)
+    assert not worker.is_alive() and accepted == [kept]
+
+
 def test_supersede_older_settings_round_trip_and_validation() -> None:
     default_settings = ArtifactEvaluationSettings(harness={"name": "terminus-2"})
     assert default_settings.supersede_older is False
@@ -373,8 +408,8 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     monkeypatch.setattr(evaluations.results, "cancel_active", partial_cancel)
     monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
-    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: None)
-    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval: None)
+    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: ())
+    monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval, *, items=None: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert evaluations.automatic.pending_cancel_cleanup[("s", "model")] == {"active-auto"}
 
