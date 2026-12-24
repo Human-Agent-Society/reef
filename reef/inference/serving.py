@@ -702,7 +702,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
 
     def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
         artifact_id = artifact.artifact_id
-        with self.lock:
+        # An activation in progress commits first, so the artifact of the last call is the one that serves.
+        with self.activation_lock, self.lock:
             if self.served_artifact_id == artifact_id and not self.recovery_pending:
                 return self.loaded_version
         # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.

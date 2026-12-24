@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import pytest
@@ -1253,3 +1253,34 @@ def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path
         runtime.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "w1"), scenario="math")
     assert engines.events[calls:] == []
     assert runtime.served_artifact("w1", "math") is None
+
+
+def test_an_activation_of_the_served_artifact_waits_for_the_one_in_progress(tmp_path, monkeypatch):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
+    first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
+    second = published_snapshot(saved_full_weights(tmp_path / "w2"), "w2")
+    runtime.activate_checkpoint(first, scenario="math")
+    stage = engines.stage_weight_files
+    sending, release = threading.Event(), threading.Event()
+
+    def held_stage(files, *, runtime_load_id):
+        sending.set()
+        assert release.wait(10)
+        return stage(files, runtime_load_id=runtime_load_id)
+
+    monkeypatch.setattr(engines, "stage_weight_files", held_stage)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
+            assert sending.wait(5)
+            again = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+            try:
+                assert wait([again], timeout=0.1).done == set()
+            finally:
+                release.set()
+            newer.result(timeout=5)
+            again.result(timeout=5)
+        assert runtime.served_artifact("w1", "math") is not None and runtime.served_artifact("w2", "math") is None
+    finally:
+        runtime.shutdown()
