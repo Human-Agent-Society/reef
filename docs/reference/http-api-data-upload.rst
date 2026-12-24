@@ -23,14 +23,18 @@ reach the second set. To prevent this, send the ``instance_id`` of each `stored 
   one entry.
 - Each named set is in the ``benchmarks`` or ``trajectory_sets`` metadata of an item of the write. Records and
   artifacts are in no set.
-- Reef stores the items only while each named set exists with its ``instance_id``. Otherwise the write answers 412
+- Reef stores the items only while each named set exists with its ``instance_id``. Otherwise an upload answers 412
   ``precondition_failed`` with ``retryable`` false, and stores no item. Read the set again before you send another
   write.
+- An import checks the sets in each of its transactions. A stale set fails the import: `Read an import`_ then gives
+  ``failed`` with ``SetRevisionConflictError`` in ``error``. The batches that the import stored before stay.
 - Without ``set_instances``, Reef checks nothing.
 
 `Upload trajectories`_, `Upload tasks`_ and `Start an import`_ take ``set_instances``. A hold takes
-``set_instance_id`` (`Hold a benchmark <http-api-data-items.rst#hold-a-benchmark>`__). An older server answers 400
-for either key in a JSON body, but it ignores the ``set_instances`` query parameter of an upload and checks nothing.
+``set_instance_id`` (`Hold a benchmark <http-api-data-items.rst#hold-a-benchmark>`__). A server that checks them gives
+``instance_id`` in the JSON of a set. An older server answers 400 for either key in a JSON body, but it ignores the
+``set_instances`` query parameter of an upload and checks nothing. So during an upgrade, rely on the check of an upload
+only after every control process of the deployment is upgraded.
 
 Upload trajectories
 -------------------

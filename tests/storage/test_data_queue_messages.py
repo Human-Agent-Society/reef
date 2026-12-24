@@ -62,7 +62,15 @@ IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
     ),
     (
         {"uri": URI, "metadata": {"kind": "task", "benchmarks": None}, "set_instances": {"benchmark": {"math": "a1"}}},
-        "set_instances names the benchmark 'math', which metadata.benchmarks does not list",
+        "metadata.benchmarks must be a list of non-empty strings",
+    ),
+    (
+        {
+            "uri": URI,
+            "metadata": {"kind": "task", "benchmarks": ["math", []]},
+            "set_instances": {"benchmark": {"math": "a1"}},
+        },
+        "metadata.benchmarks must be a list of non-empty strings",
     ),
     (
         {
