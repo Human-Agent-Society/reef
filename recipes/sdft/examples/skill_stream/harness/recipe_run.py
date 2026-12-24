@@ -7,12 +7,17 @@ token, ends the trial when no new artifact can come.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Collection
 from urllib.parse import quote
 
 from reef_client import ReefClient, ReefClientError
 
 #: The seconds between two reads of the recipe's run.
 WATCH_INTERVAL_S = 30.0
+#: The seconds in which Reef must answer before the stage starts, and those between two tries.
+FIRST_READ_TIMEOUT_S = 300.0
+FIRST_READ_INTERVAL_S = 10.0
 
 
 def failed_jobs(client: ReefClient, scenario: str) -> dict[tuple[str, int], str] | None:
@@ -37,16 +42,31 @@ def failed_jobs(client: ReefClient, scenario: str) -> dict[tuple[str, int], str]
     }
 
 
-async def watch_recipe_run(client: ReefClient, scenario: str) -> None:
-    """Read the recipe's run again and again. It ends only with an error: a job failed since the first answer, so the
-    step's artifact never comes, or no recipe run trains ``scenario``. A stage that goes on after a crash may have
-    older failed jobs. Its steps do not wait for them."""
-    known = None
+async def jobs_failed_before(client: ReefClient, scenario: str) -> frozenset[tuple[str, int]]:
+    """The jobs that failed before the stage starts, by run and round. A stage that goes on after a crash may have some,
+    and its steps do not wait for them.
+
+    ``RuntimeError`` when no recipe run trains ``scenario``, or when Reef does not answer within
+    ``FIRST_READ_TIMEOUT_S``: the stage must not start then, for a later failure could not be told from an old one."""
+    deadline = time.monotonic() + FIRST_READ_TIMEOUT_S
     while True:
         failed = await asyncio.to_thread(failed_jobs, client, scenario)
         if failed is not None:
-            known = failed.keys() if known is None else known
-            new = [error for job, error in failed.items() if job not in known]
-            if new:
-                raise RuntimeError(f"training failed: {new[0]}")
+            return frozenset(failed)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Reef did not say within {FIRST_READ_TIMEOUT_S:.0f}s how the recipe run of {scenario} stands; "
+                "the stage did not start"
+            )
+        await asyncio.sleep(FIRST_READ_INTERVAL_S)
+
+
+async def watch_recipe_run(client: ReefClient, scenario: str, known: Collection[tuple[str, int]]) -> None:
+    """Read the recipe's run again and again. It ends only with an error: a job that is not in ``known`` failed, so the
+    step's artifact never comes, or no recipe run trains ``scenario``."""
+    while True:
+        failed = await asyncio.to_thread(failed_jobs, client, scenario)
+        new = [error for job, error in (failed or {}).items() if job not in known]
+        if new:
+            raise RuntimeError(f"training failed: {new[0]}")
         await asyncio.sleep(WATCH_INTERVAL_S)

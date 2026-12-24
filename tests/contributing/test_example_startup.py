@@ -31,6 +31,9 @@ def test_example_startup_and_cleanup(tmp_path: Path, example: str, mode: str) ->
     tmp_path.mkdir(parents=True)
     script = tmp_path / "run.sh"
     shutil.copyfile(ROOT / example / "run.sh", script)
+    recipe_script = tmp_path.parents[1] / "recipe" / "src" / "round.py"
+    recipe_script.parent.mkdir(parents=True)
+    recipe_script.write_text("# the first version")
     commands = tmp_path / "bin"
     commands.mkdir()
     _write_command(
@@ -181,6 +184,21 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
                 )
                 assert again.returncode == code, again.stderr
                 assert ("runs the recipe with another config" in again.stderr) == (config == "other.json")
+            # Python's cache is no part of the recipe. Another source is another recipe, and so is one that is not known.
+            (recipe_script.parent / "__pycache__").mkdir()
+            (recipe_script.parent / "__pycache__" / "round.pyc").write_text("")
+            for change, code in (
+                (lambda: None, expected),
+                (lambda: recipe_script.write_text("# the next version"), 1),
+                (lambda: shutil.rmtree(tmp_path / "work/recipe"), 1),
+            ):
+                change()
+                again = subprocess.run(
+                    ["bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+                )
+                assert again.returncode == code, again.stderr
+                refused = "another version of the recipe" in again.stderr and "move ./work away" in again.stderr
+                assert refused == (code != expected)
             assert (tmp_path / "work/recipe-run").read_text() == "the first start"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr

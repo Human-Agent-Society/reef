@@ -281,14 +281,15 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, mon
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("state", "training", "message"),
+    ("state", "training", "message", "stages"),
     [
-        ("stopped", None, "no recipe run trains"),
-        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full"),
+        ("stopped", None, "no recipe run trains", 0),
+        ("silent", None, "the stage did not start", 0),
+        ("running", {"state": "failed", "error": "the disk is full"}, "training failed: the disk is full", 1),
     ],
 )
 def test_the_harness_ends_a_stage_whose_step_cannot_train(
-    monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str
+    monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
 ) -> None:
     """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
     install_harbor_protocol(monkeypatch)
@@ -309,12 +310,20 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
     runs = "/reef/scenarios/s/recipe-runs"
     # The job of round 3 failed before this start of the stage: that alone does not end it.
     old = {"round": 3, "training": {"state": "failed", "error": "an old failure"}}
-    rounds = iter([[old], [old, {"round": 4, "training": None}], [old, {"round": 5, "training": training}]])
+    rounds = iter([[old], [old, {"round": 4, "training": training}]])
+    # The first reads fail for now. The stage starts after one that succeeds, so the failure of round 4 is a new one.
+    busy = iter([True, True])
 
     def get(path: str) -> dict:
+        if state == "silent" or next(busy, False):
+            raise TimeoutError
         return {"runs": [{"run_id": "r", "state": state}]} if path == runs else {"rounds": next(rounds)}
 
-    monkeypatch.setattr(importlib.import_module("_skill_stream_harness.recipe_run"), "WATCH_INTERVAL_S", 0.001)
+    recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
+    monkeypatch.setattr(recipe_run, "WATCH_INTERVAL_S", 0.001)
+    monkeypatch.setattr(recipe_run, "FIRST_READ_INTERVAL_S", 0.001)
+    if state == "silent":
+        monkeypatch.setattr(recipe_run, "FIRST_READ_TIMEOUT_S", 0.05)
     trial.reef = SimpleNamespace(get=get)
     ended = []
 
@@ -326,7 +335,7 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
 
     with pytest.raises(RuntimeError, match=message):
         asyncio.run(trial.run("", SimpleNamespace(exec=endless_stage), None))
-    assert len(ended) == 1
+    assert len(ended) == stages
 
 
 @pytest.mark.unit

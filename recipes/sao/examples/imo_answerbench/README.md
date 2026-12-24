@@ -54,12 +54,14 @@ A rollout whose reply reaches the 2048-token limit does not train. It makes no j
 
 Exiting or interrupting the script also stops its Reef process.
 
-A second `./run.sh` goes on with the scenario, the versions and the recipe run in `./work`. It refuses another config.
+A second `./run.sh` goes on with the scenario, the versions and the recipe run in `./work`. It refuses another
+config, and a run of another version of the recipe directory, such as one from before an update of the checkout.
 To start anew, move `./work` away.
 
 > **Limit:** Rollouts that the start before reported, and that did not train before it stopped, train first in the next
-> start. `run.py` counts their versions too. So after a stop in the middle of training, a task may start before all
-> rollouts of the task before it trained.
+> start. The drivers count the versions of the whole scenario, so they count the versions of those rollouts too. After a
+> stop in the middle of training, `run.py` may start a task before all rollouts of the task before it trained.
+> `stream.py` may start rollouts earlier than its limit allows, and may end before its last batches trained.
 
 Ray, Slime, Megatron, and SGLang take minutes to start. If startup fails, read `work/reef.log`. Set the startup
 limits with `training.ready-timeout` and `reef.ready-timeout` in `serve.yaml`. On the first start, Reef loads the
@@ -255,11 +257,11 @@ completion with the verifier's rule and reports it against its receipt. Held-out
 - When its budget is spent, `stream.py` waits until each full batch of rollouts that train has a new version that
   served. It does not count a rollout whose reply reached the token limit. A rollout that is too old does not train
   either, so the wait can end with a `TimeoutError` after `SAO_TRAIN_DRAIN_TIMEOUT_S`.
-- `stream.py` generates at most `SAO_AHEAD` batches, 3 by default, beyond those whose versions served. When no new
-  version serves for `SAO_STALL_S` seconds, 2700 by default, it goes on by one batch. That must be longer than a step
-  takes.
-- `stream.py` stops with an error when a job fails, when the recipe run ends or when Reef is gone for a minute. It first
-  waits for the rollouts in flight.
+- `stream.py` generates at most `SAO_AHEAD` batches, 3 by default, beyond the one that trains next. Rollouts in flight
+  count. When no new version serves for `SAO_STALL_S` seconds, 2700 by default, it goes on by one batch. That must be
+  longer than a step takes.
+- `stream.py` stops with an error when a job fails, when the recipe run ends, when Reef is gone for a minute, or when
+  Reef gives no full answer for 20 minutes. It first waits for the rollouts in flight.
 - `serve-30b.yaml` needs two 8-GPU nodes in one Ray cluster. Set `RAY_ADDRESS` to that cluster's head.
 - The host-side scripts need `aiohttp`, `datasets` and `matplotlib`. Install them with `pip install -e ".[stream]"`
   from this directory.

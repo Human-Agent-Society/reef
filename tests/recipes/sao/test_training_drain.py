@@ -133,6 +133,38 @@ def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("route", ["artifacts", "inference/status", "recipe-runs"])
+def test_a_reef_that_gives_no_full_answer_for_long_ends_the_wait(monkeypatch, route: str) -> None:
+    good = {"artifacts": artifacts("created"), "inference/status": ready("a0"), "recipe-runs": RUNNING}[route]
+    waited = progress(monkeypatch, {"artifacts": [artifacts("created")], route: [good, None]}, timeout_s=5000)
+    with pytest.raises(RuntimeError, match="no full answer"):
+        waited.wait(1)
+
+
+@pytest.mark.unit
+def test_a_long_load_of_a_version_and_short_silences_do_not_end_the_wait(monkeypatch) -> None:
+    loads = [ready("a0"), *[ready("a0", "starting")] * 1500, *[None] * 1000, ready("a0"), *[None] * 1000]
+    waited = progress(
+        monkeypatch,
+        {
+            "artifacts": [artifacts("created")] * 2 + [artifacts("trained", "created")],
+            "inference/status": [*loads, ready("a0")],
+        },
+        timeout_s=5000,
+    )
+    waited.wait(1)
+
+
+@pytest.mark.unit
+def test_the_time_between_two_waits_is_no_silence(monkeypatch) -> None:
+    waited = progress(monkeypatch, {"artifacts": [artifacts("created"), None, artifacts("trained", "created")]})
+    waited.wait(0)
+    assert waited.silent_since is not None
+    waited.silent_since = waited.refused_since = -5000.0
+    waited.wait(1)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("failure", "raised"),
     [

@@ -18,6 +18,10 @@ SERVICE_URL = "http://127.0.0.1:8900"
 SCENARIO = "sao-smoke"
 #: The seconds without a listener on Reef's port after which Reef is gone.
 GONE_AFTER_S = 60
+#: The seconds without a full answer, such as timeouts or HTTP 500, after which Reef no longer works. Reef answers these
+#: reads also while it loads a version, so a load needs no time here. A busy host may still miss some reads: 20 minutes
+#: is twice the step of the batch-128 runs, about 10 minutes with its load.
+SILENT_AFTER_S = 1200
 
 
 def read_scenario(path: str) -> dict[str, Any] | None:
@@ -55,13 +59,6 @@ def served_steps(artifacts: Sequence[dict[str, Any]], status: dict[str, Any]) ->
     if status["state"] != "ready" or status["artifact_id"] not in active:
         return None
     return sum(1 for row in artifacts if row["operation"] == "training" and row["activated"])
-
-
-def training_step_count() -> int | None:
-    """The trained versions of the scenario that served so far, or None while Reef is busy or loads a version."""
-    listed = read_scenario("artifacts")
-    status = read_scenario("inference/status")
-    return None if listed is None or status is None else served_steps(listed["artifacts"], status)
 
 
 def failed_rounds() -> dict[tuple[str, int], str] | None:
@@ -102,7 +99,9 @@ class TrainingProgress:
         self.trained = 0
         self.base: int | None = None
         self.known_failures: frozenset[tuple[str, int]] | None = None
+        #: When the reads began to find no listener, and to give no full answer; None after a read that did not.
         self.refused_since: float | None = None
+        self.silent_since: float | None = None
         self.read_at: float | None = None
         deadline = time.time() + self.timeout_s
         while self.base is None or self.known_failures is None:
@@ -115,14 +114,15 @@ class TrainingProgress:
         """``trained``, read again when the last read is ``poll_s`` old. A read that fails for a moment changes nothing.
 
         ``RuntimeError`` when a job failed since the start, for its rollouts do not train again, when the recipe run
-        ended, when Reef refuses the read, or when nothing listened on its port for ``GONE_AFTER_S``.
+        ended, when Reef refuses the read, when nothing listened on its port for ``GONE_AFTER_S``, or when it gave no
+        full answer for ``SILENT_AFTER_S``. An answer that says that Reef loads a version is a full one.
         """
         now = time.time()
         if self.read_at is not None and now - self.read_at < self.poll_s:
             return self.trained
         self.read_at = now
         try:
-            count, failures = training_step_count(), failed_rounds()
+            listed, status, failures = read_scenario("artifacts"), read_scenario("inference/status"), failed_rounds()
         except ConnectionRefusedError as error:
             self.refused_since = now if self.refused_since is None else self.refused_since
             if now - self.refused_since >= GONE_AFTER_S:
@@ -130,19 +130,32 @@ class TrainingProgress:
             return self.trained
         self.refused_since = None
         if failures is not None:
-            if self.known_failures is None:
-                self.known_failures = frozenset(failures)
-            new = [error for job, error in failures.items() if job not in self.known_failures]
-            if new:
-                raise RuntimeError(f"A training job failed: {new[0]}")
+            self.note_failures(failures)
+        if listed is None or status is None or failures is None:
+            self.silent_since = now if self.silent_since is None else self.silent_since
+            if now - self.silent_since >= SILENT_AFTER_S:
+                raise RuntimeError(f"Reef gave no full answer about {SCENARIO} for {now - self.silent_since:.0f}s")
+        else:
+            self.silent_since = None
+        count = None if listed is None or status is None else served_steps(listed["artifacts"], status)
         if count is not None:
             self.base = count if self.base is None else self.base
             self.trained = count - self.base
         return self.trained
 
+    def note_failures(self, failures: dict[tuple[str, int], str]) -> None:
+        """Take the first ``failures`` as those of before the start, and raise ``RuntimeError`` for a later one."""
+        if self.known_failures is None:
+            self.known_failures = frozenset(failures)
+        new = [error for job, error in failures.items() if job not in self.known_failures]
+        if new:
+            raise RuntimeError(f"A training job failed: {new[0]}")
+
     def wait(self, expected: int) -> None:
         """Block until ``expected`` steps since the start serve, or raise what ``check`` raises; ``TimeoutError`` after
         ``timeout_s``."""
+        # The time since the last wait, in which a driver may read nothing, says nothing about Reef.
+        self.refused_since = self.silent_since = None
         deadline = time.time() + self.timeout_s
         while time.time() < deadline:
             if self.check() >= expected:

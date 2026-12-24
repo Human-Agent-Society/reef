@@ -66,7 +66,11 @@ def training_step_count(steps: ScenarioStatus) -> int | None:
 
 
 def wait_for_training() -> int:
-    """Block until the count of trained versions that served stops moving; return that count."""
+    """Block until the count of trained versions that served stops moving; return that count.
+
+    Only a read that gives the same count ``TRAIN_QUIET_S`` after the last change shows that training stopped. A read
+    that fails, or that finds Reef loading a version, does not.
+    """
     steps = ScenarioStatus(SERVICE_URL, SCENARIO, TOKEN)
     deadline = time.time() + TRAIN_DRAIN_TIMEOUT_S
     last, last_change = training_step_count(steps), time.time()
@@ -75,11 +79,14 @@ def wait_for_training() -> int:
             print("    WARNING: the Reef server is not reachable; skipping the training drain")
             return 0
         time.sleep(10)
+        read_at = time.time()
         current = training_step_count(steps)
-        if current is not None and current != last:
+        if current is None:
+            continue
+        if current != last:
             last, last_change = current, time.time()
-        elif time.time() - last_change >= TRAIN_QUIET_S:
-            return last or 0
+        elif read_at - last_change >= TRAIN_QUIET_S:
+            return current
     print(f"    WARNING: training still moving after {TRAIN_DRAIN_TIMEOUT_S}s")
     return last or 0
 

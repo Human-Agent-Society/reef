@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from concurrent.futures import Future
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -99,23 +101,106 @@ def test_a_failed_job_ends_the_driver_before_its_budget_is_spent(stream, monkeyp
 
 @pytest.mark.unit
 def test_the_pacer_counts_the_served_steps_itself_and_releases_a_batch_when_none_comes(stream, monkeypatch) -> None:
-    clock, slept = [0.0], []
+    clock = [0.0]
+    monkeypatch.setattr(stream, "time", SimpleNamespace(time=lambda: clock[0]))
+    progress = Progress(0)
+    pacer = stream.TrainerPacer(progress)
+    assert pacer.has_room(1)
+    assert not pacer.has_room(2)  # one batch is out: the next rollout waits for the first step
+    progress.checks = [1]
+    assert pacer.has_room(2)
+    clock[0] = 100
+    assert not pacer.has_room(4)
+    clock[0] = 101  # no second step comes for STALL_S
+    assert pacer.has_room(4) and pacer.credit == 2
+    assert not pacer.has_room(6)  # the next batch waits as long again
 
-    def sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock[0] += seconds
 
-    monkeypatch.setattr(stream, "time", SimpleNamespace(time=lambda: clock[0], sleep=sleep))
-    pacer = stream.TrainerPacer(Progress(0, 0, 1))
-    pacer.wait(1)
-    assert not slept
-    pacer.wait(2)  # one batch is out: the next rollout waits for the first step
-    assert (len(slept), pacer.credit) == (1, 0)
-    pacer.wait(4)  # no second step comes for STALL_S
-    assert sum(slept) > 100 and pacer.credit == 2
-    held = len(slept)
-    pacer.wait(6)  # the next batch waits as long again
-    assert len(slept) > held + 1 and pacer.credit == 4
+class Driver:
+    """The driver with a pool that runs nothing by itself, on a clock that each wait moves. ``plan`` gives what each
+    rollout does, in the order of their starts: the seconds that it takes, and whether it trains or what it raises."""
+
+    def __init__(
+        self, stream: ModuleType, monkeypatch: pytest.MonkeyPatch, plan: list[tuple[float, bool | Exception]]
+    ):
+        self.clock = 0.0
+        self.starts: list[float] = []
+        self.checks: list[float] = []
+        self.running: list[tuple[float, Future, bool | Exception]] = []
+        self.plan = plan
+        self.steps = 0
+        self.fails_at: float | None = None
+        for name, value in {
+            "ReefClient": lambda *_, **__: None,
+            "TrainingProgress": lambda *_, **__: self,
+            "ThreadPoolExecutor": lambda **_: nullcontext(self),
+            "time": SimpleNamespace(time=lambda: self.clock, sleep=self.sleep),
+            "wait": self.wait_for_one,
+        }.items():
+            monkeypatch.setattr(stream, name, value)
+
+    def submit(self, *_: object) -> Future:
+        future: Future = Future()
+        seconds, result = self.plan.pop(0)
+        self.starts.append(self.clock)
+        self.running.append((self.clock + seconds, future, result))
+        return future
+
+    def sleep(self, seconds: float) -> None:
+        self.clock += seconds
+
+    def wait_for_one(self, pending: dict, timeout: float, return_when: str) -> tuple[set, set]:
+        ends = min(end for end, _, _ in self.running)
+        self.clock = min(max(self.clock, ends), self.clock + timeout)
+        for entry in [entry for entry in self.running if entry[0] <= self.clock]:
+            self.running.remove(entry)
+            _, future, result = entry
+            if isinstance(result, Exception):
+                future.set_exception(result)
+            else:
+                future.set_result({"trains": result})
+        done = {future for future in pending if future.done()}
+        return done, set(pending) - done
+
+    def check(self) -> int:
+        self.checks.append(self.clock)
+        if self.fails_at is not None and self.clock >= self.fails_at:
+            raise RuntimeError("out of memory")
+        return self.steps
+
+    def wait(self, expected: int) -> None:
+        self.expected = expected
+
+
+@pytest.mark.unit
+def test_rollouts_in_flight_count_against_the_pace_until_they_settle(stream, monkeypatch) -> None:
+    monkeypatch.setattr(stream, "IN_FLIGHT", 4)
+    monkeypatch.setattr(stream, "BUDGET", 3)
+    # The limit is one batch of two. The second rollout does not train, so a third may start when it ends.
+    driver = Driver(stream, monkeypatch, [(50, True), (20, False), (5, True)])
+    stream.main()
+    assert driver.starts == [0, 0, 20]
+    assert driver.expected == 1
+
+
+@pytest.mark.unit
+def test_a_failed_rollout_gives_its_place_back_after_the_pause(stream, monkeypatch) -> None:
+    monkeypatch.setattr(stream, "IN_FLIGHT", 4)
+    monkeypatch.setattr(stream, "BUDGET", 2)
+    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError()), (70, True), (5, True)])
+    stream.main()
+    assert driver.starts[:2] == [0, 0]
+    assert 65 <= driver.starts[2] <= 65 + stream.PROGRESS_POLL_S
+
+
+@pytest.mark.unit
+def test_training_is_checked_during_the_pause_after_a_failure(stream, monkeypatch) -> None:
+    driver = Driver(stream, monkeypatch, [(5, ConnectionResetError())])
+    driver.fails_at = 20
+    with pytest.raises(RuntimeError, match="out of memory"):
+        stream.main()
+    assert driver.clock <= 20 + stream.PROGRESS_POLL_S
+    assert driver.starts == [0]
 
 
 @pytest.mark.unit

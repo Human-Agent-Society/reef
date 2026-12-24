@@ -1211,6 +1211,28 @@ def test_the_drain_reads_again_after_an_error_that_passes(monkeypatch) -> None:
     for error in (urllib.error.HTTPError("u", 401, "no", {}, None), urllib.error.URLError(ConnectionRefusedError())):
         assert count(error) == driver["SERVICE_GONE"]
 
+    # The read at the end of the quiet time fails, and the next one shows another step.
+    clock = [0.0]
+    monkeypatch.setitem(
+        driver["wait_for_training"].__globals__,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+    )
+
+    def read(_steps: object) -> int | None:
+        if clock[0] < 890:
+            return 2
+        return None if clock[0] < 1000 else 3
+
+    monkeypatch.setitem(driver["wait_for_training"].__globals__, "training_step_count", read)
+    assert driver["wait_for_training"]() == 3
+    assert clock[0] >= 1900
+    # Without any answer the wait ends at its deadline.
+    clock[0] = 0.0
+    monkeypatch.setitem(driver["wait_for_training"].__globals__, "training_step_count", lambda _steps: None)
+    driver["wait_for_training"]()
+    assert clock[0] == driver["TRAIN_DRAIN_TIMEOUT_S"]
+
 
 @pytest.mark.unit
 def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch) -> None:

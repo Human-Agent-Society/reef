@@ -20,7 +20,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from reef_client import ReefClient
 
-from .recipe_run import watch_recipe_run
+from .recipe_run import jobs_failed_before, watch_recipe_run
 
 #: The runner the task image ships; its output streams into the trial's agent log.
 STAGE_COMMAND = (
@@ -56,10 +56,11 @@ class HarborAgent(BaseAgent):
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         self.logger.info("running the stage with %s", sorted(self.stage_environment) or "the runner's defaults")
+        known = await jobs_failed_before(self.reef, self.scenario)
         stage = asyncio.ensure_future(
             environment.exec(STAGE_COMMAND, env=self.stage_environment, timeout_sec=int(self.timeout_s))
         )
-        watch = asyncio.ensure_future(watch_recipe_run(self.reef, self.scenario))
+        watch = asyncio.ensure_future(watch_recipe_run(self.reef, self.scenario, known))
         try:
             await asyncio.wait({stage, watch}, return_when=asyncio.FIRST_COMPLETED)
             if not stage.done():
