@@ -1,19 +1,15 @@
 """The variants of the AutoEnvScaling recipe directory: Claude Code writes them in a sandbox over many rounds. The
-stand-ins of E2B and Claude Code are in ``stand_in/``; the rules, the inputs and the refusals are those of the recipe
-classes."""
+stand-ins of E2B and Claude Code are in ``stand_in/``."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import random
 import re
 import signal
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import tomllib
 import urllib.request
@@ -27,36 +23,17 @@ import pytest
 import yaml
 from reef_client.client import ReefClientError
 from tests.recipes.autoenvscaling.rounds import CLAUDE_TOKEN, E2B_KEY, RECIPE, SCENARIO, Designers, Rounds, ScoringLab
-from tests.recipes.autoenvscaling.support import (
-    REQUEST,
-    ClaudeExecutor,
-    NoChecks,
-    ScriptedClaudeSession,
-    ScriptedRollouts,
-    SeedDesigner,
-    SnapshotClaudeSession,
-    result_json,
-    run_tasks,
-    seed_task,
-    state,
-    write_workspace_task,
-)
+from tests.recipes.autoenvscaling.support import result_json, seed_task, write_workspace_task
 from tests.support.polling import written_pid
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
+from tests.support.task_service_stubs import DOCUMENT
 
-from recipes.beta.autoenvscaling import AutoEnvScalingGenerator, ClaudeCodeDesigner, admitted_task, workspace_reply
-from recipes.beta.autoenvscaling.checks import CalibrationCheck, PassRateBand
-from recipes.beta.autoenvscaling.designer import DesignerOutageError, ModelRefusedError, TaskVariant
-from recipes.beta.autoenvscaling.generator import seed_tasks
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check
 from reef.control.operations import recipe_evaluations
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
-from reef.samples.generator.client import WrittenTask
 from reef.storage.data.queries import ItemFilter
 
 SRC = RECIPE / "src"
@@ -916,54 +893,54 @@ def test_an_evaluation_that_ran_nothing_says_why(calibrating: Callable[..., Any]
     assert "the service has no sandboxes" in slot["reason"]
 
 
+NO_SCORE = [None] * 4
+
+
 @pytest.mark.unit
-def test_a_calibration_asks_and_decides_as_the_recipe_classes_do(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("band", "policy", "counts", "rewards", "defect"),
+    [
+        ((0.25, 0.75), [1, 0, 1, 0], [4], 4, None),
+        ((0.25, 0.75), [1, 1, 1, 1], [4], 4, "is above the band"),
+        ((0.25, 0.75), [0, 0, 0, 0], [4], 4, "is below the band"),
+        ((0.25, 0.75), [0.5] * 4, [4], 4, "do not vary"),
+        # A mean near an edge of the band, on either side of it, or exactly the margin from it.
+        ((0.25, 0.75), [1, 1, 1, 0, 1, 0, 0, 1], [4, 4], 8, None),
+        ((0.25, 0.75), [0, 1, 0, 0, 0, 0, 0, 0], [4, 4], 8, "is below the band"),
+        ((0.25, 0.75), [0.5, 0.7] * 4, [4, 4], 8, None),
+        # A bound of null is no edge.
+        ((None, None), [1, 1, 1, 0], [4], 4, None),
+        ((0.25, None), [1, 1, 1, 0], [4], 4, None),
+        # A rollout without a score runs once more, also one of those near an edge.
+        ((0.25, 0.75), [None, 1, 0, 1, 0], [4, 1], 4, None),
+        ((0.25, 0.75), [None, 1, 0, 1, None, 1, 0, 1, 0, 1], [4, 1, 5], 8, None),
+        ((0.25, 0.75), [1, 1, 1, 0, None, 1, 0, 0, None], [4, 4, 1], 7, None),
+        ((0.25, 0.75), NO_SCORE * 2, [4, 4], 0, "0 of 8 calibration rollouts gave a score, too few"),
+        ((0.25, 0.75), [*NO_SCORE, None, 1, None, None], [4, 4], 1, "too few to measure it: sandbox failed"),
+    ],
+)
+def test_a_calibration_runs_more_rollouts_near_an_edge_and_those_without_a_score_again(
+    monkeypatch: pytest.MonkeyPatch,
+    band: tuple[float | None, float | None],
+    policy: list[float | None],
+    counts: list[int],
+    rewards: int,
+    defect: str | None,
 ) -> None:
     monkeypatch.syspath_prepend(str(SRC))
     from calibration import CalibrationRule
     from pool import Band
 
-    numbers = random.Random(0)
-    task = seed_task(0)
-    written = WrittenTask(tmp_path / task.name, task.name, task.digest)
-    seen = set()
-    for _ in range(400):
-        low, high = numbers.choice([(0.25, 0.75), (0.25, None), (None, 0.5), (None, None), (0.4, 0.6)])
-        rollouts = numbers.randint(2, 5)
-        most = rollouts + numbers.randint(0, 5)
-        margin, spread = numbers.choice([0.0, 0.15, 0.3]), numbers.choice([0.0, 0.1, 0.4])
-        # Some runs have few scores, and some none.
-        choices = numbers.choice([[0.0, 1.0], [None, 0.0, 1.0], [0.4, 0.6], [0.5], [1.0], [None, None, None, 0.5]])
-        policy = [numbers.choice(choices) for _ in range(2 * rollouts + 2 * most)]
-        service = ScriptedRollouts(tmp_path, policy)
-        old = CalibrationCheck(
-            service,
-            scenario="s",
-            rollouts=rollouts,
-            max_rollouts=most,
-            margin=margin,
-            min_std=spread,
-            band=PassRateBand(low, high),
-        )
-        found = asyncio.run(old.run(task, written))
-        details = found.details
-
-        rule = CalibrationRule(rollouts, most, margin, spread, Band(low, high), True, {})
-        calibration, counts, left = rule.new("v1"), [], list(policy)
-        while True:
-            counts.append(calibration["count"])
-            scores = [left.pop(0) for _ in range(calibration["count"])]
-            errors = [{"score": score, "error": "sandbox failed"} for score in scores]
-            if not rule.take(calibration, errors):
-                break
-        assert counts == service.requested_counts and calibration["rewards"] == details["rewards"]
-        defect = rule.defect(calibration)
-        assert (defect is None) == (not found.errors and not found.could_not_run), (defect, found)
-        place = {"below": "below the band", "above": "above the band", "no_variance": "do not vary"}
-        assert place.get(str(details["result"]), "too few" if found.could_not_run else "") in (defect or "")
-        seen.add(details["result"])
-    assert seen == {"kept", "below", "above", "no_variance", "outage"}
+    rule = CalibrationRule(4, 8, 0.15, 0.1, Band(*band), True, {})
+    calibration, asked, left = rule.new("v1"), [], list(policy)
+    while True:
+        asked.append(calibration["count"])
+        scores = [left.pop(0) if left else None for _ in range(calibration["count"])]
+        if not rule.take(calibration, [{"score": score, "error": "sandbox failed"} for score in scores]):
+            break
+    assert asked == counts and len(calibration["rewards"]) == rewards
+    found = rule.defect(calibration)
+    assert found is None if defect is None else defect in str(found)
 
 
 # ------------------------------------------------------------------------------------------- the batches and the jobs
@@ -1010,30 +987,8 @@ def test_the_end_of_a_run_stops_the_agents_that_still_work(start: Callable[..., 
 
 
 @pytest.mark.integration
-def test_the_slots_are_those_of_the_recipe_classes(start: Callable[..., Rounds], tmp_path: Path) -> None:
+def test_the_newest_parents_take_their_share_of_the_slots(start: Callable[..., Rounds]) -> None:
     names, rewards = "abcdefg", ((1.0, 1.0), (0.5, 0.5), (0.0, 0.25), (1.0, 1.0))
-    # The recipe classes: a generation of four seeds, then one with variants.
-    classes = tmp_path / "classes"
-    for name in names:
-        write_harbor_task(replace(seed_task(ord(name)), name=name), classes / "seeds")
-    designer = SeedDesigner()
-    generator = AutoEnvScalingGenerator(
-        scenario="autoenvscaling",
-        generator_client=StandInGenerator(classes / "tasks"),
-        designer=designer,
-        sources=(),
-        state=state(classes),
-        temporary=tempfile.TemporaryDirectory(dir=tmp_path),
-        count=4,
-        is_adaptive=True,
-        seeds=seed_tasks(classes / "seeds"),
-    )
-    asyncio.run(generator.record_results(run_tasks(generator, *rewards), generation=0))
-    second = asyncio.run(generator.generate(REQUEST))
-    varied = {variant.seed_task: variant for variant in designer.variants if variant is not None}
-    old_variants = [(name, variant.direction, variant.pass_rate) for name, variant in varied.items()]
-    old_seeds = [task.metadata["seed_task"] for task in second if "parent_task" not in task.metadata]
-
     rounds = start(PLAIN_AGENT, names, {}, count=4, job_tasks=4, min_job_tasks=4, jobs_per_batch=1)
     drain(rounds, lambda: has_job(rounds))
     # The queue has room for a batch, but the job still runs.
@@ -1042,10 +997,12 @@ def test_the_slots_are_those_of_the_recipe_classes(start: Callable[..., Rounds],
     rounds.end_job(dict(zip("abcd", rewards, strict=True)))
     rounds.step()
     new = [slot["parent"] for slot in slots(rounds)]
-    assert [(parent["task"], parent["direction"], parent["pass_rate"]) for parent in new] == old_variants
-    assert list(rounds.progress()["batch"]["seeds"]) == old_seeds == ["e", "f"]
+    assert [(parent["task"], parent["direction"], parent["pass_rate"]) for parent in new] == [
+        ("a", "harder", 1.0),
+        ("c", "simpler", 0.125),
+    ]
+    assert list(rounds.progress()["batch"]["seeds"]) == ["e", "f"]
     # The third parent keeps its place for a later batch.
-    assert [name for name, *_ in old_variants] == ["a", "c"]
     assert [parent["task"] for parent in rounds.progress()["parents"]] == ["d"]
     # The next batch waits for a job of its own again.
     assert rounds.progress()["batch_jobs"] == 0
@@ -1236,57 +1193,43 @@ def test_the_check_command_says_when_to_finish(
     assert (tmp_path / "2.request.json").exists()
 
 
-# ------------------------------------------------------------------------------------- the same as the recipe classes
+# ----------------------------------------------------------------------- what Claude Code gets, and what is admitted
 
 
 @pytest.mark.integration
-def test_claude_code_gets_the_inputs_and_the_rules_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path
-) -> None:
+def test_claude_code_gets_the_parent_its_pass_rate_and_the_rules(start: Callable[..., Rounds]) -> None:
     rounds = start("Path('hold').touch()\nwait_for('go')\n")
     rounds.step()
     designers_of(rounds).settle()
     [root] = designers_of(rounds).roots()
     seen = json.loads((root / "seen.json").read_text())
-    with tempfile.TemporaryDirectory() as directory:
-        parent = read_harbor_task(write_harbor_task(replace(seed_task(ord("a")), name="a"), Path(directory)))
-        session = SnapshotClaudeSession()
-        old = ClaudeCodeDesigner(
-            reef_url="http://127.0.0.1:9",
-            token=None,
-            claude_token=CLAUDE_TOKEN,
-            model="opus",
-            executor=ClaudeExecutor(session=session),
-            cache_dir=tmp_path / "cache",
-            timeout_seconds=60.0,
-            max_turns=250,
-        )
-        variant = TaskVariant(parent.name, Path(directory) / "a", "harder", 1.0, 4, seed_task="a")
-        run = tmp_path / "old-run"
-        old.vary_seed(run, NoChecks(6), tags={}, stop=threading.Event(), variant=variant)
+    parent = task_of(rounds, "a")
+    environment = {name: data for name, data in parent.items() if name.startswith("environment/")}
+    assert "environment/fixtures/data.txt" in environment
+    # The task starts with the environment of its parent.
+    assert admission.files_of(root / "workspace" / "task") == environment
+    inputs = admission.files_of(root / "inputs")
+    wish = inputs.pop("variant.md").decode()
+    assert inputs == {f"parent/{name}": data for name, data in parent.items()}
+    assert "../inputs/parent/ (a) is 1.00 over 4 rollouts" in wish
+    assert "Write a harder task: the solver passes the parent too often to learn from it." in wish
+    style = (root / "plugin" / "output-styles" / "reef.md").read_text()
+    assert "force-for-plugin: true" in style and "You have at most 6 checks" in style and "{" not in style
+    assert json.loads((root / "plugin/.claude-plugin/plugin.json").read_text()) == {"name": "reef"}
+    assert json.loads((root / "claude/settings.json").read_text())["includeCoAuthoredBy"] is False
 
-    def files(*names: str) -> dict[str, str]:
-        return {
-            path.relative_to(root).as_posix(): path.read_text()
-            for name in names
-            for path in sorted((root / name).rglob("*"))
-            if path.is_file()
-        }
-
-    assert files("inputs", "workspace/task") == dict(session.seen)
-    for name in ("plugin/output-styles/reef.md", "plugin/.claude-plugin/plugin.json"):
-        assert (root / name).read_text().strip() == (run / name).read_text().strip()
-    settings = "claude/settings.json"
-    assert json.loads((root / settings).read_text()) == json.loads((run / settings).read_text())
-    # The command line and the environment, each with the directory of its own run. One rule is new.
-    denied = seen["argv"].index("--disallowedTools")
-    assert seen["argv"].pop(denied + 1) == "Read(//proc/**)" and seen["argv"].pop(denied) == "--disallowedTools"
-    assert seen["argv"] == [word.replace(str(run), str(root)) for word in session.argv[1:]]
-    environ = {name: value.replace(str(run), str(root)) for name, value in session.launch_env.items()}
-    own = {name for name in environ if name.startswith("REEF_DESIGNER_")}
-    assert {name: seen["env"][name] for name in environ if name not in own} == {
-        name: value for name, value in environ.items() if name not in own
-    }
+    argv = seen["argv"]
+    assert argv[0] == "-p" and argv[1].startswith("Write a harder variant of the task in ../inputs/parent/")
+    options = dict(zip(argv[2::2], argv[3::2], strict=False))
+    assert options["--output-format"] == "json" and options["--model"] == "opus" and options["--max-turns"] == "250"
+    assert options["--tools"] == options["--allowedTools"] == "Read,Glob,Grep,Write,Edit,Bash"
+    assert options["--disallowedTools"] == "Read(//proc/**)"
+    assert argv[-4:] == ["--disable-slash-commands", "--strict-mcp-config", "--plugin-dir", str(root / "plugin")]
+    environ = seen["env"]
+    assert environ["CLAUDE_CODE_OAUTH_TOKEN"] == CLAUDE_TOKEN and "E2B_API_KEY" not in environ
+    # Claude Code removes the token from its Bash commands, and its state stays in the directory of the run.
+    assert environ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert (environ["HOME"], environ["CLAUDE_CONFIG_DIR"]) == (str(root / "home"), str(root / "claude"))
     pinned = yaml.safe_load((RECIPE.parents[3] / "reef/harness/adapters/claude/adapter.yaml").read_text())["install"]
     assert f"{pinned['package']}@{pinned['version']}" == claude.PACKAGE
     assert pinned["version"].replace(".", "-") in claude.TEMPLATE
@@ -1308,123 +1251,134 @@ FROM = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("part", "name", "text"),
+    ("part", "name", "text", "reasons"),
     [
-        ("instruction", None, "Too short."),
-        ("instruction", None, None),
-        ("environment", "Dockerfile", None),
-        ("environment", "Dockerfile", "FROM python:3.12-slim\nRUN apt-get install -y curl\n"),
-        ("environment", "Dockerfile", "FROM tmux\n"),
-        ("environment", "Dockerfile", FROM + "RUN cat > /x <<EOF\nhello there\nEOF\n"),
-        ("environment", "Dockerfile", FROM + "COPY a.txt b.txt /x/\nCOPY ./fixtures/ /f/\nCOPY --from=x /a /b\n"),
+        ("instruction", None, "Too short.", ["the instruction has fewer than 80 characters"]),
+        ("instruction", None, None, ["the reply's instruction must be non-empty text"]),
+        ("environment", "Dockerfile", None, ["the reply's environment must hold a non-empty Dockerfile"]),
+        (
+            "environment",
+            "Dockerfile",
+            "FROM python:3.12-slim\nRUN apt-get install -y curl\n",
+            ["does not install tmux"],
+        ),
+        ("environment", "Dockerfile", "FROM tmux\n", ["needs FROM and one of RUN, COPY, ADD or ENV"]),
+        (
+            "environment",
+            "Dockerfile",
+            FROM + "RUN cat > /x <<EOF\nhello there\nEOF\n",
+            ["Dockerfile: hello there (a heredoc body", "Dockerfile: EOF (a heredoc body"],
+        ),
+        (
+            "environment",
+            "Dockerfile",
+            FROM + "COPY a.txt b.txt /x/\nCOPY ./fixtures/ /f/\nCOPY --from=x /a /b\n",
+            ["COPY 'a.txt' names no file", "COPY 'b.txt' names no file", "COPY './fixtures/' names no file"],
+        ),
         (
             "environment",
             "Dockerfile",
             FROM + 'COPY ["missing.txt", "/x"]\nADD https://example.com/x /x\nCOPY *.md /x\n',
+            ["COPY 'missing.txt' names no file", "COPY '*.md' names no file"],
         ),
-        ("environment", "Dockerfile", FROM + "# Install or copy over any environment dependencies here\n"),
-        ("environment", "../x", "text"),
-        ("tests", "test.sh", "exit 0\n"),
-        ("tests", "a/b/c/d/e", "text"),
-        ("solution", "solve.sh", "#!/bin/sh\n# nothing\n"),
-        ("solution", "solve.sh", "# Use this file to solve the task\nls\n"),
-        ("solution", "hint.txt", "text"),
+        (
+            "environment",
+            "Dockerfile",
+            FROM + "# Install or copy over any environment dependencies here\n",
+            ["an untouched scaffold line in Dockerfile"],
+        ),
+        ("environment", "../x", "text", ["environment names a file the task cannot hold: '../x'"]),
+        ("tests", "test.sh", "exit 0\n", ["no file under tests/ names /logs/verifier/reward.txt or reward.json"]),
+        ("tests", "a/b/c/d/e", "text", ["tests names a file the task cannot hold: 'a/b/c/d/e'"]),
+        ("solution", "solve.sh", "#!/bin/sh\n# nothing\n", ["solution/solve.sh has no command"]),
+        (
+            "solution",
+            "solve.sh",
+            "# Use this file to solve the task\nls\n",
+            ["an untouched scaffold line in solution/solve.sh"],
+        ),
+        ("solution", "hint.txt", "text", ["solution must not name hint.txt", "the hint has its own key"]),
     ],
 )
-def test_a_task_is_refused_for_the_reasons_of_the_recipe_classes(
-    part: str, name: str | None, text: str | None
-) -> None:
-    document = changed(DOCUMENT, part, name, text)
-    with pytest.raises((ValueError, HarborTaskError)) as old:
-        admitted_task(
-            f"```json\n{json.dumps(document)}\n```", generation=0, index=0, record_id="r", checkout_path=None
-        )
-    with pytest.raises(admission.AdmissionError) as new:
-        admission.task_files(document)
-    assert str(new.value) == str(old.value)
+def test_a_task_is_refused_with_its_reasons(part: str, name: str | None, text: str | None, reasons: list[str]) -> None:
+    with pytest.raises(admission.AdmissionError) as refusal:
+        admission.task_files(changed(DOCUMENT, part, name, text))
+    found = str(refusal.value).removeprefix("the reply is not a substantive task: ").split("; ")
+    assert len(found) == len(reasons), found
+    for defect, reason in zip(found, reasons, strict=True):
+        assert reason in defect
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "config",
+    "limits",
     [
         {},
         {"agent": {"timeout_sec": 900.0}, "verifier": {"timeout_sec": 60}, "environment": {"cpus": 2, "gpus": 0}},
-        {"environment": {"memory_mb": 4096, "storage_mb": 9, "network_mode": "public"}},
+        {"environment": {"memory_mb": 4096, "storage_mb": 9}},
     ],
 )
-def test_an_admitted_task_has_the_files_and_the_limits_of_the_recipe_classes(
-    tmp_path: Path, config: dict[str, Any]
+def test_an_admitted_task_has_its_files_and_the_limits_of_its_parent(
+    tmp_path: Path, limits: dict[str, dict[str, Any]]
 ) -> None:
-    parent = seed_task(0, config)
     directory = write_workspace_task(tmp_path / "task", 9500)
     (directory / "tests" / "linked.txt").symlink_to(directory / "hint.txt")
     (directory / "notes.txt").write_text("not a part of the task")
-    old: HarborTask = admitted_task(
-        workspace_reply(directory), generation=0, index=0, record_id="r", checkout_path=None, parent=parent
-    )
-    document = task_check.task_document(directory)
-    assert document == json.loads(workspace_reply(directory).removeprefix("```json\n").removesuffix("\n```"))
-    assert admission.task_files(document) == dict(old.files)
-    toml = admission.task_toml(tomllib.loads(parent.task_toml()), {"variant": "harder"})
-    made = tomllib.loads(toml)
+    files = admission.task_files(task_check.task_document(directory))
+    hint = (directory / "hint.txt").read_text()
+    assert files == {
+        "instruction.md": (directory / "instruction.md").read_text() + "\n",
+        **{name: (directory / name).read_text() for name in ("environment/Dockerfile", "tests/test.sh")},
+        "tests/linked.txt": hint,
+        "solution/solve.sh": (directory / "solution" / "solve.sh").read_text(),
+        "solution/hint.txt": hint + "\n",
+    }
+    # The network of a variant is not the one of its parent.
+    parent = {**limits, "environment": {**limits.get("environment", {}), "network_mode": "public"}}
+    made = tomllib.loads(admission.task_toml(parent, {"variant": "harder"}))
     assert made.pop("metadata") == {"variant": "harder"} and made.pop("version") == "1.0"
-    assert made == json.loads(json.dumps(old.config))
+    assert made == {
+        **({"agent": limits["agent"]} if "agent" in limits else {}),
+        "verifier": {"user": "root", **limits.get("verifier", {})},
+        "environment": {
+            "network_mode": "no-network",
+            "build_timeout_sec": 1200,
+            **limits.get("environment", {}),
+        },
+    }
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("stdout", "is_timeout"),
+    ("stdout", "is_timeout", "expected"),
     [
-        (result_json(), False),
-        ("some output\n" + result_json(), False),
-        ("", True),
-        ("", False),
-        ("no json", False),
-        (result_json("error_max_turns", True), False),
-        (result_json("error_during_execution", True, errors=["the plan is spent"]), False),
-        (result_json(is_error=True, result="API Error: Opus's safeguards flagged this message. Try"), False),
-        (result_json(is_error=True, result="API Error: 529 overloaded"), False),
-        (result_json(result="API Error: 500"), False),
-        (result_json(result="Not logged in. Please run /login"), False),
-        (result_json(is_error=True, stop_reason="refusal", result="declined"), False),
-        (result_json(api_error_status=429), False),
+        (result_json(), False, "stands"),
+        ("some output\n" + result_json(), False, "stands"),
+        ("", True, "stands"),
+        ("", False, "outage"),
+        ("no json", False, "outage"),
+        (result_json("error_max_turns", True), False, "stands"),
+        (result_json("error_during_execution", True, errors=["the plan is spent"]), False, "outage"),
+        (
+            result_json(is_error=True, result="API Error: Opus's safeguards flagged this message. Try"),
+            False,
+            "refused",
+        ),
+        (result_json(is_error=True, result="API Error: 529 overloaded"), False, "outage"),
+        (result_json(result="API Error: 500"), False, "outage"),
+        (result_json(result="Not logged in. Please run /login"), False, "outage"),
+        (result_json(is_error=True, stop_reason="refusal", result="declined"), False, "refused"),
+        (result_json(api_error_status=429), False, "outage"),
     ],
 )
-def test_a_run_ends_as_it_does_with_the_recipe_classes(tmp_path: Path, stdout: str, is_timeout: bool) -> None:
-    write_harbor_task(seed_task(0), tmp_path)
-    old = ClaudeCodeDesigner(
-        reef_url="http://127.0.0.1:9",
-        token=None,
-        claude_token=CLAUDE_TOKEN,
-        model="opus",
-        executor=ClaudeExecutor(session=ScriptedClaudeSession(stdout=stdout or " ", is_timeout=is_timeout)),
-        cache_dir=tmp_path / "cache",
-        timeout_seconds=60.0,
-        max_turns=250,
-    )
-    variant = TaskVariant("tmax-0", tmp_path / "tmax-0", "harder", 1.0, 4, seed_task="tmax-0")
-
-    def old_end() -> str:
-        try:
-            old.vary_seed(tmp_path / "run", NoChecks(6), tags={}, stop=threading.Event(), variant=variant)
-        except ModelRefusedError:
-            return "refused"
-        except DesignerOutageError:
-            return "outage"
-        return "stands"
-
-    def new_end() -> str:
-        designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
-        try:
-            designer.check_end({"stdout": stdout, "stderr": "", "exit_code": 1, "is_timeout": is_timeout})
-        except claude.RunRefusedError:
-            return "refused"
-        except claude.OutageError:
-            return "outage"
-        return "stands"
-
-    assert new_end() == old_end()
+def test_the_end_of_a_run_is_a_task_a_refusal_or_an_outage(stdout: str, is_timeout: bool, expected: str) -> None:
+    designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
+    end = {"stdout": stdout, "stderr": "", "exit_code": 1, "is_timeout": is_timeout}
+    if expected == "stands":
+        designer.check_end(end)
+        return
+    with pytest.raises(claude.RunRefusedError if expected == "refused" else claude.OutageError):
+        designer.check_end(end)
 
 
 @pytest.mark.unit

@@ -26,10 +26,11 @@ coding agent, Claude Code, writes these variants. The method's preprint is forth
 ## Run the example
 
 First convert the seeds. The input is unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor`
-([`tmax.py`](tmax.py)). Of the 13,565 v1.1 tasks, 6,844 convert:
+([`tmax.py`](examples/tmax_seeds/tmax.py)). Of the 13,565 v1.1 tasks, 6,844 convert:
 
 ```bash
-python -m recipes.beta.autoenvscaling.tmax --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
+python -m recipes.beta.autoenvscaling.examples.tmax_seeds.tmax \
+  --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
 ```
 
 The rounds and the checks of the seeds run in the sandbox provider of `sandbox.tasks.provider`, which is `e2b` in the
@@ -303,8 +304,6 @@ and the policy.
 
 ```text
 autoenvscaling/
-  tmax.py                  converts TMax tasks into seed tasks
-  tmax_verifier.sh         a converted TMax task's verifier
   recipe/
     recipe.yml             the manifest of the recipe directory: its config, permissions and limits
     environment/Dockerfile the image of its rounds
@@ -319,6 +318,8 @@ autoenvscaling/
     src/prompts/           the agent's rules, and the text that names its parent
     src/sandbox/           what runs in the sandbox: the check command, and the limits of the agent's time
   examples/
+    tmax_seeds/tmax.py            converts TMax tasks into seed tasks
+    tmax_seeds/tmax_verifier.sh   the verifier of a converted TMax-15K task
     tmax_seeds/serve-tinker.yaml  the deployment on Tinker
     tmax_seeds/serve.yaml         the deployment on Slime, one node of 8 GPUs
     tmax_seeds/config-tinker.json the config of the run on Tinker
