@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -254,6 +257,8 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
 ):
     created = []
     trainer = SimpleNamespace(
+        holder=None,
+        model_id="model-7",
         forward_backward=lambda data, loss_fn, loss_fn_config=None: SimpleNamespace(
             result=lambda timeout: SimpleNamespace(metrics={})
         ),
@@ -269,7 +274,7 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
         client_module, "create_full_training_client", lambda sdk, service, model: created.append(model) or trainer
     )
     unloaded = []
-    monkeypatch.setattr(client_module, "unload_model", lambda sdk, model: unloaded.append(model))
+    monkeypatch.setattr(client_module, "unload_model", lambda sdk, holder, model_id: unloaded.append(model_id))
     infos = []
     service = SimpleNamespace(
         create_rest_client=lambda: SimpleNamespace(
@@ -295,13 +300,119 @@ def test_the_sdk_client_creates_a_full_parameter_model_and_restores_only_full_pa
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
     checkpoint, _ = full.train(FreshStart(MODEL), [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
     # The model holds its engine alone, so the job unloads it when it ends.
-    assert created == [MODEL] and unloaded == [trainer]
+    assert created == [MODEL] and unloaded == ["model-7"]
     assert checkpoint == TinkerCheckpoint(MODEL, None, "tinker://s/state", "tinker://s/sampler", service=SPINDLE)
     infos.append(SimpleNamespace(base_model=MODEL, is_lora=False, lora_rank=None))
     full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
     infos.append(SimpleNamespace(base_model=MODEL, is_lora=True, lora_rank=32))
     with pytest.raises(ValueError, match="is no full-parameter checkpoint"):
         full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
+
+
+class FailedLoad:
+    """What the SDK returns for a model whose load failed: each use of it raises the load's error."""
+
+    def __getattr__(self, name):
+        raise RuntimeError("no engine")
+
+
+@pytest.mark.unit
+def test_a_checkpoint_that_does_not_load_still_ends_the_session(tmp_path, monkeypatch) -> None:
+    ended = []
+    info = SimpleNamespace(base_model=MODEL, is_lora=False, lora_rank=None)
+    service = SimpleNamespace(
+        create_rest_client=lambda: SimpleNamespace(
+            get_weights_info_by_tinker_path=lambda path: SimpleNamespace(result=lambda timeout: info)
+        ),
+        create_training_client_from_state_with_optimizer=lambda path: FailedLoad(),
+        close=lambda status: SimpleNamespace(result=lambda timeout: ended.append(status)),
+    )
+    sdk = SimpleNamespace(
+        Datum=lambda **fields: fields,
+        ModelInput=SimpleNamespace(from_ints=list),
+        AdamParams=lambda **fields: fields,
+        ServiceClient=lambda **fields: service,
+        NotFoundError=LookupError,
+    )
+    monkeypatch.setattr(client_module, "tinker_sdk", lambda: sdk)
+    checkpoint = TinkerCheckpoint(MODEL, None, "tinker://s/state", "tinker://s/sampler", service=SPINDLE)
+    full = TinkerSDKClient(MODEL, settings(tmp_path), "key", lora_rank=None)
+    row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
+    with pytest.raises(RuntimeError, match="no engine"):
+        full.train(checkpoint, [[row]], ImportanceSamplingLoss(), [1e-6], kl_coef=0.0)
+    assert ended == ["errored"]
+
+
+class SessionHolder:
+    """The parts of the Tinker SDK's session holder that a new training client uses. It answers ``get_info`` with
+    ``info``, or raises ``info`` when it is an exception, on a loop that ends with each call."""
+
+    def __init__(self, info) -> None:
+        self.info = info
+
+    def get_session_id(self) -> str:
+        return "session-1"
+
+    def get_training_client_id(self) -> int:
+        return 3
+
+    def run_coroutine_threadsafe(self, coroutine) -> Future:
+        answered = Future()
+        answered.set_result(asyncio.run(coroutine))
+        return answered
+
+    async def execute_with_retries(self, call):
+        return await call()
+
+    @contextlib.contextmanager
+    def aclient(self, pool):
+        async def get_info(request):
+            assert request.model_id == "model-7"
+            if isinstance(self.info, Exception):
+                raise self.info
+            return self.info
+
+        yield SimpleNamespace(models=SimpleNamespace(get_info=get_info))
+
+
+@pytest.mark.unit
+def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monkeypatch) -> None:
+    tinker = pytest.importorskip("tinker")
+    model_data = tinker.types.ModelData(model_name=MODEL)
+    info = tinker.types.GetInfoResponse(model_id="model-7", model_data=model_data)
+    sent = []
+
+    def create_model(sdk, holder, path, body, response_type):
+        sent.append((path, body["base_model"], body["parameterization"]))
+        return sdk.types.CreateModelResponse(model_id="model-7")
+
+    monkeypatch.setattr(client_module, "post_request", create_model)
+    service = SimpleNamespace(holder=SessionHolder(info))
+    trainer = client_module.create_full_training_client(tinker, service, MODEL)
+    assert sent == [("/api/v1/create_model", MODEL, {"type": "full"})]
+    assert isinstance(trainer, tinker.TrainingClient) and trainer.model_id == "model-7"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("unload_fails", [False, True])
+def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_fails) -> None:
+    tinker = pytest.importorskip("tinker")
+    sent = []
+
+    def answer(sdk, holder, path, body, response_type):
+        sent.append((path, body.get("model_id")))
+        if path == "/api/v1/create_model":
+            return sdk.types.CreateModelResponse(model_id="model-7")
+        if unload_fails:
+            raise tinker.TinkerError("the engine is gone")
+        return sdk.types.UnloadModelResponse(model_id="model-7")
+
+    monkeypatch.setattr(client_module, "post_request", answer)
+    service = SimpleNamespace(holder=SessionHolder(LookupError("no description")))
+    # The job reports why it has no client, also when the unload fails.
+    with pytest.raises(LookupError, match="no description"):
+        client_module.create_full_training_client(tinker, service, MODEL)
+    assert sent == [("/api/v1/create_model", None), ("/api/v1/unload_model", "model-7")]
 
 
 @pytest.mark.unit
