@@ -18,16 +18,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
+from tests.support.runtime_stubs import StubFacts
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import (
-    TOKEN,
-    UploadComponent,
-    UploadRecipe,
-    dispatcher_for,
-    served,
-    upload_trajectories,
-)
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live, upload_trajectories
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -35,7 +28,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
-from reef.control.recipe.base import Recipe
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.http.auth import BearerTokenAuthorizer, Caller, RequestAuthorizer
 from reef.core.http.routes import PublicRoute, RouteTarget
@@ -67,7 +59,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
@@ -90,7 +82,7 @@ def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: 
 
 
 def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         tar.add(write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path / "tasks"), arcname="task-a")
@@ -136,7 +128,7 @@ def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_pat
 
 
 def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
@@ -230,7 +222,7 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
 
 
 def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -264,7 +256,7 @@ def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_rest
 
 
 def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -309,7 +301,7 @@ def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: 
 
 
 def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     def archive(*names: str) -> bytes:
         buffer = io.BytesIO()
@@ -535,7 +527,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
 
 
 def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for port, name in enumerate(("add", "sort", "sum"), start=9000):
@@ -603,7 +595,7 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
 
 
 def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
@@ -644,7 +636,7 @@ def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Pat
 
 
 def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         holds = "/reef/namespaces/acme/holds"
@@ -703,8 +695,7 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
     from reef.control.operations.collections import add_to_scenario
     from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
 
-    recipe = UploadRecipe()
-    dispatcher = dispatcher_for(tmp_path, recipe)
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     stored = "/reef/namespaces/acme/collections"
     held = "/reef/namespaces/acme/scenarios/math/collections"
     original_check_use = dispatcher_settings.DispatcherSettings.check_use
@@ -783,7 +774,7 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
 def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_after_the_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     read_items, sync = data_operations.touched_items, data_operations.sync_touched
     synced: list[set[str]] = []
 
@@ -818,7 +809,7 @@ def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_a
 def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     request_sync = data_operations.request_data_sync
     run_sync = DataSyncWorker.run_item
     requested: list[str] = []
@@ -916,7 +907,7 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
 def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     read_items, request_sync = data_operations.touched_items, data_operations.request_data_sync
     requested: list[str] = []
     fail_once: list[bool] = []
@@ -979,7 +970,7 @@ def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync
 
 
 def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         base = "/reef/namespaces/acme/data"
@@ -1205,7 +1196,7 @@ def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) 
 
 
 def test_a_client_record_item_needs_the_content_and_id_of_a_record(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     content = {
         "agent_record_id": "r1",
         "request_type": "report",
@@ -1246,7 +1237,7 @@ def record_item_body(record_id: str, content: object, scenarios: dict[str, str])
 
 
 def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
     image_step = {"step_id": 1, "source": "user", "message": [{"type": "image", "source": {"path": "a.png"}}]}
     trajectory = {
@@ -1273,7 +1264,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
 
 def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(StubFacts, "modalities", frozenset({"text", "image"}))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
 
     def document(name: str, path: str) -> bytes:
@@ -1301,7 +1292,7 @@ def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_
 
 
 def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
         body = record_item_body("r1", [IMAGE_PART], {})
@@ -1312,7 +1303,7 @@ def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: 
 
 
 def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_the_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
@@ -1362,7 +1353,7 @@ def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_
 
 
 def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
@@ -1449,7 +1440,7 @@ class UserAuthorizer(RequestAuthorizer):
 def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_credential(
     tmp_path: Path, accepts_service_tokens: bool
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.lifecycle.registry.get_or_create("math")
     dispatcher.lifecycle.registry.get_or_create("other")
     credentials = data_credentials(ServiceSettings(tokens=(TOKEN,)), {})
@@ -1488,15 +1479,13 @@ def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_crede
 
 
 def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
-    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    recipe = UploadRecipe()
     live = replace(
-        live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
+        upload_live(),
         data_service=DataServiceReads(
             url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
         ),
     )
-    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+    dispatcher = dispatcher_for(tmp_path, live=live)
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
@@ -1534,7 +1523,7 @@ class ScenarioCredentials(DataServiceCredentials):
 
 
 def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     settings = ServiceSettings(
         data_url="https://data.internal",
         data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
@@ -1563,7 +1552,7 @@ def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_servi
     from reef.control.recipe.host import SubprocessHost
     from reef.samples.context import PipelineContext
 
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     stages = generated_task_recipe({"pipeline": {"samples": {"config": {"rounds": 0}}}}).stages()
 
     async def check(client: TestClient) -> None:

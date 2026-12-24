@@ -141,25 +141,31 @@ class UploadComponent(RecordingComponent):
         return self.start
 
 
+def upload_live(batches: list[RecordedJob] | None = None, start: DefaultStart | None = None) -> LiveObjects:
+    """A deployment that trains weights: an ``UploadComponent`` whose jobs go into ``batches`` and whose new scenarios
+    start from ``start``, and a stub runtime that several training scenarios share."""
+    component = UploadComponent([] if batches is None else batches, start or DefaultStart())
+    return live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True))
+
+
 def dispatcher_for(
     tmp_path: Path,
-    recipe: Recipe,
+    recipe: Recipe | None = None,
     factory: ArtifactBackend | None = None,
     live: LiveObjects | None = None,
     *,
     keeps_history: bool = True,
 ) -> Dispatcher:
     """A dispatcher with a data store, as deployment assembly builds it; the scenario storage owns the task files.
-    ``live`` holds the runtime and the job components of ``recipe``; the dispatcher gets it with the data store.
-    The default for an ``UploadRecipe`` is an ``UploadComponent``, whose jobs the dispatcher's training worker runs,
-    and a stub runtime that several training scenarios share. The default for any other recipe is no object.
+    ``live`` holds the runtime and the job components; the dispatcher gets it with the data store. ``upload_live``
+    makes one that trains on requests. The default is no object, or that of an ``UploadRecipe``. Without ``recipe``,
+    a scenario runs no recipe, and a job starts from a training request.
 
     ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own. Without
     ``keeps_history``, the scenario storage is in memory, and keeps no commit history.
     """
     if live is None and isinstance(recipe, UploadRecipe):
-        runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-        live = live_objects(UploadComponent(recipe.batches, recipe.start), runtime)
+        live = upload_live(recipe.batches, recipe.start)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     coordination = memory_coordination()
@@ -169,7 +175,7 @@ def dispatcher_for(
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=storage,
         coordination=coordination,
-        recipes=FixedRecipe(recipe),
+        recipes=None if recipe is None else FixedRecipe(recipe),
     ).start()
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(

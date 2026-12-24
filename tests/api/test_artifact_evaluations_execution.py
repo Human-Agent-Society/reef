@@ -21,7 +21,6 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
 from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
 from reef.control.evaluations.retries import RetrySelectionConflictError
-from reef.control.recipe.base import Recipe
 from reef.control.workers import work_retention
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.tasks.harbor import write_harbor_task
@@ -48,9 +47,7 @@ from reef.storage.scenario.evaluations import EvaluationStateConflictError
 def test_an_evaluation_with_a_harbor_agent_starts_without_reading_a_task_file(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     def refuse(item) -> Path:
         raise AssertionError(f"the start read the files of {item.item_id}")
@@ -82,9 +79,7 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
 ) -> None:
     """A request that names no sandbox takes ``sandbox.tasks.provider``; a request that names one keeps it, and a
     request that names the old key ``environment`` is refused."""
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher, task_sandbox_provider="modal")
@@ -112,9 +107,7 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
 def test_an_evaluation_request_refuses_supersede_older_and_the_automatic_settings_keep_it(
     dispatcher_stack, tmp_path: Path, start_id: str | None, value: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -143,9 +136,7 @@ def test_an_evaluation_request_refuses_supersede_older_and_the_automatic_setting
 def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_rollout(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -189,7 +180,7 @@ def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
     # A Cell reads its Compose tasks through a view whose path waits until the task's images are built
     # (reef_cell.execution.compose_images). The wait must not hold the scenario's lock, and a template build, which
     # makes those images, must not wait for the view.
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    dispatcher = dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime()))
     store = dispatcher.data.store.task_files
     stored_path = store.path
     lock_states: list[bool] = []
@@ -232,9 +223,7 @@ def test_a_task_lookup_reads_the_task_directory_outside_the_scenario_lock(
 def test_a_retry_after_a_task_replace_uses_the_configured_task_version(
     dispatcher_stack, tmp_path: Path, pin_task_files: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     endpoints = LocalCandidateEndpoints(dispatcher.lifecycle.candidates)
 
@@ -293,9 +282,7 @@ def test_a_retry_after_a_task_replace_uses_the_configured_task_version(
 @pytest.mark.integration
 def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(dispatcher_stack, tmp_path: Path) -> None:
     # On e2b, both the template build and the deferred rollout read the task: the check covers docker's rollout too.
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     endpoints = LocalCandidateEndpoints(dispatcher.lifecycle.candidates)
     service = assemble_evaluations(dispatcher, pin_task_files=True)
@@ -363,9 +350,7 @@ def test_a_deferred_evaluation_task_uses_the_files_from_its_keyed_start(dispatch
 def test_a_retry_runs_the_rollouts_without_a_score_again_and_ends_the_evaluation_again(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -428,9 +413,7 @@ def test_a_retry_runs_the_rollouts_without_a_score_again_and_ends_the_evaluation
 def test_a_retry_with_timed_out_runs_the_timed_out_rollouts_again_and_replaces_their_scores(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -473,9 +456,7 @@ def test_a_retry_with_timed_out_runs_the_timed_out_rollouts_again_and_replaces_t
 def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
 
@@ -512,9 +493,7 @@ def test_retry_expected_attempts_keeps_peers_and_does_not_repeat_later_failures(
 
 
 def test_retry_refuses_a_pruned_attempt_before_changing_a_running_evaluation(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
     queue = dispatcher.coordination.work_queue
@@ -574,9 +553,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
     dispatcher_stack, tmp_path: Path
 ) -> None:
     # A lost scored rollout: see test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume.
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
     queue = dispatcher.coordination.work_queue
@@ -610,9 +587,7 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
 def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
     queue = dispatcher.coordination.work_queue
@@ -655,9 +630,7 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
 def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_its_end(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
     queue = dispatcher.coordination.work_queue
@@ -695,9 +668,7 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
 def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_its_wait(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     worker = EvaluationRolloutWorker(
@@ -738,9 +709,7 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
 def test_a_cancel_that_races_a_park_ends_the_parked_rollout_as_cancelled(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     worker = EvaluationRolloutWorker(
@@ -778,9 +747,7 @@ def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wa
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     worker = EvaluationRolloutWorker(
@@ -822,9 +789,7 @@ def test_a_resume_gives_parked_rollouts_a_fresh_deferral_count_also_when_they_wa
 def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     worker = EvaluationRolloutWorker(queue, LocalCandidateEndpoints(dispatcher.lifecycle.candidates), worker_id="w")
@@ -867,9 +832,7 @@ def test_a_retry_after_a_cancel_that_found_a_parked_rollout_ends_as_cancelled(
 def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queued(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     worker = EvaluationRolloutWorker(
@@ -906,9 +869,7 @@ def test_a_cancel_and_a_resume_right_after_a_park_leave_the_resumed_rollout_queu
 def test_rollouts_refused_for_capacity_never_exceed_the_limit_with_concurrent_workers(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     endpoints = LocalCandidateEndpoints(dispatcher.lifecycle.candidates)
@@ -980,9 +941,7 @@ def test_rollouts_refused_for_capacity_never_exceed_the_limit_with_concurrent_wo
 def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling_deploy(
     dispatcher_stack, tmp_path: Path, initial_pin: bool, initial_prepared: bool, next_pin: bool, next_prepared: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     old_control = assemble_evaluations(
         dispatcher, pin_task_files=initial_pin, requires_prepared_templates=initial_prepared
@@ -1028,9 +987,7 @@ def test_an_in_flight_evaluation_preserves_its_recorded_task_mode_across_rolling
 def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts_end(
     dispatcher_stack, tmp_path: Path, fixed_selection: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def taken_under_the_limit() -> WorkItem:
@@ -1093,9 +1050,7 @@ def test_a_retry_keeps_max_concurrent_rollouts_and_queues_the_others_as_rollouts
 def test_the_calls_of_an_ended_rollout_are_complete_when_the_store_keeps_its_counted_calls(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads

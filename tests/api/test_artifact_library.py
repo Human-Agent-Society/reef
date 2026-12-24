@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,11 +12,9 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import async_wait_for_value, wait_until
 from tests.support.runtime_stubs import live_objects
-from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 from reef.artifact.files import directory_checksum
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -26,8 +24,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import RecipeLoader
 from reef.core.snapshot import SnapshotRef
 from reef.data.worker import ArtifactCopy, DataWorker
 from reef.deploy.server.startup import data_jobs
@@ -37,13 +33,6 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DATA = "/reef/namespaces/acme/data"
-
-
-class MountedPolicy(RecipeLoader):
-    """Loads ``TestPolicyRecipe``, which trains without a request, for each mounted recipe."""
-
-    def load(self, recipe: Mapping[str, Any]) -> Recipe:
-        return TestPolicyRecipe()
 
 
 class UriBackend(InMemoryRepositoryBackend):
@@ -62,11 +51,11 @@ def weights(directory: Path, content: bytes) -> Path:
     return directory
 
 
-def cell(tmp_path: Path, name: str, recipes: RecipeLoader | None = None) -> Dispatcher:
+def cell(tmp_path: Path, name: str) -> Dispatcher:
     """One deployment, a Cell, whose data service copies records and artifacts, as assembly builds it.
 
     Every Cell of ``tmp_path`` shares the data store under ``tmp_path / "data"``; each has its own repository and
-    records. ``recipes`` gives each scenario its recipe; None gives every scenario a ``TestPolicyRecipe``.
+    records.
     """
     root = tmp_path / name
     runtime = ImportingComponent(root / "exported")
@@ -79,7 +68,6 @@ def cell(tmp_path: Path, name: str, recipes: RecipeLoader | None = None) -> Disp
         local_artifact_dir=root / "staged",
         scenario_storage=storage,
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()) if recipes is None else recipes,
     ).start()
     dispatcher.workers.add(
         DataWorker(
@@ -297,31 +285,9 @@ def test_a_refused_start_leaves_no_scenario(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-def test_an_item_start_whose_recipe_cannot_get_the_training_leaves_no_scenario(tmp_path: Path) -> None:
-    dispatcher = cell(tmp_path, "cell-a", MountedPolicy())
-    recipe = {"implementation": "tests.support.policy_recipe:TestPolicyRecipe", "config": {}}
-
-    async def run() -> None:
-        async with client_of(dispatcher, tmp_path) as client:
-            item = upload_item("start", weights(tmp_path / "start", b"start"))
-            assert (await client.post(DATA, json=item)).status == 201
-            start = {"owner": "acme", "artifact_id": "start", "recipe": recipe}
-            created = await client.post("/reef/scenarios", json={"name": "math", **start})
-            assert created.status == 201 and (await created.json())["recipe"] == recipe, await created.text()
-            refused = await client.post("/reef/scenarios", json={"name": "code", **start})
-            assert refused.status == 400 and "already bound to scenario 'math'" in await refused.text()
-            assert [row["scenario"] for row in dispatcher.scenarios.list()] == ["math"]
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.integration
 def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_owner(tmp_path: Path) -> None:
     """The creation commit's copy can run before the scenario takes its owner; the owner's store still gets them."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         scenario = dispatcher.lifecycle.registry.get_or_create("s")
         item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
@@ -336,7 +302,7 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
 
 @pytest.mark.integration
 def test_owner_copy_cannot_overwrite_a_successors_policy(tmp_path, monkeypatch):
-    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+    with dispatcher_for(tmp_path, live=upload_live()) as dispatcher:
         dispatcher.lifecycle.registry.get_or_create("s")
         storage = dispatcher.lifecycle.registry.storage
         policy = {"module": "never"}
@@ -357,7 +323,7 @@ def test_owner_copy_cannot_overwrite_a_successors_policy(tmp_path, monkeypatch):
 def test_owner_retry_finishes_the_change_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: str
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         current = dispatcher.lifecycle.registry.get_or_create("s")
         item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
@@ -391,7 +357,7 @@ def test_owner_retry_finishes_the_change_once(
 
 @pytest.mark.integration
 def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         scenario = dispatcher.lifecycle.registry.get_or_create("s")
         item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
@@ -422,9 +388,9 @@ def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, mon
 
 
 def test_an_artifact_item_without_a_source_uri_is_listed_but_not_imported(tmp_path: Path) -> None:
-    # The in-memory repository names no URI, so its artifacts are in the library without a source_uri. A recipe
-    # that only reads records serves no component, so the artifact has no kind.
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    # The in-memory repository names no URI, so its artifacts are in the library without a source_uri. A
+    # deployment without weights and harness serves no component, so the artifact has no kind.
+    dispatcher = dispatcher_for(tmp_path)
 
     async def run() -> None:
         async with client_of(dispatcher, tmp_path) as client:
@@ -450,7 +416,7 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
     def unavailable(self, scenario):
         raise OSError("copy queue unavailable")
 
-    with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as first:
+    with dispatcher_for(tmp_path, live=upload_live(), factory=backend) as first:
         current = first.lifecycle.registry.get_or_create("s")
         item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
         wait_until(lambda: first.data.store.read("s", item_id) is not None)
@@ -461,7 +427,7 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
 
     with monkeypatch.context() as failure:
         failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
-        with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as second:
+        with dispatcher_for(tmp_path, live=upload_live(), factory=backend) as second:
             second.lifecycle.registry.get_or_create("s")
             second.lifecycle.registry.reload("s")
             failure.undo()
@@ -473,7 +439,7 @@ def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change
     def unavailable(scenario):
         raise OSError("owner unavailable")
 
-    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+    with dispatcher_for(tmp_path, live=upload_live()) as dispatcher:
         # Keep the watcher out until both failures have occurred.
         with dispatcher.lifecycle.registry.lock_for("s"), monkeypatch.context() as failure:
             failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)

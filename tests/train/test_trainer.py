@@ -16,6 +16,7 @@ from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE as _GROUPED_PG_OBJECTI
 from tests.support.grouped_pg import ComparisonSetSamples, GroupedPolicyJobData, grouped_policy_pipeline
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.records import item_records, memory_records, token_inference
+from tests.support.request_training import queue_trainer_request, request_trainer
 from tests.support.runtime_stubs import (
     STUB_ROOT,
     RecordingComponent,
@@ -65,6 +66,7 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.jobs.distill import DistillJobData
+from reef.train.jobs.sft import SFTJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 from reef.train.types.commits import PreparedCommit
@@ -513,19 +515,26 @@ class _RefusingRoots(RecordingComponent):
 def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_trainer() -> None:
     """A trainer without committed state starts at the component's start of its scenario's root; it needs the root,
     and a root that the component cannot start from is a ``TrainingStartRefusedError`` that names the root."""
-    trainer = preparing_trainer(memory_records("math"))
+    _, samples = open_sample_store(None, "math")
+    trainer = request_trainer("math", RecordingComponent(), samples)
     assert JobLoopState.from_dict(trainer.state).start == "recording:base"
     with pytest.raises(ValueError, match="starts from the scenario's root: give root"):
-        preparing_trainer(memory_records("math"), root=None)
+        Trainer.build(
+            "math",
+            memory_records("math"),
+            pipeline_factory=lambda context, stores: TrainingPipeline(
+                context, stores=stores, jobs=SFTJobData(context, None, None)
+            ),
+            job_loop=JobLoop(RecordingComponent(), scenario="math"),
+            training_mode="manual",
+        )
     with pytest.raises(
         TrainingStartRefusedError, match=r"from its root snapshot local:.*: the root holds other weights"
     ):
-        preparing_trainer(memory_records("math"), job_loop=JobLoop(_RefusingRoots(), scenario="math"))
+        request_trainer("math", _RefusingRoots(), samples)
     # Committed state wins: the root is not read.
     committed = JobLoopState("committed").to_dict()
-    restored = preparing_trainer(
-        memory_records("math"), job_loop=JobLoop(_RefusingRoots(), scenario="math"), algorithm_state=committed
-    )
+    restored = request_trainer("math", _RefusingRoots(), samples, state=committed)
     assert restored.state == committed
 
 
@@ -601,6 +610,30 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     second.jobs.settle_commit(prepared)
     finish(second)
     assert advance_job(second.jobs) is None
+    session.close()
+
+
+@pytest.mark.unit
+def test_a_restored_trainer_trains_the_next_request_from_its_committed_state() -> None:
+    """The committed state is all that a new trainer needs: it reads no root, and it counts on from the finished
+    jobs."""
+    session, samples = open_sample_store(None, "math")
+    component = RecordingComponent()
+    first = request_trainer("math", component, samples)
+    queue_trainer_request(first, "t1", request_id="r1")
+    first.jobs.settle_commit(first.jobs.prepare_commit(advance_job(first.jobs)))
+    finish(first)
+    state = first.algorithm_state_dict()
+    assert JobLoopState.from_dict(state).finished_jobs == 1
+
+    second = request_trainer("math", component, samples, state=state)
+    assert second.state == state
+    queue_trainer_request(second, "t2", request_id="r2")
+    second.jobs.settle_commit(second.jobs.prepare_commit(advance_job(second.jobs)))
+    finish(second)
+    assert JobLoopState.from_dict(second.state).finished_jobs == 2
+    assert [batch.request_id for batch in component.batches] == ["r1", "r2"]
+    assert [sample.trajectory["session_id"] for sample in component.batches[1].samples] == ["t2"]
     session.close()
 
 
@@ -847,7 +880,6 @@ def test_the_trainer_gives_the_stores_to_its_pipeline_and_only_their_reads_to_th
 @pytest.mark.unit
 def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_data_store(tmp_path) -> None:
     session, samples = open_sample_store(tmp_path / "records", "math")
-    trainer_samples = samples.for_trainer("agent")
     job_store = SQLiteDataStore(
         tmp_path / "jobs",
         samples.data.task_files,
@@ -865,23 +897,10 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
             ],
         )
 
-        class BatchedThresholdJobData(ThresholdJobData):
-            accepts_trajectories = True
-            builds_job_data_in_batches = True
-
-        def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
-            return threshold_pipeline(context, stores=stores, jobs=BatchedThresholdJobData(context, None, None))
-
-        trainer = Trainer.build(
-            "math",
-            memory_records("math"),
-            pipeline_factory=pipeline,
-            job_loop=JobLoop(RecordingComponent(), scenario="math", data_store=job_store),
-            root=STUB_ROOT,
-            training_mode="manual",
-            task_storage=session.tasks,
-            samples=trainer_samples,
+        trainer = request_trainer(
+            "math", RecordingComponent(), samples, data_store=job_store, task_storage=session.tasks
         )
+        assert trainer.pipeline.facts.builds_job_data_in_batches
         request = TrainingRequest.from_json(
             {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["t1"]},
             request_id="req-1",
@@ -905,7 +924,6 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
 @pytest.mark.unit
 def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_path) -> None:
     session, samples = open_sample_store(tmp_path / "records", "math")
-    trainer_samples = samples.for_trainer("agent")
     job_tasks = LocalTaskFileStore(tmp_path / "job-tasks")
     job_store = SQLiteDataStore(tmp_path / "jobs", job_tasks)
     try:
@@ -920,22 +938,8 @@ def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_pa
             ],
         )
 
-        class BatchedTaskJobData(ThresholdJobData):
-            accepts_imported_tasks = True
-            builds_job_data_in_batches = True
-
-        def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
-            return threshold_pipeline(context, stores=stores, jobs=BatchedTaskJobData(context, None, None))
-
-        trainer = Trainer.build(
-            "math",
-            memory_records("math"),
-            pipeline_factory=pipeline,
-            job_loop=JobLoop(RecordingComponent(), scenario="math", data_store=job_store),
-            root=STUB_ROOT,
-            training_mode="manual",
-            task_storage=session.tasks,
-            samples=trainer_samples,
+        trainer = request_trainer(
+            "math", RecordingComponent(), samples, data_store=job_store, task_storage=session.tasks
         )
         request = TrainingRequest.from_json(
             {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {}, "samples": ["task-a"]},
