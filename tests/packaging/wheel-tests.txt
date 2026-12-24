@@ -166,6 +166,8 @@ tests/control/test_composite_activation_admission.py
 tests/control/test_composite_replay_parity.py
 tests/control/test_reef_concurrency.py
 tests/control/test_reef_scenarios.py
+tests/control/test_automatic_training.py
+tests/control/test_requested_weight_jobs.py
 tests/control/test_snapshot_files.py
 tests/control/test_scenario_snapshot_concurrency.py
 tests/control/test_scenario_store_integration.py
@@ -217,6 +219,7 @@ tests/train/test_reef_trainer_contracts.py
 tests/train/test_reported_feedback_pipeline.py
 tests/train/test_sample_task_metadata.py
 tests/train/test_trainer.py
+tests/train/test_request_job_data.py
 tests/train/test_training_data_samples.py
 tests/sandbox/test_environment.py
 tests/sandbox/test_prepared_images.py
