@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent
@@ -520,10 +521,12 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
     from reef.observability.open_telemetry import SPAN_OVERHEAD_BYTES, SizeLimitedSpanExporter
 
     class SecondRequestFails(SpanExporter):
+        """Records the span names of each request; the second request fails, or raises when ``raises``."""
+
         def __init__(self) -> None:
             self.requests: list[list[str]] = []
 
-        def export(self, spans):
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             self.requests.append([span.name for span in spans])
             if len(self.requests) == 2 and raises:
                 raise ConnectionError("the backend closed the connection")
@@ -549,10 +552,12 @@ def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog)
     from reef.observability import open_telemetry
 
     class BackendIsDown(SpanExporter):
+        """Records the span names of each request; each request fails after 0.02 s."""
+
         def __init__(self) -> None:
             self.requests: list[list[str]] = []
 
-        def export(self, spans):
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             self.requests.append([span.name for span in spans])
             time.sleep(0.02)
             return SpanExportResult.FAILURE
@@ -569,19 +574,58 @@ def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog)
 
 
 @pytest.mark.unit
+def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) -> None:
+    # The batch processor shuts the exporter down when its shutdown timeout ends, while a batch can still be sent.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter
+
+    class ShutDownDuringRequest(SpanExporter):
+        """Records the span names of each request; the first request shuts ``limited`` down and succeeds."""
+
+        def __init__(self) -> None:
+            self.requests: list[list[str]] = []
+            self.shutdown_count = 0
+
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            self.requests.append([span.name for span in spans])
+            limited.shutdown()
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self) -> None:
+            self.shutdown_count += 1
+
+    exporter = ShutDownDuringRequest()
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=1)
+
+    result = limited.export([ReadableSpan(name=f"span-{index}") for index in range(3)])
+
+    assert exporter.requests == [["span-0"]] and exporter.shutdown_count == 1
+    assert result is SpanExportResult.FAILURE
+    assert "dropped 2 OpenTelemetry spans: the exporter was shut down" in caplog.text
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        SizeLimitedSpanExporter(exporter, max_request_bytes=0)
+
+
+@pytest.mark.unit
 def test_the_traces_of_long_prompts_are_exported_in_several_requests() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
     from reef.observability.open_telemetry import MAX_EXPORT_REQUEST_BYTES, OpenTelemetryRecordObserver
 
     class RequestSizes(SpanExporter):
+        """Records the encoded bytes of each request and the count of all spans; each request succeeds."""
+
         def __init__(self) -> None:
             self.request_bytes: list[int] = []
             self.span_count = 0
 
-        def export(self, spans):
+        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             self.request_bytes.append(encode_spans(spans).ByteSize())
             self.span_count += len(spans)
             return SpanExportResult.SUCCESS

@@ -25,7 +25,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from numbers import Real
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 
 from opentelemetry.sdk.resources import Resource
@@ -138,29 +138,42 @@ class SizeLimitedSpanExporter(SpanExporter):
     ``BatchSpanProcessor`` limits a batch by its number of spans only, and an inference span holds the text of its
     exchange. A backend refuses a request that is too large, and then every span in it is lost. A span that is
     larger than the limit goes in a request of its own.
+
+    Values: ``exporter`` sends the requests, and this exporter alone uses it: ``shutdown`` shuts it down.
+    ``max_request_bytes`` is a positive int. ``stopped`` is set by the first ``shutdown`` and never cleared.
+
+    Purpose: ``OpenTelemetryRecordObserver`` gives it to its ``BatchSpanProcessor``, which calls ``export`` on its
+    worker thread and ``shutdown`` when the observer closes.
     """
 
     def __init__(self, exporter: SpanExporter, max_request_bytes: int = MAX_EXPORT_REQUEST_BYTES) -> None:
+        if max_request_bytes <= 0:
+            raise ValueError("max_request_bytes of a span exporter is a positive int")
         self.exporter = exporter
         self.max_request_bytes = max_request_bytes
+        self.stopped = Event()
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        """Export ``spans`` in their order. ``FAILURE`` when a request failed.
+        """Export ``spans`` in their order. ``FAILURE`` when a request failed or a span was dropped.
 
         The requests after a failed one are still sent, until the failed requests took ``MAX_FAILED_EXPORT_SECONDS``
-        together. Then the rest of the batch is dropped, with a warning.
+        together. Then the rest of the batch is dropped, with a warning. After ``shutdown`` no request starts: the
+        processor waits for its last batches only until its own shutdown timeout, and then shuts this exporter down.
         """
         result = SpanExportResult.SUCCESS
         failed_seconds = 0.0
         sent_count = 0
         for request in self.requests(spans):
+            if self.stopped.is_set():
+                logger.warning("dropped %d OpenTelemetry spans: the exporter was shut down", len(spans) - sent_count)
+                return SpanExportResult.FAILURE
             if failed_seconds >= MAX_FAILED_EXPORT_SECONDS:
                 logger.warning(
                     "dropped %d OpenTelemetry spans: the backend did not accept the spans before them for %.0f s",
                     len(spans) - sent_count,
                     failed_seconds,
                 )
-                break
+                return SpanExportResult.FAILURE
             started_at = time.monotonic()
             try:
                 request_result = self.exporter.export(request)
@@ -189,6 +202,7 @@ class SizeLimitedSpanExporter(SpanExporter):
             yield request
 
     def shutdown(self) -> None:
+        self.stopped.set()
         self.exporter.shutdown()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
