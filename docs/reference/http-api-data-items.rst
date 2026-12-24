@@ -742,7 +742,8 @@ set.
        come from: an object with a non-empty string ``kind``. Reef reads no other key.
 
 **Response:** 201 with the stored set. 200 when the owner already has a set of the kind with this ``name`` or
-``source_key``: Reef then writes nothing and gives that set. The response sets ``ETag`` to ``"<revision>"``.
+``source_key``: Reef then writes nothing and gives that set. The response sets ``ETag`` to an opaque incarnation-bound
+strong validator (``"<instance_id>:<revision>"``).
 
 .. container:: config
 
@@ -796,7 +797,8 @@ Reads one stored set.
 
 **Request:** no body. ``name`` can hold ``/``.
 
-**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to ``"<revision>"``.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to an opaque
+incarnation-bound strong validator (``"<instance_id>:<revision>"``).
 
 **Errors:**
 
@@ -830,27 +832,29 @@ Update a stored set
 
 Replaces the attributes of a stored set and increments ``revision`` by 1. Its name and its source key stay.
 
-**Request:** optional header ``If-Match: "<revision>"`` with a strong quoted positive integer revision. JSON body:
+**Request:** optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
+(``"<instance_id>:<revision>"``). JSON body:
 
 .. container:: config
 
    ``attributes`` : object : required
        All attributes of the set, as in `Create a stored set`_.
 
-**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to ``"<revision>"``.
+**Response:** 200 with the fields of `Create a stored set`_. The response sets ``ETag`` to the updated opaque
+incarnation-bound strong validator (``"<instance_id>:<revision>"``).
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Invalid attributes or a malformed ``If-Match`` header (weak tags, unquoted values, zero, negative numbers, or
-       multiple values).
+       Invalid attributes, or a malformed or duplicate ``If-Match`` header (weak tags, unquoted values, revision-only
+       tags, zero, negative numbers, leading zeros, wildcards, or multiple values).
    404
        An unknown stored set.
    412
-       The stored set's ``revision`` does not match ``If-Match`` (``precondition_failed``). Read the set again before
-       sending another update.
+       The stored set's validator does not match ``If-Match``, including after delete and recreate
+       (``precondition_failed``). Read the set again before sending another update.
 
 **Example:**
 
@@ -860,7 +864,7 @@ Replaces the attributes of a stored set and increments ``revision`` by 1. Its na
 
       curl -sS -X PUT http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-        -H 'If-Match: "1"' -d '{"attributes": {"title": "Hard math"}}'
+        -H 'If-Match: "3f2a9c1b4d5e6f70:1"' -d '{"attributes": {"title": "Hard math"}}'
 
    .. code:: json
 
@@ -876,10 +880,12 @@ Delete a stored set
 
    **Served by:** `data <services.rst#data>`__
 
-Deletes a stored set when it has no items, no scenario holds (direct or through a collection), and (for
-``benchmark``) no collection names it. This operation does not remove items, holds, or collection entries.
+Deletes a stored set when it has no items, no scenario holds (direct or through a collection), no collection names it
+(for ``benchmark``), and it does not record a completed recipe action (``source_key`` starting with
+``recipe-round:``). This operation does not remove items, holds, or collection entries.
 
-**Request:** no body. Optional header ``If-Match: "<revision>"`` with a strong quoted positive integer revision.
+**Request:** no body. Optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
+(``"<instance_id>:<revision>"``).
 
 **Response:** 200 with ``{"owner": string, "kind": string, "name": string, "deleted": true}``.
 
@@ -888,15 +894,17 @@ Deletes a stored set when it has no items, no scenario holds (direct or through 
 .. container:: errors
 
    400
-       Invalid ``kind`` or ``name``, or a malformed ``If-Match`` header.
+       Invalid ``kind`` or ``name``, or a malformed or duplicate ``If-Match`` header.
    404
-       No stored set, item, hold, or collection reference exists for this name.
+       Unconditional ``DELETE`` (no ``If-Match`` header) when no stored set, item, hold, or collection reference
+       exists for this name.
    409
-       Items remain in the set, a scenario holds it directly or through a collection, or a collection names it
-       (``set_in_use``). Remove those references first.
+       Items remain in the set, a scenario holds it directly or through a collection, a collection names it, or its
+       ``source_key`` starts with ``recipe-round:`` (``set_in_use``). Remove items, holds, and collection references
+       first; completed recipe action sets cannot be deleted.
    412
-       The stored set is absent while items, holds, or collections still reference it, or its ``revision`` does not
-       match ``If-Match`` (``precondition_failed``).
+       ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
+       recreate (``precondition_failed``). Read the set again before sending another delete.
 
 **Example:**
 
@@ -905,7 +913,7 @@ Deletes a stored set when it has no items, no scenario holds (direct or through 
    .. code:: bash
 
       curl -sS -X DELETE http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark/math-hard \
-        -H "Authorization: Bearer $REEF_TOKEN" -H 'If-Match: "2"'
+        -H "Authorization: Bearer $REEF_TOKEN" -H 'If-Match: "3f2a9c1b4d5e6f70:2"'
 
    .. code:: json
 

@@ -229,8 +229,8 @@ Browser consoles
 ----------------
 
 ``reef.console-origins`` lists the exact origins that may call Reef from a browser, with ``GET``, ``POST`` and
-``DELETE`` and the headers ``Authorization``, ``Content-Type`` and ``x-reef-scenario``. They can read
-``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
+``DELETE`` and the headers ``Authorization``, ``Content-Type``, ``If-Match`` and ``x-reef-scenario``. They can read
+``ETag``, ``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
 get 403.
 
 Routes

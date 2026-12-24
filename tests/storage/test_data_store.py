@@ -50,6 +50,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
 from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import (
+    INSTANCE_ID_PATTERN,
     MAX_SET_ATTRIBUTES_BYTES,
     ScenarioHold,
     SetInUseError,
@@ -2799,14 +2800,33 @@ def test_the_writers_of_one_source_get_one_set(store):
 def test_an_update_replaces_the_attributes_of_a_stored_set(store):
     made, _ = store.stored_sets.create("acme", "trajectory_set", attributes={"title": "Draft", "note": 1})
     assert made.revision == 1
+    assert INSTANCE_ID_PATTERN.fullmatch(made.instance_id)
+    assert made.etag == f'"{made.instance_id}:1"'
+    assert "instance_id" not in made.to_json()
     changed = store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Final"})
     assert changed == replace(made, attributes={"title": "Final"}, revision=2)
     assert store.stored_sets.read("acme", "trajectory_set") == (changed,)
     # An accepted update increments revision even when attributes are unchanged.
-    same = store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Final"}, expected_revision=2)
+    same = store.stored_sets.update(
+        "acme",
+        "trajectory_set",
+        made.name,
+        {"title": "Final"},
+        expected_revision=2,
+        expected_instance_id=made.instance_id,
+    )
     assert same == replace(changed, revision=3)
     with pytest.raises(SetRevisionConflictError, match="revision 3, not 2"):
         store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Stale"}, expected_revision=2)
+    with pytest.raises(SetRevisionConflictError, match=same.etag):
+        store.stored_sets.update(
+            "acme",
+            "trajectory_set",
+            made.name,
+            {"title": "Stale"},
+            expected_revision=3,
+            expected_instance_id="other-instance",
+        )
     assert store.stored_sets.read("acme", "trajectory_set") == (same,)
     assert store.stored_sets.update("acme", "trajectory_set", "unknown", {}) is None
     assert store.stored_sets.update("acme", "trajectory_set", "unknown", {}, expected_revision=1) is None
@@ -2818,20 +2838,74 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
             store.stored_sets.update("acme", "trajectory_set", made.name, {}, expected_revision=invalid)
         with pytest.raises(ValueError, match="expected_revision"):
             store.stored_sets.delete("acme", "trajectory_set", made.name, expected_revision=invalid)
+    for bad_instance in ("", "a:b", "a b", "a/b", 123):
+        with pytest.raises(ValueError, match="instance_id"):
+            StoredSet("trajectory_set", "s", None, {}, 1.0, instance_id=bad_instance)
+        with pytest.raises(ValueError, match="expected_instance_id"):
+            store.stored_sets.update(
+                "acme", "trajectory_set", made.name, {}, expected_revision=3, expected_instance_id=bad_instance
+            )
+        with pytest.raises(ValueError, match="expected_instance_id"):
+            store.stored_sets.delete(
+                "acme", "trajectory_set", made.name, expected_revision=3, expected_instance_id=bad_instance
+            )
+    with pytest.raises(ValueError, match="requires expected_revision"):
+        store.stored_sets.update("acme", "trajectory_set", made.name, {}, expected_instance_id=made.instance_id)
+    with pytest.raises(ValueError, match="requires expected_revision"):
+        store.stored_sets.delete("acme", "trajectory_set", made.name, expected_instance_id=made.instance_id)
 
 
 def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store, tmp_path):
     assert store.stored_sets.delete("acme", "benchmark", "missing") is False
-    assert store.stored_sets.delete("acme", "benchmark", "missing", expected_revision=1) is False
+    with pytest.raises(SetRevisionConflictError, match="absent"):
+        store.stored_sets.delete("acme", "benchmark", "missing", expected_revision=1)
 
-    # Empty, unreferenced stored set: stale revision fails with 412, matching revision deletes it.
+    # Empty, unreferenced stored set: stale revision fails with 412, matching validator deletes it.
     empty, _ = store.stored_sets.create("acme", "benchmark", name="empty")
     assert empty.revision == 1
     with pytest.raises(SetRevisionConflictError):
         store.stored_sets.delete("acme", "benchmark", "empty", expected_revision=2)
-    assert store.stored_sets.delete("acme", "benchmark", "empty", expected_revision=1) is True
+    assert (
+        store.stored_sets.delete(
+            "acme", "benchmark", "empty", expected_revision=1, expected_instance_id=empty.instance_id
+        )
+        is True
+    )
     assert store.stored_sets.delete("acme", "benchmark", "empty") is False
     assert store.stored_sets.read("acme", "benchmark", names=["empty"]) == ()
+
+    # Recreating the same name assigns a new instance_id; the deleted incarnation's validator fails.
+    recreated, created = store.stored_sets.create("acme", "benchmark", name="empty", attributes={"title": "New"})
+    assert created and recreated.revision == 1 and recreated.instance_id != empty.instance_id
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.update(
+            "acme",
+            "benchmark",
+            "empty",
+            {"title": "Old"},
+            expected_revision=1,
+            expected_instance_id=empty.instance_id,
+        )
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.delete(
+            "acme", "benchmark", "empty", expected_revision=1, expected_instance_id=empty.instance_id
+        )
+    assert store.stored_sets.read("acme", "benchmark", names=["empty"]) == (recreated,)
+
+    # Recipe round completion markers cannot be deleted even when empty and unreferenced.
+    marker, _ = store.stored_sets.create("acme", "trajectory_set", name="marker", source_key="recipe-round:s:run1:k1")
+    with pytest.raises(SetRevisionConflictError):
+        store.stored_sets.delete(
+            "acme",
+            "trajectory_set",
+            "marker",
+            expected_revision=marker.revision + 1,
+            expected_instance_id=marker.instance_id,
+        )
+    with pytest.raises(SetInUseError, match="completed recipe action"):
+        store.stored_sets.delete("acme", "trajectory_set", "marker")
+    custom, _ = store.stored_sets.create("acme", "trajectory_set", name="custom", source_key="custom:1")
+    assert store.stored_sets.delete("acme", "trajectory_set", custom.name) is True
 
     # Implicit set with items (no stored row): expected_revision fails with 412; unconditional delete raises 409.
     store.create("acme", [benchmark_task(tmp_path, "t1", "implicit")])
@@ -3052,23 +3126,42 @@ def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lack
 
 def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_store):
     with closing(open_durable_store()) as store:
-        store.stored_sets.create("acme", "benchmark", name="legacy", attributes={"title": "Legacy"})
+        store.stored_sets.create("acme", "benchmark", name="legacy-a", attributes={"title": "Legacy A"})
+        store.stored_sets.create("acme", "benchmark", name="legacy-b", attributes={"title": "Legacy B"})
         schema = store.uses_table.schema
         prefix = "" if schema is None else f"{schema}."
         with store.transaction() as connection:
             connection.exec_driver_sql(f"ALTER TABLE {prefix}data_set DROP COLUMN revision")
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_set DROP COLUMN instance_id")
             connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
-    for _ in range(2):
+    first_ids: dict[str, str] = {}
+    for attempt in range(2):
         with closing(open_durable_store()) as store:
-            (legacy,) = store.stored_sets.read("acme", "benchmark", names=["legacy"])
-            assert legacy.revision == 1
-            assert legacy.attributes == {"title": "Legacy"}
+            legacy_a, legacy_b = store.stored_sets.read("acme", "benchmark", names=["legacy-a", "legacy-b"])
+            assert legacy_a.revision == 1 and legacy_b.revision == 1
+            assert legacy_a.attributes == {"title": "Legacy A"}
+            assert legacy_b.attributes == {"title": "Legacy B"}
+            assert INSTANCE_ID_PATTERN.fullmatch(legacy_a.instance_id)
+            assert INSTANCE_ID_PATTERN.fullmatch(legacy_b.instance_id)
+            assert legacy_a.instance_id != "1" and legacy_b.instance_id != "1"
+            assert legacy_a.instance_id != legacy_b.instance_id
+            if attempt == 0:
+                first_ids = {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id}
+            else:
+                assert {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id} == first_ids
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
                 assert versions.fetchall() == [(12,)]
     with closing(open_durable_store()) as store:
-        updated = store.stored_sets.update("acme", "benchmark", "legacy", {"title": "Next"}, expected_revision=1)
-        assert updated is not None and updated.revision == 2
+        updated = store.stored_sets.update(
+            "acme",
+            "benchmark",
+            "legacy-a",
+            {"title": "Next"},
+            expected_revision=1,
+            expected_instance_id=first_ids["legacy-a"],
+        )
+        assert updated is not None and updated.revision == 2 and updated.instance_id == first_ids["legacy-a"]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):

@@ -14,11 +14,12 @@ from sqlalchemy.engine import Connection
 from reef.core.work.data import check_owner
 from reef.protocol.base import canonical_json
 from reef.storage.data.sets import (
+    RECIPE_ROUND_SOURCE_KEY_PREFIX,
     SetInUseError,
     SetRevisionConflictError,
     StoredSet,
     StoredSets,
-    check_expected_revision,
+    check_expected_version,
     check_set_attributes,
     check_set_key,
     existing_set,
@@ -31,10 +32,10 @@ class SQLStoredSets(StoredSets):
     """The stored sets of the owners of a SQL data store.
 
     Values: ``database`` is the data store's database. Its table ``data_set`` has one row for each ``StoredSet``
-    with its positive integer ``revision``. ``item_sets`` is the store's ``ItemSets``: ``delete`` checks item
-    membership, holds, and collections with it. Creates, updates, and deletes hold ``HOLDS_LOCK`` of the owner
-    (``SQLDataDatabase.lock_scenarios``), so two writers of one source make one set, revision updates serialize, and
-    delete guards see a consistent state.
+    with its positive integer ``revision`` and incarnation ``instance_id``. ``item_sets`` is the store's ``ItemSets``:
+    ``delete`` checks item membership, holds, and collections with it. Creates, updates, and deletes hold
+    ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``), so two writers of one source make one set,
+    validator checks serialize, and delete guards see a consistent state.
 
     Purpose: ``SQLDataStore`` gives it as ``DataStore.stored_sets``.
     """
@@ -60,7 +61,12 @@ class SQLStoredSets(StoredSets):
         # Code point order, as the set listing sorts: SQLite compares bytes, PostgreSQL only under "C".
         name = table.c.name if connection.dialect.name == "sqlite" else table.c.name.collate("C")
         statement = select(
-            table.c.name, table.c.source_key, table.c.attributes_json, table.c.created_at, table.c.revision
+            table.c.name,
+            table.c.source_key,
+            table.c.attributes_json,
+            table.c.created_at,
+            table.c.revision,
+            table.c.instance_id,
         ).where(table.c.owner == owner, table.c.kind == kind)
         if names is not None:
             statement = statement.where(table.c.name.in_(sorted(set(names))))
@@ -76,6 +82,7 @@ class SQLStoredSets(StoredSets):
                 json.loads(row.attributes_json),
                 float(row.created_at),
                 int(row.revision),
+                str(row.instance_id),
             )
             for row in connection.execute(statement.order_by(name).limit(limit))
         )
@@ -100,7 +107,15 @@ class SQLStoredSets(StoredSets):
             found = existing_set(named[0] if named else None, keyed[0] if keyed else None)
             if found is not None:
                 return found, False
-            made = StoredSet(kind, name or str(uuid.uuid4()), source_key, checked, time.time(), revision=1)
+            made = StoredSet(
+                kind,
+                name or str(uuid.uuid4()),
+                source_key,
+                checked,
+                time.time(),
+                revision=1,
+                instance_id=uuid.uuid4().hex,
+            )
             connection.execute(
                 insert(self.database.stored_sets_table).values(
                     owner=owner,
@@ -110,6 +125,7 @@ class SQLStoredSets(StoredSets):
                     attributes_json=canonical_json(checked),
                     created_at=made.created_at,
                     revision=made.revision,
+                    instance_id=made.instance_id,
                 )
             )
             return made, True
@@ -130,11 +146,12 @@ class SQLStoredSets(StoredSets):
         attributes: Mapping[str, Any],
         *,
         expected_revision: int | None = None,
+        expected_instance_id: str | None = None,
     ) -> StoredSet | None:
         check_owner(owner)
         check_set_key(kind, name, None)
         checked = check_set_attributes(attributes)
-        check_expected_revision(expected_revision)
+        check_expected_version(expected_revision, expected_instance_id)
         table = self.database.stored_sets_table
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
@@ -142,7 +159,13 @@ class SQLStoredSets(StoredSets):
             if not found:
                 return None
             current = found[0]
-            if expected_revision is not None and current.revision != expected_revision:
+            if expected_revision is not None and (
+                current.revision != expected_revision
+                or (expected_instance_id is not None and current.instance_id != expected_instance_id)
+            ):
+                if expected_instance_id is not None:
+                    expected = f'"{expected_instance_id}:{expected_revision}"'
+                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {current.etag}, not {expected}")
                 raise SetRevisionConflictError(
                     f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
                 )
@@ -152,7 +175,9 @@ class SQLStoredSets(StoredSets):
                 .where(table.c.owner == owner, table.c.kind == kind, table.c.name == name)
                 .values(attributes_json=canonical_json(checked), revision=next_revision)
             )
-            return StoredSet(kind, current.name, current.source_key, checked, current.created_at, next_revision)
+            return StoredSet(
+                kind, current.name, current.source_key, checked, current.created_at, next_revision, current.instance_id
+            )
 
     def delete(
         self,
@@ -161,15 +186,38 @@ class SQLStoredSets(StoredSets):
         name: str,
         *,
         expected_revision: int | None = None,
+        expected_instance_id: str | None = None,
     ) -> bool:
         check_owner(owner)
         check_set_key(kind, name, None)
-        check_expected_revision(expected_revision)
+        check_expected_version(expected_revision, expected_instance_id)
         table = self.database.stored_sets_table
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
             found = self.rows(connection, owner, kind, names=[name], source_key=None)
             current = found[0] if found else None
+            if expected_revision is not None and (
+                current is None
+                or current.revision != expected_revision
+                or (expected_instance_id is not None and current.instance_id != expected_instance_id)
+            ):
+                if expected_instance_id is not None:
+                    actual = "absent" if current is None else current.etag
+                    expected = f'"{expected_instance_id}:{expected_revision}"'
+                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
+                actual = "absent" if current is None else str(current.revision)
+                raise SetRevisionConflictError(
+                    f"{kind} {name!r} of {owner!r} is at revision {actual}, not {expected_revision}"
+                )
+            if (
+                current is not None
+                and current.source_key is not None
+                and current.source_key.startswith(RECIPE_ROUND_SOURCE_KEY_PREFIX)
+            ):
+                raise SetInUseError(
+                    f"stored {kind} {name!r} records a completed recipe action ({current.source_key}) "
+                    "and cannot be deleted"
+                )
             item_count = self.item_sets.set_count(connection, owner, kind, name)
             collections = self.item_sets.collections_of(connection, owner) if kind == "benchmark" else {}
             referencing_collections = sorted(
@@ -178,11 +226,6 @@ class SQLStoredSets(StoredSets):
             holds = self.item_sets.holds_of_set_in(connection, owner, kind, name, collections=collections)
             if current is None and item_count == 0 and not holds and not referencing_collections:
                 return False
-            if expected_revision is not None and (current is None or current.revision != expected_revision):
-                actual = "absent" if current is None else str(current.revision)
-                raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {actual}, not {expected_revision}"
-                )
             reasons: list[str] = []
             if item_count:
                 reasons.append(f"{item_count} item(s)")

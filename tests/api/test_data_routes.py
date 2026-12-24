@@ -986,14 +986,17 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         }
         made = await client.post(sets, headers=AUTH, json=body)
         assert made.status == 201, await made.text()
-        assert made.headers["ETag"] == '"1"'
+        stored_etag = made.headers["ETag"]
+        stored_instance, stored_rev = stored_etag.strip('"').split(":")
+        assert stored_etag == f'"{stored_instance}:1"' and stored_rev == "1"
         stored = await made.json()
+        assert "instance_id" not in stored
         assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
         assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
         assert stored["revision"] == 1
         # A second create of the source answers the set that exists, and writes nothing.
         again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
-        assert again.status == 200 and again.headers["ETag"] == '"1"' and await again.json() == stored
+        assert again.status == 200 and again.headers["ETag"] == stored_etag and await again.json() == stored
         # The listing shows the stored set without an item, and its filters find it by source key or by name.
         listed_stored = {
             **{key: stored[key] for key in stored if key != "owner"},
@@ -1006,7 +1009,7 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert found == {"owner": "acme", "sets": [listed_stored], "next_name": None}
         assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
         fetched = await client.get(f"{sets}/{stored['name']}", headers=AUTH)
-        assert fetched.status == 200 and fetched.headers["ETag"] == '"1"' and await fetched.json() == stored
+        assert fetched.status == 200 and fetched.headers["ETag"] == stored_etag and await fetched.json() == stored
         named = await (await client.get(f"{sets}?name=none&name={stored['name']}", headers=AUTH)).json()
         assert named == found
         assert await (await client.get(sets, headers=AUTH)).json() == found
@@ -1040,43 +1043,60 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         implicit_conflict = await client.delete(f"{sets}/day/1", headers=AUTH)
         assert implicit_conflict.status == 409
         assert (await implicit_conflict.json())["error"]["code"] == "set_in_use"
-        implicit_stale = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"1"'})
+        implicit_stale = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"abc:1"'})
         assert implicit_stale.status == 412
         assert (await implicit_stale.json())["error"]["code"] == "precondition_failed"
 
         named = await client.post(sets, headers=AUTH, json={"name": "day/1"})
-        assert named.status == 201 and named.headers["ETag"] == '"1"' and (await named.json())["name"] == "day/1"
+        day_etag_1 = named.headers["ETag"]
+        day_instance = day_etag_1.strip('"').split(":")[0]
+        assert named.status == 201 and day_etag_1 == f'"{day_instance}:1"' and (await named.json())["name"] == "day/1"
+        day_etag_2 = f'"{day_instance}:2"'
+        day_etag_3 = f'"{day_instance}:3"'
         changed = await client.put(f"{sets}/day/1", headers=AUTH, json={"attributes": {"title": "Day 1"}})
-        assert changed.status == 200 and changed.headers["ETag"] == '"2"'
+        assert changed.status == 200 and changed.headers["ETag"] == day_etag_2
         changed_body = await changed.json()
         assert changed_body["attributes"] == {"title": "Day 1"} and changed_body["revision"] == 2
         fetched_day = await client.get(f"{sets}/day/1", headers=AUTH)
-        assert fetched_day.status == 200 and fetched_day.headers["ETag"] == '"2"'
+        assert fetched_day.status == 200 and fetched_day.headers["ETag"] == day_etag_2
         assert (await fetched_day.json())["attributes"] == {"title": "Day 1"}
 
         # Matching If-Match advances revision; stale If-Match answers 412 precondition_failed.
         matched = await client.put(
-            f"{sets}/day/1", headers={**AUTH, "If-Match": '"2"'}, json={"attributes": {"title": "Day 1 v3"}}
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2}, json={"attributes": {"title": "Day 1 v3"}}
         )
-        assert matched.status == 200 and matched.headers["ETag"] == '"3"'
+        assert matched.status == 200 and matched.headers["ETag"] == day_etag_3
         assert (await matched.json())["revision"] == 3
         stale = await client.put(
-            f"{sets}/day/1", headers={**AUTH, "If-Match": '"2"'}, json={"attributes": {"title": "Stale"}}
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2}, json={"attributes": {"title": "Stale"}}
         )
         assert stale.status == 412
         stale_error = (await stale.json())["error"]
         assert stale_error["code"] == "precondition_failed" and stale_error["retryable"] is False
 
         # Malformed If-Match headers answer 400 on both PUT and DELETE.
-        for bad_etag in ('W/"3"', "3", '"0"', '"-1"', '"01"', "*", '"3", "4"', ""):
+        for bad_etag in (
+            'W/"abc:3"',
+            "abc:3",
+            '"3"',
+            '"abc:0"',
+            '"abc:-1"',
+            '"abc:01"',
+            '"bad/id:3"',
+            '"abc:1:2"',
+            "*",
+            '"abc:3", "abc:4"',
+            "",
+        ):
             bad_put = await client.put(
                 f"{sets}/day/1", headers={**AUTH, "If-Match": bad_etag}, json={"attributes": {}}
             )
             assert bad_put.status == 400, bad_etag
             bad_delete = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": bad_etag})
             assert bad_delete.status == 400, bad_etag
-        dup_headers = [("Authorization", AUTH["Authorization"]), ("If-Match", '"3"'), ("If-Match", '"3"')]
+        dup_headers = [("Authorization", AUTH["Authorization"]), ("If-Match", day_etag_3), ("If-Match", day_etag_3)]
         assert (await client.delete(f"{sets}/day/1", headers=dup_headers)).status == 400
+        assert (await client.put(f"{sets}/day/1", headers=dup_headers, json={"attributes": {}})).status == 400
 
         assert (await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})).status == 404
         assert (await client.put(f"{sets}/day/1", headers=AUTH, json={"title": "x"})).status == 400
@@ -1087,19 +1107,43 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert (await client.post(f"{base}/sets/group", headers=AUTH, json={})).status == 400
         assert (await client.post(sets, json={})).status == 401
 
-        # Guarded DELETE: 404 when absent, 412 on stale revision, 409 while non-empty, 200 once empty.
+        # Guarded DELETE: 404 when absent without If-Match, 412 when absent with If-Match or stale validator,
+        # 409 while non-empty, 200 once empty.
         assert (await client.delete(f"{sets}/missing", headers=AUTH)).status == 404
-        assert (await client.delete(f"{sets}/missing", headers={**AUTH, "If-Match": '"1"'})).status == 404
-        assert (await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"2"'})).status == 412
-        non_empty = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"3"'})
+        absent_conditional = await client.delete(f"{sets}/missing", headers={**AUTH, "If-Match": '"abc:1"'})
+        assert absent_conditional.status == 412
+        absent_error = (await absent_conditional.json())["error"]
+        assert absent_error["code"] == "precondition_failed" and absent_error["retryable"] is False
+        assert (await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2})).status == 412
+        non_empty = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
         assert non_empty.status == 409
         non_empty_error = (await non_empty.json())["error"]
         assert non_empty_error["code"] == "set_in_use" and non_empty_error["retryable"] is False
         assert (await client.delete(f"{base}/t2", headers=AUTH)).status == 200
-        deleted = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"3"'})
+        deleted = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
         assert deleted.status == 200
         assert await deleted.json() == {"owner": "acme", "kind": "trajectory_set", "name": "day/1", "deleted": True}
         assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404
+
+        # Recreating the deleted name issues a new ETag; the prior incarnation's ETag gets 412 on PUT and DELETE.
+        recreated = await client.post(sets, headers=AUTH, json={"name": "day/1", "attributes": {"title": "Fresh"}})
+        assert recreated.status == 201 and recreated.headers["ETag"] != day_etag_1
+        stale_put = await client.put(
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_1}, json={"attributes": {"title": "Clobber"}}
+        )
+        assert stale_put.status == 412 and (await stale_put.json())["error"]["code"] == "precondition_failed"
+        stale_del = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_1})
+        assert stale_del.status == 412 and (await stale_del.json())["error"]["code"] == "precondition_failed"
+        assert (await (await client.get(f"{sets}/day/1", headers=AUTH)).json())["attributes"] == {"title": "Fresh"}
+
+        # Recipe round completion marker cannot be deleted; ordinary source_key sets can.
+        marker = await client.post(sets, headers=AUTH, json={"name": "marker", "source_key": "recipe-round:s:run1:k1"})
+        assert marker.status == 201
+        marker_blocked = await client.delete(f"{sets}/marker", headers=AUTH)
+        assert marker_blocked.status == 409 and (await marker_blocked.json())["error"]["code"] == "set_in_use"
+        custom = await client.post(sets, headers=AUTH, json={"name": "custom", "source_key": "custom:1"})
+        assert custom.status == 201
+        assert (await client.delete(f"{sets}/custom", headers=AUTH)).status == 200
 
         # Guarded benchmark DELETE with direct hold, collection hold, collection reference, and unconditional delete.
         benchmarks = f"{base}/sets/benchmark"

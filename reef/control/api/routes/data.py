@@ -70,6 +70,7 @@ from reef.core.http.payload import read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.storage.data.sets import INSTANCE_ID_PATTERN
 
 #: The content types of a task archive.
 TASK_ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip"})
@@ -81,21 +82,23 @@ TRAJECTORY_LINES_TYPES = frozenset({"application/x-ndjson", "application/jsonl"}
 CHUNK_BYTES = 1024 * 1024
 #: The most bytes of a create body, JSON or JSON Lines: 1000 trajectories of an ATIF upload before RFC #1028.
 MAX_CREATE_BYTES = 10 * 1024 * 1024
-#: A strong quoted positive integer ETag for a stored set revision, such as ``"1"``.
-REVISION_ETAG_PATTERN = re.compile(r'"([1-9][0-9]*)"')
+#: A strong quoted validator binding a stored set incarnation ID and positive integer revision.
+VALIDATOR_ETAG_PATTERN = re.compile(r'"([^":]+):([1-9][0-9]*)"')
 
 
-def parse_if_match_revision(header: str | None) -> int | None:
-    """Parse an ``If-Match`` header holding one strong quoted positive integer revision, such as ``"1"``.
+def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
+    """Parse an ``If-Match`` header holding one strong quoted ``"<instance_id>:<revision>"`` validator.
 
-    Return None when ``header`` is None. Raise ``ValueError`` for weak tags, unquoted values, zero, negative numbers,
-    leading zeros, empty strings, wildcards, or multiple tokens."""
+    Return None when ``header`` is None, or ``(instance_id, revision)`` when ``instance_id`` matches
+    ``INSTANCE_ID_PATTERN`` and ``revision`` is a positive integer without a leading zero. Raise ``ValueError`` for
+    weak tags, unquoted values, revision-only tags, zero, negative numbers, leading zeros, empty strings, wildcards,
+    or multiple tokens."""
     if header is None:
         return None
-    match = REVISION_ETAG_PATTERN.fullmatch(header.strip())
-    if match is None:
-        raise ValueError("If-Match must be a strong quoted positive integer revision")
-    return int(match.group(1))
+    match = VALIDATOR_ETAG_PATTERN.fullmatch(header.strip())
+    if match is None or not INSTANCE_ID_PATTERN.fullmatch(match.group(1)):
+        raise ValueError('If-Match must be a single strong quoted "<instance_id>:<revision>" validator')
+    return match.group(1), int(match.group(2))
 
 
 def query_int(request: web.Request, name: str, default: int) -> int:
@@ -374,8 +377,8 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
         owner, kind = request.match_info["owner"], request.match_info["kind"]
         if request.method == "POST":
             body = await read_object(request)
-            made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
-            return web.json_response(made, status=201 if created else 200, headers={"ETag": f'"{made["revision"]}"'})
+            made, created, etag = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
+            return web.json_response(made, status=201 if created else 200, headers={"ETag": etag})
         if "before" in request.query or "before_name" in request.query:
             raise web.HTTPBadRequest(
                 text="the set listing is in name order: give the next_name of a page as after_name"
@@ -396,19 +399,33 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
     async def stored_set(request: web.Request) -> web.Response:
         """Read, update, or delete one stored set, by the method."""
         names = (request.match_info["owner"], request.match_info["kind"], request.match_info["name"])
-        if request.method == "PUT":
+        if request.method in ("PUT", "DELETE"):
             headers = request.headers.getall("If-Match", ())
-            expected = parse_if_match_revision(",".join(headers) if headers else None)
-            body = await read_object(request)
-            result = await asyncio.to_thread(update_stored_set, data, *names, body, expected_revision=expected)
-            return web.json_response(result, headers={"ETag": f'"{result["revision"]}"'})
-        if request.method == "DELETE":
-            headers = request.headers.getall("If-Match", ())
-            expected = parse_if_match_revision(",".join(headers) if headers else None)
-            result = await asyncio.to_thread(delete_stored_set, data, *names, expected_revision=expected)
+            if len(headers) > 1:
+                raise ValueError('If-Match must be a single strong quoted "<instance_id>:<revision>" validator')
+            validator = parse_if_match_validator(headers[0] if headers else None)
+            expected_instance_id, expected_revision = (None, None) if validator is None else validator
+            if request.method == "PUT":
+                body = await read_object(request)
+                result, etag = await asyncio.to_thread(
+                    update_stored_set,
+                    data,
+                    *names,
+                    body,
+                    expected_revision=expected_revision,
+                    expected_instance_id=expected_instance_id,
+                )
+                return web.json_response(result, headers={"ETag": etag})
+            result = await asyncio.to_thread(
+                delete_stored_set,
+                data,
+                *names,
+                expected_revision=expected_revision,
+                expected_instance_id=expected_instance_id,
+            )
             return web.json_response(result)
-        result = await asyncio.to_thread(read_stored_set, data, *names)
-        return web.json_response(result, headers={"ETag": f'"{result["revision"]}"'})
+        result, etag = await asyncio.to_thread(read_stored_set, data, *names)
+        return web.json_response(result, headers={"ETag": etag})
 
     add_public_route(app, "data.get_groups", groups)
     add_public_route(app, "data.get_sets", sets)
