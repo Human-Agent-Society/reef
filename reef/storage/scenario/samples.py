@@ -50,7 +50,8 @@ class StoredSample:
     trajectory, or None for the use of the item's own mark. A scenario can use one item more than once, so two
     values of one page can have one ``sample_id``. A value that ``SampleStore.read`` read stands for the item, not
     for one use: its ``split`` is ``train`` when a use of the item trains, and its ``held_set`` is None. ``sample`` is
-    the ``TrajectorySample`` or ``TaskSample`` of the item. ``train_counts`` maps each trainer (its component, or
+    the ``TrajectorySample`` or ``TaskSample`` of the item. ``identity`` is the hash of the item and its split
+    (``sample_identity``). ``train_counts`` maps each trainer (its component, or
     ``""`` for the only trainer of a scenario) to the positive number of its committed jobs that listed
     ``consumed_sample_id(sample_id)``. ``component`` is the trainer that made the item, or None for an upload
     or an imported task. ``group`` is None or the name that the samples of one unit of records share, so that they train
@@ -64,6 +65,7 @@ class StoredSample:
     sample_id: str
     split: SplitName
     sample: TrajectorySample | TaskSample
+    identity: str
     train_counts: Mapping[str, int] = field(default_factory=dict)
     component: str | None = None
     group: str | None = None
@@ -79,12 +81,13 @@ class StoredSample:
 class ListedSample:
     """What a listing shows of one sample: the values of ``StoredSample`` without its content.
 
-    Values: ``sequence``, ``sample_id``, ``split``, ``train_counts``, ``component``, ``group``, ``held_set`` and ``stale``
-    are those of ``StoredSample``. ``kind`` is the kind of its item, and ``digest`` is the digest of its item: of a task, the
-    digest of its files.
+    Values: ``sequence``, ``sample_id``, ``split``, ``identity``, ``train_counts``, ``component``, ``group``, ``held_set``
+    and ``stale`` are those of ``StoredSample``. ``kind`` is the kind of its item, and ``digest`` is the digest of its item:
+    of a task, the digest of its files. ``training_group`` is the comparison group in which a trajectory trains: the
+    ``group_id`` of its sample, else ``group``. It is None for a trajectory without a group, and for a task.
 
-    Purpose: ``SampleStore.listing`` and ``SampleStore.listed_imported_tasks`` make it, and the listing routes read
-    it.
+    Purpose: ``SampleStore`` makes it. The listing routes read it, and ``reef.control.trainers.request_job_data`` checks
+    with it what a request trains.
     """
 
     sequence: int
@@ -92,14 +95,16 @@ class ListedSample:
     kind: SampleKind
     digest: str
     split: SplitName
+    identity: str
     train_counts: Mapping[str, int]
     component: str | None
     group: str | None
+    training_group: str | None
     held_set: str | None = None
     stale: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        """This listing as a JSON object, which ``from_json`` reads back."""
+        """This listing as the JSON object of the listing routes, without ``identity`` and ``training_group``."""
         return {
             "sample_id": self.sample_id,
             "sequence": self.sequence,
@@ -113,21 +118,13 @@ class ListedSample:
             "stale": self.stale,
         }
 
-    @classmethod
-    def from_json(cls, value: Mapping[str, Any]) -> ListedSample:
-        """The listing that ``to_json`` wrote. ``KeyError`` or ``TypeError`` for a malformed value."""
-        return cls(
-            value["sequence"],
-            value["sample_id"],
-            value["kind"],
-            value["digest"],
-            value["split"],
-            dict(value["train_counts"]),
-            value["component"],
-            value["group"],
-            value["held_set"],
-            value["stale"],
-        )
+
+def sample_identity(item: StoredItem, split: str) -> str:
+    """A SHA-256 of what decides the sample of ``item``: its ID, the digest of its content, the split of its use and
+    its metadata. Two samples of a scenario with one identity are equal, except for their sequence and their train
+    counts. It needs no content."""
+    metadata = json.dumps(item.metadata, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(f"{item.item_id}\0{item.digest}\0{split}\0{metadata}".encode()).hexdigest()
 
 
 class TrainingState(ABC):
@@ -208,15 +205,19 @@ class SampleStore:
     def listed_sample(self, use: ItemUse, train_counts: Mapping[str, int]) -> ListedSample:
         item = use.item
         own = self.own_origin(item)
+        group = None if own is None else item.metadata.get("group")
+        own_group = item.metadata.get("group_id")
         return ListedSample(
             use.sequence,
             item.item_id,
             cast(SampleKind, item.kind),
             item.digest,
             cast(SplitName, use.split),
+            sample_identity(item, use.split),
             train_counts,
             None if own is None else own["component"],
-            None if own is None else item.metadata.get("group"),
+            group,
+            None if item.kind != "trajectory" else group if own_group is None else own_group,
             use.held_set,
             own is not None and item.metadata.get(STALE_KEY) is True,
         )
@@ -269,50 +270,6 @@ class SampleStore:
             listed.extend(self.listed_sample(use, counts.get(use.item.item_id, {})) for use in chunk)
         return tuple(listed)
 
-    def training_groups(self, sample_ids: Sequence[str]) -> dict[str, str]:
-        """The comparison group in which each trajectory of ``sample_ids`` trains, by its ID, in the order of the
-        items; a trajectory without a group has no entry. It is the ``group_id`` of the sample, else the ``group``
-        that the store holds for it (``StoredSample``). The call reads no content."""
-        items = [
-            item
-            for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT)
-            for item in self.data.read_many(
-                self.owner, list(self.data.uses.splits(self.owner, self.scenario, batch)), content=False
-            )
-            if item.kind == "trajectory"
-        ]
-        groups: dict[str, str] = {}
-        for item in sorted(items, key=lambda item: item.sequence):
-            group = item.metadata.get("group_id")
-            if group is None and self.own_origin(item) is not None:
-                group = item.metadata.get("group")
-            if group is not None:
-                groups[item.item_id] = group
-        return groups
-
-    def identity_digest(self, sample_ids: Sequence[str]) -> str:
-        """A SHA-256 over the identity of each item of ``sample_ids`` that the scenario uses, in the order of
-        ``read``: its ID, the digest of its content, the split of its use, and its metadata.
-
-        The call reads no content, so it costs a query for each batch and holds no sample. ``read`` gives equal
-        samples for two calls that give one digest, because it reads only these values and the content that the
-        content digest stands for. A caller can then reuse what it built from an earlier ``read``
-        (``reef.control.trainers.request_job_data``).
-        """
-        identities: list[tuple[int, str]] = []
-        for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.uses.splits(self.owner, self.scenario, batch)
-            for item in self.data.read_many(self.owner, list(splits), content=False):
-                split = "train" if "train" in splits[item.item_id] else "eval"
-                metadata = json.dumps(item.metadata, sort_keys=True, separators=(",", ":"), default=str)
-                identities.append((item.sequence, f"{item.item_id}\0{item.digest}\0{split}\0{metadata}"))
-        identities.sort()
-        digest = hashlib.sha256()
-        for _, identity in identities:
-            digest.update(identity.encode())
-            digest.update(b"\0\0")
-        return digest.hexdigest()
-
     def stored(self, uses: Sequence[ItemUse]) -> tuple[StoredSample, ...]:
         """The samples of the uses ``uses`` that are trajectories or tasks, with their train counts."""
         samples = [use for use in uses if use.item.kind in SAMPLE_KINDS]
@@ -345,7 +302,16 @@ class SampleStore:
         group = None if own is None else item.metadata.get("group")
         stale = own is not None and item.metadata.get(STALE_KEY) is True
         return StoredSample(
-            use.sequence, item.item_id, split, sample, train_counts, component, group, use.held_set, stale
+            use.sequence,
+            item.item_id,
+            split,
+            sample,
+            sample_identity(item, split),
+            train_counts,
+            component,
+            group,
+            use.held_set,
+            stale,
         )
 
     def listed_imported_tasks(self) -> tuple[ListedSample, ...]:
@@ -385,12 +351,6 @@ class TrainerSamples:
 
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         return self.store.listed(sample_ids)
-
-    def training_groups(self, sample_ids: Sequence[str]) -> dict[str, str]:
-        return self.store.training_groups(sample_ids)
-
-    def identity_digest(self, sample_ids: Sequence[str]) -> str:
-        return self.store.identity_digest(sample_ids)
 
     @property
     def data(self) -> DataStore:

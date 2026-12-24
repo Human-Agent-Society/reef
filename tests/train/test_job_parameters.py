@@ -5,6 +5,7 @@ The defaults stay out of the job's ID (``reef.control.trainers.job_loop.JobLoop.
 
 from __future__ import annotations
 
+from tests.support.job_data import submit_data
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
@@ -20,7 +21,7 @@ def test_the_components_defaults_go_under_a_submitted_jobs_parameters() -> None:
     state = JobLoopState("w0")
     data = JobData("s:1", (TRAJECTORY,), request=TrainingRequest("fit", "", "", id="r1"))
     requested = {"objective": "sft", "learning_rate": 0.01}
-    JobLoop(component, scenario="s").submit(state, data, requested)
+    submit_data(JobLoop(component, scenario="s"), state, data, requested)
     job = component.submitted[0]
     # The request's learning rate wins; the batch size fills what they leave out.
     assert job.parameters == {"objective": "sft", "learning_rate": 0.01, "batch_size": 4}

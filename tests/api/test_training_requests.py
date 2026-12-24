@@ -750,13 +750,15 @@ def test_two_queued_requests_train_oldest_first_one_per_step():
         job_data = trainer.job_data
         trainer.queue_requests([request("first"), request("second")])
         assert len(job_data.requests.queued) == 2 and trainer.job_data_ready()
-        batch = job_data.build()
-        assert batch.data_id == "s:request:first"
-        assert batch.request.id == "first"
-        assert job_data.build() is batch
-        assert job_data.acknowledge(batch.data_id) == frozenset({"first"})
-        assert job_data.build().request.id == "second"
-        assert job_data.acknowledge("s:request:second") == frozenset({"second"})
+        assert trainer.jobs.reserve_job().id == "first" and trainer.jobs.reserve_job().id == "first"
+        for request_id in ("first", "second"):
+            commit = advance_job(trainer.jobs)
+            assert trainer.submitted_request_id == request_id
+            prepared = trainer.jobs.prepare_commit(commit)
+            assert prepared.consumed_ids == frozenset({request_id})
+            trainer.jobs.settle_commit(prepared)
+            ended = advance_job(trainer.jobs)
+            trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
         assert not trainer.job_data_ready()
 
 

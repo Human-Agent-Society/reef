@@ -316,7 +316,7 @@ def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
     dispatcher.lifecycle.local_workers.start("agent", WEIGHTS)
     time.sleep(0.2)
     assert training.submitted == []
-    assert scenario.trainer_for(WEIGHTS).pending_job_data is None
+    assert scenario.trainer_for(WEIGHTS).pending_request is None
     assert scenario.commit_number == 0
     held_cycle.release.set()
     harness.join(10)

@@ -17,13 +17,12 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.request_job_data import RequestInputs, RequestJobData
 from reef.control.trainers.trainer_jobs import TrainerJobs, TrainerJobsBase
-from reef.control.trainers.trainer_types import JobDataReservation, PendingTrainingResult
+from reef.control.trainers.trainer_types import PendingTrainingResult, request_of
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.training_request import TrainingRequest
 from reef.observability.base import ExperimentLogger, NullExperimentLogger
 from reef.observability.operations import OperationMetrics
 from reef.protocol.records import AgentRecord
-from reef.protocol.training.job_data import JobData
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import used_record
 from reef.storage.scenario.records import RecordStore
@@ -193,7 +192,7 @@ class Trainer(TrainerJobsBase):
         self._state = dict(state)
         #: What the commits of this trainer consumed: the IDs of requests, and ``sample:<id>`` of each trained sample.
         self.consumed_record_ids: set[str] = set()
-        self.pending_commit: JobDataReservation | PendingTrainingResult | None = None
+        self.pending_commit: TrainingRequest | PendingTrainingResult | None = None
         #: Whether the last job that the trainer tried to submit waits for the training component's check
         #: (``JobCheckPendingError``): the worker then polls, and the next poll submits the job again.
         self.job_check_waits = False
@@ -205,8 +204,8 @@ class Trainer(TrainerJobsBase):
         self.jobs = TrainerJobs(self)
 
     def close(self) -> None:
-        """Close the job loop and the memory store. It holds the trainer lock, so neither closes while job data is
-        built on the training thread."""
+        """Close the job loop and the memory store. The caller runs no cycle of the trainer any more: a submission
+        writes to both without the trainer lock."""
         with self._lock:
             try:
                 if self._job_loop is not None:
@@ -233,9 +232,7 @@ class Trainer(TrainerJobsBase):
         if not self._lock.acquire(blocking=False):
             return values
         try:
-            values["training/reserved_job_data"] = int(
-                self.pending_commit is not None and self.pending_commit.data is not None
-            )
+            values["training/reserved_job_data"] = int(request_of(self.pending_commit) is not None)
             if self.job_data is not None:
                 values["pipeline/queued_requests"] = len(self.job_data.requests.queued)
         finally:
@@ -318,31 +315,29 @@ class Trainer(TrainerJobsBase):
 
     @property
     def reserved_request_id(self) -> str | None:
-        """The ID of the request whose job data is reserved for a submission, or None."""
+        """The ID of the request that is reserved for a submission, or None."""
         with self._lock:
             pending = self.pending_commit
-            if not isinstance(pending, JobDataReservation) or pending.data.request is None:
-                return None
-            return pending.data.request.id
+            return pending.id if isinstance(pending, TrainingRequest) else None
 
     @property
     def submitted_request_id(self) -> str | None:
         """The ID of the request whose submitted job, or whose failure, waits for its commit, or None."""
         with self._lock:
             pending = self.pending_commit
-            if not isinstance(pending, PendingTrainingResult) or pending.data is None or pending.data.request is None:
+            if not isinstance(pending, PendingTrainingResult) or pending.request is None:
                 return None
-            return pending.data.request.id
+            return pending.request.id
 
     def fail_pending_request(self, error: str) -> str | None:
-        """Mark the reserved request as failed, so its next job data is a skip row; return its ID, or None when no
+        """Mark the reserved request as failed, so its next step is a skip row; return its ID, or None when no
         request is reserved. ``Scenario.fail_pending_request`` stores the failure."""
         with self._lock:
             pending = self.pending_commit
-            if not isinstance(pending, JobDataReservation) or pending.data.request is None:
+            if not isinstance(pending, TrainingRequest):
                 return None
-            self.job_data_required().requests.mark_failed(pending.data.request.id, error)
-            return pending.data.request.id
+            self.job_data_required().requests.mark_failed(pending.id, error)
+            return pending.id
 
     @property
     def job_loop(self) -> JobLoop | None:
@@ -367,7 +362,7 @@ class Trainer(TrainerJobsBase):
     def accepts_job(self) -> bool:
         """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
         job of a request that names ``train_from`` (``JobLoop.accepts_job``). A failed request submits no job
-        (``TrainerJobs.skip_failed_request``): it needs no start and waits for no job. The caller holds the lock."""
+        (``TrainerJobs.submit_job``): it needs no start and waits for no job. The caller holds the lock."""
         if self._job_loop is None or self.job_data is None:
             return False
         request = self.job_data.next_request()
@@ -377,9 +372,9 @@ class Trainer(TrainerJobsBase):
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
 
     def job_slot_free(self) -> bool:
-        """Whether ``reserve_job`` can give job data now: data is reserved, or the trainer accepts a job."""
+        """Whether ``reserve_job`` can give a request now: one is reserved, or the trainer accepts a job."""
         with self._lock:
-            return isinstance(self.pending_commit, JobDataReservation) or (
+            return isinstance(self.pending_commit, TrainingRequest) or (
                 self.pending_commit is None and self.accepts_job()
             )
 
@@ -429,23 +424,26 @@ class Trainer(TrainerJobsBase):
             return self.pending_commit is not None
 
     @property
-    def pending_job_data(self) -> JobData | None:
+    def pending_request(self) -> TrainingRequest | None:
+        """The request that is reserved for a submission, or whose submitted job waits for its commit, or None."""
         with self._lock:
-            return None if self.pending_commit is None else self.pending_commit.data
+            return request_of(self.pending_commit)
 
     def job_data_ready(self) -> bool:
-        """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
+        """Whether a request is reserved, waits for its commit, or waits in the queue."""
         with self._lock:
-            if self.pending_commit is not None and self.pending_commit.data is not None:
-                return True
-            return self.job_data is not None and self.job_data.waits()
+            return request_of(self.pending_commit) is not None or (
+                self.job_data is not None and self.job_data.next_request() is not None
+            )
 
     def holds_waiting_work(self) -> bool:
-        """Whether this trainer has work that needs its scenario loaded: a commit in preparation, or a waiting request
-        whose job data can be built. A trainer that trains nothing (``trains`` is False) has none. Records are no
-        work: a job trains only what its request names."""
+        """Whether this trainer has work that needs its scenario loaded: a commit in preparation, or a waiting
+        request. A trainer that trains nothing (``trains`` is False) has none. Records are no work: a job trains only
+        what its request names."""
         with self._lock:
-            return self.job_data is not None and (self.pending_commit is not None or self.job_data.waits())
+            return self.job_data is not None and (
+                self.pending_commit is not None or self.job_data.next_request() is not None
+            )
 
     def check_request(self, request: TrainingRequest) -> None:
         """Raise ``ValueError`` unless this trainer can run ``request`` (``RequestJobData.check_request``)."""

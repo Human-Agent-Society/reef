@@ -211,10 +211,8 @@ def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer:
     metadata = {"kind": "trajectory", "scenarios": {"science": "train"}}
     samples.data.create(samples.owner, [NewItem("t1", dict(upload_of(ASK, ANSWER).trajectory), metadata)])
     request = TrainingRequest("train", "session-1", "artifact-1", id="r1", samples=("t1",))
-    job_data.requests.refresh([request], None)
-    data = job_data.build()
+    written = job_data.write(request)
     # The job data directory holds the samples of a request.
-    directory = job_data.pending.directory
-    (item,) = render_job(directory.read(), tokenizer).samples
+    (item,) = render_job(written.directory.read(), tokenizer).samples
     assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
-    assert "sample:t1" in job_data.acknowledge(data.data_id)
+    assert written.sample_ids == ("t1",)

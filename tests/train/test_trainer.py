@@ -68,15 +68,14 @@ def test_prepared_snapshot_must_match_its_training_result(
     result = TrainingCommit({"steps": 1}, training_job_id="job-1")
     prepared = PreparedCommit(prepared_state, 0, 0, training_job_id=prepared_job_id)
     with pytest.raises(ValueError, match=r"prepared.*match.*result"):
-        PendingTrainingResult(data=None, result=result, prepared_commit=prepared)
+        PendingTrainingResult(result, prepared_commit=prepared)
 
 
 @pytest.mark.unit
 def test_prepared_training_result_requires_a_state_mapping() -> None:
     with pytest.raises(TypeError, match=r"state.*mapping"):
         PendingTrainingResult(
-            data=None,
-            result=TrainingCommit(None),
+            TrainingCommit(None),
             prepared_commit=PreparedCommit({}, 0, 0),
         )
 
@@ -189,16 +188,14 @@ def test_a_batched_request_writes_and_records_its_directory_in_the_job_loops_dat
             request_id="req-1",
         )
         trainer.queue_requests([request])
-        trainer.job_data.build()
+        written = trainer.job_data.write(request)
 
-        pending = trainer.job_data.pending
-        assert pending is not None and pending.directory is not None
-        assert pending.directory.reader is job_store.job_directories
+        assert written.directory.reader is job_store.job_directories
         with job_store.transaction() as connection:
             job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
         with samples.data.transaction() as connection:
             sample_keys = list(connection.scalars(select(samples.data.job_directory_table.c.key)))
-        assert job_keys == [pending.directory.key]
+        assert job_keys == [written.directory.key]
         assert sample_keys == []
     finally:
         job_store.close()
@@ -227,15 +224,13 @@ def test_a_batched_task_request_copies_task_files_to_a_separate_job_store(tmp_pa
             request_id="req-task",
         )
         trainer.queue_requests([request])
-        trainer.job_data.build()
+        written = trainer.job_data.write(request)
 
-        pending = trainer.job_data.pending
-        assert pending is not None and pending.directory is not None
-        assert pending.directory.reader is job_store.job_directories
-        assert pending.directory.read().sample_count == 1
+        assert written.directory.reader is job_store.job_directories
+        assert written.directory.read().sample_count == 1
         with job_store.transaction() as connection:
             job_keys = list(connection.scalars(select(job_store.job_directory_table.c.key)))
-        assert job_keys == [pending.directory.key]
+        assert job_keys == [written.directory.key]
     finally:
         job_store.close()
         job_tasks.close()

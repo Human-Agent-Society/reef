@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,14 +9,20 @@ import pytest
 from tests.support.harbor_tasks import task_for
 from tests.support.samples import open_sample_store
 
-from reef.control.trainers.request_job_data import REQUEST_BATCH_SAMPLES, RequestInputs, RequestJobData
+from reef.control.trainers.request_job_data import (
+    REQUEST_BATCH_SAMPLES,
+    RequestDataError,
+    RequestInputs,
+    RequestJobData,
+)
+from reef.core.errors import InternalError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.items import NewItem
-from reef.storage.data.job_data import StoredJobData, WrittenSamples, job_data_key
+from reef.storage.data.job_data import job_data_key
 from reef.storage.scenario.samples import SampleStore
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
@@ -73,9 +78,7 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(t
     with pytest.raises(ValueError, match="names no samples"):
         job_data.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.
-    job_data.requests.refresh([training_request("upload", "gone")], None)
-    assert job_data.build() is not None
-    assert job_data.pending is not None and job_data.pending.reserved_sample_ids == ("upload",)
+    assert job_data.write(training_request("upload", "gone")).sample_ids == ("upload",)
 
 
 @pytest.mark.unit
@@ -83,15 +86,13 @@ def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_it
     job_data = request_job_data(inputs=RequestInputs(request_text=True))
     request = training_request()
     job_data.check_request(request)
-    job_data.requests.refresh([request], None)
-    data = job_data.build()
-    assert data is not None and (data.sample_count, data.sample_kind) == (0, None)
-    assert job_data.pending is not None
-    assert job_data.pending.parameters == {"seed": 3, "request": request_parameter(request)}
+    written = job_data.write(request)
+    assert (written.sample_ids, written.directory.sample_count, written.directory.kind) == ((), 0, None)
+    assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
 
 
 @pytest.mark.unit
-def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_again(
+def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     job_data = request_job_data()
@@ -117,14 +118,9 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     job_data.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     job_data.requests.refresh([request], None)
-    assert job_data.waits() and job_data.waits()
-    assert reads == pages, "a poll reads no sample"
+    assert job_data.next_request() == request
+    assert reads == pages, "the queue reads no sample"
     assert held == [], "a check reads no sample content"
-    # A sample that left the scenario does not stop the trainer from taking the request.
-    gone = replace(training_request("gone", names[0]), id="with-gone")
-    job_data.discard_request(request.id)
-    job_data.requests.refresh([gone], None)
-    assert job_data.waits()
 
 
 @pytest.mark.unit
@@ -143,45 +139,30 @@ def test_a_request_is_written_in_batches_and_the_trainer_holds_no_row(
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    job_data.requests.refresh([training_request(*names)], None)
-    data = job_data.build()
-
-    # The check of the queued request reads no content.
+    request = training_request(*names)
+    directory = job_data.write(request).directory
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
     assert sum(held) == len(names), "each sample is read once, when its row is written"
-    assert data.samples == (), "the rows are written, so the data holds none of them"
-    assert isinstance(data, StoredJobData)
-    assert StoredJobData.from_dict(data.to_dict()) == data
-    assert data.written_samples == WrittenSamples("trajectory", len(names))
-    assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
-    assert job_data.pending is not None and job_data.pending.parameters == {"seed": 3}
-
-    directory = job_data.pending.directory
-    assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
+    assert (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
     assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
     # The batches give the key that the same rows give in one piece, so two jobs of equal rows still share one
     # directory and one job ID.
-    assert directory.key == job_data_key(JobData(data.data_id, rows))
+    assert directory.key == job_data_key(JobData(job_data.data_id(request), rows))
 
 
 @pytest.mark.unit
-def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_changes(
+def test_writing_a_request_again_reuses_its_directory_until_a_sample_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A job that waits for the check of its component releases its data, and the worker polls every two seconds.
-    So the trainer keeps what it wrote and reads no sample content again while the request names the same ones."""
+    """A job that waits for the check of its component is submitted again every two seconds. So the trainer keeps what
+    it wrote and reads no sample content again while the request names the same samples."""
     job_data = request_job_data()
     names = [f"upload-{index}" for index in range(3)]
     upload(job_data.samples.store, *names)
     request = training_request(*names)
-    other = replace(request, id="other")
-    job_data.requests.refresh([request, other], None)
-    first = job_data.build()
-    with pytest.raises(ValueError, match="reserved"):
-        job_data.discard_request(request.id)
-    assert job_data.discard_request(other.id) == {other.id}
-    written = job_data.pending.directory
+    job_data.requests.refresh([request], None)
+    first = job_data.write(request)
 
     read, reads = SampleStore.read, []
 
@@ -190,48 +171,70 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    job_data.release(first.data_id)
-    again = job_data.build()
-
+    assert job_data.write(request) is first and first.sample_ids == tuple(names)
     assert reads == [], "the poll reads no sample content again"
-    assert job_data.pending.directory == written, "it submits the job with the directory that it wrote"
-    assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
-    assert job_data.pending.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
-    job_data.release(again.data_id)
     store = job_data.samples.store
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
-    changed = job_data.build()
+    changed = job_data.write(request)
     assert reads, "a changed sample is read again"
-    assert job_data.pending.directory != written, "and its rows give another directory"
+    assert changed.directory.key != first.directory.key, "and its rows give another directory"
 
-    # A refresh may omit a reserved request before acknowledgement, then return a stale list.
+    # A refresh may omit a reserved request before its commit, then return a stale list.
     job_data.requests.refresh([], None)
-    assert request.id in job_data.acknowledge(changed.data_id)
-    job_data.requests.refresh([request, other], None)
-    assert not job_data.waits()
+    job_data.consume(request.id)
+    assert job_data.written is None
+    job_data.requests.refresh([request], None)
+    assert job_data.next_request() is None
 
 
 @pytest.mark.unit
-def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sample has a group for the time of one listing and loses it after. The rows of that directory have the group,
+    so the trainer writes the request again; and a state that comes back gives its directory again."""
     job_data = request_job_data()
-    upload(job_data.samples.store, "upload")
+    store = job_data.samples.store
+    upload(store, "upload")
     request = training_request("upload")
+    listed, read = SampleStore.listed, SampleStore.read
 
-    def refuse(store: SampleStore, sample_ids: Any) -> Any:
-        raise AssertionError("a failed request reads no sample")
+    def grouped(method: Any) -> Any:
+        def call(samples: SampleStore, sample_ids: Any) -> Any:
+            samples.data.update(samples.owner, ["upload"], {"group_id": "g"})
+            try:
+                return method(samples, sample_ids)
+            finally:
+                samples.data.update(samples.owner, ["upload"], {"group_id": None})
 
-    monkeypatch.setattr(SampleStore, "read", refuse)
-    # The queue gives the failure of a request that a client cancelled, or whose step failed.
-    job_data.requests.refresh([request], {request.id: "cancelled by request"})
-    assert job_data.waits()
-    data = job_data.build()
-    assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
-    # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
-    job_data.release(data.data_id)
-    assert job_data.discard_request(request.id) == frozenset({request.id})
-    assert not job_data.waits()
+        return call
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SampleStore, "listed", grouped(listed))
+        # The listing saw the group, and the read does not.
+        with pytest.raises(InternalError, match="changed while their job data was written"):
+            job_data.write(request)
+        assert job_data.written is None
+        patched.setattr(SampleStore, "read", grouped(read))
+        [row] = job_data.write(request).directory.read().samples
+        assert row.group_id == "g"
+    [row] = job_data.write(request).directory.read().samples
+    assert row.group_id is None
+
+
+@pytest.mark.unit
+def test_a_cached_directory_passes_the_check_of_the_samples_again(tmp_path: Path) -> None:
+    job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
+    samples = job_data.samples.store
+    task = write_harbor_task(task_for("task", "record", 9000), tmp_path)
+    samples.data.create(samples.owner, [NewItem("task", task, {"kind": "task", "scenarios": {"s": "train"}})])
+    request = training_request("task")
+    first = job_data.write(request)
+    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "eval"}})
+    with pytest.raises(RequestDataError, match="cannot train the samples"):
+        job_data.write(request)
+    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "train"}})
+    assert job_data.write(request) is first
 
 
 @pytest.mark.unit
@@ -241,39 +244,11 @@ def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path
     for name, record, port, split in (("task-a", "record-1", 9000, "train"), ("held", "record-2", 9001, "eval")):
         task = write_harbor_task(task_for(name, record, port), tmp_path)
         samples.data.create(samples.owner, [NewItem(name, task, {"kind": "task", "scenarios": {"s": split}})])
-    job_data.requests.refresh([training_request("task-a")], None)
-    data = job_data.build()
-    assert data is not None and (data.sample_kind, data.sample_count) == ("task", 1)
+    directory = job_data.write(training_request("task-a")).directory
+    assert (directory.kind, directory.sample_count) == ("task", 1)
     with pytest.raises(ValueError, match="cannot train the samples"):
         job_data.check_request(training_request("held"))
     # A trainer whose requests name trajectories alone takes no task.
     trajectories = RequestJobData(job_data.samples, RequestInputs())
     with pytest.raises(ValueError, match="cannot train the samples"):
         trajectories.check_request(training_request("task-a"))
-
-
-@pytest.mark.unit
-def test_a_pass_that_fails_to_read_or_write_leaves_the_request_and_the_next_one_builds_the_same_data(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No step of a pass moves a position: a request leaves the trainer only through ``acknowledge`` or
-    ``discard_request``."""
-    job_data = request_job_data()
-    names = [f"upload-{index}" for index in range(3)]
-    upload(job_data.samples.store, *names)
-    request = training_request(*names)
-
-    def refuse(*args: Any, **options: Any) -> Any:
-        raise OSError("the store does not answer")
-
-    for method in ("listed", "read"):
-        with monkeypatch.context() as patched:
-            patched.setattr(SampleStore, method, refuse)
-            job_data.requests.refresh([request], None)
-            with pytest.raises(OSError, match="does not answer"):
-                job_data.build()
-        assert job_data.pending is None and job_data.written is None
-        assert list(job_data.requests.queued) == [request.id]
-    data = job_data.build()
-    assert data is not None and (data.data_id, data.sample_count) == (f"s:request:{request.id}", 3)
-    assert job_data.pending is not None and job_data.pending.reserved_sample_ids == tuple(names)

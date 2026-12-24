@@ -8,11 +8,11 @@ from dataclasses import replace
 from threading import Lock
 from typing import Any
 
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.job_loop import JobCommit, JobLoop, JobLoopState
 from reef.control.trainers.request_job_data import RequestJobData
-from reef.control.trainers.trainer_types import JobDataReservation, PendingTrainingResult
+from reef.control.trainers.trainer_types import PendingTrainingResult
+from reef.core.training_request import TrainingRequest
 from reef.observability.operations import OperationMetrics
-from reef.protocol.training.job_data import JobData
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
 from reef.train.types.commits import PreparedCommit
@@ -23,8 +23,8 @@ class TrainerJobsBase(ABC):
     """The trainer that ``TrainerJobs`` runs the jobs of.
 
     Values: a trainer with these attributes and with the abstract members below: its lock, its algorithm state, its
-    job loop, its job data and its record store, its commit bookkeeping, and the reservation or the result that waits
-    for its commit (``pending_commit``).
+    job loop, its job data and its record store, its commit bookkeeping, and what is on the way to its next commit
+    (``pending_commit``): the reserved request while its job is submitted, then the result that waits for its commit.
 
     Purpose: ``Trainer`` implements it for its ``TrainerJobs`` collaborator.
     """
@@ -34,7 +34,7 @@ class TrainerJobsBase(ABC):
     _job_loop: JobLoop | None
     _records: RecordStore
     operations: OperationMetrics
-    pending_commit: JobDataReservation | PendingTrainingResult | None
+    pending_commit: TrainingRequest | PendingTrainingResult | None
     recorded_result: TrainingCommit | None
     consumed_record_ids: set[str]
     job_check_waits: bool
@@ -83,7 +83,7 @@ class TrainerJobs:
 
     def poll_jobs(self) -> TrainingCommit | None:
         """Read the progress of the running jobs. Return the next commit about one of them, or None: when a result
-        waits for its commit or job data is reserved, when no job runs, and while every job runs with nothing new."""
+        waits for its commit or a request is reserved, when no job runs, and while every job runs with nothing new."""
         with self.trainer._lock:
             if self.trainer._job_loop is None or self.trainer.pending_commit is not None:
                 return None
@@ -95,7 +95,7 @@ class TrainerJobs:
             # A new training start, or a reservation, since the poll read the state: the next cycle polls again.
             if polled is None or self.trainer._state is not observed_state or self.trainer.pending_commit is not None:
                 return None
-            self.trainer.pending_commit = PendingTrainingResult(data=None, result=polled.result)
+            self.trainer.pending_commit = PendingTrainingResult(polled.result)
             return polled.result
 
     def pending_result(self) -> TrainingCommit | None:
@@ -107,94 +107,92 @@ class TrainerJobs:
                 else None
             )
 
-    def reserve_job(self) -> JobData | None:
-        """Reserve the data of the job that the trainer submits next, or return the reserved data. Return None when
-        the trainer accepts no job now (``accepts_job``), when no job data is ready, and while a result waits for
-        its commit."""
+    def reserve_job(self) -> TrainingRequest | None:
+        """Reserve the request whose job the trainer submits next, or return the reserved one. Return None when the
+        trainer accepts no job now (``accepts_job``), when no request waits, and while a result waits for its commit.
+        The call reads and writes no data: ``submit_job`` does, so an error of the data or of a store finds the
+        request reserved."""
         with self.trainer._lock:
-            if isinstance(self.trainer.pending_commit, PendingTrainingResult):
+            pending = self.trainer.pending_commit
+            if pending is not None:
+                return None if isinstance(pending, PendingTrainingResult) else pending
+            if not self.trainer.accepts_job():
                 return None
-            if self.trainer.pending_commit is None and not self.trainer.accepts_job():
+            request = self.trainer.job_data_required().next_request()
+            if request is None:
+                # The request of a job that waited for its check is gone, such as after it was cancelled.
+                self.trainer.job_check_waits = False
                 return None
-            return self.reserve_job_data()
+            self.trainer.pending_commit = request
+            return request
 
     def submit_job(
-        self, data: JobData, *, start: str | None = None, train_from_artifact_id: str | None = None
+        self, request: TrainingRequest, *, start: str | None = None, train_from_artifact_id: str | None = None
     ) -> TrainingCommit | None:
-        """Submit the job of ``data``, which ``reserve_job`` gave, and return its commit. Return None while the
-        training component waits for the check of the job (``JobCheckPendingError``): nothing is submitted, and the
-        reservation is released without consuming a sample or a request, so the scenario's other operations and the
-        commits of running jobs go on. The worker polls (``needs_polling``), and the next poll reserves the data
-        and submits again: the same data names the same job, whose check then has its answer.
+        """Write the data of ``request``, which ``reserve_job`` gave, submit its job, and return its commit. Return
+        None while the training component waits for the check of the job (``JobCheckPendingError``): nothing is
+        submitted, and the reservation is released without consuming a sample or a request, so the scenario's other
+        operations and the commits of running jobs go on. The worker polls (``needs_polling``), and the next poll
+        reserves the request and submits again: the request names the same job, whose check then has its answer.
 
         The job of a request that names ``train_from`` starts from ``start``, what ``import_start`` gave for that
         artifact. Any other job gives no ``start`` and continues the training start; ``train_from_artifact_id`` is
         then the artifact of the training start, which the job records for the job listing. A failed request
-        (``request_failure``) submits no job: its commit consumes the request alone.
+        (``request_failure``) submits no job: its commit consumes the request alone. After any error the request stays
+        reserved, and the worker decides about it (``LocalTrainingWorkers.settle_submission_error``).
         """
         with self.trainer._lock:
             observed_state = self.trainer._state
         # Submitting a job writes its data directory, which can take a while.
-        # Keep the job data reserved, but release the trainer lock so status remains live.
+        # Keep the request reserved, but release the trainer lock so status remains live.
         with self.trainer.operations.measure("execution"):
-            failure = None if data.request is None else self.trainer.request_failure(data.request.id)
-            if data.request is not None and failure is not None:
+            failure = self.trainer.request_failure(request.id)
+            if failure is not None:
                 # Committed without a job: the failed request is consumed alone and the catalog row names why.
-                result = self.skip_failed_request(data, data.request.id, failure)
+                skipped = TrainingCommit(dict(observed_state), {"skipped": "request failed", "error": failure})
+                submitted: JobCommit | None = JobCommit(skipped, frozenset({request.id}))
             else:
                 submitted = self.submit_to_job_loop(
-                    observed_state, data, start=start, train_from_artifact_id=train_from_artifact_id
+                    observed_state, request, start=start, train_from_artifact_id=train_from_artifact_id
                 )
-                if submitted is None:
-                    return None
-                result = submitted
+        if submitted is None:
+            return None
         with self.trainer._lock:
             self.trainer.job_check_waits = False
-            reservation = self.trainer.pending_commit
-            if not isinstance(reservation, JobDataReservation) or reservation.data_id != data.data_id:
+            if self.trainer.pending_commit is not request:
                 raise RuntimeError("trainer reservation changed while its step was being prepared")
-            self.trainer.pending_commit = PendingTrainingResult(
-                data=data, result=result, consumed_ids=reservation.consumed_ids
-            )
-            return result
+            self.trainer.pending_commit = PendingTrainingResult(submitted.result, request, submitted.consumed_ids)
+        return submitted.result
 
     def submit_to_job_loop(
         self,
         observed_state: Mapping[str, Any],
-        data: JobData,
+        request: TrainingRequest,
         *,
         start: str | None,
         train_from_artifact_id: str | None,
-    ) -> TrainingCommit | None:
-        """Submit the job of the reserved ``data`` through the job loop, from the trainer state ``observed_state``,
-        and return the job loop's commit. The caller does not hold the lock. When the recorded job trains every sample
-        of the request and ``data`` does not (``JobCommit.trains_whole_request``), the reservation takes them all.
+    ) -> JobCommit | None:
+        """Submit the job of the reserved ``request`` through the job loop, from the trainer state ``observed_state``,
+        and return the job loop's commit. The caller does not hold the lock.
 
         Return None when the training component waits for the check of the job (``JobCheckPendingError``): the
-        reservation of ``data`` is released, and ``job_check_waits`` becomes True. Any other failure sets
+        reservation of ``request`` is released, and ``job_check_waits`` becomes True. Any other failure sets
         ``job_check_waits`` to False and propagates.
         """
-        held = self.trainer.job_data_required().reservation(data.data_id)
+        job_data = self.trainer.job_data_required()
         try:
-            committed = self.trainer.job_loop_required().submit(
+            return self.trainer.job_loop_required().submit(
                 JobLoopState.from_dict(observed_state),
-                data,
-                held.parameters,
+                request,
+                job_data.job_parameters(request),
+                job_data.write,
                 start=start,
-                train_from=None if start is None or data.request is None else data.request.train_from,
+                train_from=None if start is None else request.train_from,
                 train_from_artifact_id=train_from_artifact_id,
-                directory=held.directory,
-                data_error=held.data_error,
             )
-            if committed.trains_whole_request:
-                with self.trainer._lock:
-                    self.trainer.job_data_required().reserve_whole_request(data.data_id)
-            return committed.result
         except JobCheckPendingError:
             with self.trainer._lock:
-                reservation = self.trainer.pending_commit
-                if isinstance(reservation, JobDataReservation) and reservation.data_id == data.data_id:
-                    self.trainer.job_data_required().release(data.data_id)
+                if self.trainer.pending_commit is request:
                     self.trainer.pending_commit = None
                 self.trainer.job_check_waits = True
             return None
@@ -203,30 +201,6 @@ class TrainerJobs:
                 self.trainer.job_check_waits = False
             raise
 
-    def skip_failed_request(self, data: JobData, request_id: str, error: str) -> TrainingCommit:
-        """Consume the request alone; the samples of its job data stay untrained."""
-        with self.trainer._lock:
-            pending = self.trainer.pending_commit
-            if not isinstance(pending, JobDataReservation) or pending.data_id != data.data_id:
-                raise RuntimeError("trainer reservation changed while its request was being skipped")
-            self.trainer.job_data_required().release(data.data_id)
-            self.trainer.pending_commit = replace(
-                pending, consumed_ids=self.trainer.job_data_required().discard_request(request_id)
-            )
-        return TrainingCommit(dict(self.trainer._state), {"skipped": "request failed", "error": error})
-
-    def reserve_job_data(self) -> JobData | None:
-        """Return the reserved job data, or reserve the data of the next request. The caller holds the lock."""
-        if self.trainer.pending_commit is not None:
-            return self.trainer.pending_commit.data
-        data = self.trainer.job_data_required().build()
-        if data is None:
-            # The data of a job that waited for its check is gone, such as after its request was cancelled.
-            self.trainer.job_check_waits = False
-            return None
-        self.trainer.pending_commit = JobDataReservation(data)
-        return data
-
     def prepare_commit(
         self, result: TrainingCommit | None, correlation_metrics: Mapping[str, Any] | None = None
     ) -> PreparedCommit:
@@ -234,7 +208,7 @@ class TrainerJobs:
 
         ``correlation_metrics`` are the experiment tracker's fields, which join the result's metrics in the commit.
 
-        Acknowledging job data mutates the trainer's in-memory bookkeeping, so
+        Consuming the request mutates the trainer's in-memory bookkeeping, so
         the prepared value is cached and reused after a publication retry. The
         trainer's algorithm state and pending reservation remain unchanged
         until :meth:`commit` is called after the scenario's artifact and commit
@@ -246,26 +220,25 @@ class TrainerJobs:
                     raise RuntimeError("training result is on record already: committing it again is a second commit")
                 return PreparedCommit(algorithm_state=self.trainer.algorithm_state_dict())
             pending = self.trainer.pending_commit
-            if isinstance(pending, JobDataReservation):
+            if isinstance(pending, TrainingRequest):
                 if result is not None:
                     raise RuntimeError("training result does not match the pending commit")
-                raise RuntimeError("trainer pending job data has no result")
+                raise RuntimeError("the job of the reserved request has no result")
             if pending.result is not result:
                 raise RuntimeError("training result does not match the pending commit")
             if pending.prepared_commit is not None:
                 return pending.prepared_commit
-            data_id, result = pending.data_id, pending.result
+            result = pending.result
             if not isinstance(result.state, Mapping):
                 raise TypeError("training step state must be a mapping")
-            consumed = pending.consumed_ids
-            if consumed is None:
-                # A commit about a running job consumes no job data.
-                consumed = frozenset() if data_id is None else self.trainer.job_data_required().acknowledge(data_id)
-            released = frozenset(self.trainer.job_data_required().requests.consumed)
-            metrics = self.commit_metrics(result, pending.data, correlation_metrics)
+            job_data = self.trainer.job_data_required()
+            if pending.request is not None:
+                job_data.consume(pending.request.id)
+            released = frozenset(job_data.requests.consumed)
+            metrics = self.commit_metrics(result, pending.request, correlation_metrics)
             prepared = PreparedCommit(
                 algorithm_state=dict(result.state),
-                consumed_ids=frozenset(consumed | released),
+                consumed_ids=pending.consumed_ids | released,
                 released_ids=released,
                 metrics=metrics or None,
                 training_job_id=result.training_job_id,
@@ -276,16 +249,18 @@ class TrainerJobs:
             return prepared
 
     def commit_metrics(
-        self, result: TrainingCommit, data: JobData | None, correlation_metrics: Mapping[str, Any] | None
+        self,
+        result: TrainingCommit,
+        request: TrainingRequest | None,
+        correlation_metrics: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         """The metrics of the commit of ``result``: the result's metrics, then ``correlation_metrics``, the count of
-        the scenario's evicted records when there are any, and the training request of ``data`` under
+        the scenario's evicted records when there are any, and ``request`` under
         ``training_request`` unless the result names one. The caller holds the lock."""
         metrics = {**dict(result.metrics), **dict(correlation_metrics or {})}
         loss = self.trainer._records.loss(self.trainer.scenario)
         if loss.record_count > 0:
             metrics.update({"records/evicted_count": loss.record_count, "records/data_incomplete": 1})
-        request = None if data is None else data.request
         if request is not None:
             # The step's own dict, when it wrote one, carries what its method added to ``requires``.
             metrics.setdefault("training_request", {"id": request.id, **request.to_json()})

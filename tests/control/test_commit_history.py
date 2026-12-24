@@ -878,7 +878,7 @@ def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tm
 
 @pytest.mark.unit
 @pytest.mark.parametrize("failure_point", ["stage", "publish", "commit_history"])
-def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, monkeypatch, failure_point) -> None:
+def test_artifact_commit_failure_keeps_the_pending_request_retryable(tmp_path, monkeypatch, failure_point) -> None:
     agent_record_dir = tmp_path / "records" if failure_point == "commit_history" else None
     dispatcher, backend = build_saved_artifact_dispatcher(
         tmp_path,
@@ -890,7 +890,7 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
     # The job's submission consumes the batch; its checkpoint is the commit that publishes the artifact.
     submitted = checked_commit(scenario)
     assert submitted is not None
-    pending = scenario.trainer.pending_job_data
+    pending = scenario.trainer.pending_request
     assert pending is not None
     scenario.training_commits.commit(submitted)
     submitted_state = dict(scenario.trainer.state)
@@ -935,7 +935,7 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
     queue_request(scenario, "i1", request_id="r1")
     result = checked_commit(scenario)
     assert result is not None
-    pending = scenario.trainer.pending_job_data
+    pending = scenario.trainer.pending_request
     assert pending is not None
     requests = scenario.trainer.job_data.requests
     original = requests.release
@@ -958,7 +958,7 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
 
     assert scenario.commit_number == 0
     assert scenario.trainer.state == initial_state
-    assert scenario.trainer.pending_job_data is pending
+    assert scenario.trainer.pending_request is pending
     assert scenario.store.durable
     [record] = scenario.store.history()
     recorded_snapshot = record.snapshot.revision
@@ -969,7 +969,7 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
 
     assert scenario.commit_number == 1
     assert scenario.trainer.state == result.state
-    assert scenario.trainer.pending_job_data is None
+    assert scenario.trainer.pending_request is None
     assert len(scenario.store.history()) == 1
     assert scenario.repository.require_current_artifact().revision == recorded_snapshot
     # The training worker hands the queued job to the component on its own thread.
@@ -995,7 +995,7 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
     # The job's submission is the step that consumes the batch.
     result = checked_commit(scenario)
     assert result is not None
-    pending = scenario.trainer.pending_job_data
+    pending = scenario.trainer.pending_request
     assert pending is not None
     started = dict(scenario.trainer.state)
 
@@ -1018,7 +1018,7 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
 
     assert scenario.commit_number == 0
     assert scenario.trainer.state == started
-    assert scenario.trainer.pending_job_data is pending
+    assert scenario.trainer.pending_request is pending
     assert scenario.store.durable
     assert len(scenario.store.history()) == 1
 
@@ -1029,7 +1029,7 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
     # The training worker hands the queued job to the component on its own thread.
     wait_until(lambda: bool(component.trained_data), message="the training worker did not run the job")
     assert [job["job_id"] for job in scenario.trainer.state["jobs"]] == [component.submitted[0].job_id]
-    assert scenario.trainer.pending_job_data is None
+    assert scenario.trainer.pending_request is None
     assert scenario.store.training_run_position() == (0, 1)
     assert len(scenario.store.history()) == 1
     assert component.trained_data == [["i1"]]

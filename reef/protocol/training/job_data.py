@@ -114,8 +114,6 @@ class JobData:
                 if request_value is None
                 else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
-            if value.get("written_samples") is not None:
-                raise ValueError("read a written batch summary with StoredJobData.from_dict")
             return cls(
                 value["data_id"],
                 tuple(samples),

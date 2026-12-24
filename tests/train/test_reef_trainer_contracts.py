@@ -63,7 +63,7 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(requested_trainer) 
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert len(component.submitted) == 1
-    assert trainer.pending_job_data is not None and trained_sessions(component.submitted[0]) == ["t1"]
+    assert trainer.pending_request is not None and trained_sessions(component.submitted[0]) == ["t1"]
     assert not trainer.consumed_record_ids
     prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {"r1", consumed_sample_id("t1")}

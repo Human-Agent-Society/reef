@@ -462,8 +462,8 @@ def harness_request_page(
         rows = list(reversed(scenario.artifact_catalog.harness_rows()))
         view = request_view(scenario, record_id, rows)
         progress = step_progress(scenario)
-        reserved = files_trainer(scenario).pending_job_data
-        consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+        reserved = files_trainer(scenario).pending_request
+        consumed = reserved is not None and reserved.id == record_id
         resolved_name = scenario.name
     return build_request_page(
         view, rows, scenario=resolved_name, progress=progress, consumed=consumed, link_query=link_query
