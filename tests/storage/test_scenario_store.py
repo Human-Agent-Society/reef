@@ -14,18 +14,24 @@ from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from tests.support.records import memory_records
 
 from reef.core.errors import ScenarioDeletedError
 from reef.core.snapshot import SnapshotRef
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario import item_storage
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import CommitObserver
-from reef.storage.scenario.store import ScenarioStoreConflictError
+from reef.storage.scenario.observer import CommitObserver, RecordObserver
+from reef.storage.scenario.record_items import record_item
+from reef.storage.scenario.records import AppendResult, RecordConflictError
+from reef.storage.scenario.store import ScenarioSettings, ScenarioStoreConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 
@@ -489,30 +495,128 @@ def test_sqlite_storage_does_not_require_posix_locks(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("on_disk", [True, False])
+@pytest.mark.parametrize("owner", ["math", "acme"])
 def test_a_record_that_lands_after_the_archive_makes_no_new_store_of_the_deleted_scenario(
-    tmp_path: Path, on_disk: bool
+    storage, tmp_path: Path, owner: str
 ) -> None:
     """An agent call in flight at a delete finishes after the cleanup archived the scenario's storage. Its record
     is refused: no new database and no new data-store generation of the deleted ID (review of the soft delete)."""
 
     from reef.inference.api.routed import ReplicaRecords
 
-    directory = tmp_path if on_disk else None
-    storage = SQLiteScenarioStorage(directory)
-    session = storage.open("math")
-    session.records.append_result(
-        AgentRecord.create(scenario="math", request_type=RequestType.INFERENCE, payload={}, agent_record_id="i1")
-    )
-    session.close()
+    storage.write_settings("math", ScenarioSettings(owner=owner))
+    records = ReplicaRecords(cache=None, storage=storage, scenarios=None)
+    accepted = record("i1")
+    assert records.accept_record(accepted) == accepted
+    ended = storage.data.scenario_generation(owner, "math")
     storage.archive("math")
-    late = AgentRecord.create(scenario="math", request_type=RequestType.INFERENCE, payload={}, agent_record_id="i2")
     with pytest.raises(ScenarioDeletedError):
-        ReplicaRecords(cache=None, storage=storage, scenarios=None).accept_record(late)
+        records.accept_record(record("i2"))
     with pytest.raises(ScenarioDeletedError):
-        storage.write_settings("math", storage.read_settings("math"))
+        storage.write_settings("math", ScenarioSettings(owner=owner))
     assert not list(tmp_path.glob("*.sqlite3"))
-    assert storage.data.query("math", ItemFilter(kind="record", scenario="math")) == ()
+    assert storage.data.query(owner, ItemFilter(kind="record", scenario="math")) == ()
+    assert [item.item_id for item in storage.data.query(owner, ItemFilter(kind="record"))] == ["math/i1"]
+    with pytest.raises(ScenarioArchivedError):
+        storage.data.create(owner, [record_item(record("i3"))], generation=ended)
     # Another scenario still opens.
     storage.open("code").close()
-    storage.close()
+
+
+class AcceptedRecords(RecordObserver):
+    """Keeps the ID of each record that the storage inserted for the first time."""
+
+    def __init__(self) -> None:
+        self.accepted: list[str] = []
+
+    def record_accepted(self, item: AgentRecord) -> None:
+        self.accepted.append(item.agent_record_id)
+
+
+def test_records_append_without_a_session_and_read_the_settings_of_an_owned_scenario_once(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observer = AcceptedRecords()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    statements: list[str] = []
+
+    def keep(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+        statements.append(statement)
+
+    first, second = record("i1"), record("i2")
+    with monkeypatch.context() as patched:
+        patched.setattr(storage, "open", lambda scenario: pytest.fail("the append opened a session"))
+        assert storage.append_record(first) == AppendResult(first, True)
+        event.listen(Engine, "before_cursor_execute", keep)
+        try:
+            assert storage.append_record(second) == AppendResult(second, True)
+        finally:
+            event.remove(Engine, "before_cursor_execute", keep)
+        assert not any("scenario_setting" in statement for statement in statements)
+        assert storage.append_record(replace(first, created_at=5.0)) == AppendResult(first, False)
+        with pytest.raises(RecordConflictError):
+            storage.append_record(replace(first, payload={"text": "other"}))
+        with ThreadPoolExecutor(8) as pool:
+            parallel = list(pool.map(storage.append_record, [record(f"p{index % 20}") for index in range(40)]))
+    assert sum(result.inserted for result in parallel) == 20
+    assert sorted(observer.accepted) == sorted(["i1", "i2", *(f"p{index}" for index in range(20))])
+    with closing(storage.open("math")) as session:
+        assert session.records.count("math") == 22 and session.records.read("math", "i2") == second
+
+
+def test_a_kept_record_store_reads_the_scenario_again_when_its_generation_ended(storage) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    storage.append_record(record("i1"))
+    storage.data.delete_scenario("acme", "math")
+    assert storage.append_record(record("i2")).inserted
+    assert [item.item_id for item in storage.data.query("acme", ItemFilter(kind="record", scenario="math"))] == [
+        "math/i2"
+    ]
+
+
+def test_an_append_uses_the_owner_that_another_service_stored(open_durable_storage) -> None:
+    with closing(open_durable_storage()) as control, closing(open_durable_storage()) as replica:
+        for owner, record_id in ((None, "i1"), ("math", "i2"), ("acme", "i3")):
+            control.write_settings("math", ScenarioSettings(owner=owner))
+            replica.append_record(record(record_id))
+        for owner, record_ids in (("math", ["math/i1", "math/i2"]), ("acme", ["math/i3"])):
+            assert [item.item_id for item in control.data.query(owner, ItemFilter(kind="record"))] == record_ids
+
+
+def test_no_record_lands_after_the_archive_of_another_service_returned(
+    open_durable_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record of a replica can land between the two steps of an archive, the end of the generation and the move of
+    the scenario's state. It makes a new generation, which must not admit the records after the archive."""
+    with closing(open_durable_storage()) as control, closing(open_durable_storage()) as replica:
+        control.write_settings("math", ScenarioSettings(owner="acme"))
+        replica.append_record(record("i1"))
+        delete_scenario = control.data.delete_scenario
+
+        def delete_then_append(owner: str, scenario: str) -> int:
+            deleted = delete_scenario(owner, scenario)
+            replica.append_record(record("i2"))
+            return deleted
+
+        monkeypatch.setattr(control.data, "delete_scenario", delete_then_append)
+        control.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            replica.append_record(record("i3"))
+        assert control.data.read("acme", "math/i3") is None
+
+
+def test_a_storage_keeps_the_record_stores_of_the_last_scenarios_until_it_closes(
+    open_durable_storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(item_storage, "MAX_KEPT_RECORD_STORES", 2)
+    with closing(open_durable_storage()) as storage:
+        for scenario in ("math", "code", "chat"):
+            storage.write_settings(scenario, ScenarioSettings(owner="acme"))
+        for scenario in ("math", "code", "math", "chat"):
+            assert storage.append_record(record("i1", scenario=scenario)).item.scenario == scenario
+        assert list(storage.record_stores) == ["math", "chat"]
+        assert not storage.append_record(record("i1", scenario="code")).inserted
+    for scenario in ("code", "math"):
+        with pytest.raises(RuntimeError, match="closed"):
+            storage.append_record(record("i2", scenario=scenario))

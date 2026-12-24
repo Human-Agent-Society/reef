@@ -46,7 +46,7 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.base import JsonValue, json_copy
-from reef.storage.data.tasks import TaskStore
+from reef.storage.data.tasks import TaskStore, TaskStoreReads
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 RECIPE_RUNS_LOCK = threading.Lock()
@@ -69,12 +69,19 @@ def runs_generation(scenario: str) -> tuple[int, int]:
         return SCENARIO_RUNS_GENERATION.get(scenario, 0), GLOBAL_RUNS_STATE["generation"]
 
 
-def read_run(store: TaskStore, run_id: str) -> RecipeRun | None:
+def read_run(store: TaskStoreReads, run_id: str) -> RecipeRun | None:
     """The run ``run_id`` in ``store``, a scenario's task store ``recipe-runs``, or None when it holds no such run."""
     if not RUN_ID_PATTERN.fullmatch(run_id):
         return None
     document = store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
     return None if document is None else RecipeRun.from_document(json.loads(document))
+
+
+def read_newest_rounds(store: TaskStoreReads, run_id: str, count: int) -> tuple[RoundRecord, ...]:
+    """The records of the ``count`` highest rounds of the run ``run_id`` in ``store``, a scenario's task store
+    ``recipe-runs``, in increasing order of round; ``count`` is from 1."""
+    documents = store.latest_state_documents(prefix=f"{RUN_KEY_PREFIX}{run_id}/round/", count=count)
+    return tuple(RoundRecord.from_document(json.loads(document)) for document in documents.values())
 
 
 class ScenarioRecipeRuns:
@@ -143,9 +150,9 @@ class ScenarioRecipeRuns:
 
     def runs(self) -> list[RecipeRun]:
         """Every run of the scenario, in the order of their IDs."""
-        keys = self.store.state_document_keys(prefix=RUN_KEY_PREFIX)
-        runs = (self.read(key.removeprefix(RUN_KEY_PREFIX)) for key in keys if key.count("/") == 1)
-        return [run for run in runs if run is not None]
+        # The rounds of a run are nested under the key of its record. They are many, and some documents are large.
+        documents = self.store.state_documents(prefix=RUN_KEY_PREFIX, nested=False)
+        return [RecipeRun.from_document(json.loads(document)) for document in documents.values()]
 
     def start(
         self,
@@ -206,19 +213,11 @@ class ScenarioRounds:
 
     def current(self) -> RoundRecord | None:
         """The record of the highest round, or None before the first round opens."""
-        keys = self.store.state_document_keys(prefix=f"{self.prefix}round/")
-        if not keys:
-            return None
-        document = self.store.state_document(keys[-1])
-        if document is None:
-            return None
-        return RoundRecord.from_document(json.loads(document))
+        return next(iter(self.newest(1)), None)
 
     def newest(self, count: int) -> tuple[RoundRecord, ...]:
         """The records of the ``count`` highest rounds, in increasing order of round; ``count`` is from 1."""
-        keys = self.store.state_document_keys(prefix=f"{self.prefix}round/")[-count:]
-        documents = (self.store.state_document(key) for key in keys)
-        return tuple(RoundRecord.from_document(json.loads(item)) for item in documents if item is not None)
+        return read_newest_rounds(self.store, self.run_id, count)
 
     def open(self, round: int, attempt: int, start_artifact: str | None, serving_artifact: str | None) -> RoundRecord:
         """Open ``attempt`` of ``round`` in the ``src`` stage, and return its record.
@@ -331,9 +330,8 @@ class ScenarioRounds:
 
     def summaries(self) -> tuple[RoundSummary, ...]:
         """The summary of each decided round, in increasing order of round."""
-        keys = self.store.state_document_keys(prefix=f"{self.prefix}summary/")
-        documents = (self.store.state_document(key) for key in keys)
-        return tuple(RoundSummary.from_document(json.loads(item)) for item in documents if item is not None)
+        documents = self.store.state_documents(prefix=f"{self.prefix}summary/")
+        return tuple(RoundSummary.from_document(json.loads(document)) for document in documents.values())
 
     def write_carry(self, carry: str | None) -> None:
         """Store ``carry``, the base64 of the files that the last decided round carried; None removes them."""

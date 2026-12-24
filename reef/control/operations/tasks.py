@@ -175,10 +175,9 @@ def read_task_store_documents(
     documents (``S``) instead of the documents (``D``)."""
     with opened_task_store(dispatcher, scenario, name) as store:
         if state:
-            found = {key: store.state_document(key) for key in store.state_document_keys(prefix=prefix)}
+            documents = dict(store.state_documents(prefix=prefix))
         else:
-            found = {key: document for key, document in store.documents().items() if key.startswith(prefix)}
-        documents = {key: found[key] for key in sorted(found) if found[key] is not None}
+            documents = {key: text for key, text in sorted(store.documents().items()) if key.startswith(prefix)}
         return {"scenario": scenario, "store": name, "documents": documents}
 
 

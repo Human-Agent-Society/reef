@@ -219,6 +219,19 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         reopened.close()
 
 
+def test_a_storage_that_only_opens_sessions_closes_the_session_of_each_read_and_append(tmp_path: Path) -> None:
+    with closing(OpaqueStorage(tmp_path)) as storage:
+        assert storage.append_record(trace("first")).inserted
+        assert not storage.append_record(trace("first")).inserted
+        with storage.task_reads("math") as reads:
+            assert reads.open("tasks").state_documents() == {}
+            assert storage.sessions[-1].close_count == 0
+        assert [session.close_count for session in storage.sessions] == [1, 1, 1]
+        storage.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            storage.append_record(trace("second"))
+
+
 def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(tmp_path: Path) -> None:
     data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
     factory = OpaqueStorage(tmp_path / "private-store", data=data)

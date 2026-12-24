@@ -25,7 +25,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore
+from reef.storage.data.tasks import TaskFileStore, TaskReads
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
@@ -125,17 +125,28 @@ class PostgresRecordDatabase:
     def schema(self) -> str:
         return self._schema
 
-    def read_settings(self, name: str) -> ScenarioSettings:
-        """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""
+    def active_storage_id(self, connection: Connection, name: str) -> str | None:
+        """The ID of the active generation of ``name`` in the snapshot of ``connection``, or None for a missing or
+        archived name. It takes no lock."""
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        storage_id: str | None = connection.execute(
+            select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
+        ).scalar_one_or_none()
+        return storage_id
+
+    def stored_settings(self, name: str) -> ScenarioSettings | None:
+        """Read the active generation and its settings in one snapshot. None for a missing or archived name."""
         with self.transaction(read_only=True) as connection:
-            storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
-            ).scalar_one_or_none()
+            storage_id = self.active_storage_id(connection, name)
             if storage_id is None:
-                return ScenarioSettings()
-            settings = ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
+                return None
+            settings = ScopedTable(self.settings_table, {"storage_id": storage_id})
             return SQLScenarioDatabase.read_settings_in(connection, settings)
+
+    def read_settings(self, name: str) -> ScenarioSettings:
+        """The ``stored_settings`` of ``name``, or the defaults when it has none."""
+        settings = self.stored_settings(name)
+        return ScenarioSettings() if settings is None else settings
 
     def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
         """Lock this schema's name until commit. Return the active key and the current ID, if any."""
@@ -316,6 +327,34 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
                     self._database.close()
 
 
+class PostgresScenarioSnapshot(SQLScenarioDatabase):
+    """The state of one scenario generation, as one open transaction of ``PostgresRecordDatabase`` reads it.
+
+    Values: ``connection`` is the connection of the transaction, which its owner ends. ``storage_id`` is the ID of an
+    active generation in the transaction's snapshot. Each read runs in the transaction. A write raises ``ReefError``.
+
+    Purpose: ``PostgresScenarioStorage.task_reads`` reads the task stores of a scenario in it.
+    """
+
+    def __init__(self, database: PostgresRecordDatabase, connection: Connection, storage_id: str) -> None:
+        super().__init__(database.settings_table, {"storage_id": storage_id})
+        self.connection = connection
+
+    @contextmanager
+    def _transaction(self, *, write: bool) -> Iterator[Connection]:
+        if write:
+            raise ReefError("a snapshot of a scenario takes no writes")
+        yield self.connection
+
+    def _write_if_absent(
+        self, connection: Connection, table: Table, values: Mapping[str, object] | Sequence[Mapping[str, object]]
+    ) -> bool:
+        raise ReefError("a snapshot of a scenario takes no writes")
+
+    def close(self) -> None:
+        """The owner of the transaction ends it, so closing changes nothing."""
+
+
 class PostgresScenarioStorage(ItemScenarioStorage):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
@@ -384,12 +423,9 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         with self.operation(scenario):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
-                owner = database.read_settings().owner or scenario
-                generation = self.data.scenario_generation(owner, scenario)
-                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
                 return CommitHistoryScenarioStore(
                     scenario,
-                    records,
+                    self.item_records(scenario, database.read_settings()),
                     database.commit_history(),
                     tasks=database.task_storage(self.task_files, scenario),
                     training_state=database.training_state(),
@@ -404,6 +440,29 @@ class PostgresScenarioStorage(ItemScenarioStorage):
     def read_settings(self, scenario: str) -> ScenarioSettings:
         with self.operation(scenario):
             return self._database.read_settings(scenario)
+
+    def holds_scenario(self, scenario: str) -> bool:
+        with self._database.transaction(read_only=True) as connection:
+            return self._database.active_storage_id(connection, scenario) is not None
+
+    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+        with self.operation(scenario):
+            settings = self._database.stored_settings(scenario)
+            return None if settings is None else self.item_records(scenario, settings)
+
+    @contextmanager
+    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
+        """Read the task stores in one snapshot of the active generation. It takes no lock and does not reserve the
+        name, so it waits for no writer of the scenario. A scenario without an active generation is opened."""
+        with self._database.transaction(read_only=True) as connection:
+            storage_id = self._database.active_storage_id(connection, scenario)
+            if storage_id is not None:
+                snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
+                tables = replace(self._database.task_tables, scope={"storage_id": storage_id})
+                yield SQLTaskStorage(snapshot, tables, self.task_files, scenario)
+                return
+        with super().task_reads(scenario) as reads:
+            yield reads
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:

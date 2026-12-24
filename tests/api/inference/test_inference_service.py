@@ -152,14 +152,8 @@ def test_a_scenario_without_a_served_model_is_not_found(tmp_path: Path) -> None:
 class BrokenStorage(SQLiteScenarioStorage):
     """A record store that refuses every record."""
 
-    def open(self, scenario: str):
-        store = super().open(scenario)
-
-        def refuse(item):
-            raise OSError("the disk is full")
-
-        store.records.append = refuse
-        return store
+    def append_record(self, record):
+        raise OSError("the disk is full")
 
 
 @pytest.mark.unit
