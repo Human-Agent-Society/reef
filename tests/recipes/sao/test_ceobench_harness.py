@@ -7,6 +7,7 @@ import base64
 import importlib
 import json
 import logging
+import os
 import runpy
 import subprocess
 import sys
@@ -697,6 +698,8 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
                     stderr="",
                     return_code=0,
                 )
+            if "ceobench-engine.py commit" in command:
+                return SimpleNamespace(stdout='{"committed_through_week": 1}\n', stderr="", return_code=0)
             encoded = command.split("printf %s ", 1)[1].split(" |", 1)[0]
             request = json.loads(base64.b64decode(encoded))
             if "days" in request:
@@ -721,20 +724,21 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
         environ = {"SAAS_BENCH_SOCIAL_POST_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "local", "HOME": "/home/x"}
         task = modules.harbor_agent.TaskContainer(Environment(), loop, environ=environ)
         session = task.start_engine(
-            seed=7, days=14, cash=1e6, model="reef", reasoning_effort="none", tool_user="agent"
+            seed=7, days=14, cash=1e6, model="reef", reasoning_effort="none", tool_user="custom-agent"
         )
         assert session.port == 4242 and session.total_days == 14
         assert task.contract(14, "reef").system_prompt == "P14"
         assert task.query("SELECT 1") == [{"mrr": 42.0}]
         assert task.dashboard() == "=== Week 0 Dashboard (Day 0) ==="
         assert task.status() == {"day": 0, "cash": 0, "subscribers": 0, "timed_out": False}  # the benchmark's fallback
+        task.commit_weeks(7)
     finally:
         loop.call_soon_threadsafe(loop.stop)
 
     command, cwd, env, timeout = calls[0]
     assert command == (
         "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py start --runs-dir /workspace/ceobench-runs"
-        " --seed 7 --days 14 --cash 1000000.0 --model reef --reasoning-effort none --tool-user agent"
+        " --seed 7 --days 14 --cash 1000000.0 --model reef --reasoning-effort none --tool-user custom-agent"
     )
     assert cwd == "/opt/ceobench" and timeout == 600
     assert env == {"SAAS_BENCH_SOCIAL_POST_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "local"}
@@ -744,6 +748,35 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
     assert calls[2][0].endswith(
         "| python3 -c " + modules.harbor_agent.shlex.quote(modules.harbor_agent.ENGINE_READ_SCRIPT)
     )
+    assert calls[-1][0] == (
+        "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py commit --run-dir /runs/run_1"
+        " --day 7 --tool-user custom-agent"
+    )
+
+
+@pytest.mark.unit
+def test_engine_weekly_snapshot_drops_privileges_for_every_git_command(tmp_path, monkeypatch, capsys) -> None:
+    run_dir = tmp_path / "run_1"
+    (run_dir / "agent_workspace" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(
+        sys, "argv", ["engine.py", "commit", "--run-dir", str(run_dir), "--day", "7", "--tool-user", "snapshot-agent"]
+    )
+    monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002, pw_dir="/home/" + name))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[1])
+        assert kwargs["user"] == 1001
+        assert kwargs["group"] == 1002
+        assert kwargs["extra_groups"] == []
+        assert kwargs["env"] == {"HOME": "/home/snapshot-agent", "PATH": os.defpath}
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    runpy.run_path(str(ENGINE_PATH), run_name="__main__")
+
+    assert calls == ["log", "add", "status", "commit"]
+    assert json.loads(capsys.readouterr().out) == {"committed_through_week": 1}
 
 
 @pytest.mark.unit
