@@ -40,6 +40,10 @@ cd recipes/sdpo/examples/sciknoweval
 
 The state of the run goes to `work/`.
 
+The service token stays on the host. The task container gets a
+[client token](../../../../docs/user-guide/production.rst#give-a-client-a-token), which opens only the calls, reports
+and reads of the run's scenario.
+
 Each round of the recipe runs in a Docker container on the host, and reaches Reef at `SDPO_RECIPE_API_URL`
 (`http://host.docker.internal:28902` by default). On Linux, Docker does not give the host this name in a round's
 container. Set the variable to an address of the host that the container reaches, such as the address of Docker's
@@ -117,6 +121,7 @@ test split, and the model answers A less often than the split does.
 run.sh                          starts the Reef stack and runs the rollout
 run.py                          runs the Harbor task under the harness through reef-eval
 harness/agent.py                runs the stage in the task container
+harness/recipe_run.py           ends the trial when the recipe stops or its training fails
 harbor/chemistry/
   instruction.md                what the task trains
   task.toml                     timeouts and resource limits

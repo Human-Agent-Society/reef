@@ -70,6 +70,8 @@ The training settings are the ones that the authors gave for this experiment in 
 
 How a run goes:
 
+- The task's containers get a [client token](../../../../docs/user-guide/production.rst#give-a-client-a-token) of the
+  stage's scenario. The service token stays in the stack and in `run.py`.
 - `run.py` starts each stage from the previous stage's HF export. The first stage starts from the base model.
 - The stack uses eight GPUs: four for the actor and four for the serving engines.
 - `stage.py` sends the 32 prompts of each step through Reef, and reports each demonstration as the report's

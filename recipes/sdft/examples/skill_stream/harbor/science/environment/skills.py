@@ -178,30 +178,38 @@ def evaluate(client: ReefClient, task: str, *, concurrency: int = 64) -> dict[st
     }
 
 
-def training_step_count() -> int | None:
-    """Training steps committed so far; ``None`` while the service is busy, 0 before the scenario exists."""
-    request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read())
-    except urllib.error.HTTPError:
-        return SERVICE_GONE  # answered and rejected: not our deployment
-    except urllib.error.URLError as error:
-        if isinstance(getattr(error, "reason", None), ConnectionRefusedError):
-            return SERVICE_GONE
-        return None  # stalled behind a train step; try again
-    except TimeoutError:
-        return None
+def training_step_count(after: int = 0) -> int | None:
+    """Training steps committed so far, read from step ``after`` on, which is the answer when no later step committed;
+    ``None`` while the service is busy."""
     # This run activates nothing and sets no training start, so each commit of the scenario is a training step.
-    scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
+    count, cursor = after, after
+    while cursor is not None:
+        request = urllib.request.Request(
+            f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/operations?after_commit_number={cursor}&limit=100",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                page = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return None if error.code == 503 else SERVICE_GONE  # answered and rejected: not our deployment
+        except urllib.error.URLError as error:
+            if isinstance(getattr(error, "reason", None), ConnectionRefusedError):
+                return SERVICE_GONE
+            return None  # stalled behind a train step; try again
+        except TimeoutError:
+            return None
+        if page["operations"]:
+            count = int(page["operations"][-1]["commit_number"])
+        cursor = page["next_after_commit_number"]
+    return count
 
 
 def wait_for_training(expected: int, timeout_s: float) -> int:
     """Block until the scenario has committed ``expected`` training steps; return the count seen."""
     deadline = time.time() + timeout_s
     while True:
-        count = training_step_count()
+        count = training_step_count(max(expected - 1, 0))
         if count == SERVICE_GONE:
             raise RuntimeError(f"the Reef service at {SERVICE_URL} is gone or rejects scenario {SCENARIO}")
         if count is not None and count >= expected:

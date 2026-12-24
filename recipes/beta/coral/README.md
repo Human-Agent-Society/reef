@@ -166,11 +166,14 @@ finally:
         watcher.poll_once()  # what an error in the thread left unreported
 ```
 
-Run it with the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
+Run it with a [client token](../../../docs/user-guide/production.rst#give-a-client-a-token) of the scenario, which you
+make in the environment of Reef. It opens only the calls, reports and reads of `coral-demo`, so the agents' gateway
+does not hold the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
 
 ```bash
-export REEF_TOKEN=$(cat ~/.reef-token)
-PYTHONPATH=/path/to/reef python run_coral.py
+export REEF_TOKEN=$(cat ~/.reef-token)    # the token of step 1
+CLIENT_TOKEN=$(reef token create coral-demo --expires-in 30d)
+REEF_TOKEN=$CLIENT_TOKEN PYTHONPATH=/path/to/reef python run_coral.py
 ```
 
 - The launcher puts `ReefGatewayMiddleware` inside CORAL's gateway. The middleware names the scenario, the agent and

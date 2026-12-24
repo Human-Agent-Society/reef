@@ -774,7 +774,9 @@
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/operations",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_record_detail",
