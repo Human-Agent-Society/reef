@@ -13,7 +13,7 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE
 
 from reef.core.weight_layout import WeightLayout
-from reef.inference.contracts import parse_full_weight_name
+from reef.inference.types import parse_full_weight_name
 
 #: Characters stripped by ``bytes.strip()``, used so SSE remainder checks match raw byte semantics.
 ASCII_WHITESPACE = " \t\r\n\x0b\x0c"

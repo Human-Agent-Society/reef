@@ -24,7 +24,7 @@ GROUNDING_CHARS = 6000
 #: The opening fence of a block up to the brace of its object, and the last brace of the object with the closing fence.
 #: A reply can have 1,000,000 bytes, so no two repeats in a row may take the same characters: the time of such a search
 #: grows with the square of the text.
-BLOCK_START = re.compile(r"^[ \t]*```[^\n{]*(?:\n[ \t]*)?\{", re.M)
+BLOCK_START = re.compile(r"^[ \t]*```[^\n{]*(?:\n[ \t]*)?\{", re.MULTILINE)
 BLOCK_END = re.compile(r"\}[ \t]*(?:\r?\n[ \t]*)?```")
 FILE_PATTERN = re.compile(r"^\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,3}$")
 MIN_INSTRUCTION_CHARS = 80
@@ -52,7 +52,7 @@ COPY_FLAGS = re.compile(r"(?:--\S*\s+)*")
 MAX_WILDCARD_SOURCES = 100
 MAX_WILDCARD_CHARS = 4096
 #: A directive that makes another character than the backslash continue a line, which ``dockerfile_lines`` does not read.
-ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.M | re.I)
+ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.MULTILINE | re.IGNORECASE)
 HEREDOC_PATTERN = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
 SCAFFOLD_LINES = {
     "Dockerfile": "Install or copy over any environment dependencies here",
@@ -94,8 +94,10 @@ def designer_prompt(
     target = description.strip() if skill is None else f"{skill} ({description.strip()})"
     parts = [
         f"Create ONE Harbor task, a container with files, an instruction and a verifier, that tests: {target}.",
-        f"DIFFICULTY: {difficulty}. The agent has at most {turn_limit} turns; a careful agent finishes in fewer, a "
-        "careless one fails.",
+        (
+            f"DIFFICULTY: {difficulty}. The agent has at most {turn_limit} turns; a careful agent finishes in fewer, a "
+            "careless one fails."
+        ),
         experience.strip(),
     ]
     if grounding.strip():

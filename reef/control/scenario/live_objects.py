@@ -33,7 +33,8 @@ from reef.core.model_metadata import ModelMetadata
 from reef.core.snapshot import EMPTY_WEIGHTS
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue

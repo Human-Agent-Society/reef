@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import importlib
 import json
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -30,7 +31,8 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.chat_streaming import sse_failure
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import InferenceHandler
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -123,24 +125,34 @@ BATCH_SECONDS = 0.2
 NO_ROUTER = object()
 
 
+LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
+LITELLM_LOAD_LOCK = threading.Lock()
+
+
 def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
     """LiteLLM, set up to convert calls: quiet, without telemetry, and without its limit on equal stream chunks. The
-    second value is its mark of a call that it makes itself."""
-    import litellm
-    from litellm._internal_context import is_internal_call
+    second value is its mark of a call that it makes itself. Cached once loaded."""
+    if LOADED_LITELLM:
+        return LOADED_LITELLM[0]
+    with LITELLM_LOAD_LOCK:
+        if LOADED_LITELLM:
+            return LOADED_LITELLM[0]
+        import litellm
+        from litellm._internal_context import is_internal_call
 
-    litellm.telemetry = False
-    litellm.suppress_debug_info = True
-    # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
-    litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
-    # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
-    for module_name in (
-        "litellm.llms.anthropic.messages.deferred_tool_emulation",
-        "litellm.llms.anthropic.messages.native.streaming_iterator",
-    ):
-        with contextlib.suppress(ImportError):
-            importlib.import_module(module_name)
-    return litellm, is_internal_call
+        litellm.telemetry = False
+        litellm.suppress_debug_info = True
+        # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
+        litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
+        # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
+        for module_name in (
+            "litellm.llms.anthropic.messages.deferred_tool_emulation",
+            "litellm.llms.anthropic.messages.native.streaming_iterator",
+        ):
+            with contextlib.suppress(ImportError):
+                importlib.import_module(module_name)
+        LOADED_LITELLM.append((litellm, is_internal_call))
+        return LOADED_LITELLM[0]
 
 
 def refused(message: str) -> UpstreamStatusError:
@@ -288,7 +300,10 @@ class ConvertedCall(ModelCall):
         LiteLLM's description of it."""
         exchange = ChatExchange(self, artifact)
         try:
-            litellm, is_internal_call = await asyncio.to_thread(load_litellm)
+            if LOADED_LITELLM:
+                litellm, is_internal_call = LOADED_LITELLM[0]
+            else:
+                litellm, is_internal_call = await asyncio.to_thread(load_litellm)
             # LiteLLM logs each call on one worker of the process, which breaks when calls run on several event loops,
             # as the rollouts of an evaluation do. It does not log a call that it takes for one of its own.
             token = is_internal_call.set(True)

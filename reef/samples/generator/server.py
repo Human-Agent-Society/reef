@@ -503,6 +503,8 @@ class GeneratorServer:
         self.jobs = jobs if jobs is not None else JobRunner()
         self.probes = tuple(probes) if probes is not None else readiness_probes()
         self.reported_missing: tuple[str, ...] = ()
+        self.hashes_lock = threading.Lock()
+        self.task_hashes: dict[str, str] | None = None
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -527,17 +529,36 @@ class GeneratorServer:
     # ------------------------------------------------------------- helpers
 
     def known_hashes(self) -> set[str]:
-        """The content hashes of the tasks under the root, so one is never written twice."""
-        hashes: set[str] = set()
-        if not self.tasks_root.is_dir():
-            return hashes
-        for entry in sorted(self.tasks_root.iterdir()):
-            if entry.is_dir() and (entry / "task.toml").is_file():
-                try:
-                    hashes.add(content_hash(read_harbor_task(entry)))
-                except HarborTaskError:
-                    continue
-        return hashes
+        """The content hashes of the tasks under the root, cached per task name so one is never written twice."""
+        with self.hashes_lock:
+            if self.task_hashes is None:
+                loaded: dict[str, str] = {}
+                if self.tasks_root.is_dir():
+                    for entry in sorted(self.tasks_root.iterdir()):
+                        if entry.is_dir() and (entry / "task.toml").is_file():
+                            try:
+                                loaded[entry.name] = content_hash(read_harbor_task(entry))
+                            except HarborTaskError:
+                                continue
+                self.task_hashes = loaded
+            return set(self.task_hashes.values())
+
+    def write_indexed_task(self, task: HarborTask, digest: str) -> Path:
+        """Write ``task`` under the root and cache its content hash ``digest``. The cache lock covers both, so the
+        cache follows the files in the order of the writes and deletes."""
+        with self.hashes_lock:
+            path = write_harbor_task(task, self.tasks_root)
+            if self.task_hashes is not None:
+                self.task_hashes[task.name] = digest
+            return path
+
+    def delete_indexed_task(self, path: Path) -> None:
+        """Delete the task directory ``path`` and its cached hash under the cache lock. An ``OSError`` of the delete
+        keeps the hash, since the task may still be there."""
+        with self.hashes_lock:
+            shutil.rmtree(path)
+            if self.task_hashes is not None:
+                self.task_hashes.pop(path.name, None)
 
     def holds_task(self, task: HarborTask) -> bool:
         """Whether the tasks root holds this task under its name, with the same digest."""
@@ -648,7 +669,7 @@ class GeneratorServer:
         if digest in await asyncio.to_thread(self.known_hashes):
             return error_response(409, "duplicate of a task already under the root", duplicate=True)
         try:
-            path = await asyncio.to_thread(write_harbor_task, task, self.tasks_root)
+            path = await asyncio.to_thread(self.write_indexed_task, task, digest)
         except HarborTaskConflictError as exc:
             return error_response(409, f"a different task holds the name {task.name}: {exc}", duplicate=False)
         return web.json_response({"path": str(path), "name": task.name, "digest": task.digest}, status=201)
@@ -660,7 +681,10 @@ class GeneratorServer:
         path = self.tasks_root / name
         if not path.is_dir():
             return error_response(404, f"no task {name} under {self.tasks_root}")
-        await asyncio.to_thread(shutil.rmtree, path, True)
+        try:
+            await asyncio.to_thread(self.delete_indexed_task, path)
+        except OSError as exc:
+            return error_response(500, f"could not delete task {name}: {exc}")
         return web.Response(status=204)
 
     async def check(self, request: web.Request) -> web.Response:

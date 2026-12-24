@@ -28,8 +28,9 @@ from typing import Any, Generic, TypeVar
 from reef.artifact.artifact import Artifact
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import InferenceHandler, InferenceRuntime, converted_apis, full_weight_name
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
+from reef.inference.types import converted_apis, full_weight_name
 from reef.protocol.base import JsonValue, ReefError
 
 logger = logging.getLogger(__name__)

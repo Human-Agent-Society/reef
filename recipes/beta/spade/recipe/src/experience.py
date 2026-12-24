@@ -69,8 +69,10 @@ def experience_text(records: Sequence[Mapping]) -> str:
         )
     by_outcome = {outcome: [record for record in records if outcome_of(record) == outcome] for outcome in RANKS}
     lines = [
-        "WHAT THE AGENT DID LAST TIME (mean rollout returns in [0, 1] over its attempts; a hint is a few sentences of "
-        "strategy the agent was given on a second set of attempts):"
+        (
+            "WHAT THE AGENT DID LAST TIME (mean rollout returns in [0, 1] over its attempts; a hint is a few sentences of "
+            "strategy the agent was given on a second set of attempts):"
+        )
     ]
     if by_outcome["frontier"]:
         lines.append(

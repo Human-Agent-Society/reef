@@ -460,6 +460,8 @@ class CommitRecord:
             return NotImplemented
         return self.to_dict() == other.to_dict()
 
+    __hash__ = None  # type: ignore[assignment]
+
     def __repr__(self) -> str:
         return f"CommitRecord(scenario={self.scenario!r}, commit_number={self.commit_number}, snapshot={self.snapshot.revision!r})"
 

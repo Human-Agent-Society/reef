@@ -76,6 +76,7 @@ from reef.train.slime_backend.jobs import (
 )
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.preflight import configure_critic_args_hook
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -2365,7 +2366,8 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     assert arguments == (SETTINGS.arguments if serving else (*SETTINGS.arguments, NO_ROLLOUT_ENGINES))
     assert calls["job"].job_id == "job-0" and calls["closed"]
     metrics = json.loads((directory / DRIVER_RESULT_FILE).read_text())["metrics"]
-    assert metrics["train/loss"] == 0.25 and set(metrics) == {"train/loss", "driver_uptime_s"}
+    assert metrics["train/loss"] == 0.25 and metrics["driver_uptime_s"] >= 0.0
+    assert set(metrics) == {"train/loss", "driver_uptime_s"}
 
 
 @pytest.mark.unit
@@ -2621,3 +2623,134 @@ def test_a_signal_at_any_line_claims_no_release_that_did_not_run(
     if ending.startswith("signal") and ending != "signal during the job" and ray_status is not None:
         status = ray_status
     assert line > 5 and exited == status
+
+
+@pytest.mark.unit
+def test_compatible_continuation_reuses_warm_driver_and_stops_on_incompatible_or_archive(
+    tmp_path, parsed, monkeypatch
+):
+    monkeypatch.setattr(slime_component, "role_arguments", lambda args, _role: args)
+    role_config = tmp_path / "roles.yaml"
+    role_config.write_text("actor: {}\n")
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    component.script = REUSABLE_DRIVER
+    component.start_jobs()
+    try:
+        status0 = ended(component, sft_job(component, "job-0"))
+        assert status0.state == "finished", status0.error
+        assert status0.metrics["driver_started"] == 1
+        pid0 = component.idle_driver.process.pid
+
+        # Compatible continuation reuses the exact same driver process (no driver_started metric).
+        status1 = ended(component, continuing_job(component, "job-0", "job-1"))
+        assert status1.state == "finished", status1.error
+        assert "driver_started" not in status1.metrics
+        assert component.idle_driver.process.pid == pid0
+
+        # Changing the role config file forces a fresh driver.
+        role_config.write_text("actor: {lr: 2e-6}\n")
+        status2 = ended(component, continuing_job(component, "job-1", "job-2"))
+        assert status2.state == "finished", status2.error
+        assert status2.metrics["driver_started"] == 1
+        pid2 = component.idle_driver.process.pid
+        assert pid2 != pid0
+
+        # Archiving the scenario stops the idle driver cleanly.
+        assert component.idle_driver is not None
+        component.archive_scenario("s")
+        assert component.idle_driver is None
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid2, 0)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_can_keep_workers_distinguishes_startup_no_load_optim_from_actor_override(tmp_path, parsed, monkeypatch):
+    component = Component(SETTINGS)
+    component.start_jobs()
+    try:
+        job = sft_job(component, "job-0")
+        family = slime_component.objective_loss_family(job.parameters["objective"])
+        params = slime_component.SlimeJobParameters.from_parameters(job.parameters)
+        family_args = component.loss_family_args(family, params)
+        family_args.no_load_optim = True
+
+        # Slime's automatic startup-weight no_load_optim=True does not block worker reuse, and is not mutated.
+        seen_base: list[bool] = []
+
+        def keep_inherited(args: Any, _role: str) -> Any:
+            seen_base.append(args.no_load_optim)
+            return args
+
+        monkeypatch.setattr(slime_component, "role_arguments", keep_inherited)
+        assert component.can_keep_workers(job) is True
+        assert seen_base == [False]
+        assert family_args.no_load_optim is True
+
+        # An explicit actor override setting no_load_optim=True disables worker reuse.
+        def actor_resets_optimizer(args: Any, _role: str) -> Any:
+            override = SlimeArguments(**vars(args))
+            override.no_load_optim = True
+            return override
+
+        monkeypatch.setattr(slime_component, "role_arguments", actor_resets_optimizer)
+        assert component.can_keep_workers(job) is False
+
+        # The checkpoint storage records from the base arguments whether a checkpoint has optimizer state. The record
+        # is wrong for an actor that saves otherwise, so live workers are not reused.
+        def actor_saves_no_optimizer(args: Any, _role: str) -> Any:
+            override = SlimeArguments(**vars(args))
+            override.no_save_optim = True
+            return override
+
+        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_no_optimizer)
+        assert component.can_keep_workers(job) is False
+
+        # The same holds in the other direction.
+        def actor_saves_the_optimizer(args: Any, _role: str) -> Any:
+            override = SlimeArguments(**vars(args))
+            override.no_save_optim = False
+            return override
+
+        family_args.no_save_optim = True
+        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_the_optimizer)
+        assert component.can_keep_workers(job) is False
+
+        # When both save weights only, the live workers keep the Adam state that no checkpoint has. A job that asks for
+        # a load or a reset of the optimizer state still needs new workers.
+        monkeypatch.setattr(slime_component, "role_arguments", lambda args, _role: args)
+        for load_optimizer_state, keeps in ((None, True), (True, False), (False, False)):
+            chosen = {**job.parameters, "load_optimizer_state": load_optimizer_state}
+            assert component.can_keep_workers(replace(job, parameters=chosen)) is keeps
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_stop_driver_handles_missing_process_group_and_closes_stdin(monkeypatch):
+    events: list[str] = []
+
+    class FakeStdin:
+        def close(self) -> None:
+            events.append("stdin.close")
+
+    class EndedDriver:
+        pid = 12345
+        stdin = FakeStdin()
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait")
+            return 0
+
+    def raise_missing(_pid: int, _sig: int) -> None:
+        events.append("killpg")
+        raise ProcessLookupError
+
+    monkeypatch.setattr(slime_component.os, "killpg", raise_missing)
+    # The driver ended by itself, before the signal.
+    assert slime_component.stop_driver(EndedDriver()) is False  # type: ignore[arg-type]
+    assert events == ["killpg", "wait", "stdin.close"]

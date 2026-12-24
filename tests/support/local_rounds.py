@@ -17,8 +17,8 @@ from tests.support.round_scripts import TOKEN
 from tests.support.script_process import run_script
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import round_worker
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds import worker as round_worker
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.core.recipe_rounds.round_task import RoundTask
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial

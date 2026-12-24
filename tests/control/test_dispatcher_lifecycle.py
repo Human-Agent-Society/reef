@@ -15,7 +15,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_activations import EvaluationActivations
+from reef.control.evaluations.activations import EvaluationActivations
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers import training
 from reef.control.workers.store_changes import ScenarioWork

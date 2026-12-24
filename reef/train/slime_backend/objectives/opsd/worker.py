@@ -33,6 +33,7 @@ details. For score centering, which is outside the method, the loss calls the li
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 from argparse import Namespace
@@ -42,7 +43,6 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.checkpoints import estimated_samples
 from reef.train.slime_backend.objectives.distill.algorithm import (
     TEACHER_BATCH_KEYS,
     DistillAlgorithmSettings,
@@ -73,9 +73,6 @@ logger = logging.getLogger(__name__)
 #: The directory of the self-teacher's kept copies, one file for each rank (``KeptCopy``), beside the directory of the
 #: Megatron checkpoints (``--save``).
 KEPT_COPY_DIRECTORY = "opsd-self-teacher"
-#: ``moved_at`` in the file of a copy that did not move yet toward the weights of its checkpoints. It is below every
-#: count of samples, so an earlier version of ``KeptCopy`` moves the copy too.
-BEFORE_MOVE = -1
 
 #: The actor's backup tag of the anchor's weights, beside ``ACTOR_TAG`` and the self-teacher's ``TEACHER_TAG``.
 ANCHOR_TAG = "opsd_anchor"
@@ -148,37 +145,57 @@ def anchor_checkpoint(args: Namespace) -> str:
     return args.distill_anchor_checkpoint.strip() or args.ref_load or args.hf_checkpoint or ""
 
 
+def kept_held_rollouts(kept: dict[str, Any], loaded_rollout: int | None, trained_samples: int) -> list[int | None]:
+    """The rollouts whose checkpoints have the weights that a kept copy (``KeptCopy``) last moved toward.
+
+    ``kept`` holds the metadata of the copy. The reading worker loaded ``loaded_rollout``, at ``trained_samples``.
+    """
+    if "held_rollouts" in kept:
+        return list(kept["held_rollouts"])
+    if "held_rollout" in kept:
+        # The version before ``held_rollouts`` names the last of them only.
+        return [kept["held_rollout"]]
+    # An earlier version wrote ``loaded_rollout``, the rollout that its worker started from. The copy could move toward
+    # later weights of the same job, and then it moved at more samples than the reading worker holds. A file of the
+    # earliest format names no rollout, and belongs to no checkpoint.
+    if "loaded_rollout" in kept and kept["loaded_rollout"] == loaded_rollout and kept["moved_at"] <= trained_samples:
+        return [loaded_rollout]
+    return []
+
+
 class KeptCopy(TeacherWeights):
     """The self-teacher: a copy of the weights that moves toward the policy, kept from one job to the next.
 
     Values: ``update_rate`` is a number in [0, 1); ``path`` is the file of the kept copy, or None to keep it in
-    the worker's memory only.
-    Purpose: ``opsd_actor_pre_train`` switches it in for the pass over the hinted samples. Before the pass the
-    copy moves toward the model's weights by ``update_rate``, once for the same weights: a job that runs again does
-    not move it twice. The copy is a float32 accumulator, so a small move does not vanish in bfloat16 rounding.
-    The worker writes it to ``path`` at each pass, and a new worker reads it there. Without a kept copy, the copy
-    starts from the model's weights at the first pass.
+    the worker's memory only; ``writes_kept`` controls whether this rank writes the shared shard file.
+    ``weights_persisted`` tracks whether ``weights`` have been written to ``path``; ``backup_dirty`` tracks whether
+    ``weights`` differ from the actor's ``TEACHER_TAG`` backup.
+    Purpose: ``opsd_actor_pre_train`` switches it in for the pass over the hinted samples (or calls ``advance``
+    without swapping weights when there are no hinted samples). Before the pass the copy moves toward the model's
+    weights by ``update_rate``, once for the same weights: a job that runs again does not move it twice. The copy
+    is a float32 accumulator, so a small move does not vanish in bfloat16 rounding. Metadata is stored beside the
+    weights in ``<path>.meta.json`` so branch checks and ``update_rate == 0`` updates avoid rewriting or reading
+    multi-GB weight tensors.
 
     The jobs of a save root share the file, and a job can start from any checkpoint that the root kept. So the
-    file names the checkpoints that its copy belongs to: ``trained_rollout``, the rollout that the writing worker
-    trained at its last pass, and ``held_rollouts``, the rollouts whose checkpoints have the model's weights at that
-    pass (None for the startup weights). A new worker takes the copy in two cases only (``read_kept``). When it
-    loaded the checkpoint of ``trained_rollout``, it goes on after the writer, and the copy moves. When it loaded a
-    checkpoint of ``held_rollouts``, it trains from the writer's weights again, and the copy already moved toward
-    them. A copy of another branch of the root's history matches neither, and the copy starts again from the model's
-    weights.
+    metadata names the checkpoints that its copy belongs to: ``trained_rollout``, the rollout that the writing
+    worker trained at its last pass, and ``held_rollouts``, the rollouts whose checkpoints have the model's weights
+    at that pass (None for the startup weights). A new worker takes the copy in two cases only (``read_kept``): when
+    it loaded the checkpoint of ``trained_rollout``, it goes on after the writer and the copy moves; or when it
+    loaded a checkpoint of ``held_rollouts``, it trains from the writer's weights again and the copy already moved
+    toward them. A copy of another branch matches neither, and the copy starts again from the model's weights.
 
     When every optimizer step of ``trained_rollout`` was skipped, its checkpoint has the weights of ``held_rollouts``
-    too, and the next worker can load either one: the training service can still refuse the new checkpoint. The file
-    then holds the copy from before its last move (``record_skipped_rollout``), so a worker that loads either
-    checkpoint moves it once.
+    too, and the metadata then names it there (``record_skipped_rollout``). The next worker can load any of these
+    checkpoints, because the training service can still refuse the new one.
     """
 
-    def __init__(self, update_rate: float, path: Path | None) -> None:
+    def __init__(self, update_rate: float, path: Path | None, *, writes_kept: bool = True) -> None:
         if not 0 <= update_rate < 1:
             raise ValueError(f"the kept copy needs an update rate in [0, 1), got {update_rate}")
         self.update_rate = update_rate
         self.path = path
+        self.writes_kept = writes_kept
         self.weights: dict[str, torch.Tensor] = {}
         #: This worker's count of trained samples for the weights that the copy last moved toward. None: the copy did
         #: not move toward the weights that the worker loaded.
@@ -188,115 +205,129 @@ class KeptCopy(TeacherWeights):
         self.held_rollouts: list[int | None] = []
         #: The rollout that this worker trained after its last pass, None before the first pass.
         self.trained_rollout: int | None = None
+        self.weights_persisted = False
+        self.backup_dirty = True
+
+    def meta_path(self) -> Path | None:
+        """Return the lightweight JSON metadata file beside ``self.path``, or None."""
+        if self.path is None:
+            return None
+        return self.path.with_name(self.path.name + ".meta.json")
+
+    def read_meta(self) -> dict[str, Any] | None:
+        """Read ``meta_path``, or return None when it holds no metadata. The caller compares its size and mtime with
+        those of the weights file."""
+        meta_file = self.meta_path()
+        if meta_file is None or not meta_file.is_file():
+            return None
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return meta if isinstance(meta, dict) else None
 
     def read_kept(self, actor: Any, trained_samples: int) -> bool:
         """Load the kept copy when it belongs to the checkpoint that this worker loaded (the class docstring)."""
         if self.path is None or not self.path.is_file():
             return False
-        kept = torch.load(self.path, map_location="cpu", weights_only=True)
         args = actor.args
         loaded_rollout = args.ckpt_step
-        goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
-        if "held_rollouts" in kept:
-            runs_again = loaded_rollout in kept["held_rollouts"]
-        else:
-            # An earlier version wrote ``loaded_rollout``, the rollout that its worker started from. The copy could
-            # move toward later weights of the same job, and then it moved at more samples than this worker holds.
-            # A file of the earliest format names no rollout, and belongs to no checkpoint.
-            runs_again = (
-                "loaded_rollout" in kept
-                and kept["loaded_rollout"] == loaded_rollout
-                and kept["moved_at"] <= trained_samples
-            )
-        if not goes_on and not runs_again:
-            logger.warning(
-                "opsd: the kept self-teacher at %s belongs to another checkpoint (it moved toward rollout %s and "
-                "trained rollout %s; this worker loaded rollout %s): the copy starts again from the model's weights",
-                self.path,
-                kept.get("loaded_rollout"),
-                kept.get("trained_rollout"),
-                loaded_rollout,
-            )
-            return False
-        self.weights = kept["weights"]
-        if "held_rollouts" in kept:
-            # The file decides, not the writer's count of samples. A worker that loaded a checkpoint without the
+        # The data-parallel replicas share the file, and their writer can replace it while another rank reads it. The
+        # writer replaces the weights first and then the metadata. So this rank reads the metadata first, and takes
+        # the weights and their stat from one open file. Metadata of other weights does not count: then the weights
+        # file has its own.
+        kept = self.read_meta()
+        with self.path.open("rb") as weights_file:
+            weight_stat = os.fstat(weights_file.fileno())
+            if (
+                kept is None
+                or kept.get("weights_mtime_ns") != weight_stat.st_mtime_ns
+                or kept.get("weights_size") != weight_stat.st_size
+            ):
+                kept = torch.load(weights_file, map_location="cpu", weights_only=True)
+            # The rollouts decide, not the writer's count of samples. A worker that loaded a checkpoint without the
             # optimizer state only estimates its count, so the two counts can differ for the same weights.
-            is_before_move = kept["moved_at"] == BEFORE_MOVE
-            has_moved = runs_again and not is_before_move
-            if runs_again or is_before_move:
-                # The checkpoint that this worker loaded has the weights of all these rollouts. When it is an earlier
-                # one, this worker can train the later numbers again. Its checkpoints then replace those rollouts.
-                self.held_rollouts = [
-                    *(
-                        rollout
-                        for rollout in kept["held_rollouts"]
-                        if rollout != loaded_rollout and (rollout is None or rollout < actor.training_rollout_id)
-                    ),
+            held_rollouts = kept_held_rollouts(kept, loaded_rollout, trained_samples)
+            goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
+            runs_again = loaded_rollout in held_rollouts
+            if goes_on and not (args.no_load_optim or args.finetune) and kept["moved_at"] == trained_samples:
+                # An earlier version does not record that every step of the rollout was skipped. The count, which the
+                # optimizer state restored, is then still the one of the writer's pass.
+                runs_again = True
+            if not goes_on and not runs_again:
+                logger.warning(
+                    "opsd: the kept self-teacher at %s belongs to another checkpoint (it moved toward rollouts %s and "
+                    "trained rollout %s; this worker loaded rollout %s): the copy starts again from the model's "
+                    "weights",
+                    self.path,
+                    held_rollouts,
+                    kept.get("trained_rollout"),
                     loaded_rollout,
-                ]
-        else:
-            # An earlier version recorded only its count, which a new worker has when it loaded the optimizer state.
-            is_same_count = kept["moved_at"] == trained_samples and not (args.no_load_optim or args.finetune)
-            has_moved = runs_again or is_same_count
-        if has_moved:
+                )
+                return False
+            if "weights" not in kept:
+                kept["weights"] = torch.load(weights_file, map_location="cpu", weights_only=True)["weights"]
+        self.weights = kept["weights"]
+        self.weights_persisted = True
+        self.backup_dirty = True
+        if runs_again:
             self.moved_at = trained_samples
-        logger.info("opsd: the self-teacher goes on from %s", self.path)
+            # The checkpoint that this worker loaded has the weights of all these rollouts. When it is an earlier one,
+            # this worker can train the later numbers again. Its checkpoints then replace those rollouts.
+            self.held_rollouts = [
+                *(
+                    rollout
+                    for rollout in held_rollouts
+                    if rollout != loaded_rollout and (rollout is None or rollout < actor.training_rollout_id)
+                ),
+                loaded_rollout,
+            ]
+        logger.info("opsd: the self-teacher goes on from %s, moved at %d trained samples", self.path, kept["moved_at"])
         return True
 
-    def write_kept(self, args: Namespace, *, is_before_move: bool) -> None:
-        """Write the copy and the checkpoints that it belongs to. ``is_before_move`` says that the copy did not move
-        yet toward the weights of ``held_rollouts``."""
-        if self.path is None:
+    def write_kept(self, *, weights_changed: bool, held_rollouts: list[int | None]) -> None:
+        """Write the metadata, with the checkpoints that the copy belongs to. Write the weights only when they
+        changed, or when the file does not hold them yet."""
+        if self.path is None or not self.writes_kept:
             return
-        held_rollout = self.held_rollouts[-1]
-        moved_at = self.moved_at
-        if is_before_move:
-            moved_at = BEFORE_MOVE
-        elif (
-            held_rollout is not None
-            and held_rollout != args.ckpt_step
-            and (args.no_save_optim or args.reef_load_optimizer_state is False)
-        ):
-            # This worker saved that checkpoint. A new worker gets no optimizer state from it, so it estimates its
-            # count (``restore_scheduler_progress``).
-            moved_at = estimated_samples(args, held_rollout + 1)
-        kept = {
-            "held_rollouts": self.held_rollouts,
-            # An earlier version compares these two with the rollout that its worker loaded and the count that the
-            # worker starts with. So after a rollback it also takes the copy, and moves it once for the same weights.
-            # The two keys name only the last two rollouts. From an earlier one of ``held_rollouts``, that version
-            # starts the copy again from the model's weights.
-            "loaded_rollout": held_rollout,
-            "moved_at": moved_at,
+        rollouts = {
+            "moved_at": self.moved_at,
+            "held_rollouts": held_rollouts,
             "trained_rollout": self.trained_rollout,
-            "weights": self.weights,
+            # Earlier versions read one of these two keys, which name the rollout before ``trained_rollout``. So they
+            # also take the copy from the last two checkpoints, but not from an earlier one of ``held_rollouts``. They
+            # do not know that ``trained_rollout`` was skipped: from its checkpoint they move the copy once more.
+            "held_rollout": self.held_rollouts[-1],
+            "loaded_rollout": self.held_rollouts[-1],
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # The file appears whole or not at all: a worker that dies while it writes leaves the copy of the job before.
-        partial = self.path.with_name(self.path.name + ".partial")
-        torch.save(kept, partial)
-        os.replace(partial, self.path)
+        if weights_changed or not self.weights_persisted or not self.path.is_file():
+            # The file appears whole or not at all: a worker that dies while it writes leaves the copy of the job
+            # before.
+            partial = self.path.with_name(self.path.name + ".partial")
+            torch.save({**rollouts, "weights": self.weights}, partial)
+            os.replace(partial, self.path)
+            self.weights_persisted = True
+        meta_file = self.meta_path()
+        if meta_file is not None:
+            weight_stat = self.path.stat()
+            meta = {**rollouts, "weights_mtime_ns": weight_stat.st_mtime_ns, "weights_size": weight_stat.st_size}
+            partial_meta = meta_file.with_name(meta_file.name + ".partial")
+            partial_meta.write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(partial_meta, meta_file)
 
-    def record_skipped_rollout(self, actor: Any) -> None:
-        """Write the copy from before its last move, for a new worker that loads the checkpoint before this rollout or
-        the one after it. The next pass writes the file again.
+    def record_skipped_rollout(self) -> None:
+        """Name ``trained_rollout`` in the metadata as one of the rollouts whose checkpoints have the model's weights.
 
-        The method computes that copy in place and then moves it again, so it needs no second copy in memory. This
-        worker then goes on with the copy that a new worker gets. Float32 rounding can change its last bits.
+        The weights file stays as it is: the copy already moved toward these weights.
         """
-        if self.path is None:
-            return
-        actor_weights = actor.weights_backuper.get(ACTOR_TAG)
-        for name, weights in self.weights.items():
-            if weights.is_floating_point():
-                # The inverse of ``mix_teacher_weights``.
-                weights.sub_(actor_weights[name].to(dtype=weights.dtype), alpha=self.update_rate)
-                weights.div_(1.0 - self.update_rate)
-        self.write_kept(actor.args, is_before_move=True)
-        mix_teacher_weights(self.weights, actor_weights, self.update_rate)
+        self.write_kept(weights_changed=False, held_rollouts=[*self.held_rollouts, self.trained_rollout])
 
-    def switch_in(self, actor: Any) -> None:
+    def advance(self, actor: Any) -> bool:
+        """Initialize or advance the kept self-teacher toward the actor without switching model weights.
+
+        Returns True when floating-point teacher weights changed (so ``TEACHER_TAG`` needs refreshing before a pass).
+        """
         backuper = actor.weights_backuper
         trained_samples = int(actor.opt_param_scheduler.num_steps)
         if TEACHER_TAG not in backuper.backup_tags:
@@ -307,6 +338,8 @@ class KeptCopy(TeacherWeights):
                     name: tensor.float() if tensor.is_floating_point() else tensor.clone()
                     for name, tensor in backuper.get(TEACHER_TAG).items()
                 }
+                self.weights_persisted = False
+                self.backup_dirty = True
         backuper.backup(ACTOR_TAG)
         has_new_weights = self.moved_at != trained_samples
         if self.trained_rollout is not None:
@@ -316,15 +349,22 @@ class KeptCopy(TeacherWeights):
                 self.held_rollouts = []
             self.held_rollouts.append(self.trained_rollout)
         self.trained_rollout = actor.training_rollout_id
-        if has_new_weights:
+        weights_changed = has_new_weights and self.update_rate > 0.0
+        if weights_changed:
             mix_teacher_weights(self.weights, backuper.get(ACTOR_TAG), self.update_rate)
-            self.moved_at = trained_samples
-        # Also a copy that did not move is written: the file names the rollout that the worker trains, and a new
-        # worker that goes on from that rollout looks for it.
-        self.write_kept(actor.args, is_before_move=False)
-        teacher_backup = backuper.get(TEACHER_TAG)
-        for name, weights in self.weights.items():
-            teacher_backup[name].copy_(weights)
+            self.backup_dirty = True
+        self.moved_at = trained_samples
+        # Even a copy that did not move writes its metadata so a new worker continuing this rollout finds it.
+        self.write_kept(weights_changed=weights_changed, held_rollouts=self.held_rollouts)
+        return weights_changed
+
+    def switch_in(self, actor: Any) -> None:
+        self.advance(actor)
+        if self.backup_dirty:
+            teacher_backup = actor.weights_backuper.get(TEACHER_TAG)
+            for name, weights in self.weights.items():
+                teacher_backup[name].copy_(weights)
+            self.backup_dirty = False
         actor._switch_model(TEACHER_TAG)
 
     def switch_out(self, actor: Any) -> None:
@@ -335,12 +375,29 @@ class KeptCopy(TeacherWeights):
 PROCESS_SELF_TEACHERS: list[TeacherWeights] = []
 
 
+def kept_copy_shard_identity() -> tuple[int, bool]:
+    """Return ``(rank_id, writes_kept)`` for the kept self-teacher file.
+
+    On data-parallel runs, replicas share the DP-source rank's file and only DP rank 0 writes it.
+    """
+    if not torch.distributed.is_initialized():
+        return 0, True
+    try:
+        from megatron.core import mpu
+
+        if mpu.get_data_parallel_world_size() > 1:
+            return int(mpu.get_data_parallel_src_rank()), bool(mpu.get_data_parallel_rank() == 0)
+    except (ImportError, AssertionError, RuntimeError):
+        pass
+    return int(torch.distributed.get_rank()), True
+
+
 def kept_copy_path(args: Namespace) -> Path | None:
-    """The file of this worker's kept copy: beside the Megatron checkpoints, one for each rank. None without
-    ``--save``."""
+    """The file of this worker's kept copy: beside the Megatron checkpoints, one per model-parallel shard. None
+    without ``--save``."""
     if not args.save:
         return None
-    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    rank, _ = kept_copy_shard_identity()
     return Path(args.save).parent / KEPT_COPY_DIRECTORY / f"rank-{rank}.pt"
 
 
@@ -351,7 +408,10 @@ def process_self_teacher(args: Namespace, settings: DistillAlgorithmSettings) ->
         if settings.teacher_update_rate >= 1.0:
             PROCESS_SELF_TEACHERS.append(CurrentWeights())
         else:
-            PROCESS_SELF_TEACHERS.append(KeptCopy(settings.teacher_update_rate, kept_copy_path(args)))
+            _, writes_kept = kept_copy_shard_identity()
+            PROCESS_SELF_TEACHERS.append(
+                KeptCopy(settings.teacher_update_rate, kept_copy_path(args), writes_kept=writes_kept)
+            )
     return PROCESS_SELF_TEACHERS[0]
 
 
@@ -494,8 +554,7 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         if hinted_indices:
             score_samples(actor, rollout_data, hinted_indices, self_teacher, settings)
         elif isinstance(self_teacher, KeptCopy):
-            self_teacher.switch_in(actor)
-            self_teacher.switch_out(actor)
+            self_teacher.advance(actor)
 
     # 5. One forward pass on the anchor's weights over the own sequences of the samples without a hint. After the passes the
     #    model holds the trained weights again.

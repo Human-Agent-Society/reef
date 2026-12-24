@@ -9,8 +9,10 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
 import logging
 import pkgutil
+import shutil
 import sys
 import types
 from argparse import Namespace
@@ -223,8 +225,9 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
     monkeypatch.setattr(base, "train_actor", train, raising=False)
     monkeypatch.setattr(base, "save_model", lambda self, rollout_id, force_sync=False: None, raising=False)
 
-    def started_actor(loaded_rollout: int | None, weight: float, trained_samples: int):
-        """The actor of a new worker process, which loaded ``weight`` and, if it was saved, the scheduler's count."""
+    def started_actor(loaded_rollout: int | None, weight: float, trained_samples: int, root: Path = tmp_path):
+        """The actor of a new worker process, which loaded ``weight`` and, if it was saved, the scheduler's count. Its
+        checkpoints and its kept copy are in ``root``."""
         monkeypatch.setattr(opsd_worker, "PROCESS_ANCHORS", {})
         monkeypatch.setattr(opsd_worker, "PROCESS_SELF_TEACHERS", [])
         is_restored = loaded_rollout is None or not no_save_optim
@@ -235,12 +238,10 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
             score_centering=False,
             hf_checkpoint=None,
             ref_load=None,
-            save=str(tmp_path / "megatron"),
+            save=str(root / "megatron"),
             ckpt_step=loaded_rollout,
             no_load_optim=not is_restored,
             finetune=False,
-            no_save_optim=no_save_optim,
-            reef_load_optimizer_state=None,
             reef_learning_rate_schedule_state=None,
             rollout_batch_size=4,
             n_samples_per_prompt=2,
@@ -257,8 +258,8 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
         )
         return actor
 
-    def train_rollout(actor, rollout_id: int, *steps: bool) -> bytes:
-        """Train and save one rollout as the runner does, and return the kept copy that it leaves."""
+    def train_rollout(actor, rollout_id: int, *steps: bool) -> None:
+        """Train and save one rollout as the runner does."""
         actor.train_actor(
             rollout_id,
             {
@@ -269,32 +270,35 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
                 "steps": steps,
             },
         )
-        kept = torch.load(kept_copy, weights_only=True)
+        kept = json.loads((Path(actor.args.save).parent / "opsd-self-teacher" / "rank-0.pt.meta.json").read_text())
         assert kept["trained_rollout"] == rollout_id
-        # Only a skipped rollout leaves the copy from before its move.
-        assert (kept["moved_at"] == opsd_worker.BEFORE_MOVE) is not any(steps)
+        # Only the checkpoint of a skipped rollout has the weights that the copy already moved toward.
+        assert (rollout_id in kept["held_rollouts"]) is not any(steps)
         actor.save_model(rollout_id, force_sync=True)
-        return kept_copy.read_bytes()
 
-    kept_copy = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    def copied_root(name: str) -> Path:
+        """A root of that name with the kept copy that the live worker has now, and with the times of its files."""
+        shutil.copytree(tmp_path / "opsd-self-teacher", tmp_path / name / "opsd-self-teacher")
+        return tmp_path / name
+
     live = started_actor(None, weight=1.0, trained_samples=0)
     train_rollout(live, 0, True)
-    after_skipped = train_rollout(live, 1, False, False)
+    train_rollout(live, 1, False, False)
+    after_skipped = {loaded_rollout: copied_root(f"from-{loaded_rollout}") for loaded_rollout in (1, 0)}
     # One of the two steps of rollout 2 updates the weights.
-    after_updated = train_rollout(live, 2, False, True)
+    train_rollout(live, 2, False, True)
+    after_updated = copied_root("from-2")
     train_rollout(live, 3, True)
-    # Each rollout writes the copy once, and only the skipped one writes it again.
-    assert len(written) == 5
     # The copy moves toward 2.0 once. It moves again only after rollout 2, which trained the weights to 3.0.
     assert self_teacher_weights == [1.0, 1.5, 1.5, 2.25]
+    # Only a new copy or one that moved is written. The rollout after the skipped one writes only the metadata.
+    assert len(written) == 3
 
     # A new worker that loads rollout 1 or 2 has the self-teacher that the live worker had in the next rollout. It
     # loads rollout 0 if the training service refused the checkpoint of the skipped rollout 1.
-    for loaded_rollout in (1, 0):
-        kept_copy.write_bytes(after_skipped)
-        train_rollout(started_actor(loaded_rollout, weight=2.0, trained_samples=8), 2, True)
-    kept_copy.write_bytes(after_updated)
-    train_rollout(started_actor(2, weight=3.0, trained_samples=16), 3, True)
+    for loaded_rollout, root in after_skipped.items():
+        train_rollout(started_actor(loaded_rollout, weight=2.0, trained_samples=8, root=root), 2, True)
+    train_rollout(started_actor(2, weight=3.0, trained_samples=16, root=after_updated), 3, True)
     assert self_teacher_weights[4:] == [1.5, 1.5, 2.25]
 
 
@@ -604,3 +608,41 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
 
     assert "step plan" not in caplog.text
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
+
+
+@pytest.mark.unit
+def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    delegated: list[str] = []
+    monkeypatch.setattr(
+        base,
+        "compute_log_prob",
+        lambda _self, _it, _mb, store_prefix="", use_rollout_top_p_replay=True: (
+            delegated.append(store_prefix) or {"log_probs": ["from_base"]}
+        ),
+        raising=False,
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.precomputed_actor_log_probs = {"log_probs": [torch.tensor([-0.1])]}
+
+    # Non-empty store_prefix still delegates to Slime.
+    assert actor.compute_log_prob([], [], store_prefix="ref_") == {"log_probs": ["from_base"]}
+    assert delegated == ["ref_"]
+    # Empty store_prefix consumes the cached log-probs without delegating.
+    cached = actor.compute_log_prob([], [], store_prefix="")
+    assert torch.equal(cached["log_probs"][0], torch.tensor([-0.1]))
+    assert delegated == ["ref_"]
+    assert actor.precomputed_actor_log_probs is None
+
+    # train_actor clears stale precomputed values even if an error is raised.
+    def fail_train(self, *_args, **_kwargs):
+        self.precomputed_actor_log_probs = {"log_probs": []}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(base, "train_actor", fail_train, raising=False)
+    actor.args = types.SimpleNamespace(reef_learning_rate_schedule_state=None)
+    actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
+    with pytest.raises(RuntimeError, match="boom"):
+        actor.train_actor(0, {})
+    assert actor.precomputed_actor_log_probs is None

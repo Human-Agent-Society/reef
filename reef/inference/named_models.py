@@ -20,7 +20,6 @@ from reef_client.provider_protocol import ANTHROPIC_PATHS, SSEFrameDecoder, prov
 from reef.core.errors import MissingResourceError, UpstreamStatusError
 from reef.inference.chat_conversion import PROVIDER_CALLS
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import InferenceArtifact, InferenceStream, converted_apis
 from reef.inference.dialects import (
     CHAT_COMPLETIONS_PATH,
     MESSAGES_PATH,
@@ -32,6 +31,7 @@ from reef.inference.dialects import (
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders, retry_after_seconds, upstream_limit
 from reef.inference.key_redaction import KeyRedaction
 from reef.inference.model_entry import ModelEntry
+from reef.inference.types import InferenceArtifact, InferenceStream, converted_apis
 
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 #: Names that already mean a model of the scenario: the artifact that serves, and the model under test of a harness.

@@ -314,9 +314,9 @@ Back up first. The data store and each scenario database upgrade in one transact
 The upgrade rewrites old names in stored settings and evaluations to the current names. An older Reef then refuses
 the data store and a PostgreSQL record schema, so upgrade all services of the deployment together. A data store,
 record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. To roll
-back, restore the backup. For the ``opsd`` algorithm, restore the Megatron checkpoints and the ``opsd-self-teacher/``
-directory beside them from the same backup. Otherwise an older Reef can start the self-teacher again from the
-student's weights.
+back, restore the backup. For ``opsd``, restore the Megatron checkpoints and the adjacent ``opsd-self-teacher/``
+directory from the same backup. Preserve file modification times so Reef can match the teacher weights to their
+metadata.
 
 This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
 older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.

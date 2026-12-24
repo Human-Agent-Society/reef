@@ -8,6 +8,8 @@ replaced by plain ones, and compare them with the library's functions.
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import sys
 from argparse import Namespace
@@ -67,7 +69,7 @@ def fresh_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 class JobActor(FakeActor):
     """The actor of one job's worker: it starts from the weights and the count of trained samples of a checkpoint,
     as a worker that Reef starts for a job does. ``options`` are other arguments of the worker; by default it loads
-    and saves the optimizer state."""
+    the optimizer state."""
 
     def __init__(
         self,
@@ -84,8 +86,6 @@ class JobActor(FakeActor):
         defaults = {
             "no_load_optim": False,
             "finetune": False,
-            "no_save_optim": False,
-            "reef_load_optimizer_state": None,
             "rollout_batch_size": 4,
             "n_samples_per_prompt": 2,
         }
@@ -267,11 +267,9 @@ def three_warm_jobs(path: Path, **options: Any) -> list[float]:
 RELOAD_OPTIONS = [
     {},
     # Without the optimizer state a new worker estimates 2, 8 or 128 samples for each rollout, which trained 8.
-    {"no_save_optim": True, "rollout_batch_size": 1},
-    {"no_save_optim": True, "rollout_batch_size": 4},
-    {"no_save_optim": True, "rollout_batch_size": 64},
-    {"reef_load_optimizer_state": False, "rollout_batch_size": 1},
-    {"reef_load_optimizer_state": False, "rollout_batch_size": 64},
+    {"no_load_optim": True, "rollout_batch_size": 1},
+    {"no_load_optim": True, "rollout_batch_size": 4},
+    {"no_load_optim": True, "rollout_batch_size": 64},
 ]
 
 
@@ -283,13 +281,11 @@ def restarted_actor(loaded_rollout: int | None, *, skipped_rollouts: int = 0, **
     Reef's estimate from the batch sizes in ``options``.
     """
     rollouts = 0 if loaded_rollout is None else loaded_rollout + 1
-    no_load_optim = options.get("no_save_optim", False) or options.get("reef_load_optimizer_state") is False
     actor = JobActor(
         weight=1.0 + rollouts - skipped_rollouts,
-        trained_samples=0 if no_load_optim else 8 * (rollouts - skipped_rollouts),
+        trained_samples=0 if options.get("no_load_optim") else 8 * (rollouts - skipped_rollouts),
         loaded_rollout=loaded_rollout,
         trains_rollout=rollouts,
-        no_load_optim=no_load_optim,
         **options,
     )
     scheduler = actor.opt_param_scheduler
@@ -297,20 +293,32 @@ def restarted_actor(loaded_rollout: int | None, *, skipped_rollouts: int = 0, **
     return actor
 
 
-def earlier_version_weight(path: Path, actor: JobActor) -> float:
+def metadata_path(path: Path) -> Path:
+    """The metadata file beside the weights file ``path``."""
+    return path.with_name(f"{path.name}.meta.json")
+
+
+def write_metadata(path: Path, rollouts: dict[str, Any]) -> None:
+    """Write ``rollouts`` as the metadata of the weights that are at ``path`` now."""
+    weight_stat = path.stat()
+    stamp = {"weights_mtime_ns": weight_stat.st_mtime_ns, "weights_size": weight_stat.st_size}
+    metadata_path(path).write_text(json.dumps({**rollouts, **stamp}))
+
+
+def previous_version_weight(path: Path, actor: JobActor) -> float:
     """The self-teacher's weight in the first pass of ``actor`` with the version before ``held_rollouts``, whose rules
     this function repeats. The update rate is 0.5."""
     kept = torch.load(path, map_location="cpu", weights_only=True)
-    loaded_rollout, trained_samples = actor.args.ckpt_step, actor.opt_param_scheduler.num_steps
-    goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
-    runs_again = (
-        "loaded_rollout" in kept and kept["loaded_rollout"] == loaded_rollout and kept["moved_at"] <= trained_samples
-    )
     model_weight, copy_weight = float(actor.model["w"][0]), float(kept["weights"]["w"][0])
-    if not goes_on and not runs_again:
-        return model_weight
-    # The copy moves unless it already moved at the worker's count.
-    return copy_weight if kept["moved_at"] == trained_samples else (copy_weight + model_weight) / 2
+    meta, weight_stat = json.loads(metadata_path(path).read_text()), path.stat()
+    if (meta["weights_mtime_ns"], meta["weights_size"]) == (weight_stat.st_mtime_ns, weight_stat.st_size):
+        kept = meta
+    loaded_rollout = actor.args.ckpt_step
+    if kept["held_rollout"] == loaded_rollout:
+        return copy_weight
+    if loaded_rollout is not None and kept["trained_rollout"] == loaded_rollout:
+        return (copy_weight + model_weight) / 2
+    return model_weight
 
 
 @pytest.mark.unit
@@ -373,6 +381,108 @@ def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("has_metadata", [False, True])
+@pytest.mark.parametrize(
+    ("held_rollout", "trained_rollout", "moved_at", "no_load_optim", "expected"),
+    [
+        # This worker trains from the writer's weights again, whatever the two counts of samples are.
+        (1, 2, 16, False, 9.0),
+        (1, 2, 128, True, 9.0),
+        # The copy moved toward later weights, or toward those of another branch.
+        (2, 3, 24, False, 3.0),
+        # This worker goes on after the writer: the copy moves half of the way from 9.0 to 3.0.
+        (0, 1, 8, False, 6.0),
+        # Every step of rollout 1 was skipped, which that version does not record. The restored count shows it.
+        (0, 1, 16, False, 9.0),
+        # The same count is an estimate here, and says nothing about the steps of rollout 1.
+        (0, 1, 16, True, 6.0),
+    ],
+)
+def test_a_new_worker_reads_the_kept_copy_of_the_previous_version(
+    tmp_path,
+    has_metadata: bool,
+    held_rollout: int,
+    trained_rollout: int,
+    moved_at: int,
+    no_load_optim: bool,
+    expected: float,
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    kept = {
+        "moved_at": moved_at,
+        "held_rollout": held_rollout,
+        "loaded_rollout": held_rollout,
+        "trained_rollout": trained_rollout,
+    }
+    # When the weights stay the same, that version updates only the metadata file.
+    # The newer list of rollout IDs can still be in the weights file.
+    earlier = {"moved_at": 0, "held_rollouts": [5], "trained_rollout": 6}
+    weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
+    torch.save({**(earlier if has_metadata else kept), "weights": weights}, path)
+    if has_metadata:
+        write_metadata(path, kept)
+    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4, no_load_optim=no_load_optim)
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+
+
+@pytest.mark.unit
+def test_metadata_for_other_weights_is_ignored(tmp_path) -> None:
+    path = tmp_path / "rank-0.pt"
+    three_warm_jobs(path)
+    # An earlier version wrote weights for a job that loaded rollout 2. The stale metadata
+    # would move the copy again after rollout 2.
+    weights = {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}
+    torch.save({"loaded_rollout": 2, "trained_rollout": 3, "moved_at": 24, "weights": weights}, path)
+    os.utime(path, ns=(0, 0))
+    assert teacher_weight(worker.KeptCopy(0.5, path), restarted_actor(2)) == 9.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moment", ["after the metadata", "before the weights"])
+def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_it_reads(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    three_warm_jobs(path)
+    # The last job ended long ago, so the file that the writer writes now has another time.
+    os.utime(path, ns=(0, 0))
+    write_metadata(path, json.loads(metadata_path(path).read_text()))
+    writer, replica = worker.KeptCopy(0.5, path), worker.KeptCopy(0.5, path, writes_kept=False)
+    writes = [writer]
+
+    def _write_once() -> None:
+        if writes:
+            assert teacher_weight(writes.pop(), restarted_actor(2)) == 3.125
+
+    read_meta, load = worker.KeptCopy.read_meta, torch.load
+
+    def _read_meta_then_write(copy: worker.KeptCopy) -> dict[str, Any] | None:
+        meta = read_meta(copy)
+        if copy is replica:
+            _write_once()
+        return meta
+
+    def _write_then_load(*arguments: Any, **options: Any) -> Any:
+        _write_once()
+        return load(*arguments, **options)
+
+    if moment == "after the metadata":
+        monkeypatch.setattr(worker.KeptCopy, "read_meta", _read_meta_then_write)
+    else:
+        monkeypatch.setattr(torch, "load", _write_then_load)
+    # Both ranks move the copy once, from 2.25 half of the way to 4.0.
+    assert teacher_weight(replica, restarted_actor(2)) == 3.125
+    assert not writes
+
+    # The replica writes nothing, also after a rollout whose steps were all skipped.
+    files = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
+    replica.record_skipped_rollout()
+    assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == files
+    writer.record_skipped_rollout()
+    assert json.loads(metadata_path(path).read_text())["held_rollouts"] == [2, 3]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("options", RELOAD_OPTIONS)
 @pytest.mark.parametrize(
     ("loaded_rollout", "expected"),
@@ -388,25 +498,26 @@ def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
         (7, 9.0),
     ],
 )
-def test_the_kept_copy_continues_after_a_rollback_to_an_earlier_version(
+def test_the_kept_copy_continues_after_a_rollback_to_the_previous_version(
     tmp_path, options: dict[str, Any], loaded_rollout: int | None, expected: float
 ) -> None:
     path = tmp_path / "rank-0.pt"
     three_warm_jobs(path, **options)
 
     new = restarted_actor(loaded_rollout, **options)
-    assert earlier_version_weight(path, new) == expected
+    assert previous_version_weight(path, new) == expected
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
-    # The job of the new worker is also interrupted, and the earlier version runs it again.
-    assert earlier_version_weight(path, restarted_actor(loaded_rollout, **options)) == expected
+    # The job of the new worker is also interrupted, and the previous version runs it again.
+    assert previous_version_weight(path, restarted_actor(loaded_rollout, **options)) == expected
 
 
 def new_worker_weights(path: Path, loaded_rollout: int, **options: Any) -> tuple[float, float]:
-    """The self-teacher's weight in the first pass of a new worker (``restarted_actor``), with the earlier version and
+    """The self-teacher's weight in the first pass of a new worker (``restarted_actor``), with the previous version and
     with this one. The files at ``path`` stay as they are."""
     actor = restarted_actor(loaded_rollout, **options)
+    # The copies keep the times of the files, which the metadata file names.
     files = shutil.copytree(path.parent, path.parent.with_name("read"))
-    weights = earlier_version_weight(path, actor), teacher_weight(worker.KeptCopy(0.5, files / path.name), actor)
+    weights = previous_version_weight(path, actor), teacher_weight(worker.KeptCopy(0.5, files / path.name), actor)
     shutil.rmtree(files)
     return weights
 
@@ -434,16 +545,19 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
         # The worker can stop while it trains the rollout.
         assert new_worker_weights(path, rollout_id - 1, **before) == (1.5, 1.5)
 
-        # Every step of the rollout is skipped, so its checkpoint will hold the same weights.
-        copy.record_skipped_rollout(actor)
-        assert [file.name for file in path.parent.iterdir()] == ["rank-0.pt"]
+        # Every step of the rollout is skipped, so its checkpoint will hold the same weights. The record does not write
+        # the weights of the copy again.
+        weights_file = path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()
+        copy.record_skipped_rollout()
+        assert (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()) == weights_file
+        assert sorted(file.name for file in path.parent.iterdir()) == ["rank-0.pt", "rank-0.pt.meta.json"]
         # The next job starts from the checkpoint before the rollout if the save fails, if the job is cancelled, or if
-        # the training service refuses the new checkpoint. Otherwise, it starts from the new one. Each version then
-        # has the same copy.
+        # the training service refuses the new checkpoint. Otherwise, it starts from the new one, and the previous
+        # version, which does not know that the rollout was skipped, moves the copy once more.
         assert new_worker_weights(path, rollout_id - 1, **before) == (1.5, 1.5)
-        assert new_worker_weights(path, rollout_id, **after) == (1.5, 1.5)
-        # The service can refuse rollout 1 after the job began rollout 2. The file names only the last two rollouts for
-        # the earlier version, which then starts the copy again from the model's weights.
+        assert new_worker_weights(path, rollout_id, **after) == (1.75, 1.5)
+        # The service can refuse rollout 1 after the job began rollout 2. The previous version reads only the last two
+        # rollouts, and then starts the copy again from the model's weights.
         assert new_worker_weights(path, 0, **options) == (1.5 if rollout_id == 1 else 2.0, 1.5)
         # A copy of another branch still starts again.
         assert new_worker_weights(path, 7, **options) == (9.0, 9.0)
@@ -460,7 +574,7 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("options", RELOAD_OPTIONS)
-@pytest.mark.parametrize("retried_by", ["this version", "the earlier version"])
+@pytest.mark.parametrize("retried_by", ["this version", "the previous version"])
 def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
     tmp_path, options: dict[str, Any], retried_by: str
 ) -> None:
@@ -468,17 +582,17 @@ def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
     teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options))
     copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
     assert teacher_weight(copy, actor) == 1.5
-    copy.record_skipped_rollout(actor)
+    copy.record_skipped_rollout()
 
     # The save fails. The job trains rollout 1 again from rollout 0, and no step is skipped this time.
     retry = restarted_actor(0, **options)
     if retried_by == "this version":
         assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
     else:
-        assert earlier_version_weight(path, retry) == 1.5
+        assert previous_version_weight(path, retry) == 1.5
+        # The copy did not move, so that version writes only the metadata file.
         moved_at = retry.opt_param_scheduler.num_steps
-        weights = {"w": torch.full((3,), 1.5), "steps": torch.tensor([0])}
-        torch.save({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": moved_at, "weights": weights}, path)
+        write_metadata(path, {"moved_at": moved_at, "held_rollout": 0, "loaded_rollout": 0, "trained_rollout": 1})
 
     # The copy moves half of the way to the weights of rollout 1, 3.0.
     assert new_worker_weights(path, 1, **options) == (2.25, 2.25)
@@ -494,7 +608,19 @@ def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None
     for rollout_id in range(1, last_rollout + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("loaded_rollout", [0, 1])
+def test_the_weights_file_alone_continues_the_copy_of_a_skipped_rollout(tmp_path, loaded_rollout: int) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    save_skipped_rollouts(path, 1)
+    # A backup that does not keep the times of the files has the same effect. The weights file does not say that
+    # rollout 1 was skipped, but the count of the optimizer state does.
+    metadata_path(path).unlink()
+    new = restarted_actor(loaded_rollout, skipped_rollouts=loaded_rollout)
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == 1.5
 
 
 @pytest.mark.unit
@@ -512,7 +638,7 @@ def test_a_retry_replaces_the_rollouts_whose_numbers_it_trains_again(
     for rollout_id in range(1, skipped_retries + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout()
     trained_rollout = skipped_retries + 1
     actor.training_rollout_id = trained_rollout
     assert teacher_weight(copy, actor) == 1.5
@@ -539,14 +665,14 @@ def test_a_retry_with_a_new_number_keeps_the_copy_for_the_saved_rollouts(
     assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
     for rollout_id in (0, 1, 2):
         assert new_worker_weights(path, rollout_id, skipped_rollouts=rollout_id, **options)[1] == 1.5
-    # The earlier version also trains the retry again, and both versions go on after it.
+    # The previous version also trains the retry again, and both versions go on after it.
     assert new_worker_weights(path, loaded_rollout, skipped_rollouts=loaded_rollout, **options) == (1.5, 1.5)
     assert new_worker_weights(path, 4, skipped_rollouts=3, **options) == (2.25, 2.25)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("update_rate", [0.0, 0.01, 0.9])
-def test_skipped_rollouts_change_the_copy_only_by_float32_rounding(tmp_path, update_rate: float) -> None:
+def test_skipped_rollouts_leave_every_bit_of_the_copy(tmp_path, update_rate: float) -> None:
     path = tmp_path / "rank-0.pt"
     copy, actor = worker.KeptCopy(update_rate, path), JobActor(weight=0.0, trained_samples=0)
     for rollout_id, weights in enumerate(([0.3, -7.1, 1e-3], [0.7, 2.9, -4e-2])):
@@ -557,18 +683,18 @@ def test_skipped_rollouts_change_the_copy_only_by_float32_rounding(tmp_path, upd
     expected = copy.weights["w"].clone()
 
     for rollout_id in range(2, 12):
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout()
         actor.training_rollout_id = rollout_id
         teacher_weight(copy, actor)
-    torch.testing.assert_close(copy.weights["w"], expected, rtol=1e-5, atol=0.0)
+    assert torch.equal(copy.weights["w"], expected)
 
-    # A new worker has the copy of this one bit for bit.
-    copy.record_skipped_rollout(actor)
+    # A new worker has the same copy.
+    copy.record_skipped_rollout()
     new_copy = worker.KeptCopy(update_rate, path)
-    new_actor = JobActor(weight=0.0, trained_samples=8, loaded_rollout=11)
+    new_actor = JobActor(weight=0.0, trained_samples=8, loaded_rollout=11, trains_rollout=12)
     new_actor.model["w"].copy_(actor.model["w"])
     teacher_weight(new_copy, new_actor)
-    assert torch.equal(new_copy.weights["w"], copy.weights["w"])
+    assert torch.equal(new_copy.weights["w"], expected)
 
 
 @pytest.mark.unit
@@ -816,3 +942,81 @@ def test_the_logits_stay_float32_for_the_importance_weights(
     settings = OpsdSettings(top_k=2, importance_sampling_cap=cap)
     two_step_teacher_passes(monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches())
     assert bool(calls) == kept
+
+
+@pytest.mark.unit
+def test_empty_hinted_indices_advances_kept_copy_without_model_swap(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = OpsdSettings(teacher_update_rate=0.5, top_k=2)
+    fresh_worker(monkeypatch)
+    swaps = 0
+    original_switch = FakeActor._switch_model
+
+    def counting_switch(self, tag: str) -> None:
+        nonlocal swaps
+        swaps += 1
+        original_switch(self, tag)
+
+    monkeypatch.setattr(FakeActor, "_switch_model", counting_switch)
+    run = two_step_teacher_passes(
+        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (solved_batch(), solved_batch())
+    )
+    assert run.first["opsd_anchor_samples"] == [1.0, 1.0, 1.0]
+    # Only the anchor pass switches in and out (2 swaps per step, 0 swaps for the empty self-teacher).
+    assert swaps == 4
+
+
+@pytest.mark.unit
+def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    saves = 0
+    original_save = torch.save
+
+    def counting_save(*args, **kwargs):
+        nonlocal saves
+        saves += 1
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "save", counting_save)
+    for job in (
+        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
+        JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1),
+        JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2),
+    ):
+        assert teacher_weight(worker.KeptCopy(0.0, path), job) == 1.0
+    assert saves == 1
+    assert path.with_name("rank-0.pt.meta.json").is_file()
+
+    def forbid_load(*_args, **_kwargs):
+        raise AssertionError("branch mismatch must reject using meta.json without torch.load")
+
+    monkeypatch.setattr(torch, "load", forbid_load)
+    other_branch = JobActor(weight=9.0, trained_samples=40, loaded_rollout=7, trains_rollout=8)
+    assert not worker.KeptCopy(0.5, path).read_kept(other_branch, 40)
+    assert other_branch.model["w"][0].item() == 9.0
+
+    # A replica rank with writes_kept=False never writes to disk.
+    readonly = tmp_path / "readonly.pt"
+    teacher_weight(
+        worker.KeptCopy(0.5, readonly, writes_kept=False),
+        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
+    )
+    assert not readonly.exists()
+
+
+@pytest.mark.unit
+def test_kept_copy_warm_worker_continuation_and_retry_recovery(tmp_path: Path) -> None:
+    path = tmp_path / "rank-0.pt"
+    copy = worker.KeptCopy(0.5, path)
+    # Job 0 trains from startup weights (rollout None) to rollout 0.
+    actor = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
+    assert teacher_weight(copy, actor) == 1.0
+    # Warm worker continues rollout 1 at weight 2.0 (moved once toward 2.0 -> 1.5).
+    actor.model["w"].fill_(2.0)
+    actor.opt_param_scheduler.num_steps = 8
+    actor.training_rollout_id = 1
+    assert teacher_weight(copy, actor) == 1.5
+    # New worker retries rollout 1 from held_rollout=0 with different sample count estimate: copy must NOT move again.
+    retry = JobActor(weight=2.0, trained_samples=12, loaded_rollout=0, trains_rollout=1)
+    assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5

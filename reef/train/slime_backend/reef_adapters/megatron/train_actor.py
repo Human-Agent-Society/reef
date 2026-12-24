@@ -82,11 +82,14 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     algorithm's function that runs before the step reads it.
     ``self_teacher`` is the teacher that such a function set for this rollout, else None. The rank tells it when
     every step of the rollout was skipped.
+    ``precomputed_actor_log_probs`` holds the actor's log-probs that such a function computed, for one call of
+    ``compute_log_prob``, else None.
     """
 
     optimizer_updates: int | None = None
     training_rollout_id: int | None = None
     self_teacher: TeacherWeights | None = None
+    precomputed_actor_log_probs: dict[str, list[torch.Tensor]] | None = None
 
     _get_current_node_ip_and_free_port = staticmethod(reef_node_ip_and_free_port)
 
@@ -156,18 +159,41 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         """
         return dict(self.train_parallel_config)
 
+    def compute_log_prob(
+        self,
+        data_iterator: Any,
+        num_microbatches: Any,
+        store_prefix: str = "",
+        use_rollout_top_p_replay: bool = True,
+    ) -> dict[str, list[torch.Tensor]]:
+        """Reuse actor log-probs computed by ``before_train`` when available, avoiding a second forward pass."""
+        if store_prefix == "" and self.precomputed_actor_log_probs is not None:
+            cached = self.precomputed_actor_log_probs
+            self.precomputed_actor_log_probs = None
+            return cached
+        return super().compute_log_prob(
+            data_iterator,
+            num_microbatches,
+            store_prefix=store_prefix,
+            use_rollout_top_p_replay=use_rollout_top_p_replay,
+        )
+
     def train_actor(self, rollout_id, rollout_data, external_data=None):
         self.optimizer_updates = None
         self.training_rollout_id = rollout_id
         self.self_teacher = None
-        pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
-        if pre_train_hook is not None:
-            pre_train_hook(self, rollout_data)
+        self.precomputed_actor_log_probs = None
         has_schedule = self.args.reef_learning_rate_schedule_state is not None
-        if has_schedule:
-            APPLIED_LEARNING_RATE.begin_rollout()
-        start_samples = self.opt_param_scheduler.num_steps
-        result = super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        try:
+            pre_train_hook = _loss_family_hook(self.args, "reef_actor_pre_train_hook_path")
+            if pre_train_hook is not None:
+                pre_train_hook(self, rollout_data)
+            if has_schedule:
+                APPLIED_LEARNING_RATE.begin_rollout()
+            start_samples = self.opt_param_scheduler.num_steps
+            result = super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        finally:
+            self.precomputed_actor_log_probs = None
         samples = self.opt_param_scheduler.num_steps
         if has_schedule:
             if APPLIED_LEARNING_RATE.step_start_samples is None and samples != start_samples:
@@ -176,7 +202,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             self.optimizer_updates = APPLIED_LEARNING_RATE.completed_updates
         if self.self_teacher is not None and samples == start_samples:
             # Slime steps the scheduler only with the optimizer. Both skip a step whose gradients are not finite.
-            self.self_teacher.record_skipped_rollout(self)
+            self.self_teacher.record_skipped_rollout()
         if megatron_lora_enabled(self.args):
             record_worker_metrics(collect_lora_train_metrics(self.model))
         return result

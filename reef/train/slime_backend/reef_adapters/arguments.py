@@ -47,8 +47,7 @@ class SlimeArguments(Namespace):
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
     ref_load: str | None
-    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint). False for an
-    # actor whose own no_load_optim override keeps the state out of every load (create_train_groups).
+    # The job's load_optimizer_state, which the actor and the critic both follow (load_start_checkpoint).
     reef_load_optimizer_state: bool | None = None
     megatron_to_hf_mode: str
     use_wandb: bool

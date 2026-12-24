@@ -22,8 +22,9 @@ from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import conversation_bucket
-from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import full_weight_name
 from reef.protocol.records import AgentRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

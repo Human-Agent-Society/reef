@@ -169,6 +169,7 @@ class SlimeJobRunner(SlimeJobs):
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
         actor_args = role_arguments(args, "actor")
         #: Whether the actor loaded that rollout without its optimizer state, until a job reports it in its metrics.
+        #: The actor's own arguments decide it: a role override of ``no_load_optim`` applies to the actor alone.
         self.optimizer_restarted = self.loaded_rollout_id is not None and (
             actor_args.no_load_optim or actor_args.finetune
         )

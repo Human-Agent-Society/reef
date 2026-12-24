@@ -131,9 +131,9 @@ SCENARIO_FILE = "reef-scenario.json"
 MODEL_BASE_PREFIX = "base-model-"
 #: In the start of a scenario model's startup weights, the model: ``{"model": <model>}``.
 MODEL_FILE = "model.json"
-#: The built-in loss families whose ``at_worker_start`` and ``before_train`` functions keep state in a worker that also
-#: fits the job that continues the worker's last one. A teacher then moves on over the jobs, as over the rollouts of
-#: one job.
+#: The built-in loss families whose ``at_worker_start`` and ``before_train`` functions keep state in a worker that
+#: also fits the job that continues the worker's last one. A teacher (including SDFT/SDPO EMA accumulators) then
+#: moves on over the jobs, as over the rollouts of one job.
 CONTINUING_LOSS_FAMILIES = ("opd", "openclawrl", "opsd", "sdft", "sdpo")
 
 
@@ -144,9 +144,9 @@ class IdleDriver:
     Values: ``process`` is the driver process, ``requests`` is its open standard input, and ``job`` is the last job
     that it trained. ``job`` saved a checkpoint, and the workers of ``process`` hold its last one. No job trains on
     them.
-    Purpose: ``SlimeTrainingComponent.driver_metrics`` makes it when ``job`` ends. ``submit`` replaces it with an equal
-    object when another attempt adopts ``job``. ``continued_driver`` sends the next job's ID to ``requests``, or stops
-    ``process``.
+    Purpose: ``SlimeTrainingComponent.driver_metrics`` makes it when ``job`` ends. ``submit`` replaces it with an
+    equal object when another attempt adopts ``job``. ``continued_driver`` sends the next job's ID to ``requests``,
+    or stops ``process``.
     """
 
     process: subprocess.Popen[bytes]

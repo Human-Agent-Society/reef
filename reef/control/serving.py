@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
-from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
+from reef.control.recipe.rounds.loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
