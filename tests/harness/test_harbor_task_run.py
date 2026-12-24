@@ -586,7 +586,7 @@ def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(python_b
     python = "/opt/reef/deps/python3/python/bin/python3"
     assert python_builds == [("aarch64", True)] and list(bare.uploads.values()) == ["standalone Python"]
     assert f"ln -sf {python} {DEP_DIR}/python3" in bare.commands
-    assert f'PATH="$PATH:{PRIVATE_DEP_DIR}" exec {python} "$@"' in bare.commands[-1]
+    assert f'PATH="{PRIVATE_DEP_DIR}:$PATH" exec {python} "$@"' in bare.commands[-1]
 
     # The runtime of Reef's own configuration stays off the agent's PATH.
     private = RecordingEnvironment(missing=("python3",))
