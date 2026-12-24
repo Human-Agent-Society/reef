@@ -148,11 +148,12 @@ def check_grace_seconds(grace_seconds: float) -> float:
     if (
         isinstance(grace_seconds, bool)
         or not isinstance(grace_seconds, (int, float))
-        or not math.isfinite(grace_seconds)
+        or (isinstance(grace_seconds, float) and not math.isfinite(grace_seconds))
         or grace_seconds < 0
     ):
         raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
-    return min(float(grace_seconds), MAX_GRACE_SECONDS)
+    # An int can be too large for a float, so limit it first.
+    return float(min(grace_seconds, MAX_GRACE_SECONDS))
 
 
 class ServiceWorker(ABC):
@@ -811,7 +812,9 @@ class ServiceWorkers:
         they keep what they own, such as the control lease, so the process can still answer requests and report the
         result before it calls ``stop``. A caller can drain again. To find the workers that still run, call
         ``drain(0)`` of each worker in ``snapshot``. A worker whose drain raises did not drain, and the log keeps its
-        error. A worker that is added later is not part of this drain. The call blocks its thread, so an async host
+        error. A worker that is added later is not part of this drain. Call it after ``start`` returned, whose lock it
+        needs, and before ``stop``, which empties the group: a drain that begins later finds no worker and returns
+        True. The call blocks its thread, so an async host
         runs it on another one. Raise ``ValueError`` as ``ServiceWorker.drain``."""
         deadline = time.monotonic() + check_grace_seconds(grace_seconds)
         # One snapshot: a stop on another thread empties the group, and its workers can still run.

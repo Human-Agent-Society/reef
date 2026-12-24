@@ -148,8 +148,11 @@ If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally``
 even if ``await runner.setup()`` fails. You own any inference handler you pass
 to the combined app.
 
-To let running work end before you stop the app, first send new client requests to another instance. Keep this one
-reachable, because its running work can still call it. Then drain its service workers:
+To let running work end before you stop the app, drain its service workers first. The app still answers requests
+during the drain, but new work waits in the queues. Keep the app reachable, because its running work can call it. If
+another instance already serves the same routes, send new client requests there first. A standby control does not
+serve yet: it starts only after this one stops and releases the control lease.
+
 
 .. code-block:: python
 

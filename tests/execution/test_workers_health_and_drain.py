@@ -339,13 +339,14 @@ def test_a_limited_stop_ends_a_round_before_it_stops_the_worker_added_first() ->
     assert group.snapshot() == ()
 
 
-def test_a_drain_accepts_every_finite_grace_period() -> None:
+@pytest.mark.parametrize("grace_seconds", [2 * threading.TIMEOUT_MAX, 10**400])
+def test_a_drain_accepts_every_finite_grace_period(grace_seconds) -> None:
     rounds = BlockedRounds([])
     rounds.start()
     assert rounds.running.wait(5.0)
     releaser = threading.Timer(0.05, rounds.release.set)
     releaser.start()
-    assert rounds.drain(2 * threading.TIMEOUT_MAX) is True
+    assert rounds.drain(grace_seconds) is True
     releaser.join()
 
 
