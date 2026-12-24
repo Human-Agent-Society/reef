@@ -381,8 +381,8 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
 class MarkReads:
     """The clocks of ``registry``, and its reads of the deletion mark in the artifact store.
 
-    ``now`` is the wall time that the registry sees, and ``elapsed`` its monotonic time. ``scenarios`` names the
-    scenario of each read, in order.
+    ``now`` is the wall time that the registry sees, ``elapsed`` its monotonic time, and ``queue_now`` the time of its
+    work queue (``WorkQueue.current_time``). ``scenarios`` names the scenario of each read, in order.
     ``backends`` is the artifact backend of the registry, and ``has_mark`` its own read, which ``read`` counts.
     Purpose: a test moves ``now``, and learns when the deletes queue answered in place of the artifact store.
     """
@@ -390,6 +390,7 @@ class MarkReads:
     def __init__(self, registry: ScenarioRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
         self.now = time.time()
         self.elapsed = time.monotonic()
+        self.queue_now = time.time()
         self.scenarios: list[str] = []
         self.backends = registry.factory.backend_factory
         self.has_mark = self.backends.has_archived_registration
@@ -397,6 +398,7 @@ class MarkReads:
         monkeypatch.setattr(
             registry_module, "time", SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.elapsed)
         )
+        monkeypatch.setattr(registry.queue, "current_time", lambda: self.queue_now)
 
     def read(self, scenario: str) -> bool:
         self.scenarios.append(scenario)
@@ -448,6 +450,25 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
         assert len(reads.scenarios) == 9
         reads.backends.archive_registration("math")
         assert registry.was_deleted("math")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("step_seconds", [60.0, -1.0])
+def test_the_deletes_queue_does_not_answer_after_a_step_of_its_own_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step_seconds: float
+) -> None:
+    """The retention of the queue's items uses the queue's clock, such as the clock of a database server. When it
+    steps forward, a sweep can remove a cleanup item while the clocks of this host say that the mark read is recent."""
+    with make_dispatcher(tmp_path) as dispatcher:
+        registry = dispatcher.lifecycle.registry
+        reads = MarkReads(registry, monkeypatch)
+        assert registry.get_or_create("math") is not None
+        reads.scenarios.clear()
+        assert not registry.was_deleted("math") and not registry.was_deleted("math")
+        assert reads.scenarios == ["math"]
+        reads.queue_now += step_seconds
+        assert not registry.was_deleted("math")
+        assert reads.scenarios == ["math", "math"]
 
 
 @pytest.mark.unit

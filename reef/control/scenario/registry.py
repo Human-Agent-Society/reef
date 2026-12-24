@@ -184,12 +184,12 @@ class ScenarioRegistry:
         self.admission_lock = Lock()
         #: The ``time.monotonic()`` value of the last request, record or local cycle of each loaded scenario.
         self.last_used_at: dict[str, float] = {}
-        #: The ``time.time()`` and ``time.monotonic()`` values before the last read of the artifact store that found no
-        #: deletion mark, for each loaded scenario that ``was_deleted`` checked.
-        self.unmarked_at: dict[str, tuple[float, float]] = {}
-        #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``. Half of the retention stays for the
-        #: time between a delete's cleanup item and its mark, and for a step of the clock that times the items of the
-        #: queue (``WorkQueue.current_time``), which also times the retention.
+        #: The ``time.time()``, ``time.monotonic()`` and ``queue.current_time()`` values before the last read of the
+        #: artifact store that found no deletion mark, for each loaded scenario that ``was_deleted`` checked.
+        self.unmarked_at: dict[str, tuple[float, float, float]] = {}
+        #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``, by each of its three clocks. Half of
+        #: the retention stays for the time between a delete's cleanup item and its mark, and for a step of the clock
+        #: that times the items and their retention (``WorkQueue.current_time``) that this process has not seen yet.
         self.queue_answer_seconds = min(MARK_READ_SECONDS, work_retention_seconds / 2)
         #: The ``time.monotonic()`` value before which ``was_deleted`` does not read the deletes queue, after a read of
         #: it failed.
@@ -486,13 +486,21 @@ class ScenarioRegistry:
             else:
                 # The clocks come after the queue: a process that slept through the retention before its read must not
                 # trust the empty queue. The wall clock counts a sleep of the host, and the monotonic clock counts the
-                # time of a wall clock that steps back. The answer is recent only when both say so.
+                # time of a wall clock that steps back. The queue's clock, which times the retention of the items,
+                # counts a step of that clock on another host, such as the database server. The answer is recent only
+                # when all three say so.
                 wall_seconds = time.time() - unmarked_at[0]
                 monotonic_seconds = time.monotonic() - unmarked_at[1]
+                queue_seconds = self.queue.current_time() - unmarked_at[2]
                 limit_seconds = self.queue_answer_seconds
-                if not cleanups and 0 <= wall_seconds < limit_seconds and monotonic_seconds < limit_seconds:
+                if (
+                    not cleanups
+                    and 0 <= wall_seconds < limit_seconds
+                    and monotonic_seconds < limit_seconds
+                    and 0 <= queue_seconds < limit_seconds
+                ):
                     return False
-        read_at = (time.time(), time.monotonic())
+        read_at = (time.time(), time.monotonic(), self.queue.current_time())
         deleted = self.factory.backend_factory.has_archived_registration(scenario)
         with self._lock:
             if deleted or scenario not in self._scenarios:
