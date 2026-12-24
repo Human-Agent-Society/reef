@@ -37,6 +37,7 @@ dependencies = [
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
+    "tokenizers>=0.21",  # The prompt encoder of the token-native chat handlers (reef.core.prompt_encoding).
     "tomli-w",
 ]
 
@@ -53,7 +54,8 @@ tinker = [
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
 # Reads s3:// sources of an artifact import (storage.artifact_sources).
-s3 = ["boto3"]
+# boto3 1.40.27 is the first that requires s3transfer 0.14, which has the errors that a failed download raises.
+s3 = ["boto3>=1.40.27"]
 # Cloud sandboxes for evaluation rollouts and the Reefine agent: E2B, and Modal. Harbor's extra of each
 # environment adds what its sandbox needs to build a task's image (dockerfile-parse).
 # e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
@@ -211,10 +213,6 @@ ignore = [
 # derivation. Other Greek symbols (theta, pi, epsilon, lambda, delta) are not
 # flagged; these three only trip RUF002/003 because they have ASCII lookalikes.
 allowed-confusables = ["α", "γ", "−"]
-
-[tool.ruff.lint.flake8-bugbear]
-# section_field and reader_field return a dataclasses.field, as config_field does.
-extend-immutable-calls = ["reef.control.recipe.config_fields.section_field", "reef.control.recipe.config_fields.reader_field"]
 
 [tool.ruff.lint.per-file-ignores]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.

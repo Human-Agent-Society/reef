@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
@@ -222,13 +223,20 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             error_label=client.error_label,
             native_apis=("openai", "anthropic"),
         )
-        # A handler without a model answers its serving fields; it tokenizes nothing (``_require_tokenizer``).
+        # A handler without a model answers its serving fields; it tokenizes nothing (``load_tokenizers``).
         self._client = client
         self._model_path = model_path
         self._tokenizer = tokenizer
-        # Guards lazy tokenizer loading and shared fast-tokenizer calls (apply_chat_template mutates backend
-        # truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
+        # Guards the load of the tokenizers and the calls of the one that renders prompts (apply_chat_template
+        # mutates backend truncation/padding state before encoding, which is not thread-safe on Rust tokenizers).
         self.tokenizer_lock = threading.Lock()
+        # A second tokenizer with a lock of its own, so that a long prompt render does not stop the live streams.
+        # Nothing changes its state after the load, so the prompt encoder shares its backend without a lock.
+        # A supplied tokenizer does both under one lock: not every tokenizer can be copied, and a copy can lose state
+        # that changes the IDs, such as how added tokens match.
+        self.decoding_tokenizer = tokenizer
+        self.decoding_lock = threading.Lock() if tokenizer is None else self.tokenizer_lock
+        self.prompt_encoder: PromptEncoder | None = None
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
         # generate routes have engine defaults (temperature 1.0), NOT the
@@ -242,7 +250,6 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
         self.closing_tag_warning = ClosingTagWarning()
-        self._token_text_cache_owner: object | None = None
         self._token_text_cache: dict[int, tuple[str, list[int]]] = {}
 
     @property
@@ -370,8 +377,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """The OpenAI-shaped response of one exact sample."""
         text = captured.text
         if text is None:
-            tokenizer = self._require_tokenizer()
-            with self.tokenizer_lock:
+            self.load_tokenizers()
+            tokenizer = self.decoding_tokenizer
+            with self.decoding_lock:
                 text = tokenizer.decode(captured.output_ids, skip_special_tokens=True)
         pre_opened = self.reasoning_is_pre_opened(call.prompt_ids)
         message, parsed_tool_calls = self._assistant_message(text, tool_parser, force_reasoning=pre_opened)
@@ -526,16 +534,27 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Prompt rendering and tool parsing -------------------------------------
 
-    def _require_tokenizer(self):
-        if self._tokenizer is None:
-            with self.tokenizer_lock:
-                if self._tokenizer is None:
-                    if not self._model_path:
-                        raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
-                    from transformers import AutoTokenizer
+    def load_tokenizers(self) -> None:
+        """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
+        supplied tokenizer loads nothing and has no prompt encoder. After this call, ``_tokenizer`` renders prompts
+        under ``tokenizer_lock`` and a tool parser gets it, and ``decoding_tokenizer`` decodes under
+        ``decoding_lock``."""
+        if self.decoding_tokenizer is not None:
+            return
+        with self.tokenizer_lock:
+            if self.decoding_tokenizer is not None:
+                return
+            if not self._model_path:
+                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+            from transformers import AutoTokenizer
 
-                    self._tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-        return self._tokenizer
+            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            # A second load costs less than a copy, and gives the state that the first load gave.
+            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            self.prompt_encoder = prompt_encoder(decoding_tokenizer)
+            self._tokenizer = tokenizer
+            # Set last: the check without the lock reads it.
+            self.decoding_tokenizer = decoding_tokenizer
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
         messages = payload.get("messages")
@@ -554,14 +573,20 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         render_kwargs = {**self._chat_template_kwargs, **template_kwargs}
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
-        tokenizer = self._require_tokenizer()
+        self.load_tokenizers()
+        tokenizer = self._tokenizer
+        encoder = self.prompt_encoder
+        if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
+            encoder = None
         with self.tokenizer_lock:
             rendered = tokenizer.apply_chat_template(
                 template_messages,
-                tokenize=True,
+                tokenize=encoder is None,
                 add_generation_prompt=True,
                 **render_kwargs,
             )
+        if encoder is not None:
+            rendered = encoder.encode(rendered)
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
@@ -580,7 +605,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise ValueError(
                 "tool calls require inference_handler_config.tool_call_parser to match the engine's configuration"
             )
-        return self._client.tool_parser(tools, self._tool_call_parser, self._require_tokenizer())
+        self.load_tokenizers()
+        return self._client.tool_parser(tools, self._tool_call_parser, self._tokenizer)
 
     @staticmethod
     def _request_tools(request: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -632,8 +658,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """
         if self.force_reasoning is not None:
             return self.force_reasoning
-        tokenizer = self._require_tokenizer()
-        with self.tokenizer_lock:
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
+        with self.decoding_lock:
             tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
         return is_reasoning_pre_opened(tail)
 
@@ -677,22 +704,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return message, True
 
     def _token_logprob_cache_ready(self, token_ids: list[int]) -> bool:
-        tokenizer = self._tokenizer
-        if tokenizer is None or tokenizer is not self._token_text_cache_owner:
-            return False
         return all(token_id in self._token_text_cache for token_id in token_ids)
 
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
-        tokenizer = self._require_tokenizer()
-        if tokenizer is not self._token_text_cache_owner:
-            with self.tokenizer_lock:
-                if tokenizer is not self._token_text_cache_owner:
-                    self._token_text_cache = {}
-                    self._token_text_cache_owner = tokenizer
+        self.load_tokenizers()
+        tokenizer = self.decoding_tokenizer
         cache = self._token_text_cache
         missing = [token_id for token_id in dict.fromkeys(token_ids) if token_id not in cache]
         if missing:
-            with self.tokenizer_lock:
+            with self.decoding_lock:
                 for token_id in missing:
                     if token_id not in cache:
                         token = tokenizer.decode([token_id], skip_special_tokens=False)
@@ -719,7 +739,8 @@ def integer_tokens(value: Any, label: str) -> list[int]:
     if (
         not isinstance(value, list)
         or not value
-        or any(not isinstance(token, int) or isinstance(token, bool) for token in value)
+        # A prompt has many tokens and one type of token, so check each type once.
+        or any(not issubclass(token_type, int) or token_type is bool for token_type in set(map(type, value)))
     ):
         raise ValueError(f"{label} must be a non-empty integer list")
     return list(value)

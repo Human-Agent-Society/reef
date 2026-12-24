@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Choose whether a pull request runs the installed-wheel contracts.
 
-The package job always builds the wheel, checks its metadata and dependency boundaries, imports it and starts it. The
-installed-wheel contracts (``tests/packaging/wheel-tests.txt``) also run tests against the installed wheel. They find
-three faults that the source suite cannot find:
+The package job always builds the wheel, checks its metadata and dependency boundaries, imports it and starts it. It also
+checks that the wheel ships exactly the files that git tracks under ``reef/``. The installed-wheel contracts (``tests/packaging/wheel-tests.txt``) also run tests against the installed wheel. They find three faults that the source
+suite cannot find:
 
 - the wheel does not ship a file that the code reads;
 - the code imports a module that the wheel does not declare as a dependency;
@@ -35,11 +35,14 @@ PACKAGING_INPUT = re.compile(
     r"^(pyproject\.toml|setup\.py|setup\.cfg|MANIFEST\.in|uv\.lock|third_party/|tests/packaging/|tests/conftest\.py"
     r"|\.github/workflows/ci\.yml|\.github/scripts/select_wheel_suite\.py)"
 )
-#: Added code that names one of these can read a file location or a package resource.
+#: Added code that names one of these can read a file location or a package resource, or import a module by its name.
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
-    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
+    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__|__path__|__spec__"
+    r"|getsourcefile|getfile"
 )
+#: A reference to a class by its module, such as ``reef.plugins.activation:AlwaysActivate``.
+CLASS_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+:[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
 #: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
@@ -89,36 +92,125 @@ class Selection:
 
 
 def top_level_imports(source: str) -> set[str]:
-    """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse."""
+    """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse.
+
+    An import is an import statement, a call of ``importlib.import_module`` or ``__import__``, under any name that
+    ``source`` gives it, with a literal module name, or a literal class reference such as ``"package.module:Class"``,
+    which Reef's plugin loader imports."""
+    tree = ast.parse(source)
+    loaders = {"__import__", "import_module", "importlib.import_module"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            loaders.update(alias.asname for alias in node.names if alias.name == "import_module" and alias.asname)
     names = set()
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name.partition(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names.add(node.module.partition(".")[0])
+        elif (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) in loaders
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names.add(node.args[0].value.partition(".")[0])
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and CLASS_REFERENCE.fullmatch(node.value):
+            names.add(node.value.partition(".")[0])
+    return names
+
+
+def literal_paths(source: str) -> set[str]:
+    """The path of each call of ``open`` or ``Path`` in ``source`` that has a string or bytes literal in its path.
+
+    A path is the text of the arguments that make it, so a call that loses or gains a part has another path. A
+    relative path starts at the working directory, which is the checkout in the source suite only. Raises
+    ``SyntaxError`` if ``source`` does not parse."""
+    paths = set()
+    for call in ast.walk(ast.parse(source)):
+        if not isinstance(call, ast.Call):
+            continue
+        called = ast.unparse(call.func)
+        # Every argument of ``Path`` is a part of the path. The second argument of ``open``, and the first of
+        # ``path.open``, is a mode.
+        if called in {"Path", "pathlib.Path"}:
+            parts = list(call.args)
+        elif called in {"open", "io.open"}:
+            parts = call.args[:1] + [keyword.value for keyword in call.keywords if keyword.arg == "file"]
+        else:
+            continue
+        nodes = [node for part in parts for node in ast.walk(part)]
+        if any(
+            isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str | bytes))
+            for node in nodes
+        ):
+            paths.add(", ".join(ast.unparse(part) for part in parts))
+    return paths
+
+
+def checkout_fragments(checkout_files: Iterable[str]) -> frozenset[str]:
+    """The start and the end of the path of each file in ``checkout_files``, in whole parts of the path.
+
+    For ``docs/assets/logo.svg`` these are ``docs``, ``docs/assets``, ``docs/assets/logo.svg``, ``assets/logo.svg``
+    and ``logo.svg``. A path that code puts together from literals starts with the first kind and ends with the second.
+    """
+    fragments = set()
+    for path in checkout_files:
+        parts = path.split("/")
+        for count in range(1, len(parts) + 1):
+            fragments.add("/".join(parts[:count]))
+            fragments.add("/".join(parts[-count:]))
+    return frozenset(fragments)
+
+
+def checkout_names(source: str, fragments: frozenset[str]) -> set[str]:
+    """The string and bytes literals of ``source`` that name the start or the end of a path of the checkout
+    (``checkout_fragments``), in any expression. So a read counts under any name of the function that reads and for
+    any way to join the parts of the path. Raises ``SyntaxError`` if ``source`` does not parse."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Constant):
+            continue
+        if isinstance(node.value, bytes):
+            text = node.value.decode("utf-8", "replace")
+        elif isinstance(node.value, str):
+            text = node.value
+        else:
+            continue
+        # A part of a formatted path, such as ``f"{ROOT}/README.md"``, starts with its separator. The literal itself
+        # is the name, so that a change from one form to the other is a new name.
+        if text.removeprefix("./").strip("/") in fragments:
+            names.add(text)
     return names
 
 
 def python_change_reasons(
-    path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
+    path: str, base_source: str, head_source: str, fragments: frozenset[str], first_party: frozenset[str] = FIRST_PARTY
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
-    ``first_party``, an added line that names a file location, a package resource or the working directory, or a
-    version that does not parse. ``base_source`` is empty for a module that the change adds."""
+    ``first_party``, a new literal path, a new name of a checkout path (``fragments``), an added line that names a file
+    location, a package resource, the working directory or an import by name (``FILE_ACCESS``), or a version that does
+    not parse. ``base_source`` is empty for a module that the change adds.
+    """
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
+        new_paths = literal_paths(head_source) - literal_paths(base_source)
+        new_names = checkout_names(head_source, fragments) - checkout_names(base_source, fragments)
     except SyntaxError:
         return [f"{path}: a version does not parse"]
     reasons = [
         f"{path}: imports {name}" for name in sorted(new_imports - first_party) if name not in sys.stdlib_module_names
     ]
+    reasons.extend(f"{path}: reads the literal path {literal}" for literal in sorted(new_paths))
+    reasons.extend(f"{path}: names the checkout path {name}" for name in sorted(new_names))
     added = [
         line[1:]
         for line in difflib.unified_diff(base_source.splitlines(), head_source.splitlines(), lineterm="", n=0)
         if line.startswith("+") and not line.startswith("+++")
     ]
     if any(FILE_ACCESS.search(line) for line in added):
-        reasons.append(f"{path}: adds a line that reads a file location or a package resource")
+        reasons.append(f"{path}: adds a line that reads a file location or a package resource, or imports by name")
     return reasons
 
 
@@ -135,12 +227,15 @@ def runs_in_contracts(path: str, contract_modules: frozenset[str]) -> bool:
 def needs_sources(change: ChangedPath, contract_modules: frozenset[str]) -> bool:
     """Whether ``wheel_suite`` reads the base and head source of ``change``."""
     if change.path.startswith("reef/"):
-        return change.status == "M" and change.path.endswith(".py")
+        return change.status != "D" and change.path.endswith(".py")
     return change.status != "D" and runs_in_contracts(change.path, contract_modules)
 
 
 def wheel_suite(
-    changes: Iterable[ChangedPath], sources: Mapping[str, tuple[str, str]], contract_modules: frozenset[str]
+    changes: Iterable[ChangedPath],
+    sources: Mapping[str, tuple[str, str]],
+    contract_modules: frozenset[str],
+    checkout_files: Iterable[str],
 ) -> Selection:
     """Select the full suite when a change can make the wheel differ from the source tree, or can make code that the
     contracts run fail with the packages of the contracts only.
@@ -151,7 +246,9 @@ def wheel_suite(
             empty base for a file that the change adds. A change that needs its sources and that ``sources`` lacks
             selects the full suite.
         contract_modules: the test modules that ``CONTRACT_LIST`` names.
+        checkout_files: the files that git tracks at ``HEAD``.
     """
+    fragments = checkout_fragments(checkout_files)
     reasons = []
     for change in changes:
         paths = {change.path, change.previous_path}
@@ -163,15 +260,22 @@ def wheel_suite(
             if change.path not in sources:
                 reasons.append(f"{change.path}: its source could not be read")
             else:
-                reasons.extend(python_change_reasons(change.path, *sources[change.path], CONTRACT_FIRST_PARTY))
-        elif change.status != "M":
-            reasons.append(f"{change.path}: status {change.status} changes the files under reef/")
-        elif not change.path.endswith(".py"):
+                reasons.extend(
+                    python_change_reasons(change.path, *sources[change.path], fragments, CONTRACT_FIRST_PARTY)
+                )
+        elif any(path.startswith("reef/") and not path.endswith(".py") for path in paths):
             reasons.append(f"{change.path}: a file under reef/ that is not Python")
+        elif not needs_sources(change, contract_modules):
+            continue
         elif change.path not in sources:
             reasons.append(f"{change.path}: its source could not be read")
         else:
-            reasons.extend(python_change_reasons(change.path, *sources[change.path]))
+            base, head = sources[change.path]
+            reasons.extend(python_change_reasons(change.path, base, head, fragments))
+            # A path from the module's own location, such as ``Path(__file__).parents[1]``, can leave the package when
+            # the module moves, with no line changed.
+            if change.path != change.previous_path and FILE_ACCESS.search(head):
+                reasons.append(f"{change.path}: moves code that reads a file location or a package resource")
     return Selection(full=bool(reasons), reasons=tuple(reasons))
 
 
@@ -203,8 +307,12 @@ def file_at(revision: str, path: str) -> str:
 
 
 def base_source(base: str, change: ChangedPath) -> str:
-    """The source of ``change`` at ``base``: empty for an added file, the previous file for a rename or a copy."""
-    return "" if change.status == "A" else file_at(base, change.previous_path)
+    """The source of ``change`` at ``base``: the previous file for a rename or a copy, and empty for an added file.
+
+    A file that comes into ``reef/`` from another directory counts as added: the wheel did not ship it before."""
+    if change.status == "A" or (change.path.startswith("reef/") and not change.previous_path.startswith("reef/")):
+        return ""
+    return file_at(base, change.previous_path)
 
 
 def main(arguments: list[str]) -> int:
@@ -220,7 +328,10 @@ def main(arguments: list[str]) -> int:
             for change in changes
             if needs_sources(change, contract_modules)
         }
-        selection = wheel_suite(changes, sources, contract_modules)
+        checkout_files = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.split("\0")
+        selection = wheel_suite(changes, sources, contract_modules, [path for path in checkout_files if path])
     except (subprocess.CalledProcessError, UnicodeDecodeError, ValueError) as error:
         selection = Selection(full=True, reasons=(f"the changes could not be read: {error}",))
     if selection.full:

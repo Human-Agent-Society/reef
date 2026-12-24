@@ -311,3 +311,16 @@ def inspect(obj):
 """
     findings = policy.inspect_source(source, path)
     assert [finding.code for finding in findings] == expected_codes
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        ("import typing\n\nif typing.TYPE_CHECKING:\n    import json\n", "PYD001"),
+        ("import typing\n\n\nclass Loader(typing.Protocol): ...\n", "PYD005"),
+        # Python reads these full-width letters as the plain name.
+        ("import typing\n\n\nclass Loader(typing.\uff30rotocol): ...\n", "PYD005"),
+    ],
+)
+def test_design_policy_finds_a_banned_name_in_every_spelling(source: str, code: str) -> None:
+    assert [finding.code for finding in _load_policy().inspect_source(source, "example.py")] == [code]

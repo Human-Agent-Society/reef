@@ -166,7 +166,7 @@ def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, ve
     storage, _ = storages
     config = {"records": {"window": 2}}
     with changed_by_another(storage) as connection:
-        # The first step moves the older name, and the last one moves the older sandbox key.
+        # An earlier Reef stored a samples config, which is no setting any more. The last step moves the older sandbox key.
         name = "record2sample_config" if version == SCENARIO_FIRST_VERSION else "samples_config"
         connection.execute("INSERT INTO scenario_setting VALUES (?, ?)", (name, json.dumps(config)))
         connection.execute(
@@ -182,7 +182,7 @@ def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, ve
             (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
         ]
     settings = storage.read_settings("math")
-    assert settings.samples_config == config and settings.artifact_evaluation == {"sandbox": "e2b"}
+    assert settings == ScenarioSettings(owner="acme", artifact_evaluation={"sandbox": "e2b"})
 
 
 @pytest.mark.unit

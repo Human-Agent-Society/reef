@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,7 +30,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_requests import ScenarioTrainingRequests
-from reef.control.workers import work_retention
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
@@ -41,6 +39,12 @@ from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.core.work.queue import NewWork
+from reef.core.work.samples import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    RecordSelection,
+)
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
@@ -49,7 +53,6 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
@@ -1157,7 +1160,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     backends = FailingBackends(stores)
     files = tmp_path / "files"
     files.mkdir()
-    monkeypatch.setattr(sql_work_queue, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(queue.database, "current_time", lambda: 1000.0)
     for scenario, job_id in (("down", "a"), ("up", "b")):
         stores(scenario).contents.store(f"{job_id}:1", files)
         queue.append(
@@ -1176,7 +1179,7 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(queue.database, "current_time", lambda: now)
         return sweeper.sweep()
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
@@ -1200,6 +1203,33 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
 
 
 @pytest.mark.unit
+def test_the_sweep_ends_a_samples_item_that_no_service_took_for_the_retention(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=600).work_queue
+    for item_id, added_at in (("runs", 100.0), ("waits", 100.0), ("fresh", 900.0)):
+        work = RECORD_SELECTION_KIND_CONTRACT.new_work(
+            SAMPLES_QUEUE, item_id, "math", RECORD_SELECTION_KIND, RecordSelection("math", "weights")
+        )
+        queue.append(work, now=added_at)
+    now = 150.0
+    monkeypatch.setattr(queue.database, "current_time", lambda: now)
+    # The samples service of an earlier Reef still holds the lease of this item.
+    taken = queue.take(SAMPLES_QUEUE, "earlier", (RECORD_SELECTION_KIND,))
+    assert taken is not None and taken.id == "runs"
+    sweeper = EndedWorkSweeper(queue, InMemoryRepositoryBackend.factory(), retention_seconds=500.0)
+
+    def states(at: float) -> dict[str, str]:
+        nonlocal now
+        now = at
+        sweeper.sweep()
+        return {item.id: item.state for item in queue.items(SAMPLES_QUEUE)}
+
+    assert states(650.0) == {"runs": "assigned", "waits": "failed", "fresh": "queued"}
+    # The worker is gone, and nothing took the item again; the cancelled item goes with the retention.
+    assert states(1300.0) == {"runs": "failed", "fresh": "queued"}
+    assert states(1500.0) == {"runs": "failed", "fresh": "failed"}
+
+
+@pytest.mark.unit
 def test_the_sweep_keeps_the_ended_job_of_a_request_that_no_commit_consumed(tmp_path, monkeypatch):
     """Control can still record the job of a pending request, so its item and its stored checkpoint stay."""
     stores = registered_backends(tmp_path / "artifacts")
@@ -1217,7 +1247,7 @@ def test_the_sweep_keeps_the_ended_job_of_a_request_that_no_commit_consumed(tmp_
     queue.cancel(TRAINING_REQUESTS_QUEUE, "recorded", "consumed")
     ended_at = queue.read(JOBS_QUEUE, "job-recorded").ended_at
     sweeper = EndedWorkSweeper(queue, stores, retention_seconds=100.0)
-    monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: ended_at + 1000))
+    monkeypatch.setattr(queue.database, "current_time", lambda: ended_at + 1000)
     sweeper.sweep()
     assert [item.id for item in queue.items(JOBS_QUEUE)] == ["job-pending"]
     assert stores("s").contents.materialize("pending:1").is_dir()

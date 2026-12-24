@@ -228,7 +228,7 @@ The algorithm ships with Reef, one file for each service that runs a part:
 - [`reef/train/slime_backend/objectives/sdft/worker.py`](../../reef/train/slime_backend/objectives/sdft/worker.py):
   GPU workers: the self-teacher's pass before each step, and the KL loss of each step.
 
-The tests are in [`tests/slime_backend/test_sdft_pipeline.py`](../../tests/slime_backend/test_sdft_pipeline.py),
+The tests are in [`tests/slime_backend/test_sdft_algorithm.py`](../../tests/slime_backend/test_sdft_algorithm.py),
 [`tests/slime_backend/test_sdft_worker.py`](../../tests/slime_backend/test_sdft_worker.py) and
 [`tests/recipes/sdft/`](../../tests/recipes/sdft/). `test_sdft_quickstart.py` checks the recipe directory and the
 quickstart, and `test_sdft_round_script.py` what each round trains.

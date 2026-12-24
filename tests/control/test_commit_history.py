@@ -1137,8 +1137,6 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     first.records.accept_record(trace_inference("i1"))
     first.records.accept_record(trace_report("r1", "i1"))
     scenario = first.lifecycle.registry.get_or_create("skills")
-    # A request does not wait for the records, so its submission names the ones that the trainer read by then.
-    wait_until(lambda: scenario.trainer.operational_metrics().get("records/unread_count") == 0)
     train(first, jobs, "t1")
     # The step's job commits its submission, which consumes the request, and its end.
     wait_for_commit(first, 2, scenario="skills")
@@ -1154,7 +1152,8 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     assert located[0].snapshot == located[1].snapshot == current  # no new artifact published
     state = JobLoopState.from_dict(ended.algorithm_state)
     assert state.jobs == () and state.finished_jobs == 1 and state.last_job.event == "finished"
-    assert submitted.high_water_sequence == ended.high_water_sequence == 2
+    # A job consumes only its request, so the records of the scenario stay unconsumed.
+    assert submitted.high_water_sequence == ended.high_water_sequence == 0
     assert submitted.consumed_ids == frozenset({"t1"})
 
     second, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)

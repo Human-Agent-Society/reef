@@ -208,9 +208,14 @@ class ItemReads:
         with self.database.transaction(read_only=True) as connection:
             linked: dict[int, str] = {}
             for batch in batches(dict.fromkeys(item_ids)):
-                for item_id, row in self.database.rows(connection, owner, batch).items():
+                rows = connection.execute(
+                    select(items.c.sequence, items.c.item_id, items.c.kind, items.c.message_field).where(
+                        items.c.owner == owner, items.c.item_id.in_(batch)
+                    )
+                ).mappings()
+                for row in rows:
                     if row["kind"] == "record" and row["message_field"] is not None:
-                        linked[int(row["sequence"])] = item_id
+                        linked[int(row["sequence"])] = str(row["item_id"])
             nodes = {
                 int(row["node_sequence"]): row
                 for row in self.database.trajectory_nodes(owner).paths(
@@ -234,3 +239,58 @@ class ItemReads:
             parent_id = None if parent is None else nodes[int(parent)]["agent_record_id"]
             links[item_id] = RecordLink(parent_id, int(nodes[sequence]["entry_count"]))
         return links
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        """Resolve oldest-first trajectory chains for all stored items in ``item_ids`` in one read-only snapshot."""
+        check_owner(owner)
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        items = self.database.items_table
+        present: list[str] = []
+        linked: dict[int, str] = {}
+        linked_by_item: dict[str, int] = {}
+        with self.database.transaction(read_only=True) as connection:
+            for batch in batches(unique_ids):
+                rows = connection.execute(
+                    select(items.c.sequence, items.c.item_id, items.c.kind, items.c.message_field).where(
+                        items.c.owner == owner, items.c.item_id.in_(batch)
+                    )
+                ).mappings()
+                for row in rows:
+                    item_id = str(row["item_id"])
+                    present.append(item_id)
+                    if row["kind"] == "record" and row["message_field"] is not None:
+                        sequence = int(row["sequence"])
+                        linked[sequence] = item_id
+                        linked_by_item[item_id] = sequence
+            nodes: dict[int, RowMapping] = {}
+            if linked:
+                trajectory_nodes = self.database.trajectory_nodes(owner)
+                # The path query also tells which nodes have a stored item, so the number of queries does not grow
+                # with the length of a trajectory.
+                is_stored = exists().where(
+                    items.c.owner == owner, items.c.sequence == trajectory_nodes.nodes.table.c.node_sequence
+                )
+                nodes = {
+                    int(row["node_sequence"]): row
+                    for row in trajectory_nodes.paths(
+                        connection, linked, "agent_record_id", "entry_count", is_stored.label("is_stored")
+                    )
+                }
+        chains: dict[str, tuple[tuple[str, int], ...]] = {}
+        for item_id in present:
+            start = linked_by_item.get(item_id)
+            if start is None:
+                chains[item_id] = ()
+                continue
+            path: list[tuple[str, int]] = []
+            current: int | None = start
+            while current is not None:
+                node = nodes[current]
+                if node["is_stored"]:
+                    path.append((str(node["agent_record_id"]), int(node["entry_count"])))
+                parent = node["parent_sequence"]
+                current = None if parent is None else int(parent)
+            chains[item_id] = tuple(reversed(path))
+        return chains

@@ -202,8 +202,17 @@ class SQLDataStore(DataStore, SQLDataDatabase):
                 found = ()
         return listed_sets(kind, groups, {each.name: each for each in found}, limit)
 
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
-        return self.item_writes.create(owner, items, generation=generation)
+    def create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        *,
+        generation: str | None = None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.create(
+            owner, items, generation=generation, expected_instance_ids=expected_instance_ids
+        )
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         return self.item_writes.replace_trajectories(owner, items, previous_ids)
@@ -231,6 +240,15 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)
+
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        return self.holds.benchmark_counts(owner, benchmarks)
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        return self.holds.collection_task_counts(owner, collections)
+
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        return self.holds.collection_counts(owner, benchmarks)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
@@ -268,6 +286,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        return self.item_reads.record_trajectories(owner, item_ids)
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.

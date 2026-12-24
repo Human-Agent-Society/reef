@@ -1,8 +1,7 @@
 """Samples, the data of one SFT job: its samples as they come.
 
 Control calls ``SFTJobData.make_job_data`` with the samples of the next job, and submits the data to the training
-service. A job holds the samples that ``SFTSamples`` makes of reports and of uploaded ATIF trajectories, or
-imported train tasks.
+service. A job holds uploaded ATIF trajectories, or imported train tasks.
 """
 
 from __future__ import annotations

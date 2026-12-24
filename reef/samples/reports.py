@@ -206,18 +206,6 @@ class SkippedReport:
     reason: str
 
 
-def last_call_sample(context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
-    """The one call that a report references, as a trajectory with ``score`` whose last step is the recorded reply.
-    ``SkippedReport`` when the report references several calls, or when the call has no recorded reply."""
-    if len(context.ends) != 1:
-        return SkippedReport(f"it must reference one recorded request, and it references {len(context.ends)}")
-    sample = make_trajectory(context.ends, score)
-    last = sample.trajectory["steps"][-1]
-    if last["source"] != "agent" or last.get("is_copied_context"):
-        return SkippedReport("the recorded request that it references has no reply")
-    return sample
-
-
 class ReportSamples(Samples):
     """Turn each valid report and the calls of its trajectories into one sample, alone or in groups.
 

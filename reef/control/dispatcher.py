@@ -13,12 +13,10 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.artifacts import ArtifactOperations
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
-from reef.control.dispatcher_manager import DispatcherManager
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operational_metrics import OperationalMetrics
-from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.serving import ScenarioServing
@@ -55,7 +53,7 @@ class Dispatcher:
 
     Assembly supplies the services, workers, stores, backend and live resources for one process.
     The lifecycle owns the scenario registry, access and local workers shared by all operations.
-    Hosted sample workers are present only when configured. Local training waits for control startup.
+    Local training waits for control startup.
     When hold_local_cycles is true, it also waits for the service to call open_local_cycles.
     Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
     Start transitions an idle dispatcher to running. Close is terminal, including after a failed start.
@@ -77,9 +75,7 @@ class Dispatcher:
     serving: ScenarioServing
     records: DispatcherRecords
     artifacts: ArtifactOperations
-    manager: DispatcherManager
     settings: DispatcherSettings
-    sample_workers: HostedSampleWorkers | None
     hold_local_cycles: bool
     work_retention_seconds: float
     scenario_idle_unload_seconds: float | None
@@ -209,7 +205,7 @@ class Dispatcher:
 
         1. Stop the command worker and the local cycles, stop following commits, and join the preload, idle-unload
            and local worker threads.
-        2. Stop the service workers and the hosted sample workers. They stop after the local cycles, so that the
+        2. Stop the service workers. They stop after the local cycles, so that the
            publisher releases the control lease only when no cycle of this instance can commit any more.
         3. Join the metrics thread and record the last metrics.
         4. Close the replaced and the loaded scenarios.
@@ -231,8 +227,6 @@ class Dispatcher:
             for worker in local_workers:
                 join_started(worker.thread)
             errors.attempt(self.workers.stop)
-            if self.sample_workers is not None:
-                errors.attempt(self.sample_workers.close)
             if join_started(self.background_threads.metrics_thread):
                 errors.attempt(self.operational_metrics.record)
             replaced = self.lifecycle.local_workers.take_replaced()

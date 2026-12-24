@@ -121,7 +121,8 @@ def holds_service_token(request: web.Request) -> bool:
 
     A service token is the admin credential of a deployment. Each other credential (an evaluation token, a page key,
     a download signature, a round token, or a non-admin ``Caller``) opens only its own routes, and a route that
-    changes what the control process runs, such as the mount of a recipe, refuses a request without admin access."""
+    changes what the control process runs, such as the start of a recipe run, refuses a request without admin access.
+    """
     caller = request.get(CALLER)
     if caller is not None:
         return caller.admin

@@ -461,7 +461,7 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
     )
     make_samples(trainer)
     assert advance_job(trainer.jobs) is None
-    assert trainer.holds_untrained_records(), "the trainer keeps polling while the set waits"
+    assert trainer.holds_waiting_work(), "the trainer keeps polling while the set waits"
     processor = trainer.pipeline
     assert isinstance(processor, WaitingPipeline)
     processor.later_tasks.finish("i1", SampleResult.ready((named_task("t1"),)))
@@ -774,7 +774,7 @@ class MadeStage(RecordingStage):
 
 def auto_ids(pipeline: TrainingPipeline) -> tuple[str, ...]:
     """The IDs of the samples that the pipeline's next automatic job takes."""
-    return tuple(stored.sample_id for stored, _ in pipeline.sample_reads.auto_entries())
+    return pipeline.sample_reads.auto_sample_ids()
 
 
 def training_request(*samples: str) -> TrainingRequest:

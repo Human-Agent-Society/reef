@@ -13,7 +13,9 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
-placement or detaches from the serving session. A failed job exits with a non-zero status and logs the error.
+placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
+details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of its rollouts failed, and logs the
+error.
 
 One driver at a time trains a job. The driver inherits the lock of its first job from the component (``hold_job``) and
 takes the lock of each next job itself. It holds its locks until it released its workers. When another process keeps the
@@ -37,17 +39,29 @@ from typing import TextIO
 
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.local_jobs import JOB_FILE, submitted_job
+from reef.train.component import JobFailedWithMetricsError
+from reef.train.local_jobs import JOB_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, hold_job
+from reef.train.slime_backend.jobs import (
+    DRIVER_ERROR_FILE,
+    DRIVER_FILE,
+    DRIVER_LOG,
+    DRIVER_REFUSAL_FILE,
+    DRIVER_RESULT_FILE,
+    ROLLOUT_FILE,
+    hold_job,
+)
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 #: How long the disposal of the serving session may take, in seconds.
 DISPOSE_TIMEOUT_S = 120.0
 #: How long the driver tries to lock a next job, in seconds. The component closes its lock right after the request.
 NEXT_JOB_LOCK_TIMEOUT_S = 10.0
+#: The files that a driver writes in a job's directory when it trains, finishes, fails or refuses the job.
+ATTEMPT_FILES = (ROLLOUT_FILE, DRIVER_RESULT_FILE, DRIVER_ERROR_FILE, DRIVER_REFUSAL_FILE)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -83,11 +97,24 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
     signal.signal(signal.SIGTERM, stop)
-    runner = start_slime_runner(settings, job, directory, serving=serving)
+    try:
+        runner = start_slime_runner(settings, job, directory, serving=serving)
+    except Exception as exc:
+        record_failure(directory, exc)
+        raise
+    failed = False
     next_job_locks: list[TextIO] = []
     try:
         while True:
-            metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
+            try:
+                run_metrics = runner.run(job, directory)
+            except Exception as exc:
+                failed = True
+                # The error file tells the component why the job failed, so the job's log is complete before it.
+                sys.stdout.flush()
+                record_failure(directory, exc)
+                raise
+            metrics = {**run_metrics, "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
             sys.stdout.flush()
             write_json(directory / DRIVER_RESULT_FILE, {"metrics": metrics})
@@ -100,20 +127,59 @@ def main(argv: Sequence[str] | None = None) -> None:
             job = read_job(directory)
             runner.prepare_next_job()
     finally:
-        runner.close()
+        try:
+            runner.close()
+        except Exception as cleanup:
+            # The component reports a recorded error in place of the end of the log, so the error names the failure.
+            if failed:
+                for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
+                    recorded = read_json(path)
+                    if recorded is not None and "error" in recorded:
+                        error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
+                        write_json(path, {**recorded, "error": error})
+            raise
         for lock in next_job_locks:
             lock.close()
+
+
+def record_failure(directory: Path, failure: Exception) -> None:
+    """Record that the job in ``directory`` failed with ``failure``.
+
+    A ``TooManyRolloutsFailedError`` goes to ``DRIVER_REFUSAL_FILE``. Every other failure goes to ``DRIVER_ERROR_FILE``:
+
+    - ``error`` and ``metrics`` of a ``JobFailedWithMetricsError``.
+    - ``metrics`` that the runner wrote there when its training loop failed.
+    - ``metrics`` with ``trained_steps`` alone, for a failure before the loop.
+
+    Each record has ``trained_steps``. When the failure does not give the count, it is the step of the job's last saved
+    checkpoint, or 0.
+    """
+    saved = saved_checkpoints(directory)
+    metrics = {"trained_steps": saved[-1].step if saved else 0}
+    if isinstance(failure, JobFailedWithMetricsError):
+        metrics.update(failure.metrics)
+    if isinstance(failure, TooManyRolloutsFailedError):
+        write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
+    elif isinstance(failure, JobFailedWithMetricsError):
+        write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
+    elif not (directory / DRIVER_ERROR_FILE).exists():
+        write_json(directory / DRIVER_ERROR_FILE, {"metrics": metrics})
 
 
 def hold_next_job(directory: Path) -> TextIO:
     """The lock of the job in ``directory``, which the component sent to this driver.
 
-    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``.
+    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``, or another driver had the
+    job before this one. The component sends a job only while it has none of the files of ``ATTEMPT_FILES``, so such a
+    file comes from a driver that a restarted component started.
     """
     deadline = time.monotonic() + NEXT_JOB_LOCK_TIMEOUT_S
     while True:
         lock = hold_job(directory)
         if lock is not None:
+            if any((directory / name).exists() for name in ATTEMPT_FILES):
+                lock.close()
+                raise RuntimeError(f"another driver already ran job {directory.name}")
             return lock
         if time.monotonic() >= deadline:
             raise RuntimeError(f"another driver trains job {directory.name}")

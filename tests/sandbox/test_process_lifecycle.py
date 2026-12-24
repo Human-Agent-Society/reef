@@ -149,24 +149,18 @@ def test_request_rejects_invalid_values(tmp_path: Path, changes: dict[str, objec
 
 
 def test_execution_contract_controls_different_owners(tmp_path: Path) -> None:
-    import asyncio
-
-    from reef.execution.jobs import JobContext
     from reef.execution.lifecycle import Execution
     from reef.execution.sandbox.environment import ExecutorEnvironment, ProgramExecution
     from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
 
-    context = JobContext()
     program = ProgramExecution(ExecutorEnvironment(LocalExecutor(), root=tmp_path, workspace=tmp_path), ["true"])
-    executions: tuple[Execution, ...] = (ProcessScope(), context, program)
+    executions: tuple[Execution, ...] = (ProcessScope(), program)
     for execution in executions:
         assert not execution.wait_closed(0)
         with pytest.raises(ValueError):
             execution.wait_closed(-1)
         execution.request_stop()
         execution.request_stop()
-    assert not context.wait_closed(0)  # Cancellation does not complete runner cleanup.
-    asyncio.run(context.finish())
     for execution in executions:
         assert execution.wait_closed(0)
         assert execution.wait_closed(None)

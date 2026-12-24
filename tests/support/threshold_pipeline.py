@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import Samples
@@ -22,7 +23,9 @@ class ThresholdSamples(ReportSamples):
     settings: SampleAssemblySettings
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
-        return SampleAssembly(self.settings).build(context, context.require_score())
+        if context.score is None or not math.isfinite(context.score):
+            raise ValueError("training data requires a finite report score")
+        return SampleAssembly(self.settings).build(context, context.score)
 
 
 class ThresholdJobData(Jobs):
@@ -36,7 +39,6 @@ def threshold_pipeline(
     context: PipelineContext,
     stores: PipelineStores | None = None,
     *,
-    recipe_calls: RecipeCalls | None = None,
     buffer_size: int | None = None,
     job_samples: int | None = None,
     accept_multi_turn: bool = False,
@@ -55,7 +57,6 @@ def threshold_pipeline(
     return TrainingPipeline(
         context,
         stores=stores,
-        recipe_calls=recipe_calls,
         samples=(ThresholdSamples(context, settings, grouping=grouping) if samples is None else samples),
         jobs=ThresholdJobData(context, buffer_size, job_samples) if jobs is None else jobs,
         max_artifact_lag=max_artifact_lag,

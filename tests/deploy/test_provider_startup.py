@@ -224,7 +224,7 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--provider", "ollama", "--inference.upstream_model", "demo"], r"--inference\.upstream_model was removed"),
         (
             ["--provider", "ollama", "--recipe.implementation", "missing.module:Recipe"],
-            "sets a recipe, and the deployment file holds none",
+            "unknown configuration flag",
         ),
         (["--provider", "ollama", "--upstream-modle", "typo"], "unknown configuration flag"),
         (["--provider", "ollama", "--services", "[]"], "unknown configuration flag"),

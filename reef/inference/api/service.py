@@ -209,7 +209,8 @@ class InferenceReplica:
     exist (``KnownScenarios``); None means that the replica cannot tell, and then it reads every scenario as known.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
-    replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
+    replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request
+    and to the handlers that this handler gives the call to.
     ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer`` and status reads to ``startup_status``, and
@@ -283,11 +284,7 @@ class InferenceReplica:
             },
             artifact_id=artifact_id,
         )
-        store = self.storage.open(parsed.scenario)
-        try:
-            store.records.append(item)
-        finally:
-            store.close()
+        self.storage.append_record(item)
         return item.agent_record_id
 
     def record_stream(
@@ -660,22 +657,24 @@ class InferenceReplica:
             for attempt in range(attempts):
                 call = self.model_call(served, path, payload, serving_config)
                 try:
-                    if streaming:
-                        return await self.relay_stream(
-                            request,
-                            path,
-                            parsed,
-                            call,
-                            served,
-                            record=record,
-                            traffic=traffic,
-                            serving_config=serving_config,
-                            client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
-                            in ("1", "true"),
+                    # A bound attempt runs at most once, so no handler sends it again after a lost connection.
+                    with self.connections.while_call_runs(sends_once=strict):
+                        if streaming:
+                            return await self.relay_stream(
+                                request,
+                                path,
+                                parsed,
+                                call,
+                                served,
+                                record=record,
+                                traffic=traffic,
+                                serving_config=serving_config,
+                                client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
+                                in ("1", "true"),
+                            )
+                        answered = await answer_while_connected(
+                            request, self.forward(served, call, serving_config=serving_config)
                         )
-                    answered = await answer_while_connected(
-                        request, self.forward(served, call, serving_config=serving_config)
-                    )
                     if answered is None:
                         return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
                     response = answered

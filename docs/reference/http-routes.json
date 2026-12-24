@@ -678,34 +678,6 @@
     "credentials": []
   },
   {
-    "operation": "samples.get_processing",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_detail",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_log",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_next_job",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/next-job",
-    "access": "read",
-    "credentials": []
-  },
-  {
     "operation": "scenario_files.get_files",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",

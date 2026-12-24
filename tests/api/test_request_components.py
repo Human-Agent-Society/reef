@@ -119,7 +119,7 @@ def lone_trainer(monkeypatch: pytest.MonkeyPatch, component: str, *, older: bool
     """Have a scenario without a recipe train ``component`` alone on requests, as Reef did on a deployment with both
     backends before each component had a trainer. With ``older``, the scenario also stores no ``TrainerStores``, as
     before."""
-    monkeypatch.setattr(factory, "request_components", lambda recipe, live, settings: (component,))
+    monkeypatch.setattr(factory, "request_components", lambda live: (component,))
     if older:
         monkeypatch.setattr(SQLiteScenarioStorage, "keep_trainer_stores", lambda storage, name, stores: stores)
 

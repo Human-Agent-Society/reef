@@ -438,7 +438,7 @@ class JobQueueComponent(TrainingComponent):
                 )
             )
             raise pending
-        self.queue.write_metadata(CHECKS_QUEUE, item_id, ASKED_AT_KEY, time.time())
+        self.queue.write_metadata(CHECKS_QUEUE, item_id, ASKED_AT_KEY, self.queue.current_time())
         if not item.final:
             raise pending
         if CheckMetadata.of(item).answer_read or item.error == UNASKED_CHECK_ERROR:

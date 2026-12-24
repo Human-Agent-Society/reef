@@ -27,6 +27,7 @@ from reef.control.recipe.interface.decisions import SaveTaskResults, WriteTaskDo
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.plugins import PluginConfigError
 from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generator import RolledOutTask
@@ -221,7 +222,7 @@ def test_a_malformed_committed_reward_map_does_not_block_replay(tmp_path: Path) 
     assert submit(stages) == [TASK_A]
     trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
     (submission,) = session.history()
-    trainer.data.read_commits([replace(submission, training_job_id="a")], submission.commit_number)
+    trainer.data.read_commits([], committed_jobs([replace(submission, training_job_id="a")]))
     invalid = JobOutcome("a", "tinker", "failed", {"rollout_rewards": []}, error="invalid rewards")
     state = JobLoopState("base", (), 1, invalid)
     with pytest.raises(TypeError, match="rollout_rewards"):
@@ -246,8 +247,8 @@ def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capa
     assert submit(stages) == [TASK_B]
     trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
     first, second = session.history()
-    commits = [replace(first, training_job_id="a"), replace(second, training_job_id="b")]
-    trainer.data.read_commits(commits, second.commit_number)
+    jobs = committed_jobs([replace(first, training_job_id="a"), replace(second, training_job_id="b")])
+    trainer.data.read_commits([], jobs)
     failed = JobOutcome("a", "tinker", "failed", {"rollout_rewards": {}}, error="sampler stopped")
     reads.failing[0] = True
     trainer.data.read_job_end(JobLoopState("base", (), 1, failed))

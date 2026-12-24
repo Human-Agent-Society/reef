@@ -2,9 +2,8 @@
 
 While a worker runs an attempt in ``capture_log``, the context variable ``CURRENT_LOG`` names the attempt's log, and a
 handler on the root logger keeps each record logged in that context as a ``WorkLogLine``. The context goes with the
-work that the attempt starts: ``asyncio.to_thread`` copies it, and ``BackgroundJobWorker`` runs each job in a copy of
-the context of its submit call. So the lines of a stage's background jobs go to the attempt that submitted them, also
-after the attempt ended.
+work that the attempt starts: ``asyncio.to_thread`` copies it. So the lines of that work go to the attempt that started it, also after
+the attempt ended.
 
 One flusher thread writes the kept lines of every log to its queue (``WorkLogs.append``) every
 ``FLUSH_SECONDS``, and an attempt writes its own lines once more when it ends. So a reader sees the lines of a

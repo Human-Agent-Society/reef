@@ -60,7 +60,8 @@ def seed_start(component: HarnessTrainingComponent, tmp_path: Path) -> str:
 
 def harness_parameter(component: HarnessTrainingComponent) -> dict[str, Any]:
     """The ``harness`` parameter of the jobs whose objects ``component_of`` gave ``component``."""
-    (objects,) = component.built_objects.values()
+    # The objects are registered for the whole parameters and for the objective alone.
+    (objects,) = {id(built): built for built in component.built_objects.values()}.values()
     return objects.settings.to_json()
 
 
@@ -195,7 +196,7 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     valid = job(component, "valid", start=seed_start(component, tmp_path))
     for broken_job, message in (
         (replace(valid, component=None), "names the scenario component"),
-        (replace(valid, parameters={"evaluation_tasks": None}), "parameters.harness"),
+        (replace(valid, parameters={"evaluation_tasks": None}), "names its method: parameters.objective"),
         (
             replace(
                 valid, parameters={**valid.parameters, "harness": {**valid.parameters["harness"], "method": "x:Y"}}
@@ -212,7 +213,7 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     for method in sorted(component.facts.builtin_algorithms or frozenset()):
         component.check_job(replace(valid, parameters={"objective": method}))
     comparing = f"{__name__}:ComparingMethod"
-    with pytest.raises(ValueError, match=r"policy must be compare.*every job without a harness recipe"):
+    with pytest.raises(ValueError, match=r"policy must be compare.*This job runs no evaluation"):
         component.check_job(replace(valid, parameters={"objective": comparing}))
     scorer = {"module": "tests.support.harness_jobs:FixedScorer", "config": {"score": 0.5}}
     evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}

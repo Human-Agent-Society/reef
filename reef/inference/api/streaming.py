@@ -206,45 +206,75 @@ def stream_record(
     return response
 
 
-def aggregate_sse_text(body: str) -> str | None:
-    """Concatenate the primary choice's text deltas from an SSE body (Chat
-    Completions, Responses and Anthropic shapes); None for tool-using turns or
-    when no text is recognized."""
+class StreamedText:
+    """The text of the primary choice of one streamed reply, read from its events in order.
 
-    parts: list[str] = []
-    for event in stream_events([body.encode()]):
+    Values: ``parts`` holds the text deltas of the primary choice so far, in order. ``has_tool_use`` is False until
+    an event carries a tool call or another output item that is no message or reasoning, then True for good.
+    ``text`` is the joined ``parts``, or None when ``has_tool_use`` is True or no delta arrived.
+
+    Purpose: ``SSERelay`` adds each event of an opaque stream as it relays it, and ``aggregate_sse_text`` adds the
+    events of a stored body. ``add`` reads the Chat Completions, Responses and Anthropic shapes.
+    """
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.has_tool_use = False
+
+    @property
+    def text(self) -> str | None:
+        if self.has_tool_use or not self.parts:
+            return None
+        return "".join(self.parts)
+
+    def add(self, event: Mapping[str, Any]) -> None:
+        """Add the text delta of ``event``, or note its tool use. An event of another choice changes nothing."""
+        if self.has_tool_use:
+            return
         choices = event.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             choice = choices[0]
             if choice.get("index") not in (None, 0):
-                continue
+                return
             delta = choice.get("delta")
             if isinstance(delta, dict):
                 if delta.get("tool_calls"):
-                    return None
+                    self.has_tool_use = True
+                    return
                 if isinstance(delta.get("content"), str):
-                    parts.append(delta["content"])
-            continue
+                    self.parts.append(delta["content"])
+            return
         kind = event.get("type")
         if kind == "response.output_item.added":
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") not in ("message", "reasoning"):
-                return None
+                self.has_tool_use = True
         elif kind == "response.output_text.delta":
             if isinstance(event.get("delta"), str):
-                parts.append(event["delta"])
+                self.parts.append(event["delta"])
         elif kind == "content_block_start":
             block = event.get("content_block")
             if isinstance(block, dict) and block.get("type") == "tool_use":
-                return None
+                self.has_tool_use = True
         elif kind == "content_block_delta":
             delta = event.get("delta")
             if isinstance(delta, dict):
                 if delta.get("type") == "input_json_delta":
-                    return None
-                if isinstance(delta.get("text"), str):
-                    parts.append(delta["text"])
-    return "".join(parts) if parts else None
+                    self.has_tool_use = True
+                elif isinstance(delta.get("text"), str):
+                    self.parts.append(delta["text"])
+
+
+def aggregate_sse_text(body: str) -> str | None:
+    """Concatenate the primary choice's text deltas from an SSE body (Chat
+    Completions, Responses and Anthropic shapes); None for tool-using turns or
+    when no text is recognized."""
+    text = StreamedText()
+    for event in stream_events([body.encode()]):
+        text.add(event)
+        if text.has_tool_use:
+            return None
+    return text.text
 
 
 class SSERelay:
@@ -278,52 +308,13 @@ class SSERelay:
         self.terminal: bytes | None = None
         self.error: str | None = None
         self.stream_error: str | None = None
-        self.text_parts: list[str] = []
-        self.text_disqualified = False
+        self.text = StreamedText()
         self.text_done = False
 
     @property
     def aggregated_text(self) -> str | None:
         """Primary choice's concatenated text deltas from parsed frames, or None for tool turns / empty output."""
-        if self.text_disqualified or not self.text_parts:
-            return None
-        return "".join(self.text_parts)
-
-    def record_text_delta(self, event: Mapping[str, Any]) -> None:
-        if self.text_disqualified:
-            return
-        choices = event.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            choice = choices[0]
-            if choice.get("index") not in (None, 0):
-                return
-            delta = choice.get("delta")
-            if isinstance(delta, dict):
-                if delta.get("tool_calls"):
-                    self.text_disqualified = True
-                    return
-                if isinstance(delta.get("content"), str):
-                    self.text_parts.append(delta["content"])
-            return
-        kind = event.get("type")
-        if kind == "response.output_item.added":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") not in ("message", "reasoning"):
-                self.text_disqualified = True
-        elif kind == "response.output_text.delta":
-            if isinstance(event.get("delta"), str):
-                self.text_parts.append(event["delta"])
-        elif kind == "content_block_start":
-            block = event.get("content_block")
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                self.text_disqualified = True
-        elif kind == "content_block_delta":
-            delta = event.get("delta")
-            if isinstance(delta, dict):
-                if delta.get("type") == "input_json_delta":
-                    self.text_disqualified = True
-                elif isinstance(delta.get("text"), str):
-                    self.text_parts.append(delta["text"])
+        return self.text.text
 
     async def feed(self, chunk: bytes) -> bool:
         """Write the frames that ``chunk`` completes; return whether the terminal event arrived."""
@@ -371,7 +362,7 @@ class SSERelay:
                     continue
                 failure = failure or payload_failure(parsed)
                 if not self.text_done and not self.captured_stream:
-                    self.record_text_delta(parsed)
+                    self.text.add(parsed)
             if failure is not None:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
@@ -389,6 +380,7 @@ class SSERelay:
 
 __all__ = [
     "SSERelay",
+    "StreamedText",
     "aggregate_sse_text",
     "chat_completion_chunk_identity_from_payload",
     "frame_for_codex_from_payload",

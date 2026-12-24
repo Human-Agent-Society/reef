@@ -36,7 +36,9 @@ class RemoteExecutors(Mapping[str, type[RemoteExecutor]]):
 
     def __getitem__(self, name: str) -> type[RemoteExecutor]:
         return import_plugin_class(
-            self.references[name], RemoteExecutor, setting="cloud sandbox"  # type: ignore[type-abstract]
+            self.references[name],
+            RemoteExecutor,
+            setting="cloud sandbox",  # type: ignore[type-abstract]
         )
 
 

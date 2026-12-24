@@ -13,7 +13,6 @@ from reef.protocol.records import AgentRecord
 from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples, ReportSet
-from reef.samples.traces import InferenceSamples
 from reef.samples.trajectories import TrajectorySamples
 
 
@@ -190,21 +189,3 @@ def test_a_run_whose_end_condition_waits_no_time_ends_as_its_call_arrives() -> N
     assert [ready.unit.set_ids() for ready in readies] == [("call-1",), ("call-2",)]
     assert [ready.unit.consumed_ids() for ready in readies] == [{"call-1"}, {"call-2"}]
     assert stage.next_due() is None
-
-
-def test_inference_samples_make_one_sample_of_a_call_and_one_of_its_retry() -> None:
-    context = PipelineContext(scenario="math")
-    stage = InferenceSamples.from_config({}, context=context, environ={}).make_stage(context)
-    first = conversation("first", 1)
-    stage.push(first)
-    stage.push(replace(first, agent_record_id="retry", payload={**first.payload, "response": {"output": [turn(9)]}}))
-    stage.push(report("r1", "retry"))
-    readies = stage.take_ready_units()
-    assert [ready.unit.set_ids() for ready in readies] == [("first",), ("retry",)]
-    assert [
-        sample.source_agent_record_ids for ready in readies for _, samples in ready.samples for sample in samples
-    ] == [
-        ("first",),
-        ("retry",),
-    ]
-    assert "r1" in stage.releasable_record_ids()

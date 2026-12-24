@@ -1,9 +1,8 @@
-"""Record consumption, sample production, start-file import, and shutdown methods for ``Trainer``."""
+"""Record consumption, start-file import, and shutdown methods for ``Trainer``."""
 
 from __future__ import annotations
 
 import logging
-import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -13,14 +12,11 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult, committed_jobs
+from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.trajectory.index import RecordLink
-from reef.core.work.samples import ProducedSamples
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import RecordReader
-from reef.samples.service.worker import Selection
-from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import used_record, used_records
@@ -55,7 +51,6 @@ class TrainerDataHost(ABC):
     job_ends_read: int
     memory_store: DataStore | None
     pending_commit: JobDataReservation | PendingTrainingResult | None
-    read_commit_number: int
     skipped_record_ids: set[str]
 
     @property
@@ -79,7 +74,7 @@ class TrainerDataHost(ABC):
 
 
 class TrainerData:
-    """Record paging, sample production, start import, and close lifecycle for ``Trainer``.
+    """Record paging, start import, and close lifecycle for ``Trainer``.
 
     Values: ``trainer`` is the owning trainer (``TrainerDataHost``).
 
@@ -95,7 +90,7 @@ class TrainerData:
         if item.agent_record_id in self.trainer.consumed_record_ids:
             return
         if item.request_type is RequestType.REPORT and self.report_cannot_train(item):
-            # The report ends without samples at the end of the step (``produce_samples``).
+            # The report ends without samples at the end of the step (``TrainingPipeline.settle_ended_records``).
             self.trainer.skipped_record_ids.add(item.agent_record_id)
             return
         if item.request_type not in self.trainer.pipeline.facts.request_types:
@@ -128,99 +123,24 @@ class TrainerData:
         )
         return True
 
-    def produce_samples(
-        self,
-        selection: Selection | None = None,
-        served: ServedArtifacts | None = None,
-    ) -> ProducedSamples:
-        """Read the job ends of this trainer's state, judge the stored samples against ``served``
-        (``TrainingPipeline.mark_stale``; nothing is stale without it), then push every record that arrived since the last
-        call into the pipeline and make samples of the formed record sets, which are judged as they are stored.
-        Return whether the trainer received new input (samples, requests, or a new judgment), whether background
-        work of the pipeline still runs, and when a set that waits for time alone is due, so the record selection comes
-        back. ``selection`` gets the counts so far after each page of records and after the stage runs, and names the
-        task in the samples that the step stores."""
+    def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
+        """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
+        it has not read, and hold the record IDs that they name. ``jobs`` is what the trainer's whole commit history
+        says of its jobs (``committed_jobs``): the pipeline gets the request and the artifact of each job with its
+        end."""
         with self.trainer._lock:
-            if not self.trainer.trains:
-                return ProducedSamples(changed=False, background=False)
-            before_samples = self.trainer._pipeline.stored_sample_count
-            self.read_job_end(JobLoopState.from_dict(self.trainer._state))
-            # Another samples process can have stored the samples of later records since this trainer loaded;
-            # the records that stored samples consumed never form a record set again.
-            newly_consumed, self.trainer._consumed_record_sequence = (
-                self.trainer._pipeline.store.consumed_record_ids_after(
-                    after_sequence=self.trainer._consumed_record_sequence
-                )
-            )
-            self.trainer.consumed_record_ids.update(newly_consumed)
-            before_records = self.trainer._data_offset + self.trainer._used_read
+            if jobs is not None:
+                self.trainer.committed_jobs = jobs
+            for record in records:
+                self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
+                self.trainer.consumed_record_ids.update(record.consumed_ids)
+                self.trainer.committed_record_ids.update(record.consumed_ids)
 
-            def report() -> None:
-                if selection is not None:
-                    selection.progress(
-                        self.trainer._data_offset + self.trainer._used_read - before_records,
-                        self.trainer._pipeline.stored_sample_count - before_samples,
-                    )
-
-            # Each write of the step checks first that the selection's worker still holds it.
-            self.trainer._pipeline.selection = selection
-            try:
-                # The selection judges the stored samples first, so that the samples that this step stores are
-                # judged against the same artifacts when they are stored.
-                judged = self.trainer._pipeline.mark_stale(ServedArtifacts() if served is None else served)
-                self.trainer._pipeline.selection_task = None if selection is None else selection.task_id
-                try:
-                    first_sequence = self.read_records(report)
-                    stored = self.trainer._pipeline.produce()
-                finally:
-                    self.trainer._pipeline.selection_task = None
-                report()
-                self.trainer._pipeline.settle_ended_records(self.trainer.committed_record_ids)
-                self.trainer.skipped_record_ids -= self.trainer.committed_record_ids
-                if self.trainer.skipped_record_ids:
-                    self.trainer._pipeline.check_lease()
-                    self.trainer._pipeline.store.end_records(self.trainer.skipped_record_ids)
-            finally:
-                self.trainer._pipeline.selection = None
-            due = self.trainer._pipeline.next_due()
-            return ProducedSamples(
-                changed=stored or judged,
-                background=self.trainer._pipeline.background_jobs_running(),
-                records_read=self.trainer._data_offset + self.trainer._used_read - before_records,
-                samples_created=self.trainer._pipeline.stored_sample_count - before_samples,
-                due_in_seconds=None if due is None else max(0.0, due - time.monotonic()),
-                record_sequences=None if first_sequence is None else (first_sequence, self.trainer._data_sequence),
-            )
-
-    def read_commits(self, records: Iterable[CommitRecord], loaded_commit_number: int = 0) -> None:
-        """Read the commits of ``records`` after ``read_commit_number``. ``records`` are this trainer's training
-        commits in commit number order, with every one after that number.
-
-        Add what they say of the trainer's jobs to ``committed_jobs``: the pipeline gets the request and the artifact
-        of each job with its end. The trainer was built from the state of the commits up to ``loaded_commit_number``.
-        For each later commit, give the pipeline a job end that it has not read, and hold the record IDs that the
-        commit names. When a step fails, ``committed_jobs`` and ``read_commit_number`` stay as they were, so the next
-        call reads the same commits again. The record selection calls it (``Scenario.produce_samples``)."""
-        with self.trainer._lock:
-            unread = [record for record in records if record.commit_number > self.trainer.read_commit_number]
-            if not unread:
-                return
-            jobs = committed_jobs(unread, self.trainer.committed_jobs)
-            for record in unread:
-                if record.commit_number > loaded_commit_number:
-                    self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}), jobs)
-                    self.trainer.consumed_record_ids.update(record.consumed_ids)
-                    self.trainer.committed_record_ids.update(record.consumed_ids)
-            self.trainer.committed_jobs = jobs
-            self.trainer.read_commit_number = unread[-1].commit_number
-
-    def read_job_end(self, state: JobLoopState, jobs: Mapping[str, CommittedJob] | None = None) -> None:
-        """Give the pipeline ``state``'s last job end unless it has read that end, with what ``jobs`` says of the job;
-        None takes the trainer's ``committed_jobs``. The caller holds the lock."""
+    def read_job_end(self, state: JobLoopState) -> None:
+        """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
         if state.finished_jobs > self.trainer.job_ends_read and state.last_job is not None:
             self.trainer._pipeline.decisions.retry_task_writes()
-            known = self.trainer.committed_jobs if jobs is None else jobs
-            job = known.get(state.last_job.job_id, CommittedJob())
+            job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
             outcome = state.last_job
             # A job can fail before the sampler reports rewards. Its submission still identifies its tasks.
             reported = outcome.metrics.get("rollout_rewards", {})
@@ -230,17 +150,10 @@ class TrainerData:
             self.trainer.job_ends_read = state.finished_jobs
             self.trainer._pipeline.job_ended(outcome, job.request_id, job.artifact_id)
 
-    def read_new_records(self) -> None:
-        """Move the record cursor of a trainer that trains nothing past the new records, which its pipeline ends. The
-        dispatcher calls it when records arrive."""
-        with self.trainer._lock:
-            self.read_records()
-
     def read_records(self, page_read: Callable[[], None] | None = None) -> int | None:
         """Push every record after the record cursor into the pipeline and move the cursor; call ``page_read`` after
-        each page. Return the data sequence of the first record of this scenario that it read, or None. The samples
-        service calls it for a trainer that trains (``produce_samples``); ``read_new_records`` calls it for one that
-        trains nothing. The caller holds the lock."""
+        each page. Return the data sequence of the first record of this scenario that it read, or None. The caller
+        holds the lock."""
         self.read_used_records()
         first: int | None = None
         while True:
