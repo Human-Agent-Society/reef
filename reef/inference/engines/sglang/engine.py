@@ -19,6 +19,7 @@ from reef.inference.engines.process import (
     wait_ready,
 )
 from reef.inference.engines.sglang.config import SGLangSettings
+from reef.inference.engines.sglang.option_types import coerce_option_values, option_field_types
 from reef.inference.engines.sglang.process import launch_engine
 
 logger = logging.getLogger(__name__)
@@ -84,11 +85,16 @@ class ReefSGLangEngine(InferenceEngine):
         else:
             # SGLang 0.5.21 represents ServerArgs as a msgspec Struct, which names its fields itself.
             names = set(ServerArgs.__struct_fields__)
-        if "cuda_graph_backend_prefill" in names and options.get("enable_memory_saver"):
-            options.setdefault("cuda_graph_backend_prefill", "disabled")
-            if options["cuda_graph_backend_prefill"] is None:
-                options["cuda_graph_backend_prefill"] = "disabled"
-        return {key: value for key, value in options.items() if key in names}
+        # Coerce first, so a quoted boolean string ("false") is already False
+        # before the memory-saver check below decides whether to disable the
+        # CUDA graph prefill backend (review).
+        configured = {key: value for key, value in options.items() if key in names}
+        configured = coerce_option_values(configured, option_field_types(ServerArgs), source="SGLang engine options")
+        if "cuda_graph_backend_prefill" in names and configured.get("enable_memory_saver"):
+            configured.setdefault("cuda_graph_backend_prefill", "disabled")
+            if configured["cuda_graph_backend_prefill"] is None:
+                configured["cuda_graph_backend_prefill"] = "disabled"
+        return configured
 
     def _register_to_router(self) -> None:
         self._sync_scheduler_runtime_load_id(self.get_runtime_load_id())

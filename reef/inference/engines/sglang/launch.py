@@ -23,6 +23,7 @@ from reef.inference.engines.process import (
 )
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
+from reef.inference.engines.sglang.option_types import coerce_option_values, option_field_types
 from reef.inference.engines.sglang.process import launch_router
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,11 @@ class SGLangCluster:
 
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
-        options = {key: value for key, value in self.config.router_options.items() if key in names}
+        options = coerce_option_values(
+            {key: value for key, value in self.config.router_options.items() if key in names},
+            option_field_types(RouterArgs),
+            source="SGLang router options",
+        )
         if not self.config.options.get("disable_radix_cache") and self.config.engine_count > 1:
             options.setdefault("policy", "cache_aware")
             options.setdefault("model_path", self.config.model_path)
