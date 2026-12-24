@@ -237,6 +237,24 @@ class ItemSets(ScenarioHolds):
                     found[benchmark].append(item_id)
         return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        """Map each requested benchmark to its current task count using ``set_counts`` in one read-only snapshot."""
+        check_owner(owner)
+        wanted = list(dict.fromkeys(benchmarks))
+        if not wanted:
+            return {}
+        with self.database.transaction(read_only=True) as connection:
+            counts = self.set_counts(connection, owner, "benchmark", wanted)
+        return {benchmark: counts.get(benchmark, 0) for benchmark in benchmarks}
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        """Map each collection name to its distinct task count using ``collection_count`` in one snapshot."""
+        check_owner(owner)
+        if not collections:
+            return {}
+        with self.database.transaction(read_only=True) as connection:
+            return {name: self.collection_count(connection, owner, names) for name, names in collections.items()}
+
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""
         return self.set_counts(connection, owner, kind, [name]).get(name, 0)
@@ -361,11 +379,20 @@ class ItemSets(ScenarioHolds):
             ScenarioHold(scenario, row.kind, row.name, row.split, counts[row.kind].get(row.name, 0)) for row in rows
         )
 
-    def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
+    def holders(self, owner: str, kind: str, names: Sequence[str], *, split: str | None = None) -> tuple[str, ...]:
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})
-        return tuple(sorted({scenario for held in holds.values() for scenario, _ in held}))
+        return tuple(
+            sorted(
+                {
+                    scenario
+                    for held in holds.values()
+                    for scenario, hold_split in held
+                    if split is None or hold_split == split
+                }
+            )
+        )
 
     def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
         check_owner(owner)

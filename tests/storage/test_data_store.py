@@ -3196,3 +3196,157 @@ def test_batched_values_and_in_clauses_handle_large_sqlite_batches(tmp_path):
         assert len(found) == 180
         totals = store.call_totals.read("acme", "s", "e1", [(i, 0) for i in range(1100)])
         assert totals is not None and len(totals) == 180
+
+
+@pytest.mark.unit
+def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        old_trajectories = [
+            NewItem(
+                f"old-{i}",
+                policy_trajectory(f"old-{i}", (1, 2), (1,), (-0.1,), 1.0).trajectory,
+                {"kind": "trajectory", "trajectory_sets": ["ts"]},
+            )
+            for i in range(5)
+        ]
+        store.create("acme", old_trajectories)
+        delete_rows_calls = 0
+        original_delete_rows = store.deleted_items.delete_rows
+
+        def spy_delete_rows(connection, owner, rows):
+            nonlocal delete_rows_calls
+            delete_rows_calls += 1
+            return original_delete_rows(connection, owner, rows)
+
+        monkeypatch.setattr(store.deleted_items, "delete_rows", spy_delete_rows)
+        new_trajectories = [
+            NewItem(
+                f"new-{i}",
+                policy_trajectory(f"new-{i}", (1, 3), (1,), (-0.2,), 1.0).trajectory,
+                {"kind": "trajectory", "trajectory_sets": ["ts"]},
+            )
+            for i in range(5)
+        ]
+        store.replace_trajectories("acme", new_trajectories, [f"old-{i}" for i in range(5)])
+        assert delete_rows_calls == 1
+        assert store.read("acme", "old-0") is None and store.read("acme", "new-4") is not None
+
+        # Non-trajectory previous ID is refused.
+        from reef.storage.scenario.record_items import record_item
+
+        store.create(
+            "acme",
+            [
+                record_item(
+                    AgentRecord.create(
+                        scenario="s",
+                        request_type=RequestType.REPORT,
+                        payload={"score": 1.0},
+                        agent_record_id="rec-keep",
+                    )
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match="non-trajectory"):
+            store.replace_trajectories("acme", [], ["s/rec-keep"])
+
+        # Metadata-only writes/lookups pass content=False.
+        content_flags: list[bool] = []
+        original_rows = store.rows
+
+        def spy_rows(connection, owner, item_ids, *, lock=False, content=True):
+            content_flags.append(content)
+            return original_rows(connection, owner, item_ids, lock=lock, content=content)
+
+        monkeypatch.setattr(store, "rows", spy_rows)
+        store.update("acme", ["new-0"], {"note": "updated"})
+        store.replace_trajectory("acme", "new-0", policy_trajectory("new-0", (1, 4), (1,), (-0.3,), 1.0).trajectory)
+        assert content_flags and all(flag is False for flag in content_flags)
+
+        # delete_many and restore lock call_fill_state only once per batch, and zero-count deletes are batched.
+        eval_items = [
+            NewItem(
+                f"s/e2:{i}:0:1:0",
+                {
+                    "agent_record_id": f"e2:{i}:0:1:0",
+                    "artifact_id": None,
+                    "request_type": "inference",
+                    "payload": {},
+                    "references": [],
+                    "created_at": 1.0,
+                },
+                {
+                    "kind": "record",
+                    "scenarios": {},
+                    "origin": {
+                        "scenario": "s",
+                        "artifact_id": None,
+                        "source": "evaluation",
+                        "run": {"id": "e2", "session": f"{i}:0:1"},
+                        "call": {
+                            "index": 0,
+                            "path": "/v1/chat/completions",
+                            "status": 200,
+                            "started_at": 1.0,
+                            "duration_s": 0.1,
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "finish_reason": "stop",
+                            "tool_calls": 0,
+                        },
+                    },
+                    "evaluation_id": "e2",
+                },
+            )
+            for i in range(4)
+        ]
+        store.create("acme", eval_items)
+        fill_calls = 0
+        original_fill_state = store.call_totals.call_fill_state
+
+        def spy_fill_state(connection, *, lock=False):
+            nonlocal fill_calls
+            fill_calls += 1
+            return original_fill_state(connection, lock=lock)
+
+        monkeypatch.setattr(store.call_totals, "call_fill_state", spy_fill_state)
+        statements: list[str] = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        sqlalchemy.event.listen(store.engine, "before_cursor_execute", capture)
+        try:
+            store.delete_many("acme", [item.item_id for item in eval_items])
+            assert fill_calls == 1
+            zero_deletes = [sql for sql in statements if "DELETE FROM data_evaluation_call_total " in sql]
+            assert len(zero_deletes) == 1
+            assert store.call_totals.read("acme", "s", "e2", [(i, 0) for i in range(4)]) == {}
+
+            fill_calls = 0
+            store.deleted_items.restore("acme", [item.item_id for item in eval_items])
+            assert fill_calls == 1
+            totals = store.call_totals.read("acme", "s", "e2", [(i, 0) for i in range(4)])
+            assert totals is not None and len(totals) == 4
+        finally:
+            sqlalchemy.event.remove(store.engine, "before_cursor_execute", capture)
+
+        # Aggregate counts and split-filtered holders.
+        t1_dir = tmp_path / "t1"
+        t1_dir.mkdir()
+        (t1_dir / "task.toml").write_text("[metadata]\n")
+        (t1_dir / "instruction.md").write_text("hi\n")
+        t2_dir = tmp_path / "t2"
+        t2_dir.mkdir()
+        (t2_dir / "task.toml").write_text("[metadata]\n")
+        (t2_dir / "instruction.md").write_text("hi\n")
+        store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
+        store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
+        assert store.benchmark_counts("acme", ["b1", "b2", "missing"]) == {"b1": 1, "b2": 2, "missing": 0}
+        assert store.collection_task_counts("acme", {"all": ["b1", "b2"], "empty": []}) == {"all": 2, "empty": 0}
+        store.task_collections.write("acme", TaskCollection("col", ("b1",), (), "task"), allow_new_benchmarks=True)
+        store.holds.hold("acme", "s-eval", "collection", "col", "eval")
+        store.holds.hold("acme", "s-train", "collection", "col", "train")
+        assert store.holds.holders("acme", "collection", ["col"]) == ("s-eval", "s-train")
+        assert store.holds.holders("acme", "collection", ["col"], split="train") == ("s-train",)
+        assert store.holds.holders("acme", "collection", ["col"], split="eval") == ("s-eval",)

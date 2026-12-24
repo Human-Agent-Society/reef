@@ -158,11 +158,12 @@ class ItemDeletes(DeletedItems):
                 )
             )
             connection.execute(delete(items).where(*chosen))
-        counted = [
-            metadata[item_id]
+        records = [
+            (int(row["sequence"]), metadata[item_id])
             for item_id, row in rows.items()
-            if metadata[item_id]["kind"] == "record" and self.call_totals.counts_call(connection, int(row["sequence"]))
+            if metadata[item_id]["kind"] == "record"
         ]
+        counted = self.call_totals.counted_metadata(connection, records)
         if counted:
             self.call_totals.add_call_totals(connection, owner, counted, sign=-1)
 
@@ -248,11 +249,8 @@ class ItemDeletes(DeletedItems):
             restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.item_uses.write_uses(connection, owner, restored, holds)
             self.item_sets.insert_sets(connection, owner, restored)
-            counted = [
-                value
-                for sequence, value in restored.values()
-                if value["kind"] == "record" and self.call_totals.counts_call(connection, sequence)
-            ]
+            records = [(sequence, value) for sequence, value in restored.values() if value["kind"] == "record"]
+            counted = self.call_totals.counted_metadata(connection, records)
             self.call_totals.add_call_totals(connection, owner, counted)
         return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
 

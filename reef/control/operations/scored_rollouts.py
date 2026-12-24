@@ -80,6 +80,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             attributes={"title": name, "source": source},
         )
         read = kept = trajectory_count = 0
+        pending: list[NewItem] = []
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
             score = None if result is None else result.score.value
@@ -94,18 +95,20 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 scenario, evaluation_id, item, every_attempt=False, include_records=False
             )
             scored = [trajectory for trajectory in trajectories if trajectory["extra"]["reef"]["evaluation"]["scored"]]
-            store.create(
-                owner,
-                [
-                    NewItem(
-                        f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
-                        trajectory,
-                        {"kind": "trajectory", "trajectory_sets": [written.name]},
-                    )
-                    for conversation, trajectory in enumerate(scored)
-                ],
+            pending.extend(
+                NewItem(
+                    f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}.{conversation}",
+                    trajectory,
+                    {"kind": "trajectory", "trajectory_sets": [written.name]},
+                )
+                for conversation, trajectory in enumerate(scored)
             )
             trajectory_count += len(scored)
+            if len(pending) >= 200:
+                store.create(owner, pending)
+                pending.clear()
+        if pending:
+            store.create(owner, pending)
         self.results[(scenario, owner, run_id)] = {
             "set": written.name,
             "read": read,

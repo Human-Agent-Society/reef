@@ -110,9 +110,7 @@ def sync_touched(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait
     while pending:
         # A sync item that is gone or final has ended.
         pending = {
-            item_id
-            for item_id in pending
-            if (item := queue.read(DATA_SYNC_QUEUE, item_id)) is not None and not item.final
+            item.id for item in queue.read_items(DATA_SYNC_QUEUE, sorted(pending), payload=False) if not item.final
         }
         if not pending or time.monotonic() >= deadline:
             break

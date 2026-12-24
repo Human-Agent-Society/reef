@@ -639,21 +639,41 @@ class ItemRecordStore(RecordStore):
             for item in self.page(scenario, after_sequence, limit, request_type)
         )
 
+    def trajectories(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Resolve oldest-first trajectory call IDs for all stored records in ``agent_record_ids`` in one read."""
+        if scenario != self.scenario or not agent_record_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(agent_record_ids))
+        prefix = f"{scenario}/"
+        visible = [
+            item
+            for item in self.data.read_many(
+                self.owner, [prefix + record_id for record_id in unique_ids], content=False
+            )
+            if item.kind == "record" and scenario in item.scenarios
+        ]
+        if not visible:
+            return {}
+        chains = self.data.record_trajectories(self.owner, [item.item_id for item in visible])
+        resolved: dict[str, tuple[str, ...]] = {}
+        for item in visible:
+            chain = chains.get(item.item_id)
+            if chain is None:
+                continue
+            record_id = item.item_id.removeprefix(prefix)
+            if not chain:
+                resolved[record_id] = (record_id,)
+            else:
+                resolved[record_id] = trajectory_calls(
+                    [(ancestor_id.removeprefix(prefix), entry_count) for ancestor_id, entry_count in chain]
+                )
+        return resolved
+
     def trajectory(self, scenario: str, agent_record_id: str) -> tuple[str, ...]:
         """The record IDs of the trajectory that the record ends, oldest first, from the data store's links
-        (``DataStore.record_links``): one read for each call on its path. A record without a message list is a
-        trajectory of one call; ``()`` for a record that the scenario does not store."""
-        if self.stored(scenario, agent_record_id, content=False) is None:
-            return ()
-        path: list[tuple[str, int]] = []
-        item_id: str | None = f"{scenario}/{agent_record_id}"
-        while item_id is not None:
-            link = self.data.record_links(self.owner, [item_id]).get(item_id)
-            if link is None:
-                break
-            path.append((item_id.removeprefix(f"{scenario}/"), link.entry_count))
-            item_id = link.parent
-        return trajectory_calls(path[::-1]) if path else (agent_record_id,)
+        (``DataStore.record_trajectories``). A record without a message list is a trajectory of one call; ``()`` for a
+        record that the scenario does not store."""
+        return self.trajectories(scenario, [agent_record_id]).get(agent_record_id, ())
 
     def links(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, RecordLink]:
         prefix = f"{scenario}/"

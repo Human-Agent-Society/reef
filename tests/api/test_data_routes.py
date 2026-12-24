@@ -1474,3 +1474,115 @@ def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certifica
     certificates = options["verify"]
     assert isinstance(certificates, ssl.SSLContext)
     assert len(certificates.get_ca_certs()) == 1
+
+
+@pytest.mark.unit
+def test_collections_use_aggregate_counts_and_batched_export_and_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
+    from reef.control.operations.data import sync_touched
+    from reef.control.operations.data_transfer import run_export
+    from reef.core.work.data import DataExportRequest
+    from reef.protocol.records import AgentRecord, RequestType
+    from reef.storage.data.items import NewItem
+    from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.scenario.record_items import record_item
+    from reef.storage.sql.data.store import SQLiteDataStore
+
+    t1_dir = tmp_path / "t1"
+    t1_dir.mkdir()
+    (t1_dir / "task.toml").write_text("[metadata]\n")
+    (t1_dir / "instruction.md").write_text("hi\n")
+    t2_dir = tmp_path / "t2"
+    t2_dir.mkdir()
+    (t2_dir / "task.toml").write_text("[metadata]\n")
+    (t2_dir / "instruction.md").write_text("hi\n")
+
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
+        store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
+        rec1 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 1}, agent_record_id="rec-1"
+            )
+        )
+        rec2 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 2}, agent_record_id="rec-2"
+            )
+        )
+        store.create("acme", [rec1, rec2])
+
+        class FakeQueue:
+            def __init__(self) -> None:
+                self.read_items_calls: list[tuple[str, list[str], bool]] = []
+                self.seq = 0
+                self.states: dict[str, bool] = {}
+
+            def request(self, queue_name, scenario, kind, item_id, payload, **kwargs):
+                self.seq += 1
+                self.states[item_id] = True
+                return SimpleNamespace(id=item_id)
+
+            def read(self, queue_name, item_id):
+                raise AssertionError("sync_touched must use batched read_items()")
+
+            def read_items(self, queue_name, item_ids, *, payload=True):
+                self.read_items_calls.append((queue_name, list(item_ids), payload))
+                return tuple(SimpleNamespace(id=item_id, final=self.states[item_id]) for item_id in item_ids)
+
+        queue = FakeQueue()
+        scenarios = SimpleNamespace(scenario_owner=lambda scenario: "acme", check_use=lambda *args: None)
+        data = SimpleNamespace(require_store=lambda: store, queue=queue, scenarios=scenarios)
+
+        monkeypatch.setattr(
+            store,
+            "benchmark_item_ids",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected benchmark_item_ids call")),
+        )
+        monkeypatch.setattr(
+            store.holds,
+            "of_scenario",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected of_scenario call")),
+        )
+
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        assert add_to_scenario(data, "acme", "col", {"scenario": "s1", "split": "train"})["task_count"] == 2
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        listed = list_collections(data, "acme", counts=True)["collections"]
+        assert (listed[0]["benchmark_count"], listed[0]["task_count"]) == (2, 2)
+        read_out = read_collection(data, "acme", "col")
+        assert read_out["task_count"] == 2
+        assert read_out["benchmark_task_counts"] == [
+            {"benchmark": "b1", "task_count": 1},
+            {"benchmark": "b2", "task_count": 2},
+        ]
+        assert queue.read_items_calls and all(payload is False for _, _, payload in queue.read_items_calls)
+        assert sync_touched(data, "acme", ["s1", "s2"]) is True
+
+        read_many_calls: list[list[str]] = []
+        original_read_many = store.read_many
+
+        def spy_read_many(owner, item_ids, *, content=True):
+            read_many_calls.append(list(item_ids))
+            return original_read_many(owner, item_ids, content=content)
+
+        monkeypatch.setattr(store, "read_many", spy_read_many)
+        monkeypatch.setattr(
+            store, "read", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected store.read call"))
+        )
+        written: list[bytes] = []
+
+        class FakeWriters:
+            def write(self, uri, source):
+                written.append(Path(source).read_bytes())
+
+        export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
+        result = run_export(data, FakeWriters(), export_req)
+        assert result.items == 2
+        assert read_many_calls == [["s/rec-2", "s/rec-1"]]
+        assert written

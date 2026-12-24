@@ -614,9 +614,22 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
-            await asyncio.to_thread(
-                processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
-            )
+            create_calls = 0
+            original_create = store.create
+
+            def counting_create(owner, items):
+                nonlocal create_calls
+                create_calls += 1
+                return original_create(owner, items)
+
+            store.create = counting_create  # type: ignore[method-assign]
+            try:
+                await asyncio.to_thread(
+                    processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
+                )
+            finally:
+                store.create = original_create  # type: ignore[method-assign]
+            assert create_calls == 1
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
             assert everything["trajectory_count"] == 3

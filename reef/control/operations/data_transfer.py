@@ -34,6 +34,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -212,11 +213,13 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
 
     def selected_items() -> Iterator[StoredItem]:
         if request.ids is not None:
-            for item_id in request.ids:
-                item = store.read(owner, item_id)
-                if item is None:
-                    raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-                yield item
+            for batch in batched(request.ids, MAX_QUERY_LIMIT):
+                found = {item.item_id: item for item in store.read_many(owner, list(batch))}
+                for item_id in batch:
+                    item = found.get(item_id)
+                    if item is None:
+                        raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+                    yield item
             return
         if request.set is None:
             exported = ItemFilter(kind=request.kind, scenario=request.scenario)

@@ -310,10 +310,10 @@ class ScenarioHolds(ABC):
         """The holds of ``scenario``, in the order of their kinds and names."""
 
     @abstractmethod
-    def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
-        """The scenarios that hold one of the sets or collections ``names`` of ``kind``, in name order. For
-        ``benchmark``, a scenario also holds each benchmark of the collections that it holds. A write that changes
-        the items of a set wakes them."""
+    def holders(self, owner: str, kind: str, names: Sequence[str], *, split: str | None = None) -> tuple[str, ...]:
+        """The scenarios that hold one of the sets or collections ``names`` of ``kind``, in name order, optionally
+        filtered to ``split``. For ``benchmark``, a scenario also holds each benchmark of the collections that it
+        holds. A write that changes the items of a set wakes them."""
 
     @abstractmethod
     def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
