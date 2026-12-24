@@ -56,7 +56,9 @@ SECRET_NAME = re.compile(r"(?i)(api[_-]?keys?([_-]?env)?|tokens?|secrets?|passwo
 #: prefixes and key blocks that are never legitimate tree content, chosen so
 #: prose about keys (or the tutorial's sk-local placeholder) does not match.
 SECRET_TEXT = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}"
+    # The lookbehind keeps hyphenated words out: a key starts a token, so the ``sk-`` of ``ask-`` or ``task-`` in
+    # prose is not one, while a real key after a space, quote, or start still matches.
+    r"(?:(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
     r"|ghp_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|gho_[A-Za-z0-9]{20,}"
