@@ -12,6 +12,7 @@ that format; no training backend takes part.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -54,6 +55,12 @@ logger = logging.getLogger(__name__)
 STOP_TIMEOUT_S = 600.0
 
 
+#: The least time that the SGLang router gives one request, in seconds. Slime sets the same value for this router.
+ROUTER_REQUEST_TIMEOUT_SECONDS = 14400
+#: How much longer the SGLang router waits for a request than Reef does, in seconds.
+ROUTER_TIMEOUT_MARGIN_SECONDS = 60
+
+
 def serving_engine_config(
     engine: str,
     *,
@@ -66,6 +73,7 @@ def serving_engine_config(
     prefix_sharing: bool,
     executor: str,
     executor_options: Mapping[str, Any],
+    inference_timeout_s: float,
     environ: Mapping[str, str],
 ) -> dict[str, Any]:
     """The input of ``engine``'s inference service for serving engines on one inference component's host.
@@ -74,7 +82,9 @@ def serving_engine_config(
     tensor-parallel engines of ``tensor_parallel_size`` GPUs. ``options`` are
     the engine's native options; Reef adds the ones its serving needs, and
     SGLang's ``router-*`` options configure the router (``router-port`` binds
-    the first one). An
+    the first one). ``inference_timeout_s`` is the positive, finite time in
+    seconds that Reef waits for one call; the router waits longer, so it ends
+    no call that Reef still waits for. An
     ``adapter`` artifact format enables the engine's adapter table, of
     ``adapter_capacity`` adapters. ``prefix_sharing`` selects the retracting
     pause, which clears the prefix cache before each load, so the engines
@@ -108,6 +118,13 @@ def serving_engine_config(
     }
     # A deployment file can quote the port ("23000"), as it quotes the other options; the router takes an int.
     router_port = router_options.pop("port", None)
+    # At this time the router ends a stream, and it sends a call without a stream to an engine again, up to five times
+    # in all. The component reads each call to its end, also after Reef stopped waiting, so this time bounds the
+    # longest generation and not only the longest wait.
+    router_options.setdefault(
+        "request_timeout_secs",
+        max(ROUTER_REQUEST_TIMEOUT_SECONDS, math.ceil(inference_timeout_s) + ROUTER_TIMEOUT_MARGIN_SECONDS),
+    )
     placement.update(router_port=None if router_port is None else int(router_port), router_options=router_options)
     values.update(
         model_path=model_path,
@@ -602,6 +619,7 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
                 prefix_sharing=config["prefix_sharing"],
                 executor=config["executor"],
                 executor_options=config["executor_options"],
+                inference_timeout_s=config["inference_timeout_s"],
                 environ=environ,
             )
             require_no_external_kv_cache(engine, engine_config)
