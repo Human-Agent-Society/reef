@@ -2662,3 +2662,29 @@ def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tm
     assert first
     stream.close()
     assert stream.producer is None
+
+
+def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):
+    url, events, work_dir, _ = component
+    started_service(url)
+    archive = io.BytesIO()
+    payload = b"p" * 9216
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        info = tarfile.TarInfo("weights.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    raw = archive.getvalue()
+    # Add extra trailing zero blocks so extraction finishes before the final HTTP chunks arrive.
+    padded = raw + (b"\x00" * 10240)
+
+    def chunked_body():
+        for offset in range(0, len(padded), 2048):
+            yield padded[offset : offset + 2048]
+
+    answer = RemoteControl(group_url(url), CONTROL_TOKEN).call(
+        "PUT", "weights", upload_stream=chunked_body(), query={"layout": "full"}
+    )
+    assert answer == {"ok": True}
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1

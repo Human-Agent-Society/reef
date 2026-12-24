@@ -243,8 +243,6 @@ class RemoteInferenceWeights:
                 while True:
                     if extract_task.done():
                         extract_task.result()
-                        if item is not None:
-                            raise web.HTTPBadRequest(text="upload ended before stream finished")
                         return
                     space_event.clear()
                     try:
@@ -253,13 +251,13 @@ class RemoteInferenceWeights:
                     except queue.Full:
                         if extract_task.done():
                             extract_task.result()
-                            if item is not None:
-                                raise web.HTTPBadRequest(text="upload ended before stream finished") from None
                             return
                         await space_event.wait()
 
             # Unpack straight from the incoming stream so multi-gigabyte uploads never stage a .tar file on disk.
             extract_task = asyncio.create_task(asyncio.to_thread(run_unpack))
+            # Wake any producer waiting on a full queue after extract_task.done() becomes True.
+            extract_task.add_done_callback(lambda _task: space_event.set())
             failed = False
             try:
                 try:

@@ -495,8 +495,6 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         """Forward vLLM's incremental token events as client frames, then record the exact sample."""
         capture = VLLMStreamCapture()
         decoder = IncrementalTokenDecoder(self._require_tokenizer(), self.tokenizer_lock)
-        pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
-        reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
         path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
 
@@ -510,6 +508,8 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             return self._response_from_capture(call, captured, call.tool_parser)
 
         try:
+            pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
+            reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
             for frame in relay.writer.start():
                 yield frame
             async for native_event in sse_json_events(upstream.chunks):

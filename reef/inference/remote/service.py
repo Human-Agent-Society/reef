@@ -24,6 +24,7 @@ from reef.inference.deployment import InferenceConnection, InferenceResources, I
 from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -36,7 +37,7 @@ def read_upload_chunks(upload: BinaryIO) -> Iterator[bytes]:
         yield chunk
 
 
-class UploadAbortedError(RuntimeError):
+class UploadAbortedError(ReefError):
     """Raised inside the tar producer thread when the HTTP upload stops reading early."""
 
 

@@ -1184,3 +1184,52 @@ def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(
     asyncio.run(run())
     assert call_threads and call_threads.isdisjoint(loop_threads)
     assert decode_threads and decode_threads.isdisjoint(loop_threads)
+
+
+@pytest.mark.unit
+def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[bool] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    async def empty_chunks():
+        if False:
+            yield b""
+
+    async def close_upstream() -> None:
+        closed.append(True)
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=empty_chunks(),
+            close=close_upstream,
+        )
+
+    def blocking_pre_opened(self, prompt_ids):
+        started.set()
+        release.wait(timeout=5.0)
+        return False
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    monkeypatch.setattr(VLLMInferenceHandler, "reasoning_is_pre_opened", blocking_pre_opened)
+
+    async def run() -> None:
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        stream = await backend.inference_stream(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
+        )
+        task = asyncio.create_task(anext(stream.chunks))
+        assert await asyncio.to_thread(started.wait, 5.0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert closed == [True]
