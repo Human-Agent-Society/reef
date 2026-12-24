@@ -402,6 +402,7 @@ jobs:
               "reef-eval",
               "sqlalchemy",
               "tenacity",
+              "tokenizers",
               "tomli-w",
           }
           assert core == expected_core, core
