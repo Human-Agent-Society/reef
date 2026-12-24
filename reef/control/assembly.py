@@ -202,7 +202,8 @@ def assemble_service_workers(
     if services.runs_control:
         if publisher is None:
             raise ValueError("publisher is required when services.runs_control is true")
-        workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes))
+        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
+        workers.add(StoreChangesWatcher(registry, coordination.work_queue, store_changes, round_loop))
         deletions = DeletedScenarioCleanup(
             coordination.work_queue,
             registry,
@@ -222,7 +223,6 @@ def assemble_service_workers(
         workers.add(sweeper)
         if training_manager is not None:
             workers.add(TrainingManagerWorker(training_manager, managed_training))
-        round_loop = RoundLoop(registry, coordination.work_queue, live.recipe_sources, round_activation)
         workers.add(round_loop)
         if data_store is not None:
             workers.add(DataSyncWorker(coordination.work_queue, item_sync, worker_id=instance_id("data-sync")))
