@@ -10,6 +10,7 @@ harness (``is_title_generation_call``). ``verifier_trajectory`` reads a rollout'
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast, overload
@@ -191,45 +192,53 @@ def stored_call_links(calls: StoredCalls, attempt_positions: Sequence[int]) -> d
 
     The store links a failed call too, but a conversation has none. So a ``parent`` here is the nearest ancestor with
     status 200, or None. The links give the same parents as ``TrajectoryIndex`` gives from the bodies. ``None`` when
-    only the bodies tell: the store keeps no links of the attempt, or a call follows a failed call and a call with
-    status 200 between them can be its parent, such as a retry of the failed call's own parent."""
+    only the bodies tell: the store keeps no links of the attempt, or a call follows a failed call and another
+    earlier call with status 200 can be its parent or the call that it replaces, such as a retry of the failed call's
+    own parent."""
     items = [calls.items[position] for position in attempt_positions]
     links = calls.data.record_links(calls.owner, [item.item_id for item in items])
     order = {item.item_id: at for at, item in enumerate(items)}
-    answered = [item.item_id for item in items if evaluation_call_summary(item).status == 200]
-    answered_ids = set(answered)
-    # The first call of each call's tree. A parent is stored before its child.
+    answered = {item.item_id for item in items if evaluation_call_summary(item).status == 200}
+    # The first call of each call's tree, and the ascending entry counts of the answered calls so far of each tree.
     roots: dict[str, str] = {}
-    for item_id in order:
-        if item_id in links:
-            parent = links[item_id].parent
-            roots[item_id] = item_id if parent is None else roots.get(parent, parent)
+    entry_counts: dict[str, list[int]] = {}
+    # Trees by the order of their first calls, without those that a later tree with as few entries follows. So the
+    # entry counts ascend, and the first tree after a call has the fewest entries of all trees after it.
+    tree_orders: list[int] = []
+    tree_entry_counts: list[int] = []
     found: dict[str, RecordLink] = {}
-    for item_id in answered:
+    for item_id in order:
         if item_id not in links:
             continue
+        link = links[item_id]
+        if link.parent is None:
+            while tree_entry_counts and tree_entry_counts[-1] >= link.entry_count:
+                tree_orders.pop()
+                tree_entry_counts.pop()
+            tree_orders.append(order[item_id])
+            tree_entry_counts.append(link.entry_count)
+        root = roots[item_id] = item_id if link.parent is None else roots.get(link.parent, link.parent)
+        if item_id not in answered:
+            continue
         failed = None
-        parent = links[item_id].parent
-        while parent is not None and parent not in answered_ids:
-            failed = parent if parent in links else failed
+        parent = link.parent
+        while parent is not None and parent not in answered:
+            failed = parent
             parent = links[parent].parent if parent in links else None
+        counts = entry_counts.setdefault(root, [])
         if failed is not None:
-            # The failed call took the best parent of its time. A later call can be a better one for this call when it
-            # is as long as that parent or longer. It is in the same tree. Without that parent, it can also be in a tree
-            # that starts after the failed call.
+            # The bodies would link this call to the best answered prefix, which can be another call of its tree with
+            # an entry count from that of ``parent`` to its own.
             shortest = 0 if parent is None else links[parent].entry_count
-            for other in answered:
-                if (
-                    order[failed] < order[other] < order[item_id]
-                    and other in links
-                    and shortest <= links[other].entry_count < links[item_id].entry_count
-                    and (
-                        roots[other] == roots[item_id]
-                        or (parent is None and order.get(roots[other], -1) > order[failed])
-                    )
-                ):
-                    return None
-        found[item_id] = RecordLink(parent, links[item_id].entry_count)
+            candidates = bisect_right(counts, link.entry_count) - bisect_left(counts, shortest)
+            if candidates > (0 if parent is None else 1):
+                return None
+            # A failed first call has no prefix before it, but a shorter prefix can start a tree after it.
+            later = bisect_right(tree_orders, order.get(failed, -1))
+            if parent is None and later < len(tree_orders) and tree_entry_counts[later] <= link.entry_count:
+                return None
+        insort(counts, link.entry_count)
+        found[item_id] = RecordLink(parent, link.entry_count)
     return found or None
 
 

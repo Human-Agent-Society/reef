@@ -314,11 +314,27 @@ def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -
     late = [replace(stopped, summary=replace(stopped.summary, index=0)), chat_call(1, 1, question, "same"), retried[3]]
     # A call of another session between them changes nothing, so no body is read.
     apart = [first, stopped, chat_call(1, 2, other, "hello"), chat_call(1, 3, more, "done")]
-    for calls, groups, reads in ((retried, [[2, 3]], 1), (late, [[1, 2]], 1), (apart, [[0, 3], [2]], None)):
+    # The failed call names a shorter parent than the best one, which the last call follows.
+    longest = [*more, {"role": "assistant", "content": "answer"}, {"role": "user", "content": "last"}]
+    ids = [evaluation_call_id("e1", 2, 0, 1, index, "agent") for index in range(2)]
+    short = chat_call(1, 2, longest, "the engine stopped", status=502)
+    short = replace(short, request={**short.request, "metadata": {"parent": ids[0]}})
+    named_short = [first, chat_call(1, 1, more, "answer"), short, chat_call(1, 3, longest, "done")]
+    # The last call names the failed call, but replaces an answered call with the same request.
+    again = chat_call(1, 3, more, "done")
+    again = replace(again, request={**again.request, "metadata": {"parent": ids[1]}})
+    named_failed = [first, stopped, chat_call(1, 2, more, "done"), again]
+    for calls, groups, reads_bodies in (
+        (retried, [[2, 3]], True),
+        (late, [[1, 2]], True),
+        (named_short, [[0, 1, 3]], True),
+        (named_failed, [[0, 3]], True),
+        (apart, [[0, 3], [2]], False),
+    ):
         stored = store_calls(calls)
         assert conversation_positions("s", "e1", calls) == {1: groups}
         assert conversation_positions("s", "e1", stored) == {1: groups}
-        assert (stored.data.reads > 0) == (reads is not None)
+        assert (stored.data.reads > 0) == reads_bodies
 
 
 @pytest.mark.unit
