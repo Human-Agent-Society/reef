@@ -10,6 +10,7 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
+from reef.core.closing import CloseErrors
 from reef.execution.executor.base import (
     ExecutorFuture,
     ExecutorLaunch,
@@ -48,14 +49,6 @@ def shutdown_worker(worker: Any) -> None:
     shutdown = getattr(worker, "shutdown", None)
     if shutdown is not None:
         shutdown()
-
-
-def _shutdown_error(worker: Any) -> Exception | None:
-    try:
-        shutdown_worker(worker)
-    except Exception as exc:
-        return exc
-    return None
 
 
 class UniProcExecutor(SubmittingExecutor):
@@ -137,6 +130,7 @@ class UniProcExecutor(SubmittingExecutor):
             pool.shutdown(wait=True, cancel_futures=True)
         if not self._owned:
             return
-        errors = [error for worker in self._workers if (error := _shutdown_error(worker)) is not None]
-        if errors:
-            raise errors[0]
+        errors = CloseErrors()
+        for worker in self._workers:
+            errors.attempt(shutdown_worker, worker)
+        errors.raise_first()

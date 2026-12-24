@@ -208,7 +208,7 @@ def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
 
     runtime = FailingAdmission()
     errors = close_runtimes((), LiveObjects(runtime=runtime).runtime_lifecycle)
-    assert [str(error) for error in errors] == ["admission close failed"]
+    assert [str(error) for error in errors.errors] == ["admission close failed"]
     assert runtime.shut_down
 
 

@@ -38,6 +38,7 @@ from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
+from reef.core.closing import CloseErrors
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
@@ -440,17 +441,16 @@ def build_dispatcher(
                 dispatcher.close()
         else:
             # The data store first: the scenario storage closes the task file store that it shares.
+            errors = CloseErrors()
             if data_store is not None:
-                with suppress(Exception):
-                    data_store.close()
+                errors.attempt(data_store.close)
             if scenario_storage is not None:
-                with suppress(Exception):
-                    scenario_storage.close()
-            close_runtimes(live.job_components(), live.runtime_lifecycle)
+                errors.attempt(scenario_storage.close)
+            errors.extend(close_runtimes(live.job_components(), live.runtime_lifecycle))
             if experiment_tracker is not None:
-                with suppress(Exception):
-                    experiment_tracker.close()
-            coordination.close()
+                errors.attempt(experiment_tracker.close)
+            errors.attempt(coordination.close)
+            errors.log()
         raise
 
 

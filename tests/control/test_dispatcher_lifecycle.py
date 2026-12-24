@@ -280,6 +280,30 @@ def test_dispatcher_thread_start_failure_cleans_up_without_joining_unstarted_thr
 
 
 @pytest.mark.unit
+def test_dispatcher_close_runs_the_later_steps_after_the_experiment_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    closed: list[str] = []
+    close_reports = dispatcher.lifecycle.registry.experiment_reports.close
+    close_coordination = dispatcher.coordination.close
+
+    def fail_after_close() -> None:
+        close_reports()
+        raise RuntimeError("the reports did not close")
+
+    def record_close() -> None:
+        close_coordination()
+        closed.append("coordination")
+
+    monkeypatch.setattr(dispatcher.lifecycle.registry.experiment_reports, "close", fail_after_close)
+    monkeypatch.setattr(dispatcher.coordination, "close", record_close)
+    with pytest.raises(RuntimeError, match="the reports did not close"):
+        dispatcher.close()
+    assert closed == ["coordination"]
+
+
+@pytest.mark.unit
 def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     assert dispatcher.lifecycle.publisher is not None
