@@ -297,7 +297,6 @@ ROUTES = MappingProxyType(
             "POST",
             "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:chat/completions}/{attempt:attempt}",
             access="use",
-            credentials=CLIENT_ROUTE,
         ),
         "inference.post_artifact_evaluation_attempt": PublicRoute(
             "POST",

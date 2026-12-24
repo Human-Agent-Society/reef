@@ -997,9 +997,7 @@
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt",
     "access": "use",
-    "credentials": [
-      "client_token"
-    ]
+    "credentials": []
   },
   {
     "operation": "inference.post_artifact_evaluation_attempt",

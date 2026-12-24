@@ -17,13 +17,16 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.config.settings import ServiceSettings
+from reef.core.errors import ScenarioNotFoundError, ServiceUnavailableError
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
 from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import KnownScenarios
 from reef.inference.connections import ProviderConnections
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
@@ -43,16 +46,28 @@ ROUTER_CHECK_INTERVAL_SECONDS = 5.0
 class ReplicaRecords(RoutedRecords):
     """The Scenarios and records of an inference replica, which reads ``cache`` and appends to ``storage``.
 
-    The replica creates no Scenario, as for its ordinary records. ``operations`` measures the replica's routed requests
-    over all Scenarios.
+    The replica registers no Scenario, as for its ordinary records. ``scenarios`` tells which Scenarios are registered:
+    a manifest can name one that is not, or that was deleted. ``operations`` measures the replica's routed requests over
+    all Scenarios.
     """
 
-    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage) -> None:
+    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage, scenarios: KnownScenarios) -> None:
         self.cache = cache
         self.storage = storage
+        self.scenarios = scenarios
         self.operations = OperationMetrics(("serve/request",))
 
     def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
+        # The append of a record opens the storage of any name, so a request that must create nothing stops here,
+        # before its provider call.
+        if not create:
+            try:
+                known = self.scenarios.has(name)
+            except (ReefError, OSError) as exc:
+                logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
+                raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
+            if not known:
+                raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(self.operations, self.cache.serving_config(name))
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:

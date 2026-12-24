@@ -103,6 +103,8 @@ A client token names one scenario and the time at which it expires. It opens the
 - **Records.** Reef records each call. A call with ``x-reef-rollout`` or ``x-reef-client-records-cut`` returns 403. The
   token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
   need separate scenarios.
+- **Bound calls.** The call with a binding, ``.../v1/chat/completions/attempt``, needs a service token, as the read of
+  the binding does.
 - **Creation.** The token never creates a scenario: a report to a scenario that does not exist returns 404.
 - **End.** An expired token returns 401 ``the client token expired``. To end a token earlier, remove the service token
   that signed it from ``reef.tokens`` (`Give a client a token

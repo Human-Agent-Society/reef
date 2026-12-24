@@ -28,7 +28,6 @@ CLIENT_OPERATIONS = frozenset(
     {
         "inference.get_startup_status",
         "inference.post_artifact",
-        "inference.post_artifact_attempt",
         "inference.post_chat_completions",
         "inference.post_count_tokens",
         "inference.post_messages",
@@ -61,8 +60,10 @@ def every_route_app() -> web.Application:
         return web.json_response({"client": name, "service": holds_service_token(request)})
 
     app = service_application("secret")
-    for operation in ROUTES.keys() - {"service.get_health"}:
-        add_public_route(app, operation, credential)
+    # In the order of the table: the route of a bound call comes before the wider route of an artifact.
+    for operation in ROUTES:
+        if operation != "service.get_health":
+            add_public_route(app, operation, credential)
     # A route outside the table, as a plugin could add one.
     app.router.add_post("/v1/other", credential)
     return app
