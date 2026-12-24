@@ -27,11 +27,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.inference.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.inference.types import (
     REQUEST_SESSION_KEY,
     EngineAnswerError,

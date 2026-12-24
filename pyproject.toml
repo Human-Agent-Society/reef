@@ -37,7 +37,7 @@ dependencies = [
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.
-    "tokenizers>=0.21",  # The prompt encoder of the token-native chat handlers (reef.inference.prompt_encoding).
+    "tokenizers>=0.21",  # The prompt encoder of the token-native chat handlers (reef.core.prompt_encoding).
     "tomli-w",
 ]
 
