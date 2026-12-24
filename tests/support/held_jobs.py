@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
 from tests.support.runtime_stubs import StubTrainingComponent
 
@@ -34,9 +33,6 @@ class HeldComponent(StubTrainingComponent):
         super().__init__(checkpoint_root, shares_scenarios=True)
         self.rewards_by_name = rewards_by_name
         self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id in self.statuses:

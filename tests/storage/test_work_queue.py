@@ -2764,6 +2764,41 @@ def test_a_backlog_follows_the_serial_order_the_time_and_the_lease(open_coordina
     assert queue.backlog("jobs", now=100).ready == 1
 
 
+def test_the_postgres_backlog_view_gives_the_backlog_of_each_queue_at_the_database_s_time(postgres_config) -> None:
+    url, schema = postgres_config
+    choices = random.Random(7)
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
+        queue = SQLWorkQueue(database)
+        with database.read() as connection:
+            now = float(connection.exec_driver_sql("SELECT extract(epoch FROM clock_timestamp())").scalar_one())
+        for number in range(60):
+            name = choices.choice(["jobs", "other"])
+            serial_key = choices.choice([None, "serial-1", "serial-2"])
+            available_at = choices.choice([now - 5, now - 90, now + 3600])
+            queue.append(NewWork(name, f"item-{number}", "math", "job", {}, serial_key, available_at), now=now - 100)
+        for _ in range(4):
+            assert queue.take("jobs", "w", ["job"], now=now) is not None
+        # An ended item, alone in its queue, gives no row.
+        queue.append(NewWork("ended", "item", "math", "job", {}), now=now)
+        assert queue.take("ended", "w", ["job"], now=now) is not None
+        queue.finish("ended", "item", "w", {}, now=now)
+        with database.read() as connection:
+            query = f"SELECT * FROM {schema}.reef_queue_backlog_v1 ORDER BY queue"
+            rows = connection.exec_driver_sql(query).mappings().all()
+            # Another service starts while this reader's transaction is open, and does not wait for it.
+            limited = sqlalchemy.make_url(url).update_query_dict({"options": "-c lock_timeout=2000"})
+            limited_url = limited.render_as_string(hide_password=False)
+            with closing(PostgresCoordinationDatabase(limited_url, schema=schema)):
+                pass
+        assert [row["queue"] for row in rows] == ["jobs", "other"]
+        for row in rows:
+            expected = queue.backlog(row["queue"], now=now)
+            assert expected.ready and expected.waiting
+            assert (row["ready"], row["waiting"], row["held"]) == (expected.ready, expected.waiting, expected.held)
+            assert expected.oldest_ready_age_seconds is not None
+            assert row["oldest_ready_age_seconds"] == pytest.approx(expected.oldest_ready_age_seconds, abs=30)
+
+
 def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
     with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database)

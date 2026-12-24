@@ -379,7 +379,7 @@ class JobQueueComponent(TrainingComponent):
         raise InternalError("the training service checks a job; control asks it in submit")
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        raise InternalError("the training service checks the recipe's task jobs when it starts")
+        raise InternalError("the training service checks the parameters of a task job in check_job")
 
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """The progress that the training worker last wrote into the job's item, or None."""

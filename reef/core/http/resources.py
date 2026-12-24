@@ -168,7 +168,7 @@ ROOT = "/internal/v1"
 RESOURCE_READS = ("read", "read-logs", "read-progress", "read-results")
 
 
-READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
+READS = ("read-batch", "changes", "search", "counts", "backlog", "prefix-state-counts", "page")
 
 
 def operations() -> Iterator[tuple[Route, str, str]]:

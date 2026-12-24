@@ -262,11 +262,9 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
     ``algorithm_backend``, and a backend whose ``algorithm_backend`` is None runs only built-in names. The
     ``objective`` of each job, from the recipe's algorithm or from its ``job_parameters``, must be a name of the facts'
     ``builtin_algorithms``, or a ``package.module:Name`` reference, which the backend imports when it checks the job
-    (``check_objective_name``). Facts that state no names (None) check each job's objective when they admit the job. A weight recipe whose jobs are task jobs (``WeightTrainingRecipe.trains_task_jobs``)
-    needs a training component that takes the recipe's task parameters (``TrainingComponent.check_task_jobs``); a
-    process that holds the facts and no component runs no job and leaves that check to the training service, which
-    holds the component.
-    Raise ``RecipeConfigError`` otherwise.
+    (``check_objective_name``). Facts that state no names (None) check each job's objective when they admit the job.
+    Raise ``RecipeConfigError`` otherwise. The training service checks the parameters of each task job
+    (``TrainingComponent.check_job``).
     """
     for _, one in component_recipes(recipe):
         if not isinstance(one, WeightTrainingRecipe):
@@ -288,14 +286,6 @@ def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
             raise RecipeConfigError(
                 f"{type(one).__name__} cannot train on the {facts.name} training backend: {exc}"
             ) from exc
-        if live.training_component is not None and one.trains_task_jobs:
-            try:
-                live.training_component.check_task_jobs(parameters["task"])
-            except ValueError as exc:
-                raise RecipeConfigError(
-                    f"{type(one).__name__} trains task jobs, whose recipe.config.job_parameters name the "
-                    f"objective, the rollouts of each task and the agent that runs them: {exc}"
-                ) from exc
 
 
 def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> None:
