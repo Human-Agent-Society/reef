@@ -1,6 +1,6 @@
 """The events that control gives a recipe, one scenario at a time and in order.
 
-Each event is a frozen value with a JSON form (``to_json``, ``event_from_json``), so that a recipe in its own process
+Each event is a frozen value with a JSON form (``to_json``), so that a recipe in its own process
 reads the same events as a recipe in control's process.
 """
 
@@ -9,11 +9,10 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from reef.core.activation import ArtifactEvaluated, ArtifactMade, MadeArtifact
-from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.activation import ArtifactEvaluated, ArtifactMade
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import MadeSet, SetToMake
@@ -26,8 +25,7 @@ class RecipeEvent(ABC):
     """One event of a scenario that control gives its recipe.
 
     Values: a subclass is a frozen dataclass whose ``kind`` names it in JSON. Operations: ``to_json`` gives a JSON
-    object with ``kind`` and the fields; ``event_from_json`` reads it back, so that
-    ``event_from_json(event.to_json()) == event``. Purpose: control makes the events; a recipe handles each in turn
+    object with ``kind`` and the fields. Purpose: control makes the events; a recipe handles each in turn
     (``RecipeAlgorithm.handle``).
     """
 
@@ -219,7 +217,7 @@ class JobSlotFree(RecipeEvent):
 
 @dataclass(frozen=True)
 class CallFinished(RecipeEvent):
-    """A call that the recipe asked control to make finished (``CallModel``, ``GenerateTasks``).
+    """A call that the recipe asked control to make finished (``GenerateTasks``).
 
     Values: ``call_id`` is the non-empty ID that the recipe gave the call. Exactly one of ``result``, a JSON object,
     and ``error``, a non-empty message, is not None. A training failure after acceptance can carry the
@@ -261,28 +259,6 @@ class CallFinished(RecipeEvent):
 
 
 @dataclass(frozen=True)
-class CommandGiven(RecipeEvent):
-    """A client gave the recipe a command, such as a retry of a step that the recipe waits on.
-
-    Values: ``command`` is one of the recipe's own command names (``RecipeFacts.commands``). ``arguments`` is the
-    JSON object that the client sent with it; the recipe defines its keys, and control does not read them.
-    """
-
-    kind: ClassVar[str] = "command"
-    command: str
-    arguments: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.command, str) or not self.command:
-            raise ValueError("command is a non-empty string")
-        if not isinstance(self.arguments, Mapping):
-            raise ValueError("arguments is a JSON object")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {"command": self.command, "arguments": dict(self.arguments)}
-
-
-@dataclass(frozen=True)
 class SamplesMade(RecipeEvent):
     """The samples service made the samples of record sets that the recipe asked for (``RequestSamples``).
 
@@ -308,66 +284,3 @@ class SamplesMade(RecipeEvent):
 
 #: What a recipe can be told: an event of this module, or an event of an artifact (``reef.core.activation``).
 type ScenarioEvent = RecipeEvent | ArtifactMade | ArtifactEvaluated
-
-
-def event_from_json(value: Mapping[str, Any]) -> ScenarioEvent:
-    """The event that ``to_json`` of a ``ScenarioEvent`` wrote as ``value``.
-
-    Raise ``ValueError`` for an unknown ``kind``, and ``KeyError``, ``TypeError`` or ``ValueError`` for malformed fields.
-    """
-    kind = value["kind"]
-    if kind == RecordArrived.kind:
-        link = value["link"]
-        return RecordArrived(
-            AgentRecord.from_json(value["record"]),
-            value["replay"],
-            None if link is None else RecordLink(link["parent"], link["entry_count"]),
-        )
-    if kind == TimePassed.kind:
-        return TimePassed(value["now"])
-    if kind == SampleServiceStarted.kind:
-        return SampleServiceStarted()
-    if kind == TrainingModeChanged.kind:
-        return TrainingModeChanged(value["training_mode"])
-    if kind == ServedChanged.kind:
-        return ServedChanged(ServedArtifacts.from_json(value["served"]))
-    if kind == JobEnded.kind:
-        return JobEnded(
-            value["job_id"],
-            JobOutcome.from_dict(value["outcome"]),
-            value["request_id"],
-            value["artifact_id"],
-            recipe_call_id=value.get("recipe_call_id"),
-        )
-    if kind == ArtifactMade.kind:
-        return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]), value.get("request_id"))
-    if kind == ArtifactEvaluated.kind:
-        return ArtifactEvaluated(
-            value["artifact_id"],
-            PolicyEvaluation.from_json(value["evaluation"]),
-            value.get("mean_score"),
-            value.get("request_id"),
-            value.get("source_uri"),
-        )
-    if kind == TrainingRequested.kind:
-        return TrainingRequested(TrainingRequest.from_json(value["request"], request_id=value["request_id"]))
-    if kind == RecordsConsumed.kind:
-        return RecordsConsumed(tuple(value["record_ids"]))
-    if kind == JobSlotFree.kind:
-        return JobSlotFree(value["data_id"], value["sample_count"])
-    if kind == SamplesMade.kind:
-        return SamplesMade(
-            tuple(SetToMake.from_json(entry) for entry in value["sets"]),
-            tuple(MadeSet.from_json(entry) for entry in value["made"]),
-        )
-    if kind == CommandGiven.kind:
-        return CommandGiven(value["command"], dict(value["arguments"]))
-    if kind == CallFinished.kind:
-        return CallFinished(
-            value["call_id"],
-            value["result"],
-            value["error"],
-            request_id=value.get("request_id"),
-            cancelled_id=value.get("cancelled_id"),
-        )
-    raise ValueError(f"unknown recipe event kind {kind!r}")

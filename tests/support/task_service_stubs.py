@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -26,8 +27,19 @@ from reef.samples.generator.client import (
     TaskNameConflictError,
     WrittenTask,
 )
-from reef.samples.generator.harbor import content_hash
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+
+
+def content_hash(task: HarborTask) -> str:
+    """Sixteen hex digits over the task's files, without task.toml or the hint, for deduplication."""
+    digest = hashlib.sha256()
+    for path in sorted(task.files):
+        if path == "solution/hint.txt":
+            continue
+        content = task.files[path]
+        digest.update(f"\0{path}\0".encode())
+        digest.update(content.encode("utf-8") if isinstance(content, str) else content)
+    return digest.hexdigest()[:16]
 
 
 def staged_digest(path: Path) -> str | None:

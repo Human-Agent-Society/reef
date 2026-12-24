@@ -1,38 +1,25 @@
-"""Harness evolution's job data: trace batching, and offline runs of the imported train tasks.
+"""Harness evolution's job data: trace batching.
 
 The trace pipeline pairs reports with their inference records and batches
 every valid scored trace; the evolution backend (``HarnessBackend``)
 consumes the batch. The stages are built from a ``pipeline`` section, as a
-deployment configures them, rather than through any Recipe wrapper.
-``TrainTaskJobData`` also takes the scenario's imported train tasks from the
-sample store into the buffer, for offline steps.
+deployment configures them.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import pytest
-from tests.support.harbor_tasks import task_for
-from tests.support.harness_stages import harness_stages
-from tests.support.samples import open_sample_store
+from tests.support.harness_stages import InferenceSamples, harness_stages
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.core.snapshot import SnapshotRef
-from reef.core.tasks.harbor import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
-from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.samples.traces import InferenceSamples
-from reef.storage.data.items import NewItem
-from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.samples import SampleStore, consumed_sample_id
-from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
+from reef.train.jobs.traces import TraceJobData
 
 
 def _inference(agent_record_id: str, payload: dict) -> AgentRecord:
@@ -72,11 +59,10 @@ def test_the_default_stages_train_reports_and_the_inference_stages_train_records
     assert recorded.facts.buffer_size == 2, "the buffer takes one job's data"
 
 
-@pytest.mark.parametrize("stage", [TraceJobData, TrainTaskJobData])
-def test_a_trace_job_takes_one_sample_unless_job_samples_is_set(stage: type[TraceJobData]) -> None:
-    defaulted = stage(PipelineContext("s"), None, None)
+def test_a_trace_job_takes_one_sample_unless_job_samples_is_set() -> None:
+    defaulted = TraceJobData(PipelineContext("s"), None, None)
     assert (defaulted.job_samples, defaulted.buffer_size) == (1, 1), "each trace starts a step"
-    configured = stage(PipelineContext("s"), 6, 3)
+    configured = TraceJobData(PipelineContext("s"), 6, 3)
     assert (configured.job_samples, configured.buffer_size) == (3, 6)
 
 
@@ -207,114 +193,3 @@ def test_record_driven_processor_overflow_stays_pending_for_the_next_batch() -> 
     assert not processor.ready(2)
     processor.push(_inference("inf-3", {"messages": []}))
     assert [source_record_id(s) for s in processor.build_job_data(2).samples] == ["inf-2", "inf-3"]
-
-
-def add_tasks(samples: SampleStore, root: Path, split: str, *names: str) -> None:
-    """Import one Harbor task per name into ``split`` of the scenario, each with its own files."""
-    metadata = {"kind": "task", "scenarios": {samples.scenario: split}}
-    tasks = [
-        NewItem(name, write_harbor_task(task_for(name, "record-1", 9000 + sum(name.encode())), root / split), metadata)
-        for name in names
-    ]
-    samples.data.create(samples.owner, tasks)
-
-
-def offline_pipeline(samples: SampleStore, *, job_samples: int, buffer_size: int | None = None) -> TrainingPipeline:
-    """An offline pipeline of the scenario whose samples are ``samples``, in ``auto``."""
-    trainer_samples = samples.for_trainer("")
-    context = PipelineContext("offline", sample_listing=trainer_samples.store)
-    return TrainingPipeline(
-        context,
-        jobs=TrainTaskJobData(context, buffer_size, job_samples),
-        stores=PipelineStores(samples=trainer_samples),
-    )
-
-
-def task_names(data: JobData) -> list[str]:
-    """The names of the imported tasks in ``data``, in job order."""
-    return [sample.metadata["task"]["name"] for sample in data.samples if isinstance(sample, TaskSample)]
-
-
-def test_imported_train_tasks_reach_the_job_data_through_the_buffer_and_each_trains_once(tmp_path: Path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "offline")
-    add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-b", "task-c")
-    add_tasks(samples, tmp_path / "tasks", "eval", "held-out")
-    pipeline = offline_pipeline(samples, job_samples=2)
-    assert pipeline.facts.accepts_imported_tasks and not TraceJobData.accepts_imported_tasks
-
-    data = pipeline.build_job_data(2)
-    assert task_names(data) == ["task-a", "task-b"]
-    assert all(sample.task_path.is_dir() for sample in data.samples if isinstance(sample, TaskSample))
-    assert pipeline.job_data.acknowledge(data.data_id) == {consumed_sample_id("task-a"), consumed_sample_id("task-b")}
-    # One train task is left; an eval task never trains, since an evaluation runs it.
-    assert not pipeline.ready(2)
-
-    # A later upload joins the buffer; a task uploaded again with the same files does not train again.
-    add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-d")
-    data = pipeline.build_job_data(2)
-    assert task_names(data) == ["task-c", "task-d"]
-    pipeline.job_data.acknowledge(data.data_id)
-    assert not pipeline.ready(1)
-    pipeline.close()
-    session.close()
-
-
-def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "s")
-    trainer_samples = samples.for_trainer("")
-    context = PipelineContext("s", sample_listing=trainer_samples.store)
-    pipeline = TrainingPipeline(
-        context,
-        samples=ReportSamples(context),
-        jobs=TrainTaskJobData(context, 4, 1),
-        stores=PipelineStores(samples=trainer_samples),
-    )
-    pipeline.push(_inference("inf-1", {"messages": []}))
-    pipeline.push(_report("rep-1", 0.0, ["inf-1"]))
-    add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-b")
-
-    # The buffer takes up to four samples, but the trace came first, so its job holds the trace alone.
-    traces = pipeline.build_job_data(1)
-    assert [source_record_id(sample) for sample in traces.samples] == ["inf-1"]
-    pipeline.job_data.acknowledge(traces.data_id)
-    tasks = pipeline.build_job_data(1)
-    assert task_names(tasks) == ["task-a", "task-b"]
-    pipeline.close()
-    session.close()
-
-
-def test_a_restart_reads_the_store_back_and_trains_the_tasks_that_no_durable_commit_trained(tmp_path: Path) -> None:
-    session, samples = open_sample_store(tmp_path / "records", "offline")
-    add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-b", "task-c")
-    first = offline_pipeline(samples, job_samples=1)
-    durable = first.build_job_data(1)
-    session.append_commit(
-        expected_commit_number=0,
-        commit=CommitRecord(
-            scenario="offline",
-            commit_number=1,
-            snapshot=SnapshotRef("snapshot:1", "base"),
-            checkpoint=True,
-            algorithm_state={},
-            high_water_sequence=0,
-            high_water_offset=0,
-            consumed_ids=first.job_data.acknowledge(durable.data_id),
-        ),
-    )
-    # The second step's commit never becomes durable.
-    lost = first.build_job_data(1)
-    first.job_data.acknowledge(lost.data_id)
-    first.close()
-
-    (trained,) = samples.read(("task-a",))
-    assert task_names(durable) == ["task-a"] and trained.train_count("") == 1
-    restarted = offline_pipeline(samples, job_samples=1)
-    rest = []
-    while restarted.ready(1):
-        data = restarted.build_job_data(1)
-        rest.append(task_names(data))
-        restarted.job_data.acknowledge(data.data_id)
-    # The step whose commit never became durable trains its task again.
-    assert rest == [task_names(lost), ["task-c"]] == [["task-b"], ["task-c"]]
-    restarted.close()
-    session.close()

@@ -21,7 +21,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.data.worker import DataWorker
 from reef.deploy.server.startup import data_jobs
@@ -97,12 +96,10 @@ def dispatcher_for(
     live: LiveObjects | None = None,
     *,
     keeps_history: bool = True,
-    recipes: RecipeLoader | None = None,
 ) -> Dispatcher:
     """A dispatcher with a data store, as deployment assembly builds it; the scenario storage owns the task files.
     ``live`` holds the runtime and the job components; the dispatcher gets it with the data store. ``upload_live``
-    makes one that trains on requests. The default is no object. A job starts from a training request. ``recipes``
-    are the older recipes of the scenarios, None in a test of behavior that stays.
+    makes one that trains on requests. The default is no object. A job starts from a training request.
 
     ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own. Without
     ``keeps_history``, the scenario storage is in memory, and keeps no commit history.
@@ -116,7 +113,6 @@ def dispatcher_for(
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=storage,
         coordination=coordination,
-        recipes=recipes,
     ).start()
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(

@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
+from tests.support.generated_task_jobs import GeneratedTaskJobData
 from tests.support.harbor_tasks import task_for
 from tests.support.sample_entries import request_entries
 from tests.support.samples import open_sample_store
@@ -43,7 +44,6 @@ from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.jobs.base import JobsSettings
-from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 
@@ -288,7 +288,8 @@ def task_stage(pipeline: TrainingPipeline) -> GeneratedTaskStage:
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
     if p.context.training_mode == "auto":
-        entries = p.sample_reads.auto_entries()
+        selected = p.sample_reads.auto_sample_ids()
+        entries = [(stored, stored.sample) for stored in p.store.read(selected)] if selected else []
     else:
         request = p.sample_reads.next_request()
         entries = () if request is None else request_entries(p.sample_reads, request)

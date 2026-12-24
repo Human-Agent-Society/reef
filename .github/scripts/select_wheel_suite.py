@@ -41,7 +41,7 @@ FILE_ACCESS = re.compile(
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__|__path__|__spec__"
     r"|getsourcefile|getfile"
 )
-#: A reference to a class by its module, such as ``reef.plugins.samples:SFTSamples``.
+#: A reference to a class by its module, such as ``reef.plugins.activation:AlwaysActivate``.
 CLASS_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+:[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})

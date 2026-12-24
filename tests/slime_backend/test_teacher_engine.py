@@ -409,7 +409,7 @@ def test_unsupported_training_backend_rejects_teacher():
 def test_provider_recipe_rejects_teacher():
     from reef.deploy.inference import assemble_provider_processes
 
-    with pytest.raises(DeployConfigError, match="weight-training recipe"):
+    with pytest.raises(DeployConfigError, match=r"set training\.backend"):
         assemble_provider_processes({"reef": {"teacher_model_path": "teacher"}})
 
 

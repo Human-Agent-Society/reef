@@ -64,7 +64,7 @@ class ScenarioCleanupResult(Message):
 #: A cleanup item: its payload is ``{}``, because the item's scenario names the deleted scenario.
 SCENARIO_DELETE_KIND_CONTRACT = WorkKind(
     DELETE_KIND,
-    "Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training and samples "
+    "Remove what Reef keeps of the item's scenario once its delete marked it, and ask the training "
     "services to remove what they keep.",
     EmptyMessage,
     ScenarioCleanupResult,

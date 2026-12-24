@@ -20,17 +20,11 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.messages import EmptyMessage
-from reef.core.work.samples import (
-    GENERATE_TASKS_KIND,
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-)
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
-from reef.samples.service.worker import request_selection
 from reef.storage.coordination.work_leases import LeaseExtender
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
@@ -43,7 +37,7 @@ ANSWER_POLL_SECONDS = 0.05
 
 
 class AnswerPendingError(ReefError):
-    """A selection or an archive item of a deleted scenario has not ended within the cleanup's wait: the cleanup
+    """An archive item of a deleted scenario has not ended within the cleanup's wait: the cleanup
     item waits for the next sweep."""
 
 
@@ -63,8 +57,8 @@ class DeletedScenarioFollower(IntervalWorker):
     ``dropped_local_scenarios`` says that the first round since ``start`` dropped the deleted scenarios that this
     process keeps something of.
 
-    Purpose: the dispatcher of a process that does not run control runs one: the samples, evaluation, data or
-    harness service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
+    Purpose: the dispatcher of a process that does not run control runs one: the evaluation, data or harness
+    service. Inference and training build no dispatcher and run none. Each cleanup item names a scenario that a delete marked, or tried to mark. The follower closes
     the scenario's loaded instance and drops its backend, its clone and its cached snapshots
     (``ScenarioRegistry.drop_deleted``), which does nothing for a scenario that is not marked. When it starts, it
     first drops every deleted scenario that this process keeps something of
@@ -108,8 +102,8 @@ class DeletedScenarioCleanup:
     models when this process holds the control lease, else it is None; ``job_components`` are control's views of
     the training components (``JobQueueComponent``); ``record_retention_lock`` keeps record retention from running
     while the storage moves; ``worker_id`` is a non-empty name of this cleanup in the queue;
-    ``answer_seconds`` is the longest wait, not negative, for the samples and training services to end their items
-    of one deleted scenario.
+    ``answer_seconds`` is the longest wait, not negative, for the training services to end their items of
+    one deleted scenario.
 
     Purpose: control's sweep calls ``clean_up`` (``EndedWorkSweeper``). Every step of one scenario is idempotent,
     so a step that failed, and a stop at any point, leave work that the next ``clean_up`` finishes. A cleanup item
@@ -143,12 +137,12 @@ class DeletedScenarioCleanup:
         self.answer_seconds = answer_seconds
         #: Held for one whole ``clean_up``, so two calls at once run one after the other.
         self.lock = threading.Lock()
-        #: Set by ``stop``: the wait of the running ``clean_up`` for the samples service ends at once.
+        #: Set by ``stop``: the wait of the running ``clean_up`` for the training services ends at once.
         self.stopping = threading.Event()
 
     def stop(self) -> None:
-        """End the wait of the running ``clean_up`` for the samples service; its item waits for the next call. The
-        sweep calls it when its process stops. The next ``clean_up`` waits again."""
+        """End the wait of the running ``clean_up`` for the training services; its item waits for the next call.
+        The sweep calls it when its process stops. The next ``clean_up`` waits again."""
         self.stopping.set()
 
     def clean_up(self) -> int:
@@ -192,11 +186,8 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - A ``delete`` selection is queued for each trainer that had a selection. It runs after any selection of the
-          trainer that runs now, so once every selection of the scenario has ended, no selection writes samples any
-          more (``UndeletedSelection``). The cleanup waits for that, and for the ``make_samples`` and
-          ``generate_tasks`` items of the scenario, which read its stores. A ``generate_tasks`` item that has not
-          started is cancelled; one that runs ends first.
+        - The items of the samples queue that an earlier Reef left for the scenario are cancelled: no service runs them
+          any more.
         - The storage archives the scenario's records, commits, tasks, samples and settings
           (``ScenarioStorage.archive``).
         - The cleanup waits for every archive item to finish.
@@ -226,19 +217,9 @@ class DeletedScenarioCleanup:
                 archive = self.queue.read(CHECKS_QUEUE, item_id)
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
-            samples_items = self.queue.items(SAMPLES_QUEUE, scenario=scenario)
-            # A generation round that has not started never runs; one that runs ends before the store is archived.
-            generation_rounds = [
-                item.id for item in samples_items if item.kind == GENERATE_TASKS_KIND and item.state == "queued"
-            ]
-            self.queue.cancel_items(SAMPLES_QUEUE, generation_rounds, SCENARIO_DELETED_ERROR)
-            selections = [item for item in samples_items if item.kind == RECORD_SELECTION_KIND]
-            components = {RECORD_SELECTION_KIND_CONTRACT.payload_of(selection).component for selection in selections}
-            for component_name in sorted(components):
-                request_selection(self.queue, scenario, component_name, trigger="delete")
+            left = [item.id for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario) if not item.final]
+            self.queue.cancel_items(SAMPLES_QUEUE, left, SCENARIO_DELETED_ERROR)
         deadline = time.monotonic() + self.answer_seconds
-        while pending := [item.id for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario) if not item.final]:
-            self.wait_for_answer(scenario, pending, deadline)
         with self.record_retention_lock, self.registry.lock_for(scenario):
             archived = self.registry.archive_store(scenario)
         while pending := [item_id for item_id in archives if not self.archive_finished(item_id)]:

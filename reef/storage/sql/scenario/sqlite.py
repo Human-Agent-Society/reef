@@ -17,9 +17,9 @@ from pathlib import Path
 from threading import RLock
 from weakref import WeakValueDictionary
 
-from sqlalchemy import URL, Column, MetaData, Table, Text, create_engine
+from sqlalchemy import URL, Column, MetaData, Table, Text, create_engine, inspect, select
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.pool import NullPool
 
 from reef.core.errors import ScenarioDeletedError
@@ -50,6 +50,7 @@ from reef.storage.sql.scenario.evaluations import (
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.schema import (
+    RECIPE_SETTING,
     SCENARIO_ADDED_INDEXES,
     SCENARIO_FIRST_VERSION,
     SCENARIO_SCHEMA_STEPS,
@@ -94,6 +95,33 @@ ADDED_INDEX_NAMES = tuple(
         if index.name in SCENARIO_ADDED_INDEXES
     )
 )
+
+
+def sqlite_recipe_keys(directory: Path) -> frozenset[str]:
+    """The key (the SHA-256 of the name) of each scenario with a database file in ``directory``, not archived, that
+    stores a recipe (``RECIPE_SETTING``). It writes nothing: the directory can be missing, and a database can be of an
+    earlier version. A file that goes during the read was archived, and one that is no database holds no scenario."""
+    keys = set()
+    row = select(_SCENARIO_SETTING.c.name).where(_SCENARIO_SETTING.c.name == RECIPE_SETTING)
+    for database in sorted(directory.glob("*.sqlite3")):
+        # Not a ``SQLiteScenarioDatabase``: its open upgrades the tables.
+        engine = create_engine(
+            URL.create("sqlite+pysqlite", database=database.resolve().as_uri(), query={"mode": "ro", "uri": "true"}),
+            connect_args={"timeout": 30},
+            poolclass=NullPool,
+        )
+        try:
+            with engine.connect() as connection:
+                if inspect(connection).has_table(_SCENARIO_SETTING.name) and connection.execute(row).first():
+                    keys.add(database.stem)
+        except OperationalError:
+            if database.exists():
+                raise
+        except DatabaseError:
+            continue
+        finally:
+            engine.dispose()
+    return frozenset(keys)
 
 
 class SQLiteScenarioDatabase(SQLScenarioDatabase):

@@ -96,9 +96,9 @@ def record_receipt(item: AgentRecord) -> dict[str, str]:
 
 
 def request_identifier(payload: dict[str, object], *, training: bool = False) -> str | None:
-    """Remove an optional retry ID and reject recipe-only training fields and IDs."""
+    """Remove an optional retry ID, and reject the reserved training IDs and ``isolated``, which no request takes."""
     if training and "isolated" in payload:
-        raise ValueError("isolated is reserved for recipe training requests")
+        raise ValueError("a training request takes no isolated")
     if "agent_record_id" not in payload:
         return None
     request_id = payload.pop("agent_record_id")

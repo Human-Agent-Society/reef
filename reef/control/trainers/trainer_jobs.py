@@ -105,16 +105,16 @@ class TrainerJobs:
                 else None
             )
 
-    def reserve_job(self, *, automatic_jobs: bool = True) -> JobData | None:
+    def reserve_job(self) -> JobData | None:
         """Reserve the data of the job that the trainer submits next, or return the reserved data. Return None when
         the trainer accepts no job now (``accepts_job``), when no job data is ready, and while a result waits for
-        its commit. Without ``automatic_jobs``, only a request's job data is ready."""
+        its commit."""
         with self.trainer._lock:
             if isinstance(self.trainer.pending_commit, PendingTrainingResult):
                 return None
             if self.trainer.pending_commit is None and not self.trainer.accepts_job():
                 return None
-            return self.reserve_job_data(automatic_jobs)
+            return self.reserve_job_data()
 
     def submit_job(
         self, data: JobData, *, start: str | None = None, train_from_artifact_id: str | None = None
@@ -212,14 +212,12 @@ class TrainerJobs:
             )
         return TrainingCommit(dict(self.trainer._state), {"skipped": "request failed", "error": error})
 
-    def reserve_job_data(self, automatic_jobs: bool = True) -> JobData | None:
+    def reserve_job_data(self) -> JobData | None:
         """Return the reserved job data, or reserve the next data when the pipeline is ready. The caller holds the
         lock."""
         if self.trainer.pending_commit is not None:
             return self.trainer.pending_commit.data
-        # The record selection makes the samples (``produce_samples``); the cycle only reads the sample store.
-        # Without a sample count the pipeline starts no automatic job (``PipelineReads.holds_job_data``).
-        sample_count = self.trainer.job_samples if automatic_jobs else None
+        sample_count = self.trainer.job_samples
         if not (self.trainer.trains and self.trainer._pipeline.ready(sample_count)):
             # The data of a job that waited for its check is gone, such as after its request was cancelled.
             self.trainer.job_check_waits = False

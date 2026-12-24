@@ -15,7 +15,7 @@ def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:
     files = None if component is None else scenario.components.components[component].files
     if not isinstance(files, HarnessFiles):
         raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} evolves no harness: its recipe is not a harness evolution recipe"
+            f"scenario {scenario.name!r} serves no harness: the deployment has no harness section"
         )
     return files.descriptor
 

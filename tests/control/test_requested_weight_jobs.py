@@ -769,7 +769,10 @@ def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
     settle_job(scenario)
     assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
     checkpoint = scenario.store.history()[1]
-    assert dispatcher.artifacts.list_artifacts("math")[0]["operation"] == "training" and checkpoint.checkpoint
+    (trained, *_) = dispatcher.artifacts.list_artifacts("math")
+    assert trained["operation"] == "training" and checkpoint.checkpoint
+    # A request names its data, so its step has no position in the records to answer.
+    assert "record_progress" not in trained
     # The end is committed, so the next sweep deletes the item.
     sweeper.sweep()
     assert queue.items(JOBS_QUEUE) == ()

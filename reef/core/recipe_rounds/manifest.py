@@ -2,7 +2,7 @@
 
 A recipe directory holds ``recipe.yml``, ``environment/Dockerfile``, the ``src/`` script that each round runs and,
 optionally, the ``tests/`` script that checks each round's candidates. ``read_recipe_manifest`` reads and checks
-the manifest and the files it names. Control reads the manifest when a scenario mounts the recipe, and the round
+the manifest and the files it names. Control reads the manifest when a recipe run starts, and the round
 writer (``reef.core.recipe_rounds.round_task``) reads it for each round.
 """
 
@@ -189,7 +189,7 @@ class RecipeManifest:
     a check. ``carry`` holds distinct absolute container paths other than ``/``, with no ``..`` part. ``config`` is
     a JSON object that both scripts read. ``report_schema`` is the relative path of a JSON Schema file of client
     reports, or None for reports that only need the base fields.
-    Purpose: ``read_recipe_manifest`` makes it; control's mount and the round writer read it.
+    Purpose: ``read_recipe_manifest`` makes it; control's start of a run and the round writer read it.
     """
 
     name: str

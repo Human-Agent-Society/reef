@@ -60,7 +60,6 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         admission: ScenarioAdmission | None,
         allow_implicit_creation: bool,
         runs_control: bool,
-        automatic_jobs: bool,
     ) -> None:
         self.registry = ScenarioRegistry(
             factory, lifecycle=self, allow_implicit_creation=allow_implicit_creation, admission=admission
@@ -68,7 +67,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.access = ScenarioAccess(self.registry, runs_control=runs_control)
         self.candidates = ScenarioCandidates(self.access, data_store, served_models)
         self.errors = TrainingErrors()
-        self.local_workers = LocalTrainingWorkers(self.registry, self.errors, held=True, automatic_jobs=automatic_jobs)
+        self.local_workers = LocalTrainingWorkers(self.registry, self.errors, held=True)
         self.work = ScenarioWork(self.access, queue, self.local_workers, data_store)
         self.record_retention_lock = Lock()
         self.publisher: ServedModelsPublisher | None = None
@@ -100,18 +99,16 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         start: ItemStart | ModelStart | None = None,
         *,
         serves: bool = True,
-        recipe: Mapping[str, Any] | None = None,
         owner: str | None = None,
         activation: Mapping[str, object] | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
-        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start, of the model
+        A new scenario's root snapshot holds the artifact item ``start``, or the default start, of the model
         of a ``ModelStart``, when ``start`` is no item (``ScenarioFactory.load_or_create``); an existing scenario
         ignores ``start``. A new
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
-        changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
-        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``), and
+        changes that; an existing scenario ignores ``serves``. A new scenario
         has the owner ``owner``, checked under the lock (``ScenarioRegistry.check_owner_change``), and the activation
         rule ``activation``, which the caller checks first (``DispatcherSettings.creation_activation``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
@@ -125,7 +122,6 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                 start,
                 allow_implicit_creation=True,
                 serves=serves,
-                recipe=recipe,
                 owner=owner,
                 activation=activation,
             )
@@ -190,33 +186,30 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         return {"scenario": scenario, "archived": list(archived)}
 
     def scenario_loaded(self, instance: Scenario) -> None:
-        """Wake trainers for unfinished jobs and unread records when control loads a scenario."""
+        """Wake trainers for unfinished jobs and waiting requests when control loads a scenario."""
         if not self.access.runs_control:
-            # Another process runs control: this one loaded the scenario only to make its samples.
             return
-        self.publish_and_select(instance)
+        self.publish_routes(instance)
         self.work.copy_for_owner(instance.name, just_loaded=True)
         self.local_workers.wake(instance)
 
     def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
         """Write what ``instance`` serves now to ``served_models`` when ``publish_served`` is true, ask the data
-        service to copy the scenario's artifacts to artifact items, queue a record selection that reads the commit,
-        and finish the items of the requests that the commit consumed.
+        service to copy the scenario's artifacts to artifact items, and finish the items of the requests that the
+        commit consumed.
 
         Pass ``publish_served=False`` when the caller already published the serving request under the same scenario lock.
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
-        again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
-        and a stage can act on them without a new record, such as the next round of generated tasks.
+        again, and the next commit asks again.
         """
-        self.publish_and_select(instance, publish_served=publish_served)
+        self.publish_routes(instance, publish_served=publish_served)
         try:
             self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception("scenario %r: could not request the committed artifacts", instance.name)
 
-    def publish_and_select(self, instance: Scenario, *, publish_served: bool = True) -> None:
-        """Publish routes when ``publish_served`` is true, and resume selection independently of the data service's
-        artifact copy."""
+    def publish_routes(self, instance: Scenario, *, publish_served: bool = True) -> None:
+        """Publish routes when ``publish_served`` is true, and refresh the training requests of ``instance``."""
         if publish_served:
             try:
                 if self.publisher is not None:
@@ -226,12 +219,10 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                     "scenario %r: the commit is durable, but its served models were not written", instance.name
                 )
         try:
-            self.work.request_samples(instance, "commit")
             instance.refresh_requests()
         except Exception:
             logger.exception(
-                "scenario %r: the commit is durable, but no record selection was queued, or the requests of the "
-                "commit were not finished",
+                "scenario %r: the commit is durable, but the requests of the commit were not finished",
                 instance.name,
             )
 
@@ -242,17 +233,6 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             return current
         with self.access.locked(current.name) as newest:
             return newest
-
-    def scenario_reloaded(self, instance: Scenario) -> None:
-        """A failure rebuilt ``instance``: queue a record selection again for the records after its progress. Its
-        workers keep the failure until the samples come and the next cycle runs."""
-        if self.access.runs_control:
-            self.work.request_samples(instance, "reload")
-
-    def trainers_resumed(self, instance: Scenario) -> None:
-        """Wake the workers of ``instance`` in the process that runs control."""
-        if self.access.runs_control:
-            self.local_workers.wake(instance)
 
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""
@@ -265,7 +245,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
 
         - Its storage is durable.
         - No request runs on it.
-        - No trainer has records that it would still train on.
+        - No trainer has a training request or a commit that waits.
         - No trainer has a training job that runs.
         - No reload or close of an instance waits.
         - The round loop has no step to take on it (``ScenarioRecipeRuns.need_steps``): it steps loaded scenarios
@@ -284,7 +264,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         if scenario_recipe_runs(current).need_steps():
             return False
         return not any(
-            component_trainer.trainer.job_running or component_trainer.trainer.holds_untrained_records()
+            component_trainer.trainer.job_running or component_trainer.trainer.holds_waiting_work()
             for component_trainer in current.trainers
         )
 
@@ -342,7 +322,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                     # A retry loads a scenario that still exists; it never creates one that a person deleted since.
                     current = self.registry.get_or_create(scenario, allow_implicit_creation=False if retry else None)
                     if current is not None:
-                        # Rows that the last run did not read train now, before the next record arrives.
+                        # The requests that the last run did not finish train now.
                         self.local_workers.wake(current)
                 except ScenarioCapacityFullError:
                     if not retry:

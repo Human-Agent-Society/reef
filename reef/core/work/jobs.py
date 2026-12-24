@@ -74,7 +74,7 @@ class JobRequestSummary(Message):
       null reads as ``{}``.
 
     Purpose: control makes it in ``JobQueueComponent.submit`` from the request's item; the job listing (``job_json``)
-    shows it, and the training manager and ``cancel_request_jobs`` read its ``id``.
+    shows it, and ``cancel_request_jobs`` reads its ``id``.
     """
 
     id: str
