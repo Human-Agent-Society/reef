@@ -12,11 +12,14 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 ``driver-result.json``, with the seconds since the driver started (``driver_uptime_s``).
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
-that job's directory and log and trains on the same workers. One driver at a time trains a job: it holds the
-lock of the job's directory until it ends, and a second driver of the job waits (``hold_job``). On EOF or
-SIGTERM it releases its workers and placement or detaches from the serving session. A failed job exits with a
-non-zero status, writes its failure details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of
-its rollouts failed, and logs the error.
+that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
+placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
+details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of its rollouts failed, and logs the
+error.
+
+One driver at a time trains a job. The driver inherits the lock of its first job from the component (``hold_job``) and
+takes the lock of each next job itself. It holds its locks until it released its workers. When another process keeps the
+lock of a next job, the driver fails, so that it does not hold GPUs that the other driver of the job needs.
 
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
@@ -24,7 +27,6 @@ save root records: the component runs it when it closes.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import signal
@@ -33,6 +35,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from types import FrameType
+from typing import TextIO
 
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
@@ -54,6 +57,8 @@ from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 #: How long the disposal of the serving session may take, in seconds.
 DISPOSE_TIMEOUT_S = 120.0
+#: How long the driver tries to lock a next job, in seconds. The component closes its lock right after the request.
+NEXT_JOB_LOCK_TIMEOUT_S = 10.0
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -71,18 +76,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT RAY_ADDRESS NAMESPACE"
         )
     directory = Path(arguments[0])
-    # A driver whose component died can still train the job, so this one waits before it reads or writes anything.
-    with contextlib.ExitStack() as held:
-        held.callback(hold_job(directory).close)
-        train_jobs(directory, held, started_at)
-
-
-def train_jobs(directory: Path, held: contextlib.ExitStack, started_at: float) -> None:
-    """Train the job in ``directory``, whose lock ``held`` closes, and then each job that the component sends.
-
-    ``started_at`` is the ``time.monotonic()`` of the driver's start. The driver takes the lock of each next job before
-    it reads or writes the job's directory, and keeps every lock until it released its workers.
-    """
     job = read_job(directory)
     settings_value = read_json(directory / DRIVER_FILE)
     if settings_value is None:
@@ -107,6 +100,7 @@ def train_jobs(directory: Path, held: contextlib.ExitStack, started_at: float) -
         record_failure(directory, exc)
         raise
     failed = False
+    next_job_locks: list[TextIO] = []
     try:
         while True:
             try:
@@ -125,7 +119,7 @@ def train_jobs(directory: Path, held: contextlib.ExitStack, started_at: float) -
             if not request:
                 break
             directory = directory.with_name(json.loads(request))
-            held.callback(hold_job(directory).close)
+            next_job_locks.append(hold_next_job(directory))
             enter_job_directory(directory)
             job = read_job(directory)
             runner.prepare_next_job()
@@ -141,6 +135,8 @@ def train_jobs(directory: Path, held: contextlib.ExitStack, started_at: float) -
                         error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
                         write_json(path, {**recorded, "error": error})
             raise
+        for lock in next_job_locks:
+            lock.close()
 
 
 def record_failure(directory: Path, failure: Exception) -> None:
@@ -165,6 +161,21 @@ def record_failure(directory: Path, failure: Exception) -> None:
         write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
     elif not (directory / DRIVER_ERROR_FILE).exists():
         write_json(directory / DRIVER_ERROR_FILE, {"metrics": metrics})
+
+
+def hold_next_job(directory: Path) -> TextIO:
+    """The lock of the job in ``directory``, which the component sent to this driver.
+
+    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``.
+    """
+    deadline = time.monotonic() + NEXT_JOB_LOCK_TIMEOUT_S
+    while True:
+        lock = hold_job(directory)
+        if lock is not None:
+            return lock
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"another driver trains job {directory.name}")
+        time.sleep(0.05)
 
 
 def read_job(directory: Path) -> TrainingJob:

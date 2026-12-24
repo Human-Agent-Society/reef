@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import types
 from dataclasses import replace
 from pathlib import Path
@@ -52,7 +53,6 @@ from reef.train.slime_backend.jobs import (
     DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
     ROLLOUT_FILE,
-    has_running_driver,
     hold_job,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -774,20 +774,27 @@ with pytest.MonkeyPatch.context() as patch:
     component.submit(tests.sft_job(component))
     time.sleep(600)
 """
-#: A driver that holds its job as ``driver.main`` does, and trains until the test writes ``finish``. It then records
+#: A driver that inherits the lock of its job as ``driver`` does, and trains until the test writes ``finish``. It then records
 #: that no other driver started, and saves its checkpoint.
 LOCKED_DRIVER = f"""
 import sys, time
 from pathlib import Path
-from reef.train.slime_backend.jobs import hold_job
 directory = Path(sys.argv[1])
-held = hold_job(directory)
 (directory / "started").touch()
 while not (directory / "finish").exists():
     time.sleep(0.05)
 (directory / "ended-alone").write_text(str(not (directory / "second-driver").exists()))
 {SAVING_DRIVER}
 """
+
+
+def is_held(directory: Path) -> bool:
+    """Whether a process holds the lock of the job in ``directory``."""
+    lock = hold_job(directory)
+    if lock is None:
+        return True
+    lock.close()
+    return False
 
 
 @pytest.mark.unit
@@ -804,7 +811,7 @@ def test_a_restarted_component_waits_for_the_driver_that_outlived_the_killed_one
         component.script = "import sys; from pathlib import Path; (Path(sys.argv[1]) / 'second-driver').touch()"
         component.start_jobs()
         wait_until(lambda: "job job-0 waits" in caplog.text, message="the component did not wait")
-        assert has_running_driver(directory) and not (directory / "second-driver").exists()
+        assert is_held(directory) and not (directory / "second-driver").exists()
         (directory / "finish").touch()
         # The second driver of this test writes no result.
         status = finished(component, "job-0")
@@ -825,13 +832,17 @@ def test_a_job_that_waits_for_a_driver_can_be_cancelled(tmp_path, parsed, caplog
     component = Component(SETTINGS)
     directory = component.job_directory("job-0")
     directory.mkdir(parents=True)
-    with hold_job(directory):
+    lock = hold_job(directory)
+    assert lock is not None
+    with lock:
         component.start_jobs()
         component.submit(sft_job(component))
         wait_until(lambda: "job job-0 waits" in caplog.text, message="the component did not wait")
         component.cancel("job-0")
-        component.close()
-        assert not (directory / "driver.log").exists()
+    # The lock is free before the component looks again, and the cancelled job still starts no driver.
+    time.sleep(1.5)
+    component.close()
+    assert not (directory / "driver.log").exists()
 
 
 @pytest.mark.unit
@@ -840,8 +851,10 @@ def test_a_refusal_of_the_driver_that_a_job_waits_for_is_the_result_of_the_job(t
     component = Component(SETTINGS)
     directory = component.job_directory("job-0")
     directory.mkdir(parents=True)
+    lock = hold_job(directory)
+    assert lock is not None
     try:
-        with hold_job(directory):
+        with lock:
             component.start_jobs()
             component.submit(sft_job(component))
             wait_until(lambda: "job job-0 waits" in caplog.text, message="the component did not wait")
@@ -854,31 +867,41 @@ def test_a_refusal_of_the_driver_that_a_job_waits_for_is_the_result_of_the_job(t
 
 
 @pytest.mark.unit
-def test_the_driver_holds_each_of_its_jobs_until_it_released_its_workers(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("is_contested", [False, True])
+def test_the_driver_holds_its_next_job_or_releases_its_workers(tmp_path, monkeypatch, is_contested) -> None:
     first = job_directory(tmp_path, batch_for(0), False)
     second = first.with_name("job-1")
     shutil.copytree(first, second)
-    running: list[tuple[bool, bool]] = []
+    events: list[tuple[str, bool]] = []
 
     class ObservingRunner(Runner):
         def run(self, job, directory):
-            running.append((has_running_driver(first), has_running_driver(second)))
+            events.append((directory.name, is_held(second)))
             return {}
 
         def prepare_next_job(self) -> None:
             return
 
         def close(self) -> None:
-            running.append((has_running_driver(first), has_running_driver(second)))
+            events.append(("close", is_held(second)))
 
     monkeypatch.setattr(
         driver, "start_slime_runner", lambda settings, job, directory, *, serving: ObservingRunner(settings, {})
     )
     monkeypatch.setattr(driver, "enter_job_directory", lambda directory: None)
+    monkeypatch.setattr(driver, "NEXT_JOB_LOCK_TIMEOUT_S", 0.1)
     monkeypatch.setattr(sys, "stdin", io.StringIO('"job-1"\n'))
-    driver.main([str(first)])
-    assert running == [(True, False), (True, True), (True, True)]
-    assert not has_running_driver(first) and not has_running_driver(second)
+    if is_contested:
+        other = hold_job(second)
+        assert other is not None
+        with other, pytest.raises(RuntimeError, match="another driver trains job job-1"):
+            driver.main([str(first)])
+        assert events == [(first.name, True), ("close", True)]
+        assert not (second / DRIVER_RESULT_FILE).exists()
+    else:
+        driver.main([str(first)])
+        assert events == [(first.name, False), ("job-1", True), ("close", True)]
+    assert not is_held(second)
 
 
 WARM_DRIVER = """

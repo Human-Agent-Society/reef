@@ -63,7 +63,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TextIO
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
@@ -88,7 +88,7 @@ from reef.train.slime_backend.jobs import (
     ROLLOUT_FILE,
     SlimeJobs,
     continued_rollout_id,
-    has_running_driver,
+    hold_job,
     objective_loss_family,
     recorded_refusal,
 )
@@ -591,66 +591,78 @@ class SlimeTrainingComponent(SlimeJobs):
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
-    def wait_for_driver(self, job: TrainingJob, directory: Path) -> bool:
-        """Wait until no driver of an earlier component trains ``job``, whose directory is ``directory``.
+    def wait_for_driver(self, job: TrainingJob, directory: Path) -> TextIO | None:
+        """Wait until no driver of an earlier component trains ``job``, and return the lock of its ``directory``.
 
-        Return False when the job was cancelled or the component closes before that.
+        Return None when the job was cancelled or the component closes before that.
         """
-        if has_running_driver(directory):
-            logger.warning("job %s waits: the Slime driver of an earlier component still trains it", job.job_id)
-            while has_running_driver(directory):
-                if self.stopping(directory):
-                    return False
-                time.sleep(1)
-        return True
+        is_waiting = False
+        while not self.stopping(directory):
+            lock = hold_job(directory)
+            if lock is not None:
+                return lock
+            if not is_waiting:
+                logger.warning("job %s waits: the Slime driver of an earlier component still trains it", job.job_id)
+                is_waiting = True
+            time.sleep(1)
+        return None
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         with self.idle_driver_lock:
             self.reusable_job = job
-        try:
-            if not self.wait_for_driver(job, directory):
-                return {}
-            self.write_driver_files(job, directory)
-            continued = self.continued_driver(job)
-        except Exception:
-            # Setup failed before the new job could take over the previous driver's GPUs.
-            self.stop_idle_driver()
-            raise
-        if continued is not None:
+        with contextlib.ExitStack() as held:
             try:
-                return self.driver_metrics(continued, job, directory)
-            except (RuntimeError, JobFailedWithMetricsError) as exc:
-                # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
-                # Without a rollout or result file, and with at most a metrics-only error file from an ordinary
-                # failure, the job changed nothing, so a new driver can train it.
-                if isinstance(exc, TooManyRolloutsFailedError):
-                    raise
-                if self.stopping(directory):
+                lock = self.wait_for_driver(job, directory)
+                if lock is None:
                     return {}
-                if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
-                    raise
-                failure = read_json(directory / DRIVER_ERROR_FILE)
-                if failure is not None and "error" in failure:
-                    raise
-                (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
-                logger.warning(
-                    "the idle Slime driver ended before job %s trained; a new driver trains it",
-                    job.job_id,
-                    exc_info=True,
+                held.enter_context(lock)
+                self.write_driver_files(job, directory)
+                continued = self.continued_driver(job)
+            except Exception:
+                # Setup failed before the new job could take over the previous driver's GPUs.
+                self.stop_idle_driver()
+                raise
+            if continued is not None:
+                # The continued driver takes the lock itself.
+                lock.close()
+                try:
+                    return self.driver_metrics(continued, job, directory)
+                except (RuntimeError, JobFailedWithMetricsError) as exc:
+                    if isinstance(exc, TooManyRolloutsFailedError):
+                        raise
+                    lock = self.wait_for_driver(job, directory)
+                    if lock is None:
+                        return {}
+                    held.enter_context(lock)
+                    # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
+                    # Without a rollout or result file, and with at most a metrics-only error file from an ordinary
+                    # failure, the job changed nothing, so a new driver can train it.
+                    if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
+                        raise
+                    failure = read_json(directory / DRIVER_ERROR_FILE)
+                    if failure is not None and "error" in failure:
+                        raise
+                    (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
+                    logger.warning(
+                        "the idle Slime driver ended before job %s trained; a new driver trains it",
+                        job.job_id,
+                        exc_info=True,
+                    )
+            with open(directory / DRIVER_LOG, "ab") as log:
+                # The job's directory as the working directory: ``python -m`` puts it first on the import path, where
+                # no other ``reef`` package can shadow the installed one.
+                driver = subprocess.Popen(
+                    self.driver_command(directory),
+                    cwd=directory,
+                    # The driver reads its next job from the pipe. Without a pipe it ends after this job.
+                    stdin=subprocess.PIPE if self.can_keep_workers(job) else subprocess.DEVNULL,
+                    bufsize=0,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    # The driver holds the job's lock from its start until it ends, also when this process dies.
+                    pass_fds=(lock.fileno(),),
                 )
-        with open(directory / DRIVER_LOG, "ab") as log:
-            # The job's directory as the working directory: ``python -m`` puts it first on the import path, where
-            # no other ``reef`` package can shadow the installed one.
-            driver = subprocess.Popen(
-                self.driver_command(directory),
-                cwd=directory,
-                # The driver reads its next job from the pipe. Without a pipe it ends after this job.
-                stdin=subprocess.PIPE if self.can_keep_workers(job) else subprocess.DEVNULL,
-                bufsize=0,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
         return {**self.driver_metrics(driver, job, directory), "driver_started": 1}
 
     def driver_metrics(self, driver: subprocess.Popen[bytes], job: TrainingJob, directory: Path) -> Mapping[str, Any]:

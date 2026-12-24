@@ -63,28 +63,22 @@ def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
     return None if refusal is None else TooManyRolloutsFailedError(refusal["error"], refusal["metrics"])
 
 
-def hold_job(directory: Path) -> TextIO:
-    """Wait until no other driver trains the job in ``directory``, and take the job's lock (``DRIVER_LOCK_FILE``).
+def hold_job(directory: Path) -> TextIO | None:
+    """Take the lock of the job in ``directory`` (``DRIVER_LOCK_FILE``), or return None when another process holds it.
 
-    The lock lasts until the caller closes the returned file or its process ends.
+    The lock lasts until every process that has the returned file open closed it or ended. A child process that inherits
+    the file so holds the lock without a gap when its parent closes the file or dies.
     """
     lock = (directory / DRIVER_LOCK_FILE).open("a")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
     except BaseException:
         lock.close()
         raise
     return lock
-
-
-def has_running_driver(directory: Path) -> bool:
-    """Whether a driver holds the lock of the job in ``directory`` (``hold_job``)."""
-    with (directory / DRIVER_LOCK_FILE).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        return False
 
 
 class SlimeJobs(LocalJobComponent):
