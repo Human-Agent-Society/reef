@@ -741,6 +741,18 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
         # Clearing the collection still succeeds.
         removed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": []})
         assert removed.status == 200, await removed.text()
+        # A stale empty expansion cannot add a child whose benchmarks grew before the write lock.
+        assert (await client.put(f"{stored}/child", headers=AUTH, json={"benchmarks": []})).status == 200
+        stale_empty = (TaskCollection("base"), TaskCollection("child"))
+        dispatcher.data.store.task_collections.write("acme", TaskCollection("child", benchmarks=("lite",)))
+        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale_empty)
+        try:
+            empty_refused = await client.put(f"{stored}/base", headers=AUTH, json={"collections": ["child"]})
+        finally:
+            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
+        assert empty_refused.status == 400
+        assert "cannot add benchmarks" in await empty_refused.text()
+        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["collections"] == []
         # Eval-only holds still allow adding benchmarks.
         assert (await client.delete(f"{held}/base?split=train", headers=AUTH)).status == 200
         assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "eval"})).status == 200

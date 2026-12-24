@@ -1450,7 +1450,7 @@ after the upgrade, and a call here does not end them. `List held benchmarks`_ sh
 .. container:: errors
 
    400
-       An invalid split or scenario, or a collection without benchmarks.
+       An invalid split or scenario.
    404
        An unknown collection.
 

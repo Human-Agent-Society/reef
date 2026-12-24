@@ -52,27 +52,27 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     affected_before = set(containing_collections(existing, name)) if name in existing else set()
     affected = set(containing_collections(changed, name))
     before_holders = store.holds.holders(owner, "collection", sorted(affected_before)) if affected_before else ()
-    # Genuine additions fail before writing. When no benchmark looks new, a refusing train holder disables new
-    # benchmarks under the write lock so removal-only edits succeed without allowing stale-snapshot additions.
+    # Genuine additions fail before writing. When no benchmark looks new (including empty expansions), a refusing
+    # train holder disables new benchmarks under the write lock so removal-only edits succeed without allowing
+    # stale-snapshot additions.
     allow_new_benchmarks = True
-    if after_benchmarks:
-        holders = store.holds.holders(owner, "collection", sorted(affected))
-        train_uses = {
-            scenario: [Use(False, True)]
-            for scenario in holders
-            if any(
-                hold.kind == "collection" and hold.name in affected and hold.split == "train"
-                for hold in store.holds.of_scenario(owner, scenario)
-            )
-        }
-        if train_uses:
-            if after_benchmarks - before_benchmarks:
+    holders = store.holds.holders(owner, "collection", sorted(affected))
+    train_uses = {
+        scenario: [Use(False, True)]
+        for scenario in holders
+        if any(
+            hold.kind == "collection" and hold.name in affected and hold.split == "train"
+            for hold in store.holds.of_scenario(owner, scenario)
+        )
+    }
+    if train_uses:
+        if after_benchmarks - before_benchmarks:
+            check_uses(data, owner, train_uses)
+        else:
+            try:
                 check_uses(data, owner, train_uses)
-            else:
-                try:
-                    check_uses(data, owner, train_uses)
-                except ValueError:
-                    allow_new_benchmarks = False
+            except ValueError:
+                allow_new_benchmarks = False
     store.task_collections.write(owner, collection, allow_new_benchmarks=allow_new_benchmarks)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
     after_holders = store.holds.holders(owner, "collection", containing_collections(stored, name))
