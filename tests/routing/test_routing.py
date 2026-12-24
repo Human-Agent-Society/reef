@@ -181,6 +181,7 @@ def test_a_pin_outside_the_scenario_disabled_or_unknown_is_refused(
     assert (captured.value.code, captured.value.status) == (code, status)
 
 
+@pytest.mark.parametrize("model", ["code-teacher", "math-teacher", "auto"])
 @pytest.mark.parametrize(
     "change",
     [
@@ -191,12 +192,11 @@ def test_a_pin_outside_the_scenario_disabled_or_unknown_is_refused(
     ],
 )
 def test_a_scenario_that_is_not_the_snapshots_own_is_refused_before_its_selector(
-    adapter: RoutingAdapter, change: dict[str, object]
+    adapter: RoutingAdapter, change: dict[str, object], model: str
 ) -> None:
     foreign = replace(adapter.snapshot.scenarios["code-opd"], **change)
-    for model in ("code-teacher", "math-teacher", "auto"):
-        with pytest.raises(ValueError, match="not part of the routing snapshot"):
-            adapter.explicit_decision(foreign, {"model": model})
+    with pytest.raises(ValueError, match="not part of the routing snapshot"):
+        adapter.explicit_decision(foreign, {"model": model})
 
 
 def test_an_equal_copy_of_the_snapshots_scenario_is_accepted(adapter: RoutingAdapter) -> None:
