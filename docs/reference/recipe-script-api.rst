@@ -1005,9 +1005,9 @@ Read what the agent and the verifier wrote in one rollout, for example to write 
        True also gives the conversation of the agent.
 
 **Returns:** a ``dict`` with ``task``, ``task_index``, ``repeat``, ``state``, ``score``, ``rewards``, ``error``,
-``reply`` (the agent's last reply with text, or None) and ``verifier_calls``. These are the first 16 model calls that
-the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each with ``label`` and ``reply``, where either can
-be None. The texts can come some seconds after the rollout ended.
+``reply`` (the agent's last reply with text, or None) and ``verifier_calls``. These are the first 16 `model calls that
+the task's verifier wrote <http-api-evaluation.rst#calls-that-a-verifier-writes>`__, each with ``label`` and ``reply``,
+where either can be None. The texts can come some seconds after the rollout ended.
 
 With ``messages=True``, it also has ``messages`` and ``messages_left_out``. ``messages`` is the conversation of the
 agent's last answered call, oldest message first and its reply last, or None without such a call.
