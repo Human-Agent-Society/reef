@@ -5,15 +5,24 @@
 # size 1, SAO_BATCH (128) rollouts of different prompts per optimizer step,
 # fed by stream.py with SAO_IN_FLIGHT rollouts open. Each step's checkpoint
 # reaches the engines as weight files. Generation window 24k. Started by run.sh with
-# SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b-multi.yaml, the recipe
-# file of the sao algorithm, on the drivers' scenario.
+# SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py; run.sh then runs the recipe directory
+# recipes/sao/recipe on the drivers' scenario, with the Slime job options of config-30b-multi.json. Reef writes the
+# files of each recipe round below SAO_CKPT_DIR, and the host's Docker reads them: give a container of this file
+# SAO_CKPT_DIR at its path on the host.
 
 reef:
-  host: 127.0.0.1
+  host: 0.0.0.0                        # a round's container reaches Reef by the address of this host
   port: 8900
-  tokens: ["reef-local"]
+  tokens: ["${REEF_TOKEN:?}"]          # run.sh makes a random one
   run-dir: work/stack
   ready-timeout: 3600
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: work/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: ${SAO_RECIPE_API_URL:?}
 
 inference:
   num-gpus: "${SAO_ROLLOUT_GPUS}"
@@ -74,8 +83,14 @@ training:
     recompute-granularity: "full"
     recompute-method: "uniform"
     recompute-num-layers: "1"
-    # The 24,576-token generation window of recipe-30b-multi.yaml inside a 28,672-token sequence.
+    # The 24,576-token generation window of config-30b-multi.json inside a 28,672-token sequence.
     seq-length: "28672"
+    # Checkpoints hold the weights only: with the optimizer state, each job
+    # would write about 4 times as much to the shared storage. The cost:
+    # each job's new driver rebuilds the actor's fp32 master weights from the
+    # saved bf16 weights and starts Adam again. One 1e-6 step does not change
+    # a bf16 weight larger than about 5e-4, so while each job is one step,
+    # those actor weights do not move.
     no-save-optim: true
     use-dynamic-batch-size: true
     max-tokens-per-gpu: "32768"
