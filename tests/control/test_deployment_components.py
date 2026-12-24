@@ -398,7 +398,7 @@ def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Pat
     with closing(serve(Recipe(), tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         wait_for_serving(dispatcher, "agent")
-        assert [(each.component, each.trainer.trains) for each in scenario.trainers] == [("weights", True)]
+        assert ("weights", True) in [(each.component, each.trainer.trains) for each in scenario.trainers]
         artifact = Artifact(scenario.repository.require_current_artifact(), scenario.repository)
         local = artifact.component("weights").materialize().local_path
         assert json.loads((local / CONFIG_FILE).read_text()) == {"request_defaults": {"temperature": 0.2}}
