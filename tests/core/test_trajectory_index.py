@@ -10,6 +10,7 @@ from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
+    REQUEST_VALUE_BYTES,
     CallKey,
     IndexedCall,
     RecentRequestValues,
@@ -107,7 +108,7 @@ def test_a_key_checks_its_hashes() -> None:
 def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
     """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
     messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
-    sizes = [len(value_bytes(message)) for message in messages]
+    sizes = [len(value_bytes(message)) + REQUEST_VALUE_BYTES for message in messages]
     values = RecentRequestValues(max_bytes=sum(sizes[:3]))
     grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
     keys = [call_key(payload, values) for payload in grown]
@@ -118,13 +119,27 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
     assert values.held_bytes == sum(sizes[1:]) <= values.max_bytes
     assert [name[2] for name in values.made] == [value_bytes(message) for message in messages[1:]]
 
-    # A caller that changes a message after the write does not change the kept form.
-    kept = values.value(messages[3], OPENAI_CHAT)
-    form = RequestValues().value(messages[3], OPENAI_CHAT).form
-    messages[3]["content"] = "changed"
-    assert kept.form == form
+    # The form of a tool call holds the nested values of its arguments. A caller that changes one after the write does
+    # not change the kept form.
+    paths = ["a.py"]
+    function = {"name": "read", "arguments": {"paths": paths}}
+    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
+    kept = values.value(call, OPENAI_CHAT)
+    paths.append("b.py")
+    assert kept.form[0]["tool_calls"][0]["arguments"] == {"paths": ["a.py"]}
 
-    # A value whose bytes alone pass the limit is made, and not kept.
+    # Arguments that JSON can encode have a key, also when they are too deep for ``copy.deepcopy`` or for pickle.
+    nested: dict[str, object] = {}
+    for _ in range(6000):
+        nested = {"a": nested}
+    for arguments in ('{"a":' * 900 + "1" + "}" * 900, nested):
+        function = {"name": "read", "arguments": arguments}
+        deep = {"messages": [{"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}]}
+        limited, unlimited = call_key(deep, values), call_key(deep)
+        assert limited is not None and unlimited is not None
+        assert limited.list_sha256 == unlimited.list_sha256
+
+    # A value that alone passes the limit is made, and not kept.
     large = RecentRequestValues(max_bytes=1)
     assert large.value(messages[0], OPENAI_CHAT).sha256 == RequestValues().value(messages[0], OPENAI_CHAT).sha256
     assert not large.made and large.held_bytes == 0
