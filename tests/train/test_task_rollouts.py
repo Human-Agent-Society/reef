@@ -117,12 +117,12 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
 )
 def test_harbor_and_rollout_settings_validate_max_failed_fraction(fraction: object, valid: bool) -> None:
     if valid:
-        assert HarborSettings(max_failed_fraction=fraction).max_failed_fraction == fraction  # type: ignore[arg-type]
+        assert HarborSettings(max_failed_fraction=fraction).max_failed_fraction == fraction
         assert (
-            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction  # type: ignore[arg-type]
+            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction
         )
     else:
         with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-            HarborSettings(max_failed_fraction=fraction)  # type: ignore[arg-type]
+            HarborSettings(max_failed_fraction=fraction)
         with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
-            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction)  # type: ignore[arg-type]
+            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction)
