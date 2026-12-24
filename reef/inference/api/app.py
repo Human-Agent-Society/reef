@@ -13,11 +13,12 @@ from aiohttp import web
 from reef.control.recipe.rounds.access import require_open_round
 from reef.core.http.auth import round_credential
 from reef.core.http.errors import MODEL_ROUTES
+from reef.core.http.public import ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica, KnownScenarios
+from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, InferenceReplica, KnownScenarios
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
@@ -133,8 +134,8 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
 
     # Model clients read the errors of the model routes as a provider's errors (``MODEL_ROUTES``).
     model_routes = app.setdefault(MODEL_ROUTES, set())
-    for path in INFERENCE_PATHS:
-        model_routes.add(app.router.add_post(path, recorded(path)))
+    for operation in INFERENCE_OPERATIONS:
+        model_routes.add(add_public_route(app, operation, recorded(ROUTES[operation].path)))
     add_public_route(app, "inference.get_startup_status", startup_status)
     add_public_route(app, "inference.get_target", target)
     model_routes.add(add_public_route(app, "inference.post_scenario_inference", scenario_inference))

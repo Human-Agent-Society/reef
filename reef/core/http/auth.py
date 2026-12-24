@@ -19,6 +19,8 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.core.http.errors import translate_http_error
+from reef.core.http.public import ROUTES
+from reef.core.http.routes import ScopedCredential, routes_pattern
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -104,13 +106,14 @@ SIGNED_DOWNLOADS = web.AppKey("signed_downloads", set[str])
 QUEUE_ROUTES = web.AppKey("queue_routes", set[web.AbstractRoute])
 
 
-def add_signed_download(app: web.Application, path: str, handler: Handler) -> None:
+def add_signed_download(app: web.Application, path: str, handler: Handler) -> web.AbstractRoute:
     """Add the GET route ``path`` to ``app`` as a download that a signed URL opens (``signed_download_url``), as
-    well as a request with a token."""
+    well as a request with a token, and return its route."""
     route = app.router.add_get(path, handler)
     if SIGNED_DOWNLOADS not in app:
         app[SIGNED_DOWNLOADS] = set()
     app[SIGNED_DOWNLOADS].add(route.resource.canonical if route.resource is not None else path)
+    return route
 
 
 def is_signed_download(request: web.Request) -> bool:
@@ -239,21 +242,30 @@ def round_credential(request: web.Request) -> RoundCredential | None:
     return request.get(ROUND_CREDENTIAL)
 
 
+def routes_opened_by(credential: ScopedCredential) -> re.Pattern[str]:
+    """The anchored regular expression of the raw paths of the public routes (``reef.core.http.public.ROUTES``) that
+    ``credential`` opens (``PublicRoute.credentials``). Each route's method is checked apart from it."""
+    return routes_pattern(route for route in ROUTES.values() if credential in route.credentials)
+
+
 #: The harness pages a person opens by a link: the only routes that read a credential from the query string.
-PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/page$")
+PAGE_ROUTES = routes_opened_by("page_key")
 
 #: The routes a recipe's own evaluation calls reach, matched on the raw path so an escaped scenario name stays one
 #: segment: the only routes an evaluation token opens.
-EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
+EVALUATION_ROUTES = routes_opened_by("evaluation_token")
 
 #: The routes of the scripts of a recipe's rounds, matched on the raw path: a round token opens them for the scenario
 #: that the router reads from the path.
-ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
+ROUND_ROUTES = routes_opened_by("round_token")
 
 #: The unrecorded calls to the model that a scenario serves, and those to a model that ``inference.models`` names,
 #: matched on the raw path: the only other routes that a round token opens, for ``src`` alone. The evaluation routes
 #: that name an artifact or a component stay closed.
-ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/(evaluation|models/[^/]+)/v1/.+$")
+ROUND_MODEL_ROUTES = routes_opened_by("src_round_token")
+
+#: The routes that need no credential: probes, such as the bundled configs' ready checks and orchestrators, call them.
+PUBLIC_PATHS = frozenset(route.path for route in ROUTES.values() if route.access == "public")
 
 
 def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
@@ -301,15 +313,19 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
     of the query's non-empty ``scenario`` for one accepted digest. An ``x-reef-scenario`` header that names another
     scenario gives False. It raises nothing.
     """
-    if "Authorization" in request.headers or request.method != "GET" or not PAGE_ROUTES.match(request.path):
+    if (
+        "Authorization" in request.headers
+        or request.method != "GET"
+        or not PAGE_ROUTES.match(request.rel_url.raw_path)
+    ):
         return False
     key = request.query.get("key") or ""
     scenario = request.query.get("scenario", "").strip()
     if not key or not scenario:
         return False
-    # The page renders the header's scenario when both are present: a key opens only the scenario it names.
-    header = request.headers.get("x-reef-scenario")
-    if header is not None and header.strip() != scenario:
+    # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
+    # scenario, so repeated headers cannot bypass the page key's scenario check.
+    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
@@ -433,7 +449,8 @@ def create_authentication_middleware(
 
     1. A queue route (``QUEUE_ROUTES``) skips this middleware: its handler
        authenticates the deployment's queue credentials itself.
-    2. Without tokens, and on ``/healthz`` and ``/readyz``, every request opens.
+    2. Without tokens, and on the paths of the ``public`` routes
+       (``PUBLIC_PATHS``: ``/healthz`` and ``/readyz``), every request opens.
     3. A page key (``page_key_opens``). The two harness pages
        (``PAGE_ROUTES``) accept a credential in the query on a GET that carries
        no Authorization header: they are links a person opens in a browser,
@@ -482,11 +499,10 @@ def create_authentication_middleware(
     async def authenticate(request: web.Request, handler):
         if request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
             return await handler(request)
-        # /healthz and /readyz stay reachable without credentials: probes (the
-        # bundled configs' ready checks, orchestrators) cannot authenticate.
+        # The public routes stay reachable without credentials: probes cannot authenticate.
         if (
             accepted
-            and request.path not in ("/healthz", "/readyz")
+            and request.path not in PUBLIC_PATHS
             and not request_authorized(request, accepted, evaluation_accepted)
         ):
             # This middleware runs outside error translation, so it answers in the same form.
