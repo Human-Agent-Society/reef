@@ -481,7 +481,10 @@ class PostgresScenarioStorage(ItemScenarioStorage):
         """Read the task stores in one snapshot of the active generation. It does not reserve the name, so it waits
         for no writer of the scenario. It waits for an ``archive`` of the scenario in this storage
         (``wait_for_archive``), as ``open`` does, so it does not read a scenario that this storage archives. A scenario
-        without an active generation is opened."""
+        without an active generation is opened.
+
+        When the generation retires before the block ends, also in another process, the block raises
+        ``RuntimeError`` at its end, as the next read of a session does: its reads can be older than the retirement."""
         self.wait_for_archive(scenario)
         with self._database.transaction(read_only=True) as connection:
             storage_id = self._database.active_storage_id(connection, scenario)
@@ -489,7 +492,10 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                 snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
                 tables = replace(self._database.task_tables, scope={"storage_id": storage_id})
                 yield SQLTaskStorage(snapshot, tables, self.task_files, scenario)
-                return
+        if storage_id is not None:
+            with self._database.transaction(read_only=True) as connection:
+                self._database.check_store(connection, storage_id, write=False)
+            return
         with super().task_reads(scenario) as reads:
             yield reads
 

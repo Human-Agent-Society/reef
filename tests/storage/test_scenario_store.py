@@ -612,18 +612,27 @@ def test_an_append_that_starts_during_an_archive_of_its_storage_waits_and_lands_
     """The storage kept the record store of the scenario. An append of the same storage that starts while the storage
     archives the scenario waits for the archive, and is then refused, as the append of a session is."""
     appends: list[Future[AppendResult]] = []
+    asked = Event()
     with closing(open_durable_storage()) as storage, ThreadPoolExecutor(1) as pool:
         storage.write_settings("math", ScenarioSettings(owner="acme"))
         storage.append_record(record("i1"))
         delete_scenario = storage.data.delete_scenario
+        holds_scenario = storage.holds_scenario
+
+        def asked_holds_scenario(scenario: str) -> bool:
+            asked.set()
+            return holds_scenario(scenario)
 
         def delete_during_an_append(owner: str, scenario: str) -> int:
             appends.append(pool.submit(storage.append_record, record("i2")))
-            # An append that does not wait lands in this time.
+            # The append with the kept store asks whether the storage holds the scenario, and waits there.
+            assert asked.wait(10)
             with suppress(TimeoutError):
                 appends[0].result(timeout=0.5)
+            assert not appends[0].done(), "the append waits for the archive"
             return delete_scenario(owner, scenario)
 
+        monkeypatch.setattr(storage, "holds_scenario", asked_holds_scenario)
         monkeypatch.setattr(storage.data, "delete_scenario", delete_during_an_append)
         storage.archive("math")
         with pytest.raises(ScenarioDeletedError):

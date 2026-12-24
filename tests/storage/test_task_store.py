@@ -6,9 +6,10 @@ import hashlib
 import tempfile
 import tracemalloc
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import AbstractContextManager, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any, Self
 
 import pytest
@@ -40,6 +41,7 @@ from reef.storage.data.tasks import (
     StoredTask,
     TaskCandidate,
     TaskConflictError,
+    TaskReads,
     TaskStore,
     TaskStoreError,
     TaskStoreReads,
@@ -282,6 +284,7 @@ def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(o
     """A read of the same storage that starts while the storage archives the scenario waits for the archive, and then
     finds the scenario deleted, as a session does. So the round check of a script refuses its call."""
     reads: list[Future[str | None]] = []
+    started = Event()
 
     def read() -> str | None:
         with storage.task_reads("math") as tasks:
@@ -291,18 +294,41 @@ def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(o
         with closing(storage.open("math")) as session:
             session.tasks.open("runs").write_state_document(key="run-1", document="running")
         delete_scenario = storage.data.delete_scenario
+        task_reads = storage.task_reads
+
+        def started_task_reads(scenario: str) -> AbstractContextManager[TaskReads]:
+            started.set()
+            return task_reads(scenario)
 
         def delete_during_a_read(owner: str, scenario: str) -> int:
             reads.append(pool.submit(read))
-            # A read that does not wait finds the run in this time.
+            assert started.wait(10)
             with suppress(TimeoutError):
                 reads[0].result(timeout=0.5)
+            assert not reads[0].done(), "the read waits for the archive"
             return delete_scenario(owner, scenario)
 
+        monkeypatch.setattr(storage, "task_reads", started_task_reads)
         monkeypatch.setattr(storage.data, "delete_scenario", delete_during_a_read)
         storage.archive("math")
         with pytest.raises(ScenarioDeletedError):
             reads[0].result(timeout=10)
+
+
+def test_a_postgres_task_read_that_a_retirement_overtakes_is_refused(postgres_config, tmp_path):
+    """Another process retires the generation while a block reads its snapshot. The block raises at its end, as the
+    next read of a session does, so the round check of a script does not admit a call on what it read."""
+    url, schema = postgres_config
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage,
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as control,
+    ):
+        with closing(storage.open("math")) as session:
+            session.tasks.open("runs").write_state_document(key="run-1", document="running")
+        with pytest.raises(RuntimeError, match="archived"), storage.task_reads("math") as tasks:
+            assert tasks.open("runs").state_document("run-1") == "running"
+            control.archive("math")
+            assert tasks.open("runs").state_document("run-1") == "running", "the snapshot is older than the archive"
 
 
 def test_a_postgres_task_read_is_refused_once_the_storage_closes(postgres_config, tmp_path):
@@ -342,7 +368,8 @@ def test_postgres_task_reads_are_one_snapshot_that_waits_for_no_writer(postgres_
             storage._database.lock_generation(connection, "math")
             transactions.clear()
             assert pool.submit(read).result(timeout=5) == "first"
-        assert len(transactions) == 1
+        # The snapshot, and the check after the block that its generation is still active.
+        assert len(transactions) == 2
         with storage.task_reads("math") as reads:
             snapshot = reads.open("tasks")
             assert snapshot.state_document("cursor") == "first"
