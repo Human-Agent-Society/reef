@@ -86,9 +86,15 @@ class SQLItemUses(ItemUses):
         # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
         # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and
         # discard the uses of the other kinds after the join.
+        # Without ``content``, the database reads and sends no content that ``stored_items`` would drop.
+        columns = (
+            tuple(items.c)
+            if content
+            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+        )
         statement = (
             select(
-                items,
+                *columns,
                 uses.c.sequence.label("use_sequence"),
                 uses.c.split.label("use_split"),
                 uses.c.held_set.label("use_held_set"),

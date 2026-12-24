@@ -169,6 +169,25 @@ def test_a_stage_saves_trajectory_samples_in_bounded_lists_around_a_task_sample(
     assert [item.item_id for item in sorted(stored, key=lambda item: item.sequence)] == item_ids
 
 
+def test_a_trajectory_replaced_during_a_page_read_comes_once_under_its_new_use(scenario, monkeypatch):
+    data, samples = scenario.data, scenario.samples
+    samples.for_trainer("a").write_record_samples(None, (), (("a:r1:0", trajectory("a1")),))
+    item_id = stage_item_id("math", "a:r1:0")
+    read_many, reads = data.read_many, []
+
+    def raced(owner, item_ids, **values):
+        reads.append(item_ids)
+        if len(reads) == 1:
+            replacement = {**read_many(owner, item_ids)[0].content, "reward": 0.5}
+            data.replace_trajectory(owner, item_id, replacement)
+        return read_many(owner, item_ids, **values)
+
+    monkeypatch.setattr(data, "read_many", raced)
+    [stored] = samples.page(trainer="a")
+    assert stored.sample != trajectory("a1")
+    assert samples.page(trainer="a", after_sequence=stored.sequence) == ()
+
+
 def test_get_reads_the_samples_of_the_ids_that_the_scenario_uses_in_item_order(scenario):
     scenario.data.create("acme", [upload("t1", math="train"), upload("t2"), upload("t3", math="train")])
     assert [stored.sample_id for stored in scenario.samples.read(("t3", "t1", "t2", "missing"))] == ["t1", "t3"]
@@ -303,6 +322,24 @@ def test_a_trainer_deletes_its_own_samples_from_the_scenario_and_no_other_sample
     assert scenario.ids() == ["upload", kept, other]
 
 
+@pytest.mark.unit
+def test_a_deletion_of_more_samples_than_one_read_takes_is_one_update(scenario, monkeypatch):
+    samples = scenario.samples
+    names = [f"a:r{number}:0" for number in range(3)]
+    samples.for_trainer("a").write_record_samples(None, (), [(name, trajectory("a1")) for name in names])
+    monkeypatch.setattr("reef.storage.scenario.samples.MAX_QUERY_LIMIT", 2)
+    update, updates = scenario.data.update, []
+
+    def counted(owner, item_ids, patch):
+        updates.append(len(item_ids))
+        return update(owner, item_ids, patch)
+
+    monkeypatch.setattr(scenario.data, "update", counted)
+    samples.for_trainer("a").delete_samples([stage_item_id("math", name) for name in names])
+    # A failure then leaves no part of the samples for a job.
+    assert updates == [3] and scenario.ids() == []
+
+
 def test_a_commit_that_fails_stores_nothing_and_a_retry_counts_once(scenario, monkeypatch):
     session = scenario.session
     scenario.data.create("acme", [upload("t1", math="train")])
@@ -394,3 +431,77 @@ def test_a_task_that_the_scenario_uses_through_benchmarks_is_listed_for_each_use
     assert [stored.split for stored in samples.read(["task-a"])] == ["eval"]
     scenario.data.update("acme", ["task-a"], {"scenarios": {"math": None}})
     assert samples.read(["task-a"]) == ()
+
+
+def test_imported_tasks_skips_materializing_other_split_and_ended_uses_prefix(scenario, monkeypatch):
+    samples = scenario.samples
+    scenario.task("train-task", "train")
+    scenario.task("eval-task", "eval")
+    opened: list[str] = []
+    real_task_path = scenario.data.task_path
+
+    def tracked_task_path(item):
+        opened.append(item.item_id)
+        return real_task_path(item)
+
+    monkeypatch.setattr(scenario.data, "task_path", tracked_task_path)
+    assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["eval-task"]
+    assert opened == ["eval-task"]
+
+    trainer = samples.for_trainer("t")
+    trainer.end_records(["rec-1"])
+    seen_prefixes: list[str | None] = []
+    real_consumed = samples.state.consumed_record_ids
+
+    def tracked_consumed(name: str, *, prefix: str | None = None):
+        seen_prefixes.append(prefix)
+        return real_consumed(name, prefix=prefix)
+
+    monkeypatch.setattr(samples.state, "consumed_record_ids", tracked_consumed)
+    assert trainer.ended_record_ids() == frozenset({"rec-1"})
+    assert seen_prefixes == ["ended:"]
+
+
+def test_train_counts_rejects_non_string_consumed_ids_entry(tmp_path: Path) -> None:
+    import json
+    from contextlib import closing
+
+    from reef.storage.scenario.commits import RECORD_KIND, CommitHistoryError
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+
+    with closing(SQLiteScenarioDatabase(tmp_path / "scenario.sqlite3")) as db:
+        state = db.training_state()
+        with db._transaction(write=True) as connection:
+            connection.execute(
+                state.commits.table.insert().values(
+                    commit_number=1,
+                    commit_json=json.dumps(
+                        {"record": RECORD_KIND, "component": "t", "record_progress": {"consumed_ids": ["sample:a", 1]}}
+                    ),
+                )
+            )
+        with pytest.raises(CommitHistoryError):
+            state.train_counts(["a"])
+
+
+def test_page_skips_trajectory_replaced_with_same_id_during_hydration(scenario, monkeypatch):
+    samples = scenario.samples
+    samples.for_trainer("a").write_record_samples(None, (), (("a:r1:0", trajectory("from-a")),))
+    replaced_id = stage_item_id("math", "a:r1:0")
+    real_read_many = scenario.data.read_many
+    swapped = False
+
+    def swap_during_hydrate(owner, item_ids, *, content=True):
+        nonlocal swapped
+        if content and not swapped and replaced_id in item_ids:
+            swapped = True
+            scenario.data.delete_many(owner, [replaced_id])
+            samples.for_trainer("b").write_record_samples(None, (), (("a:r1:0", trajectory("from-b")),))
+        return real_read_many(owner, item_ids, content=content)
+
+    monkeypatch.setattr(scenario.data, "read_many", swap_during_hydrate)
+    assert samples.for_trainer("a").page() == ()
+    assert swapped is True
+    (stored_b,) = samples.for_trainer("b").page()
+    assert stored_b.sample_id == replaced_id
+    assert stored_b.sample == trajectory("from-b")
