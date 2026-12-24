@@ -2181,18 +2181,17 @@ def test_append_many_batches_and_detects_conflicts(open_coordination):
         queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
 
 
-def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
+def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordination):
     queue = open_coordination().queue
-    names = ("kept-0", "kept-500", "kept-1049", "drop-me")
-    queue.append_many([NewWork("jobs", name, "s", "job", {}) for name in names], now=0)
-    for _ in names:
-        taken = queue.take("jobs", "w1", ["job"], now=1)
-        assert taken is not None
-        queue.finish("jobs", taken.id, "w1", {}, claim=taken, now=2)
+    kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
+    queue.append_many([NewWork("jobs", item_id, "s", "job", {}) for item_id in (*kept, *dropped)], now=0)
+    table = queue.database.tables.work_item
+    with queue.database.write(WORK_SEQUENCE) as (connection, _counter):
+        connection.execute(sqlalchemy.update(table).values(state="finished", ended_at=2))
 
-    keep = {"jobs": [f"kept-{i}" for i in range(1050)]}
-    assert queue.maintenance.delete_final(finished_before=10, keep=keep) == 1
-    assert [queue.read("jobs", name) is not None for name in names] == [True, True, True, False]
+    assert queue.maintenance.delete_final(finished_before=10, keep={"jobs": kept}) == len(dropped)
+    with queue.database.read() as connection:
+        assert set(connection.execute(sqlalchemy.select(table.c.item_id)).scalars()) == set(kept)
 
 
 def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
