@@ -20,7 +20,7 @@ from aiohttp.test_utils import TestServer
 from tests.support.call_policy_plugin import CallLimit, RecordingPolicy
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
+from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, REQUEST_SENDS_ONCE, ProviderConnections
 from reef.inference.http import (
     HttpInferenceHandler,
     ProviderRequestHeaders,
@@ -238,16 +238,16 @@ def test_the_connections_of_a_call_leave_its_context_when_it_ends(end: str) -> N
         with outer.while_call_runs():
             try:
                 async with asyncio.timeout(0 if end == "cancellation" else None):
-                    with inner.while_call_runs():
-                        assert REQUEST_PROVIDER_CONNECTIONS.get() is inner
+                    with inner.while_call_runs(sends_once=True):
+                        assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
                         if end == "error":
                             raise ConnectionError("the provider failed")
                         if end == "cancellation":
                             await asyncio.Event().wait()
             except (ConnectionError, TimeoutError):
                 pass
-            assert REQUEST_PROVIDER_CONNECTIONS.get() is outer
-        assert REQUEST_PROVIDER_CONNECTIONS.get() is None
+            assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+        assert REQUEST_PROVIDER_CONNECTIONS.get() is None and REQUEST_SENDS_ONCE.get() is False
 
     asyncio.run(run())
 
