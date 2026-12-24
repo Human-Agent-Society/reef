@@ -15,7 +15,8 @@ from pathlib import Path
 import certifi
 import httpx
 import pytest
-from aiohttp.test_utils import TestClient
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
@@ -30,11 +31,14 @@ from tests.support.trajectory_uploads import (
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
 from reef.control.recipe.base import Recipe
 from reef.control.workers.data_sync import DataSyncWorker
+from reef.core.http.auth import BearerTokenAuthorizer, Caller, RequestAuthorizer
+from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
@@ -1422,6 +1426,65 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
             await asyncio.to_thread(wrong.generations)
 
     served(dispatcher, check)
+
+
+class UserAuthorizer(RequestAuthorizer):
+    """The authorizer of ``docs/user-guide/production.rst``: a user key reads one scenario, and ``service_tokens``
+    open every route."""
+
+    def __init__(self, user_scenarios: dict[str, str], service_tokens: tuple[str, ...]) -> None:
+        self.user_scenarios = user_scenarios
+        self.services = BearerTokenAuthorizer(service_tokens)
+
+    async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+        user_key = request.headers.get("x-user-key")
+        # Without this check, an empty key in user_scenarios would accept an empty header.
+        scenario = self.user_scenarios.get(user_key) if user_key else None
+        if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
+            return Caller(principal=f"user:{scenario}")
+        return await self.services.authorize(request, route, target)
+
+
+@pytest.mark.parametrize("accepts_service_tokens", [True, False])
+def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_credential(
+    tmp_path: Path, accepts_service_tokens: bool
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher.lifecycle.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("other")
+    credentials = data_credentials(ServiceSettings(tokens=(TOKEN,)), {})
+    authorizer = UserAuthorizer({"key-1": "math", "": "math"}, (TOKEN,) if accepts_service_tokens else ())
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, authorizer=authorizer))) as client:
+            user = {"x-user-key": "key-1"}
+            assert (await client.get("/reef/scenarios/math/samples", headers=user)).status == 200
+            assert (await client.get("/reef/scenarios/other/samples", headers=user)).status == 401
+            for keyless in ({}, {"x-user-key": ""}):
+                assert (await client.get("/reef/scenarios/math/samples", headers=keyless)).status == 401
+            assert (await client.post("/reef/scenarios", headers=user, json={"name": "new"})).status == 401
+            # The check of the guide reads each route that the other services read.
+            for route in (
+                "task-store?name=generated-tasks",
+                "task-store/documents?name=generated-tasks",
+                "task-store/state-documents?name=generated-tasks&prefix=",
+                "samples",
+                "record-reads?record_id=none",
+            ):
+                checked = await client.get(f"/reef/scenarios/math/{route}", headers=AUTH)
+                assert checked.status == (200 if accepts_service_tokens else 401), route
+            reads = DataServiceReads(str(client.make_url("")).rstrip("/"), credentials).task_reads("math")
+            opened = reads.open("generated-tasks")
+            if accepts_service_tokens:
+                assert await asyncio.to_thread(opened.generations) == ()
+            else:
+                with pytest.raises(TaskStoreError, match="401"):
+                    await asyncio.to_thread(opened.generations)
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:

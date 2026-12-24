@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import AcceptsOnlyRule
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.harness_jobs import evolution_config
+from tests.support.harness_recipes import evolution_config
 from tests.support.polling import async_wait_until
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz

@@ -121,7 +121,11 @@ async def relay_opened_stream(
     *,
     deadline: float,
 ) -> web.StreamResponse:
-    """Relay ``opened`` over aiohttp ``StreamResponse`` and always close it before returning."""
+    """Relay ``opened`` over aiohttp ``StreamResponse`` and always close it before returning.
+
+    A stream that fails, passes ``deadline``, or is cut because its rollout ended closes the connection: the client
+    reads a transport error, not a complete answer. A stream whose chunks end normally gets a normal end of the body.
+    """
     stream = opened.stream
     lowered = {name.lower(): value for name, value in stream.headers.items()}
     response = web.StreamResponse(
@@ -132,6 +136,7 @@ async def relay_opened_stream(
         },
     )
     prepared = False
+    complete = False
     try:
         if responder.closed.is_set():
             return json_error_response(503, CLOSED_ERROR)
@@ -143,10 +148,12 @@ async def relay_opened_stream(
                     if responder.closed.is_set():
                         break
                     await response.write(chunk)
+                else:
+                    complete = True
         except TimeoutError:
             logger.warning("a stream of artifact %s timed out", responder.sampled_artifact.artifact_id)
         except asyncio.CancelledError:
-            # Close cleanly after headers went out so clients receive the bytes already sent.
+            # The rollout ended or the client left. The answer is cut, and the cleanup below still runs.
             pass
         except Exception as exc:
             logger.warning(
@@ -157,7 +164,11 @@ async def relay_opened_stream(
             )
     finally:
         await opened.close()
-        if prepared:
+        if prepared and not complete:
+            # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+            if request.transport is not None:
+                request.transport.abort()
+        elif prepared:
             with suppress(ConnectionResetError, RuntimeError, OSError):
                 await response.write_eof()
     return response

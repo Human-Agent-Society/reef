@@ -22,10 +22,10 @@ from tests.support.harness_jobs import (
     build_harness_backend,
     changed_rules,
     harness_backend,
-    harness_recipe,
+    harness_jobs,
     head_of,
     make_pi_binary,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 from tests.support.strategies import resolve_task_scorer
@@ -109,7 +109,7 @@ def native_backend(
     **fields,
 ) -> tuple[HarnessBackend, TreeArtifacts]:
     """The native backend over the fake native binary, and its in-memory history whose base is the native seed."""
-    recipe, live = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         method,
         seed=NATIVE_SEED,
@@ -118,13 +118,13 @@ def native_backend(
         binary=binary or str(make_native_binary(tmp_path)),
         **fields,
     )
-    recipe, live = rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers))
-    artifacts = TreeArtifacts(recipe.seed)
-    return build_harness_backend(recipe, live, "demo", artifacts), artifacts
+    live = rebuilt_live(live, jobs.settings, worker_executor=ExecutorSettings(workers=workers))
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, "demo", artifacts), artifacts
 
 
 def steps_dir(tmp_path: Path) -> Path:
-    """Where ``harness_recipe`` keeps the step records of the ``demo`` scenario."""
+    """Where the harness component of ``harness_jobs`` keeps the step records of the ``demo`` scenario."""
     return (tmp_path / "harness" / "demo" / COMPONENT / "steps").resolve()
 
 

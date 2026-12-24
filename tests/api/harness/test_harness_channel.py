@@ -7,25 +7,31 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient
 from tests.api.harness.harness_channel import (
+    EMPTY_SEED,
     HEADERS,
     PATCHES,
     UPDATE_POLL_S,
     UPDATE_TIMEOUT_S,
     channel_dispatcher,
+    evaluate,
     evaluated_step,
-    scored_exchange,
+    request_step,
     served,
 )
 from tests.support.harness_jobs import changed_rules
+from tests.support.harness_recipes import harness_dispatcher, harness_recipe
 from tests.support.harness_render import descriptor_data, write_descriptor
 from tests.support.harness_service import job_backend
 
+from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.stages import PipelineSettings
 from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
@@ -63,7 +69,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
         async with served(channel_dispatcher(tmp_path, ())) as client:
             status = await (await client.get("/reef/status")).json()
             assert status["scenarios"]["delivery"]["last_training_commit"] is None
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             # The step's job committed its submission, then its end.
@@ -81,7 +87,7 @@ def test_status_reports_a_commit_that_published_no_harness(tmp_path) -> None:
 def test_status_reports_a_committed_rejection(tmp_path) -> None:
     async def run() -> None:
         async with served(channel_dispatcher(tmp_path, (TreePatch(changed_rules("no help\n")),))) as client:
-            await scored_exchange(client)
+            await request_step(client)
             scenario = await committed_step(client)
             committed = scenario["last_training_commit"]
             assert scenario["commit_number"] == committed["commit_number"] == 2
@@ -238,8 +244,8 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
 
 
 @pytest.mark.unit
-def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> None:
-    """A fresh scenario against a recipe with a seed answers the manifest at once with the seed rendered for the
+def test_a_scenario_that_starts_from_a_tree_serves_it_before_any_step(tmp_path) -> None:
+    """A fresh scenario that starts from a tree answers the manifest at once with the tree rendered for the
     adapter, without a model binding; no step is needed."""
     seed = HarnessTree({"skills/answer-style/SKILL.md": "# seed skill\n"})
     dispatcher = channel_dispatcher(tmp_path, (), seed=seed)
@@ -262,11 +268,16 @@ def test_a_seeded_recipe_serves_a_fresh_scenario_before_any_step(tmp_path) -> No
 
 @pytest.mark.unit
 def test_record_only_traffic_fires_a_step_and_publishes(tmp_path) -> None:
-    """The report-free policy end to end through the real service: recorded inference traffic alone fills the
-    batch, one step runs on the unscored samples, and the read channel serves the winner."""
+    """The report-free policy of a recipe end to end through the real service: recorded inference traffic alone fills
+    the batch, one step runs on the unscored samples, and the read channel serves the winner."""
+    recipe, live = harness_recipe(tmp_path, lambda workspace, services: PATCHES[0], seed=EMPTY_SEED, score=evaluate)
+    stages = {"samples": {"module": "reef.samples.traces:InferenceSamples"}, "jobs": {"config": {"job_samples": 2}}}
+    settings = PipelineSettings.from_setting(stages, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={})
+    dispatcher = harness_dispatcher(tmp_path, replace(recipe, pipeline_stages=settings), live)
+    dispatcher.lifecycle.registry.get_or_create("delivery")
 
     async def run() -> None:
-        async with served(channel_dispatcher(tmp_path, PATCHES[:1], inference_stages=True, job_samples=2)) as client:
+        async with served(dispatcher) as client:
             for prompt in ("first", "second"):
                 response = await client.post(
                     "/v1/chat/completions", headers=HEADERS, json={"messages": [{"role": "user", "content": prompt}]}

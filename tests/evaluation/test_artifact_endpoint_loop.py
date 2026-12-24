@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import http.client
 import json
 import threading
 import urllib.error
@@ -156,8 +157,9 @@ def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(
     assert close_started.is_set()
     assert close_finished.is_set()
     assert released.is_set()
-    # The stream is cut: the client got the head and the bytes sent before the end.
-    assert answer.result(timeout=5.0)[0] == 200
+    # The stream is cut, and the client reads a transport error in place of a complete answer.
+    with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+        answer.result(timeout=5.0)
     pool.shutdown()
 
 
@@ -282,7 +284,9 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
         ):
             caplog.clear()
             answer_chunks(endpoint, chunks)
-            assert post_json(endpoint.url, {}) == (200, b"data: start\n\n")
+            # The client reads a transport error, so it cannot take the cut answer for a complete one.
+            with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+                post_json(endpoint.url, {})
             assert [record.getMessage() for record in caplog.records] == [message]
             monkeypatch.setattr(artifact_endpoint_server, "CALL_TIMEOUT_SECONDS", 1.0)
 
