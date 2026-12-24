@@ -288,6 +288,7 @@ suppression|reef/deploy/server/startup.py|1
 suppression|reef/execution/executor/base.py|1
 suppression|reef/execution/processes.py|1
 suppression|reef/execution/sandbox/config.py|2
+suppression|reef/harness/harbor/event_loops.py|2
 suppression|reef/harness/runners/native/serve.py|1
 suppression|reef/harness/runs/trajectory.py|1
 suppression|reef/inference/chat_conversion.py|1
@@ -300,7 +301,7 @@ suppression|reef/train/slime_backend/objectives/distill/objective.py|2
 suppression|reef/train/slime_backend/objectives/loss_families.py|1
 suppression|reef/train/slime_backend/objectives/opsd/worker.py|3
 suppression|reef/train/slime_backend/reef_adapters/megatron/bridges/qwen3_5.py|1
-suppression|reef/train/slime_backend/rollouts.py|3
+suppression|reef/train/slime_backend/rollouts.py|1
 suppression|reef/train/tinker_backend/objectives/__init__.py|1
 suppression|tests/api/harness/test_harness_jobs.py|2
 suppression|tests/api/harness/test_harness_recipe.py|2

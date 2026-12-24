@@ -25,19 +25,16 @@ import asyncio
 import contextlib
 import logging
 import threading
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from harbor.environments.docker.docker import DockerEnvironment
-from litellm.litellm_core_utils import logging_worker
-from litellm.litellm_core_utils.logging_worker import LoggingWorker
-
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.harness.harbor.event_loops import end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, trial_exception_type
 from reef.observability.wandb import release_console_writes
 from reef.protocol.samples.generator import TaskRollout
@@ -70,10 +67,6 @@ from reef.train.task_rollouts import (
 
 logger = logging.getLogger(__name__)
 
-#: How often a rollout that waits for a lock of another loop looks again.
-LOCK_POLL_SECONDS = 0.2
-#: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
-LOGGING_FLUSH_SECONDS = 10.0
 #: The Slime generate function of a task job's prompts.
 GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollout"
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
@@ -139,119 +132,6 @@ def check_task_job_options(args: SlimeArguments) -> None:
             f"a task job with --advantage-estimator {args.advantage_estimator} needs --n-samples-per-prompt of at "
             "least 2: Slime centers each reward on its group, so a group of one sample trains nothing"
         )
-
-
-class LoopFreeLock:
-    """A lock that a coroutine on any event loop can take: one holder at a time, across the session's threads.
-
-    Values: ``lock`` is the ``threading.Lock`` that it holds. Purpose: a waiter polls it without blocking its loop's
-    thread, so a cancel of the waiting rollout ends the wait at once.
-    """
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-
-    async def __aenter__(self) -> None:
-        while not self.lock.acquire(blocking=False):  # noqa: ASYNC110  # threading.Lock across event loops
-            await asyncio.sleep(LOCK_POLL_SECONDS)
-
-    async def __aexit__(self, *_: object) -> None:
-        self.lock.release()
-
-
-class LoopFreeLocks(dict[str, LoopFreeLock]):
-    """Harbor's image build locks, one ``LoopFreeLock`` for each image, whatever lock Harbor offers.
-
-    Harbor's ``DockerEnvironment`` keeps one ``asyncio.Lock`` for each image name in the whole process
-    (``_image_build_locks``), so that one build of an image runs at a time. An ``asyncio.Lock`` binds itself to the first
-    loop that waits on it, and a session runs each rollout on a loop of its own (``on_own_loop``): a second rollout of a
-    task whose image builds, on another loop, raised "is bound to a different event loop" and gave no sample.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.guard = threading.Lock()
-
-    def setdefault(self, key: str, default: object = None) -> LoopFreeLock:
-        with self.guard:
-            return super().setdefault(key, LoopFreeLock())
-
-
-def use_loop_free_build_locks() -> None:
-    """Give Harbor's Docker environments ``LoopFreeLocks`` for their image builds, once in the process."""
-    if not isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks):
-        DockerEnvironment._image_build_locks = LoopFreeLocks()
-
-
-class ThreadLoggingWorker(LoggingWorker):
-    """litellm's logging worker of the process, that queues each callback on a ``LoggingWorker`` of the calling thread.
-
-    Values: ``workers`` maps the ident of each thread that queued a callback to that thread's own ``LoggingWorker``.
-    Purpose: litellm queues the success callback of each model call on ``GLOBAL_LOGGING_WORKER``, one worker for the
-    whole process. Its queue and worker task belong to one event loop, and it moves them to the loop of each new caller.
-    A session runs rollouts on loops of their own threads at the same time (``on_own_loop``), so the loops took the
-    queue from each other: litellm logged "is bound to a different event loop", "cannot reuse already awaited
-    coroutine" and "Task was destroyed but it is pending!", and lost callbacks. A thread runs its loops one after
-    another, and litellm's worker supports that.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.workers: dict[int, LoggingWorker] = {}
-        self.guard = threading.Lock()
-
-    def ensure_initialized_and_enqueue(
-        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
-    ) -> None:
-        """Queue ``async_coroutine`` on the worker of the calling thread. litellm passes ``on_discard`` with a success
-        callback that holds a sync callback back; the worker calls it when it drops the coroutine unrun."""
-        thread = threading.get_ident()
-        with self.guard:
-            if thread not in self.workers:
-                self.workers[thread] = LoggingWorker()  # each LoggingWorker registers a flush at exit
-            worker = self.workers[thread]
-        worker.ensure_initialized_and_enqueue(async_coroutine, on_discard)
-
-    def thread_worker(self) -> LoggingWorker | None:
-        """The ``LoggingWorker`` of the calling thread, or None when the thread queued no callback."""
-        with self.guard:
-            return self.workers.get(threading.get_ident())
-
-
-def end_rollout_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """End ``loop``, the loop of one rollout, on the thread that ran it.
-
-    First the logging callbacks that the rollout's model calls queued on this thread's worker run, for up to
-    ``LOGGING_FLUSH_SECONDS``: the worker's task belongs to the loop, so a callback that is still queued when the loop
-    closes never runs. Then the tasks that the rollout left (an agent or an SDK can leave some) are cancelled, and the
-    loop closes.
-    """
-    worker = logging_worker.GLOBAL_LOGGING_WORKER
-    thread_worker = worker.thread_worker() if isinstance(worker, ThreadLoggingWorker) else None
-    if thread_worker is not None:
-        try:
-            loop.run_until_complete(asyncio.wait_for(thread_worker.flush(), LOGGING_FLUSH_SECONDS))
-        except TimeoutError:
-            logger.warning(
-                "the logging callbacks of a rollout did not end within %s seconds; the rest are dropped",
-                LOGGING_FLUSH_SECONDS,
-            )
-    left = asyncio.all_tasks(loop)
-    for leftover in left:
-        leftover.cancel()
-    if left:
-        loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
-    loop.run_until_complete(loop.shutdown_asyncgens())
-    loop.close()
-
-
-def use_thread_logging_workers() -> None:
-    """Give litellm a ``ThreadLoggingWorker`` as its logging worker of the process, once in the process.
-
-    litellm's completion imports ``GLOBAL_LOGGING_WORKER`` from its module at each call, so the replacement takes effect.
-    """
-    if not isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker):
-        logging_worker.GLOBAL_LOGGING_WORKER = ThreadLoggingWorker()  # type: ignore[misc]  # replaced on purpose
 
 
 def sandbox_exception_cause(exc: Exception) -> str:
@@ -325,8 +205,9 @@ class HarborRolloutSession:
         self, source: TaskJobSource, *, chat: EngineChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
         settings = source.harbor
-        use_loop_free_build_locks()  # each rollout runs on a loop of its own
-        use_thread_logging_workers()  # and the loops of the session's threads run at the same time
+        # Each rollout runs on a loop of its own, and the loops of the session's threads run at the same time. A lab of
+        # the deployment that runs Harbor's trials itself needs this as much as reef-eval's lab, which also installs it.
+        use_rollout_loops()
         release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.chat = chat
