@@ -15,6 +15,10 @@ The component can send another job ID as a JSON string on one line of standard i
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. A failed job exits with a non-zero status and logs the error.
 
+One driver at a time trains a job. The driver inherits the lock of its first job from the component (``hold_job``) and
+takes the lock of each next job itself. It holds its locks until it released its workers. When another process keeps the
+lock of a next job, the driver fails, so that it does not hold GPUs that the other driver of the job needs.
+
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
 """
@@ -29,18 +33,21 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from types import FrameType
+from typing import TextIO
 
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, hold_job
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
 
 #: How long the disposal of the serving session may take, in seconds.
 DISPOSE_TIMEOUT_S = 120.0
+#: How long the driver tries to lock a next job, in seconds. The component closes its lock right after the request.
+NEXT_JOB_LOCK_TIMEOUT_S = 10.0
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -77,6 +84,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
     signal.signal(signal.SIGTERM, stop)
     runner = start_slime_runner(settings, job, directory, serving=serving)
+    next_job_locks: list[TextIO] = []
     try:
         while True:
             metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
@@ -87,11 +95,29 @@ def main(argv: Sequence[str] | None = None) -> None:
             if not request:
                 break
             directory = directory.with_name(json.loads(request))
+            next_job_locks.append(hold_next_job(directory))
             enter_job_directory(directory)
             job = read_job(directory)
             runner.prepare_next_job()
     finally:
         runner.close()
+        for lock in next_job_locks:
+            lock.close()
+
+
+def hold_next_job(directory: Path) -> TextIO:
+    """The lock of the job in ``directory``, which the component sent to this driver.
+
+    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``.
+    """
+    deadline = time.monotonic() + NEXT_JOB_LOCK_TIMEOUT_S
+    while True:
+        lock = hold_job(directory)
+        if lock is not None:
+            return lock
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"another driver trains job {directory.name}")
+        time.sleep(0.05)
 
 
 def read_job(directory: Path) -> TrainingJob:
