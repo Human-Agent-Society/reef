@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.records import memory_records, report, token_inference
-from tests.support.request_training import queue_trainer_request, request_body, request_trainer, trained_sessions
+from tests.support.request_training import queue_trainer_request, request_trainer, trained_sessions
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
@@ -165,12 +165,18 @@ def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting
 
 @pytest.mark.unit
 def test_a_consumed_request_that_is_given_again_trains_nothing(requested_trainer) -> None:
+    """The queue can list a request until the commit that consumed it is durable. The trainer leaves it out until then,
+    and names it as consumed afterwards, so that the scenario leaves it out (``Scenario.refresh_requests``)."""
     trainer, component = requested_trainer
+    body = {"text": "train", "session": "", "artifact_id": "", "samples": ["t1"]}
+    request = TrainingRequest.from_json(body, request_id="r1")
     first = advance_job(trainer.jobs)
     assert first is not None
-    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(first))
+    prepared = trainer.jobs.prepare_commit(first)
+    trainer.queue_requests([request], {})
+    trainer.jobs.settle_commit(prepared)
+    assert trainer.consumed_among(["r1", "r2"]) == {"r1"}
     [job] = component.submitted
-    trainer.queue_requests([TrainingRequest.from_json(request_body("any"), request_id="r1")], {})
     ended = advance_job(trainer.jobs)
     assert ended is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))

@@ -1440,7 +1440,7 @@ class UserAuthorizer(RequestAuthorizer):
 def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_credential(
     tmp_path: Path, accepts_service_tokens: bool
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.lifecycle.registry.get_or_create("math")
     dispatcher.lifecycle.registry.get_or_create("other")
     credentials = data_credentials(ServiceSettings(tokens=(TOKEN,)), {})
