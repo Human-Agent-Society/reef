@@ -858,27 +858,45 @@ def test_a_release_that_finds_another_owner_raises_also_when_no_stop_reaches_the
     assert list(serving.retiring) == [full(1)] and serving.idle == {} and serving.bindings == {}
 
 
-def test_an_idle_group_stops_when_a_failed_start_still_holds_gpus(tmp_path, monkeypatch):
-    launcher = GroupLauncher(capacity=2)
+class FailedStartLauncher(GroupLauncher):
+    """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all when
+    ``cleanup_stops``, else none; ``cleanups`` counts the cleanups."""
+
+    def __init__(self, capacity: int, *, cleanup_stops: bool) -> None:
+        super().__init__(capacity)
+        self.failed_starts = 1
+        self.cleanup_stops = cleanup_stops
+        self.cleanups = 0
+
+    @property
+    def unstarted_group_count(self) -> int:
+        return self.failed_starts
+
+    def stop_unstarted(self) -> None:
+        self.cleanups += 1
+        if self.cleanup_stops:
+            self.failed_starts = 0
+
+
+@pytest.mark.parametrize(
+    ("capacity", "cleanup_stops", "cleanups", "stopped"),
+    [
+        pytest.param(3, False, 0, [], id="free-gpus"),
+        pytest.param(2, True, 1, [], id="cleanup-frees-gpus"),
+        pytest.param(2, False, 1, [full(1)], id="idle-group-stops"),
+    ],
+)
+def test_a_new_group_needs_the_gpus_of_a_failed_start_only_when_none_are_free(
+    tmp_path, capacity, cleanup_stops, cleanups, stopped
+):
+    launcher = FailedStartLauncher(capacity, cleanup_stops=cleanup_stops)
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, _ = checkpoints(tmp_path)
     serving.set_scenario_model("code", "org/coder")
     serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
-    monkeypatch.setattr(GroupLauncher, "unstarted_group_count", 1)
+    launcher.cleanups = 0
     serving.activate_checkpoint(b, scenario="code")
-    assert launcher.stopped == [full(1)] and serving.idle == {}
-
-
-def test_a_failed_start_that_stops_now_frees_its_gpus_before_another_group_stops(tmp_path, monkeypatch):
-    launcher = GroupLauncher(capacity=2)
-    serving = opened(EngineGroupsRuntime(launcher))
-    a, b, _ = checkpoints(tmp_path)
-    serving.set_scenario_model("code", "org/coder")
-    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
-    monkeypatch.setattr(GroupLauncher, "unstarted_group_count", 1)
-    monkeypatch.setattr(launcher, "stop_unstarted", lambda: setattr(GroupLauncher, "unstarted_group_count", 0))
-    serving.activate_checkpoint(b, scenario="code")
-    assert launcher.stopped == [] and list(serving.idle) == [full(1)]
+    assert (launcher.cleanups, launcher.stopped) == (cleanups, stopped)
 
 
 def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):

@@ -218,6 +218,16 @@ class LaunchedGroupsRuntime(InferenceRuntime, Generic[GroupT]):
     def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
         """The name and the runtime of each running group."""
 
+    def held_group_count(self) -> int:
+        """The number of groups whose engines hold GPUs or may still hold them."""
+        return len(self.named_groups()) + self.launcher.unstarted_group_count
+
+    def reclaim_failed_starts(self) -> None:
+        """Stop the launcher's failed starts again when the GPUs hold no further group. With free GPUs a load does
+        not wait for a component that may not answer."""
+        if self.held_group_count() >= self.launcher.capacity:
+            self.launcher.stop_unstarted()
+
     @property
     def inference_handler(self) -> InferenceHandler:
         return self.launcher.inference_handler
@@ -363,10 +373,6 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
         return (*self.groups.items(), *self.idle.items(), *self.retiring.items())
 
-    def held_group_count(self) -> int:
-        """The number of groups whose engines hold GPUs or may still hold them."""
-        return len(self.named_groups()) + self.launcher.unstarted_group_count
-
     def take_group(self, model: str, refusal: str) -> tuple[str, FullWeightServingRuntime]:
         """An idle group of ``model``, the latest one released, else a new one (``start_group``), with its name.
 
@@ -377,7 +383,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         for name in reversed(self.idle):
             if self.idle[name].model_path == model:
                 return name, self.idle.pop(name)
-        self.launcher.stop_unstarted()
+        self.reclaim_failed_starts()
         for name in (*self.retiring, *self.idle):
             if self.held_group_count() < self.launcher.capacity:
                 break
@@ -602,7 +608,7 @@ class AdapterGroupsRuntime(LaunchedGroupsRuntime[AdapterServingRuntime]):
             group = self.group_of(scenario)
             if group is None:
                 model = self.model_of(scenario)
-                self.launcher.stop_unstarted()
+                self.reclaim_failed_starts()
                 name, group = self.start_group(
                     model, f"base model, so scenario {scenario!r} of {model!r} has no group"
                 )
