@@ -6,7 +6,7 @@ import asyncio
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -55,7 +55,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.tasks import TaskFileStore, TaskStoreError
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.samples import ListedSample, SampleStore, consumed_sample_id
+from reef.storage.scenario.samples import SampleStore, StoredSample, TrainerSamples, consumed_sample_id
 from reef.storage.scenario.store import ScenarioStore
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -910,33 +910,38 @@ def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
 
 
 @pytest.mark.unit
-def test_a_task_that_leaves_the_train_split_while_its_data_is_written_trains_no_job(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("case", ["eval-task", "repeats-of-a-group"])
+def test_a_sample_that_changes_for_the_time_of_its_read_trains_no_job(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    """The sample changes after its check and changes back after its read, so its state before and after is equal."""
+    names, change, _ = UNUSABLE[case]
     training = HeldJobs(tmp_path / "checkpoints")
     dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
-    samples = queue_named(scenario, tmp_path, ("task",), "r1")
-    queue_request(scenario, "next", request_id="next")
+    samples = queue_named(scenario, tmp_path, names, "r1")
     workers = manual_cycles(dispatcher, monkeypatch)
-    listed_samples = RequestJobData.listed_samples
+    before = {
+        "eval-task": {"scenarios": {samples.scenario: "train"}},
+        "repeats-of-a-group": {"group_id": None},
+    }[case]
+    read = TrainerSamples.read
 
-    def change_after_the_check(
-        self: RequestJobData, request: TrainingRequest, *, all_stored: bool
-    ) -> tuple[ListedSample, ...]:
-        listed = listed_samples(self, request, all_stored=all_stored)
-        make_eval_task(samples, tmp_path)
-        return listed
+    def read_meanwhile(self: TrainerSamples, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
+        change(samples, tmp_path)
+        try:
+            return read(self, sample_ids)
+        finally:
+            samples.data.update(samples.owner, list(names), before)
 
     with monkeypatch.context() as patched:
-        patched.setattr(RequestJobData, "listed_samples", change_after_the_check)
-        with pytest.raises(InternalError, match="changed while its data was written"):
+        patched.setattr(TrainerSamples, "read", read_meanwhile)
+        with pytest.raises(InternalError, match="changed while their job data was written"):
             workers.process_step("math")
-    with pytest.raises(RequestDataError, match="cannot train the samples"):
-        workers.process_step("math")
+    assert submitted_jobs(training, 0) == []
     run_until_submitted(dispatcher, workers)
     [job] = submitted_jobs(training, 1)
-    assert job.request_id == "next"
+    assert job.request_id == "r1"
 
 
 @pytest.mark.unit

@@ -60,18 +60,20 @@ class RequestInputs:
 class RequestBatches(SampleBatches):
     """The samples of a request, read one batch at a time.
 
-    Values: ``samples`` is the trainer's sample store. ``batches`` holds the IDs of the samples in training order, cut
+    Values: ``samples`` is the trainer's sample store. ``batches`` holds the checked samples in training order, cut
     into tuples of at most ``REQUEST_BATCH_SAMPLES``. ``repeats`` maps the ID of a sample that the job trains more than
-    once to the number of times (``TrainingRequest.repeated_samples``). A trajectory without a group of its own
-    trains in the group that the store holds for it.
+    once to the number of times (``TrainingRequest.repeated_samples``). ``groups`` maps the ID of each trajectory to
+    the comparison group whose repeats were checked; it is empty without repeats. A trajectory without a group of its
+    own trains in the group that the store holds for it. A read refuses a sample that is no longer as it was checked.
 
     Purpose: ``RequestJobData`` makes it, and the data store writes the job data directory from it
     (``JobDirectories.write_batches``), several batches at once.
     """
 
     samples: TrainerSamples
-    batches: tuple[tuple[str, ...], ...]
+    batches: tuple[tuple[ListedSample, ...], ...]
     repeats: Mapping[str, int]
+    groups: Mapping[str, str]
 
     @classmethod
     def of(cls, samples: TrainerSamples, listed: Sequence[ListedSample], repeats: Mapping[str, int]) -> RequestBatches:
@@ -79,7 +81,8 @@ class RequestBatches(SampleBatches):
         group have different repeats: a later copy of the group would lack members."""
         repeated: dict[str, tuple[str, int]] = {}
         trajectories = [entry.sample_id for entry in listed if repeats and entry.kind == "trajectory"]
-        for sample_id, group in samples.training_groups(trajectories).items():
+        groups = samples.training_groups(trajectories)
+        for sample_id, group in groups.items():
             repeat = repeats.get(sample_id, 1)
             first_id, first_repeat = repeated.setdefault(group, (sample_id, repeat))
             if first_repeat != repeat:
@@ -88,20 +91,35 @@ class RequestBatches(SampleBatches):
                     f"{first_id!r} trains {first_repeat} times and {sample_id!r} {repeat} times; send a new request "
                     "with one repeat for the sets that hold the group"
                 )
-        sample_ids = [entry.sample_id for entry in listed]
-        return cls(samples, tuple(batched(sample_ids, REQUEST_BATCH_SAMPLES)), repeats)
+        return cls(samples, tuple(batched(listed, REQUEST_BATCH_SAMPLES)), repeats, groups)
 
     @property
     def batch_count(self) -> int:
         return len(self.batches)
 
     def read_batch(self, index: int) -> tuple[Sample, ...]:
-        stored = {sample.sample_id: sample for sample in self.samples.read(self.batches[index])}
-        gone = [sample_id for sample_id in self.batches[index] if sample_id not in stored]
-        if gone:
-            # The next pass lists the samples again.
-            raise InternalError(f"the samples {named(gone)} left the scenario while their job data was written")
-        return tuple(self.trained_sample(stored[sample_id]) for sample_id in self.batches[index])
+        """The samples of the batch ``index``. ``InternalError`` when one left the scenario or changed what was checked
+        of it; the next pass checks the samples again."""
+        batch = self.batches[index]
+        stored = {sample.sample_id: sample for sample in self.samples.read([entry.sample_id for entry in batch])}
+        changed = [entry.sample_id for entry in batch if not self.is_as_checked(entry, stored.get(entry.sample_id))]
+        if changed:
+            raise InternalError(f"the samples {named(changed)} changed while their job data was written")
+        return tuple(self.trained_sample(stored[entry.sample_id]) for entry in batch)
+
+    def is_as_checked(self, entry: ListedSample, stored: StoredSample | None) -> bool:
+        """Whether ``stored``, the content that was read for ``entry``, has the split, the component and the groups
+        that were checked."""
+        if stored is None or (stored.split, stored.component, stored.group) != (
+            entry.split,
+            entry.component,
+            entry.group,
+        ):
+            return False
+        sample = self.trained_sample(stored)
+        if not self.repeats or not isinstance(sample, TrajectorySample):
+            return True
+        return sample.group_id == self.groups.get(entry.sample_id)
 
     @staticmethod
     def trained_sample(stored: StoredSample) -> Sample:
@@ -112,7 +130,7 @@ class RequestBatches(SampleBatches):
         return sample
 
     def read_repeats(self, index: int) -> tuple[int, ...]:
-        return tuple(self.repeats.get(sample_id, 1) for sample_id in self.batches[index])
+        return tuple(self.repeats.get(entry.sample_id, 1) for entry in self.batches[index])
 
 
 @dataclass(frozen=True)
@@ -323,7 +341,7 @@ class RequestJobData:
         The commit consumes every sample of the data. Raise ``RequestDataError`` when the content of the request gives
         no data: as ``listed_samples`` and ``RequestBatches.of`` do, for a sample that the data store refuses to encode
         (``ValueError``), and for a task whose files the task file store does not hold. Raise ``InternalError`` when a
-        sample changed during the call, so the job never trains a state of a sample that was not checked.
+        sample changed after its check (``RequestBatches.read_batch``), so the job trains only what was checked.
         """
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = self.samples.identity_digest(request.samples)
@@ -347,9 +365,6 @@ class RequestJobData:
             ) from None
         except ValueError as exc:
             raise RequestDataError(f"the samples of the request give no job data: {exc}") from exc
-        if self.samples.identity_digest(request.samples) != identity:
-            # The checks above and the written rows can be of different states; the next pass checks and writes again.
-            raise InternalError(f"the samples of training request {request.id!r} changed while its data was written")
         data = StoredJobData(
             data_id, (), request=request, written_samples=WrittenSamples(directory.kind, directory.sample_count)
         )
