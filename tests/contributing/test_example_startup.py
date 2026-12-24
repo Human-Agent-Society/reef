@@ -43,16 +43,24 @@ mode = os.environ['REEF_TEST_MODE']
 if sys.argv[1:] == ['run.py']:
     Path('work/workload-started').touch()
     raise SystemExit(9 if mode == 'workload-error' else 0)
-if sys.argv[1:4] == ['-m', 'reef', 'scenario']:
-    # The launcher mounts the example's recipe file on its scenario once Reef answers.
-    Path('work/recipe-mounted').write_text(' '.join(sys.argv[4:]))
+if sys.argv[1:2] == ['run_config.py']:
+    # The launcher writes the config of the recipe run, and reads the rollouts of one job.
+    Path(sys.argv[3]).write_text(sys.argv[2])
+    print(1)
     raise SystemExit(0)
 if sys.argv[1:4] == ['-m', 'reef', 'recipe']:
     with open('work/recipe-commands', 'a') as commands:
         print(*sys.argv[4:], file=commands)
-    name = 'run_id' if sys.argv[4] == 'run' else 'state'
-    value = 'r1' if name == 'run_id' else os.environ.get('REEF_TEST_RUN_STATE', 'finished')
-    print(f'  "{name}": "{value}",')
+    if sys.argv[4] == 'run':
+        Path('work/recipe-run').write_text(' '.join(sys.argv[4:]))
+        print('  "run_id": "r1",')
+    elif not Path('work/recipe-run').exists():
+        raise SystemExit(1)
+    # A run of the basic recipe ends by itself; one that trains goes on.
+    elif sys.argv[5] == 'basic-arithmetic':
+        print(f'  "state": "{os.environ.get("REEF_TEST_RUN_STATE", "finished")}",')
+    else:
+        print('  "state": "running",')
     raise SystemExit(0)
 Path('work/service.pid').write_text(str(os.getpid()))
 print('example startup output', flush=True)
@@ -154,8 +162,26 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
                 )
                 assert failed.returncode == 1 and '"state": "failed"' in failed.stdout, failed.stderr
         elif mode in ("ready", "workload-error"):
-            mounted = (tmp_path / "work/recipe-mounted").read_text()
-            assert mounted == f"mount sao-smoke {tmp_path}/recipe.yaml --token reef-local"
+            # The SAO example starts its recipe before its workload.
+            started = (tmp_path / "work/recipe-run").read_text()
+            model = Path(env["HOME"]) / "models" / "Qwen2.5-1.5B-Instruct"
+            assert started == (
+                f"run sao-smoke {tmp_path}/../../recipe --model {model} --config @{tmp_path}/work/config.json"
+            )
+            # A second start goes on with that run, and refuses another config.
+            (tmp_path / "work/recipe-run").write_text("the first start")
+            for config, code in (("config.json", expected), ("other.json", 1)):
+                again = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=tmp_path,
+                    env={**env, "SAO_CONFIG_JSON": config},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert again.returncode == code, again.stderr
+                assert ("runs the recipe with another config" in again.stderr) == (config == "other.json")
+            assert (tmp_path / "work/recipe-run").read_text() == "the first start"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr
             assert str(tmp_path / "work/reef.log") in stderr

@@ -3,19 +3,20 @@
 The stream is two Harbor tasks, ``harbor/tooluse`` then ``harbor/science``,
 run under ``harness:HarborAgent``. Each stage is a fresh Reef stack started
 from the previous stage's exported weights, the way the reference
-implementation chains its single-task runs; the stage's scenario mounts
-``recipe.yaml``, which trains the ``sdft`` algorithm, and its learning-rate
-schedule (``recipe.yaml``'s job options) spans exactly the stage's steps. The stack takes eight GPUs (four for the actor,
-four for the rollout engines) and one host port, and the stream names it, so
-a second stream on other GPUs and another port (``CUDA_VISIBLE_DEVICES``,
-``REEF_PORT``) runs beside it: a smoke beside the full run.
+implementation chains its single-task runs. The stage's scenario runs the SDFT
+recipe directory (``recipes/sdft/recipe``) with ``config.json``, and the
+learning-rate schedule of its jobs spans exactly the stage's steps. The stack
+takes eight GPUs (four for the actor, four for the rollout engines) and one
+host port, and the stream names it, so a second stream on other GPUs and
+another port (``CUDA_VISIBLE_DEVICES``, ``REEF_PORT``) runs beside it: a smoke
+beside the full run.
 
 For each stage:
 
-    start   — ``docker compose up`` with the stage's starting weights and
-              its step count, then ``reef scenario mount`` of the recipe
-              on the stage's scenario, and a client token of that scenario
-              for the task's containers
+    start   — ``docker compose up`` with the stage's state directory, then
+              ``reef recipe run`` on the stage's scenario, with the stage's
+              starting weights as its model and its step count in the config,
+              and a client token of that scenario for the task's containers
     run     — ``lab.run`` builds the task's images, starts the judge, and
               runs the stage in the task container; the judge scores the
               served model on both skills every few steps
@@ -41,6 +42,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from reef_eval import Lab
 
@@ -54,19 +56,18 @@ ARM = "sdft"
 #: The stack's GPUs (eight comma-separated ids) and the host port its Reef publishes.
 DEFAULT_GPUS = "0,1,2,3,4,5,6,7"
 DEFAULT_PORT = 28902
-#: recipe.yaml's lr-warmup-iters; Megatron requires the decay span to be longer.
-LR_WARMUP_STEPS = 10
+#: The usual address of a Linux host on Docker's bridge. A round's container has no name for the host there.
+DOCKER_BRIDGE = "172.17.0.1"
 AGENT = {"name": "harness:HarborAgent", "model_name": "reef"}
 #: The stack's container name prefix, as docker-compose.yaml fixes it; the stream's name follows.
 CONTAINER = "reef-sdft-skills"
-#: Container paths: the base model under the models mount, a stage's export under the run mount, and the recipe
-#: file that each stage's scenario mounts.
+#: Container paths: the base model under the models mount, and the recipe directory that each stage's scenario runs.
 BASE_MODEL = "/root/models/Qwen2.5-7B-Instruct"
-EXPERIMENT_MOUNT = "/var/lib/experiment"
-RECIPE_FILE = "/workspace/Reef/recipes/sdft/examples/skill_stream/recipe.yaml"
+RECIPE = "/workspace/Reef/recipes/sdft/recipe"
 #: The port Reef listens on inside the stack's container (serve.yaml's reef.port).
 CONTAINER_PORT = 28902
 
+#: The experiment's state, which the stack's container mounts at the same path.
 RUN_DIR = Path(os.environ.get("RUN_DIR", HERE / "work")).resolve()
 
 
@@ -79,71 +80,84 @@ def stage_steps(task: str) -> int:
     return min(steps, cap) if cap else steps
 
 
+def run_config(steps: int) -> dict[str, Any]:
+    """The config of the recipe's run on a stage of ``steps`` steps: ``config.json``, with the cosine schedule over the
+    stage's steps.
+
+    A smoke run's few steps still get a schedule longer than the warmup, as Megatron insists; its learning rate then
+    never leaves the warmup ramp.
+    """
+    config = json.loads((HERE / "config.json").read_text())
+    options = config["job_parameters"]["options"]
+    options["lr-decay-iters"] = max(steps, options["lr-warmup-iters"] + 1)
+    return config
+
+
 def latest_export(stage_dir: Path) -> Path:
-    """The stage's last HF export (Slime names them by rollout ID, one per training step)."""
-    exports = [path for path in (stage_dir / "checkpoints" / "hf").glob("*") if path.name.isdigit()]
+    """The stage's last HF export. Slime names them by rollout ID, one per training step, in the save root of the
+    stage's one scenario, below ``reef-scenarios/``."""
+    exports = [path for path in stage_dir.glob("checkpoints/reef-scenarios/*/hf/*") if path.name.isdigit()]
     if not exports:
-        raise FileNotFoundError(f"no HF export under {stage_dir}/checkpoints/hf; the stage did not train")
+        raise FileNotFoundError(f"no HF export under {stage_dir}/checkpoints; the stage did not train")
     return max(exports, key=lambda path: int(path.name))
 
 
 def stack_environment(stream: str) -> dict[str, str]:
-    """What the stack and the tasks read from the environment: the stack's name, its GPUs and its host port."""
+    """What the stack and the tasks read from the environment: the stack's name, its GPUs, its host port and the
+    address at which a round's container reaches that port."""
     gpus = os.environ.get("CUDA_VISIBLE_DEVICES", DEFAULT_GPUS).split(",")
     if len(gpus) != 8:
         raise ValueError(f"CUDA_VISIBLE_DEVICES must name eight GPUs, got {gpus}")
+    port = os.environ.get("REEF_PORT", str(DEFAULT_PORT))
+    bridge = os.environ.get("DOCKER_BRIDGE", DOCKER_BRIDGE)
     return {
         "STACK": stream,
-        "REEF_HOST_PORT": os.environ.get("REEF_PORT", str(DEFAULT_PORT)),
+        "REEF_HOST_PORT": port,
+        "DOCKER_BRIDGE": bridge,
+        "SDFT_RECIPE_API_URL": f"http://{bridge}:{port}",
         **{f"REEF_GPU_{index}": gpu.strip() for index, gpu in enumerate(gpus)},
     }
 
 
-def compose(stream: str, *arguments: str, environment: dict[str, str]) -> None:
+def compose(stream: str, stage_dir: Path, *arguments: str) -> None:
+    """Run ``docker compose`` on the stream's stack, whose state is in ``stage_dir``."""
     subprocess.run(
         ["docker", "compose", "-p", f"skills-{stream}", "-f", str(HERE / "docker-compose.yaml"), *arguments],
         check=True,
-        env={**os.environ, **stack_environment(stream), **environment},
+        env={
+            **os.environ,
+            **stack_environment(stream),
+            "RUN_DIR": str(RUN_DIR),
+            "SDFT_STAGE_DIR": str(stage_dir),
+        },
     )
 
 
-def start_stack(stream: str, model_path: str, steps: int, stage_dir: Path) -> None:
-    """Start the Reef stack on ``model_path`` with a schedule over ``steps``; state goes to ``stage_dir``.
-
-    A smoke run's few steps still get a schedule longer than the warmup, as
-    Megatron insists; its learning rate then never leaves the warmup ramp.
-    """
+def start_stack(stream: str, stage_dir: Path) -> None:
+    """Start the stream's Reef stack; its state goes to ``stage_dir``."""
     stage_dir.mkdir(parents=True, exist_ok=True)
-    environment = {
-        "SDFT_MODEL_PATH": model_path,
-        "SDFT_LR_DECAY_ITERS": str(max(steps, LR_WARMUP_STEPS + 1)),
-        "RUN_DIR": str(stage_dir),
-        "EXPERIMENT_DIR": str(RUN_DIR),
-    }
-    print(f"==> the {stream} stack on {model_path}, {steps} steps, state in {stage_dir}", flush=True)
-    compose(stream, "up", "-d", "--wait", environment=environment)
+    print(f"==> the {stream} stack, state in {stage_dir}", flush=True)
+    compose(stream, stage_dir, "up", "-d", "--build", "--wait")
 
 
-def mount_recipe(stream: str, scenario: str, model_path: str) -> None:
-    """Mount the recipe file on ``scenario`` of the stream's stack, creating the scenario with the stage's model
-    ``model_path``, before its first call."""
-    subprocess.run(
-        [
-            "docker",
-            "exec",
-            f"{CONTAINER}-{stream}",
-            "reef",
-            "scenario",
-            "mount",
-            scenario,
-            RECIPE_FILE,
-            "--url",
-            f"http://127.0.0.1:{CONTAINER_PORT}",
-            "--model",
-            model_path,
-        ],
-        check=True,
-    )
+def recipe_command(stream: str, command: str, scenario: str, *arguments: str) -> list[str]:
+    """``reef recipe <command>`` on ``scenario``, in the container of the stream's stack."""
+    url = f"http://127.0.0.1:{CONTAINER_PORT}"
+    return ["docker", "exec", f"{CONTAINER}-{stream}", "reef", "recipe", command, scenario, *arguments, "--url", url]
+
+
+def run_recipe(stream: str, scenario: str, model_path: str, steps: int) -> None:
+    """Run the SDFT recipe directory on ``scenario``, which Reef creates with the stage's model ``model_path``, before
+    its first call. A run of an earlier start of the stage goes on."""
+    # Reef refuses the command while it has no such scenario.
+    listed = subprocess.run(recipe_command(stream, "status", scenario), check=False, capture_output=True, text=True)
+    if listed.returncode == 0 and any(run["state"] == "running" for run in json.loads(listed.stdout)["runs"]):
+        print(f"==> the recipe runs on {scenario} already", flush=True)
+        return
+    print(f"==> the recipe on {scenario}: {model_path}, {steps} steps", flush=True)
+    config = json.dumps(run_config(steps))
+    arguments = (RECIPE, "--model", model_path, "--config", config)
+    subprocess.run(recipe_command(stream, "run", scenario, *arguments), check=True)
 
 
 def client_token(stream: str, scenario: str) -> str:
@@ -154,8 +168,7 @@ def client_token(stream: str, scenario: str) -> str:
 
 
 def stop_stack(stream: str, stage_dir: Path) -> None:
-    environment = {"RUN_DIR": str(stage_dir), "EXPERIMENT_DIR": str(RUN_DIR)}
-    compose(stream, "down", "--timeout", "120", environment=environment)
+    compose(stream, stage_dir, "down", "--timeout", "120")
     # A stack mid-step can outlive compose's grace; the next stage needs its GPUs.
     subprocess.run(["docker", "rm", "-f", f"{CONTAINER}-{stream}"], check=False, capture_output=True)
 
@@ -174,9 +187,9 @@ async def run_stream(stream: str, seed: int) -> None:
         key = f"{stream}@{position:03d}:{ARM}:{task}:seed{seed}"
         row = lab.store.get(key)
         if row is None:
-            start_stack(stream, model_path, stage_steps(task), stage_dir)
+            start_stack(stream, stage_dir)
             try:
-                mount_recipe(stream, os.environ["REEF_SCENARIO"], model_path)
+                run_recipe(stream, os.environ["REEF_SCENARIO"], model_path, stage_steps(task))
                 os.environ["REEF_CLIENT_TOKEN"] = client_token(stream, os.environ["REEF_SCENARIO"])
                 row = await lab.run(str(HARBOR / task), AGENT, tags=tags, key=key)
             finally:
@@ -189,8 +202,7 @@ async def run_stream(stream: str, seed: int) -> None:
                 f"its row is recorded under {lab.root}, so rerun with a new --stream name"
             )
         print(f"[{stream} {position}] {task}: {json.dumps(row.rewards)}", flush=True)
-        export = latest_export(stage_dir)
-        model_path = f"{EXPERIMENT_MOUNT}/{export.relative_to(RUN_DIR)}"
+        model_path = str(latest_export(stage_dir))
 
 
 def main() -> None:

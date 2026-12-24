@@ -12,6 +12,7 @@ watcher thread posts the verifier's own reward to Reef once Harbor ends the tria
 import asyncio
 import atexit
 import json
+import os
 import shlex
 import threading
 import time
@@ -23,10 +24,9 @@ from reef_client import ReefClient
 
 from .report import post_report
 
-#: The Reef ``run.sh`` starts from ``serve.yaml``.
+#: The Reef that ``run.sh`` starts from ``serve.yaml``. Its token is ``REEF_TOKEN``, which ``run.sh`` makes.
 SERVICE_URL = "http://127.0.0.1:8900"
-TOKEN = "reef-local"
-#: This workload's isolated lane, and the recipe that serves it.
+#: The scenario on which ``run.sh`` runs the recipe, and the recipe's name.
 SCENARIO = "sao-smoke"
 RECIPE = "sao"
 #: Scored rollouts per task, and the generation window each one gets.
@@ -52,7 +52,7 @@ class HarborAgent(BaseAgent):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._client = ReefClient(SERVICE_URL, token=TOKEN, timeout_s=1800)  # long IMO generations
+        self._client = ReefClient(SERVICE_URL, token=os.environ["REEF_TOKEN"], timeout_s=1800)  # long IMO generations
         # Harbor runs the verifier after run() returns and ends the trial by
         # writing result.json; watch for it from construction, so the verifier
         # reward still reaches Reef when the rollouts themselves failed.

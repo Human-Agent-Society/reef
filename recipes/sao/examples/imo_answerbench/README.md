@@ -20,22 +20,14 @@ pip install -e .
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
 ```
 
-Harbor runs the verifier of each task in its own container, so `run.py` needs `docker`. Start the
-image with the Docker socket, in place of the `docker run` line of
-[the installation page](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training). `REPO` is
-the path of the checkout on the host:
+Harbor runs the verifier of each task, and Reef runs each round of the recipe, in containers of the host's Docker. So
+start the image's shell with the command of
+[Run recipe rounds from the image](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image).
+It mounts the Docker socket, and the checkout at its host path. That page also says what to do when
+`docker compose version` fails in the shell.
 
-```bash
-docker run --gpus all --network host --ipc host --shm-size 32g -it \
-  -v ~/models:/root/models \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v "$REPO":"$REPO" -w "$REPO" \
-  reef bash
-# inside: apt-get update && apt-get install -y docker.io
-```
-
-Mount the repository at its host path (`-v "$REPO":"$REPO"`, not `/workspace/Reef`). Harbor's sibling containers
-bind-mount trial directories by path, and those paths must mean the same thing to the host Docker daemon.
+> **Warning:** The Docker socket gives every process of the shell full control of the host's Docker. Run nothing in it
+> that you do not trust.
 
 ## Run
 
@@ -45,21 +37,31 @@ bind-mount trial directories by path, and those paths must mean the same thing t
 
 `run.sh` does these steps:
 
-1. It starts `reef serve -c serve.yaml`, with its state under `./work`, and waits for `/healthz`. It stops waiting
-   if Reef exits.
-2. It starts the training with the `sao` algorithm on the drivers' scenario, `sao-smoke`.
+1. It makes a random token in `work/token`, starts `reef serve -c serve.yaml`, with its state under `./work`, and waits
+   for `/healthz`. It stops waiting if Reef exits.
+2. It starts the [recipe directory](../../recipe/recipe.yml) with `reef recipe run` on the drivers' scenario,
+   `sao-smoke`, with [`config.json`](config.json).
 3. It runs `run.py`. For each task in order, reef-eval's `Lab.run` runs one rollout: the agent makes six rollouts
    and reports each one when it has a score. Then Harbor's verifier scores the last completion.
 
-For each task, `run.py` prints `[N] imo-K: reward ...` and then `trained: N/M rollouts committed`. Exiting or
-interrupting the script also stops its Reef process.
+For each task, `run.py` prints `[N] imo-K: reward ...` and then `trained: N/M steps served`. Each rollout is one job.
+The round after the job proposes its version, which then serves. `run.py` waits until the versions of all six rollouts
+served, so the next task gets the newest weights. It stops with an error when a job fails or the recipe run ends.
+Exiting or interrupting the script also stops its Reef process.
+
+A second `./run.sh` goes on with the scenario, the versions and the recipe run in `./work`. It refuses another config.
+To start anew, move `./work` away.
 
 Ray, Slime, Megatron, and SGLang take minutes to start. If startup fails, read `work/reef.log`. Set the startup
 limits with `training.ready-timeout` and `reef.ready-timeout` in `serve.yaml`. On the first start, Reef loads the
 Hugging Face weights directly and writes the Megatron checkpoint that later starts load.
 
-Nothing has to be exported. The service URL, token, scenario, rollout count, and generation window are constants in
+Nothing has to be exported. The service URL, scenario, rollout count, and generation window are constants in
 `harness/agent.py`, and match the settings of the stack. The task list is `TASKS` in `run.py`.
+
+Reef listens on every address of the host, so that the rounds' containers reach it. They use
+`http://172.17.0.1:8900`, the bridge of Docker on Linux. When your bridge has another address, export
+`SAO_RECIPE_API_URL`. The random token protects the port; your firewall must let the containers through.
 
 > **Note:** The run trains with a batch of one rollout. This is a smoke test of the loop, not the paper's
 > setup. Read [Batch size is not group size](#batch-size-is-not-group-size) before you read its numbers.
@@ -82,25 +84,26 @@ on exit.
 ### Change the settings
 
 `training.options` in `serve.yaml` holds the model, GPU and parallelism settings of Slime. The training hyperparameters,
-such as `lr` and `global-batch-size`, belong to each job. To train with other ones, run SAO's recipe directory with your
-own `--config` ([Run it on your own deployment](../../README.md#run-it-on-your-own-deployment)). That page lists the
-values of this example.
+such as `lr` and `global-batch-size`, belong to each job: they are in `config.json`. `run.sh` passes the config beside
+its deployment file, such as `config-30b.json` for `serve-30b.yaml`; `SAO_CONFIG_JSON` names another file. When
+`SAO_BATCH` is set, `run_config.py` writes it to `job_samples`, `global-batch-size` and `rollout-batch-size` of the
+config that `run.sh` passes, `work/config.json`.
 
 Command-line overrides of `reef serve` use the paths of `serve.yaml`, for example
 `--training.options.seq-length 8192`. They do not change a training hyperparameter: `reef serve` refuses it in
 `training.options`.
 
-For a larger model, change `--model` and `rollout-max-response-len` of the recipe's run, and the GPU counts, the
+For a larger model, set `SAO_MODEL_PATH`, and change `rollout-max-response-len` in `config.json` and the GPU counts, the
 parallelism flags and `seq-length` in `serve.yaml`. The objective flags are the paper's values for
 reasoning tasks and do not change with model size. `global-batch-size` is the batch size. Set
 `rollout-batch-size` and `job_samples` to the same value. Each rollout sample is its own data-parallel unit.
 
 ### Read the versions and the metrics
 
-Each scored rollout publishes one `training` entry to the scenario's versions:
+Each scored rollout publishes one `training` entry to the scenario's versions. `activated` says whether it served:
 
 ```bash
-curl -s -H "Authorization: Bearer reef-local" \
+curl -s -H "Authorization: Bearer $(cat work/token)" \
     http://127.0.0.1:8900/reef/scenarios/sao-smoke/artifacts
 ```
 
@@ -148,7 +151,7 @@ self._client.report(SCENARIO, {"score": score, "references": [agent_record_id]})
 
 1. Send inference through a scenario-scoped Reef endpoint (`inference_with_record`). Keep the returned
    `agent_record_id` as the receipt of the generation.
-2. After the local grader computes the reward, report it against that exact receipt. Reef collects
+2. After the local grader computes the reward, report it against that exact receipt. A round of the recipe takes
    the reports of one job, and Slime trains `global-batch-size` of them in one optimizer step. The smoke run sets both
    numbers to 1, so each report is one step.
 
@@ -156,8 +159,8 @@ A third part runs after the trial. Harbor writes `result.json` when the verifier
 posts the verifier's reward as one more report, which references all six receipts (`harness/report.py`). The report
 ID comes from the trial ID, so a repeated post changes nothing.
 
-That report does not train: its references have trained already, and a report whose references form several
-trajectories does not train. It records the result of the trial against the same receipts.
+That report does not train: the recipe takes only a report with one reference. It records the result of the trial
+against the same receipts.
 
 The runtime flow is:
 
@@ -168,14 +171,15 @@ reef-eval starts one Harbor trial for the next problem
   -> Reef records the provider exchange and the artifact that answered, without tokens
   -> the agent extracts \boxed{} and scores it against the gold answer
   -> the agent reports the score against that rollout's receipt
-  -> Reef turns the scored rollout into one training sample, an ATIF trajectory
+  -> a round of the recipe registers the scored rollout as one training sample, and starts a job
   -> the training component renders the sample with the model's chat template
   -> the sao training objective hands Slime a batch of one
   -> the critic computes values; skip-observation GAE builds the advantages
   -> Slime runs policy_loss with SAO's per-token DIS primitive, after two critic steps
   -> Megatron performs one optimizer step and saves a checkpoint
+  -> the next round of the recipe proposes the new version
   -> Reef loads the checkpoint into SGLang as weight files
-  -> the next rollout is served by the updated weights
+  -> the next task is served by the updated weights
 ```
 
 ### The included problems
@@ -234,7 +238,13 @@ batch shape, and list their remaining differences.
 completion with the verifier's rule and reports it against its receipt. Held-out problem indices are never served.
 `evaluate.py` then scores the base and the trained weights on them, with fresh samples.
 
-- `SAO_BATCH` is the size of an optimizer step and the size of a job, in rollouts.
+- `SAO_BATCH` is the size of an optimizer step and the size of a job, in rollouts. The default is the number of the
+  config file: 8 for `serve-30b.yaml`, 128 for `serve-30b-multi.yaml`.
+- `run.sh` reads the model from `~/models/Qwen3-30B-A3B-Thinking-2507`. `SAO_MODEL_PATH` names another directory.
+- Reef writes the files of each recipe round below `SAO_CKPT_DIR`, and the host's Docker reads them there. So mount
+  `SAO_CKPT_DIR` in the image's container at its host path.
+- When its budget is spent, `stream.py` waits until each full batch has a new version that served. A rollout that is too
+  old does not train, so the wait can end with a `TimeoutError` after `SAO_TRAIN_DRAIN_TIMEOUT_S`.
 - `serve-30b.yaml` needs two 8-GPU nodes in one Ray cluster. Set `RAY_ADDRESS` to that cluster's head.
 - The host-side scripts need `aiohttp`, `datasets` and `matplotlib`. Install them with `pip install -e ".[stream]"`
   from this directory.
@@ -471,9 +481,11 @@ harness/              agent harness (imports reef_client, not reef)
 serve.yaml            smoke stack config: Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
 serve-30b-multi.yaml  the same model with data-parallel training nodes and separate serving engines, batch 128
-recipe*.yaml          the training settings that run.sh uses with each stack config (recipe.yaml: batch 1)
+config*.json          the config of the recipe run for each stack config (config.json: batch 1)
+run_config.py         writes the config that run.sh passes, with SAO_BATCH
+training_state.py     counts the trained versions that served; run.py and stream.py wait on it
 run.py                the loop, written out: solve, verify, report, task by task
-run.sh                starts the Reef training stack, then runs run.py or SAO_DRIVER
+run.sh                starts the Reef training stack and the recipe run, then runs run.py or SAO_DRIVER
 stream.py             the paper-shaped streaming driver: one rollout per prompt, many prompts in flight
 export_problems.py    writes the problems JSONL that stream.py and evaluate.py read
 evaluate.py           held-out evaluation of a served model with the training grader
