@@ -248,22 +248,34 @@ async def run_while_held(
             move.cancel()
 
 
+#: The ends of an attempt that do not fail it: the rollout goes back to the queue, or waits, and the attempt does not
+#: count (``QueueWorker``).
+UNCOUNTED_ENDS = (WorkerStoppedError, ItemHandedBackError, WorkLeaseLostError, ItemDeferredError)
+
+
 @contextlib.contextmanager
 def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iterator[PreparedRollout]:
     """Open ``preparation`` and give its ``PreparedRollout``; close it with the end of the attempt.
 
-    An attempt that ends without a failure and gives its rollout back to the queue keeps that end when the close
-    raises an ``Exception``: the worker stops (``WorkerStoppedError``), hands the rollout back
-    (``ItemHandedBackError``), or lost its lease (``WorkLeaseLostError``). The worker logs the error of the close. A
-    counted failure in place of a stop could end the rollout for good while a record of sandboxes to stop stays in it,
-    and no attempt then stops them. Any other end of the attempt, a score included, is replaced by the error of the
-    close. A ``BaseException`` of the close that is no ``Exception``, such as ``KeyboardInterrupt``, replaces each end,
-    as it does at every other step of the attempt."""
+    An ``Exception`` of the close does one of two things, by the end of the attempt:
+
+    - After a score or a wait for capacity (``ItemDeferredError``), it replaces that end, and the attempt fails. A
+      close error that would not fail the attempt (``UNCOUNTED_ENDS``) fails it as a ``ReefError``: a close never makes
+      an attempt wait or go back without a count.
+    - After any other end, the attempt keeps it, and the worker logs the close error. A failure keeps its cause, such
+      as a provider that refused the calls. A stop, a hand-back or a lost lease does not become a counted failure,
+      which could end the rollout for good while a record of sandboxes to stop stays in it.
+
+    A ``BaseException`` of the close that is no ``Exception``, such as ``KeyboardInterrupt``, replaces each end, as it
+    does at every other step of the attempt."""
     with contextlib.ExitStack() as opened:
         prepared = opened.enter_context(preparation)
+        replaced: BaseException | None = None
         try:
             yield prepared
-        except (WorkerStoppedError, ItemHandedBackError, WorkLeaseLostError) as end:
+        except ItemDeferredError as end:
+            replaced = end
+        except Exception as end:
             try:
                 opened.__exit__(type(end), end, end.__traceback__)
             except Exception as close_error:
@@ -272,6 +284,19 @@ def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iter
                 logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
                 raise end from close_error
             raise
+        try:
+            if replaced is None:
+                opened.close()
+            else:
+                opened.__exit__(type(replaced), replaced, replaced.__traceback__)
+        except UNCOUNTED_ENDS as close_error:
+            if close_error is replaced:
+                raise
+            raise ReefError(
+                f"the rollout preparation raised {type(close_error).__name__} while it closed: {close_error}"
+            ) from close_error
+        if replaced is not None:
+            raise replaced
 
 
 async def stop_sandboxes(sandboxes: AttemptSandboxes, lease_lost: threading.Event, stopped: threading.Event) -> None:

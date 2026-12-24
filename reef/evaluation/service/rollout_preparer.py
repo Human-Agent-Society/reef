@@ -70,10 +70,12 @@ class RolloutPreparer(ABC):
         again while it has attempts left.
 
         The block must not suppress an exception: the attempt then has no result, and fails. An error while the block
-        closes replaces the end of the attempt. The attempt then fails with that error, also when the trial had a score
-        or the rollout had to wait for capacity. So log a cleanup error that must not cost the score. When the worker
-        stops, hands the rollout back after a move of its sandboxes, or lost its lease, the worker logs the error, and
-        the attempt keeps that end: the rollout goes back to the queue, and the attempt does not count."""
+        closes fails the attempt when the trial had a score or the rollout had to wait for capacity. So log a cleanup
+        error that must not cost the score. Such an error fails the attempt also when it is an ``ItemDeferredError``,
+        or another error that ends an attempt without a count. After any other end, the attempt keeps that end, and
+        the worker logs the error of the close: a failure keeps its cause, and when the worker stops, hands the rollout
+        back after a move of its sandboxes, or lost its lease, the rollout goes back to the queue, and the attempt does
+        not count."""
 
 
 __all__ = ["PreparedRollout", "RolloutPreparer"]

@@ -480,6 +480,42 @@ def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
 
 
 @pytest.mark.unit
+def test_a_closing_preparation_that_asks_to_wait_fails_its_scored_attempt(tmp_path):
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
+    worker = ServedWorker(
+        queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        rollout_preparer=RecordingPreparer({"agent": prepared_agent}, close_error=ItemDeferredError("no license")),
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    # A close never makes the attempt wait: the attempt counts, and the rollout runs again.
+    assert item.state == "queued" and item.error.endswith("raised ItemDeferredError while it closed: no license")
+    assert (item.attempt_count, item.deferred_attempt_count) == (1, 0)
+
+
+@pytest.mark.unit
+def test_a_failed_attempt_keeps_its_cause_when_its_preparation_fails_to_close(tmp_path):
+    preparer = RecordingPreparer(
+        {"agent": {"name": "prepared"}, "task_name": "other"}, close_error=RuntimeError("the cleanup failed")
+    )
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    with pytest.raises(ItemFailedError, match="changed more than the harness") as caught:
+        worker.score(rollout(), threading.Event(), 1)
+    assert str(caught.value.__cause__) == "the cleanup failed"
+
+
+@pytest.mark.unit
 def test_a_prepared_harness_keeps_the_calls_and_the_payload_on_the_queued_rollout(tmp_path):
     preparer = RecordingPreparer({"agent": {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}})
     with scripted_provider([ANSWER]) as (url, _):
