@@ -634,6 +634,31 @@ def test_a_job_that_waits_for_a_driver_can_be_cancelled(tmp_path, parsed, caplog
 
 
 @pytest.mark.unit
+def test_a_component_that_waits_for_a_driver_stops_its_idle_driver(tmp_path, parsed, monkeypatch, caplog) -> None:
+    monkeypatch.setattr(slime_component, "role_arguments", lambda args, _role: args)
+    component = Component(SETTINGS)
+    component.script = WARM_DRIVER
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component, "job-0"))
+        status = finished(component, "job-0")
+        assert status.state == "finished" and component.idle_driver is not None, status.error
+        directory = component.job_directory("job-1")
+        directory.mkdir(parents=True)
+        lock = hold_job(directory)
+        assert lock is not None
+        with lock:
+            job = replace(sft_job(component, "job-1", status.checkpoints[-1].path), previous_job_id="job-0")
+            component.submit(job)
+            wait_until(lambda: component.idle_driver is None, message="the idle driver kept its GPUs")
+            assert "job job-1 waits" in caplog.text
+        status = finished(component, "job-1")
+        assert status.state == "finished" and status.metrics["driver_started"] == 1, status.error
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("is_contested", [False, True])
 def test_the_driver_holds_its_next_job_or_releases_its_workers(tmp_path, monkeypatch, is_contested) -> None:
     first = job_directory(tmp_path, batch_for(0), False)
