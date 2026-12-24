@@ -1,4 +1,4 @@
-"""Shared HTTP authentication and scoped credentials for pages, downloads and evaluations."""
+"""Shared HTTP authentication, and the scoped credentials of clients, pages, downloads, evaluations and rounds."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.errors import model_route, translate_error, translate_model_error
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PublicRoute, RouteTarget, ScopedCredential, routes_pattern
+from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -235,6 +236,31 @@ def evaluation_token_for(tokens: str | Iterable[str] | None) -> str | None:
     return hmac.new(token_digest(accepted[0]), EVALUATION_TOKEN_CONTEXT, hashlib.sha256).hexdigest()
 
 
+def signed_claims(prefix: str, context: bytes, claims: bytes, service_token: str) -> str:
+    """The token ``<prefix><claims>.<signature>``: the base64url ``claims``, and an HMAC of ``context`` and them keyed
+    by the digest of ``service_token``, as hex. ``read_signed_claims`` reads it back."""
+    signature = hmac.new(token_digest(service_token), context + claims, hashlib.sha256).hexdigest()
+    return f"{prefix}{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.{signature}"
+
+
+def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: tuple[bytes, ...]) -> bytes | None:
+    """The claims of a ``signed_claims`` token, or None when ``credential`` is no such token of ``prefix`` and
+    ``context`` for one of the ``accepted`` digests. It raises nothing."""
+    if not credential.startswith(prefix):
+        return None
+    encoded, separator, signature = credential.removeprefix(prefix).partition(".")
+    if not separator:
+        return None
+    try:
+        claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    expected_signatures = (
+        hmac.new(digest, context + claims, hashlib.sha256).hexdigest().encode("utf-8") for digest in accepted
+    )
+    return claims if constant_time_match(signature.encode("utf-8"), expected_signatures) else None
+
+
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
 ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
 ROUND_TOKEN_PREFIX = "reef-round."
@@ -292,9 +318,7 @@ def round_token_for(tokens: str | Iterable[str] | None, credential: RoundCredent
     accepted = sorted(normalize_tokens(tokens))
     if not accepted:
         return None
-    claims = credential.claims()
-    signature = hmac.new(token_digest(accepted[0]), ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest()
-    return f"{ROUND_TOKEN_PREFIX}{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.{signature}"
+    return signed_claims(ROUND_TOKEN_PREFIX, ROUND_TOKEN_CONTEXT, credential.claims(), accepted[0])
 
 
 #: Where the middleware keeps the credential of a request that presented a valid round token (``round_credential``).
@@ -311,6 +335,61 @@ def routes_opened_by(credential: ScopedCredential) -> re.Pattern[str]:
     ``credential`` opens (``PublicRoute.credentials``). Each route's method is checked apart from it."""
     return routes_pattern(route for route in ROUTES.values() if credential in route.credentials)
 
+
+#: What a client token's HMAC covers before its claims, so the token is good only for what ``client_refusal`` allows.
+CLIENT_TOKEN_CONTEXT = b"reef-client\n"
+CLIENT_TOKEN_PREFIX = "reef-client."
+
+
+@dataclass(frozen=True)
+class ClientCredential:
+    """What a client token claims: a client of one scenario, until a time (RFC #2797).
+
+    Values: ``scenario`` is a non-empty scenario name without spaces around it. ``expires_at`` is a positive Unix time
+    in whole seconds, after which the token opens nothing. Purpose: ``reef token create`` makes one
+    (``client_token_for``); the authentication middleware reads it back from a valid token, and a route that would
+    create a missing scenario reads it (``client_credential``) to refuse that.
+    """
+
+    scenario: str
+    expires_at: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scenario, str) or not self.scenario or self.scenario != self.scenario.strip():
+            raise ValueError("a client credential names a scenario, without spaces around the name")
+        if isinstance(self.expires_at, bool) or not isinstance(self.expires_at, int) or self.expires_at < 1:
+            raise ValueError("the expires_at of a client credential is an integer from 1")
+
+    def claims(self) -> bytes:
+        """The canonical JSON of the two values, in order: what the token carries and its HMAC covers."""
+        return canonical_json([self.scenario, self.expires_at]).encode()
+
+
+def client_token_for(service_token: str, credential: ClientCredential) -> str:
+    """The client token of ``credential``, signed with ``service_token``: ``reef-client.<claims>.<signature>``.
+
+    Every service that accepts ``service_token`` can check the token without storing it, and the service token cannot
+    be read back from it. The token ends when it expires, or when the services no longer accept ``service_token``.
+    Raise ``ValueError`` for an empty ``service_token``.
+    """
+    if not service_token:
+        raise ValueError("a client token needs a service token that signs it")
+    return signed_claims(CLIENT_TOKEN_PREFIX, CLIENT_TOKEN_CONTEXT, credential.claims(), service_token)
+
+
+#: Where the middleware keeps the credential of a request that a client token opened (``client_credential``).
+CLIENT_CREDENTIAL = web.RequestKey("reef_client_credential", ClientCredential)
+
+
+def client_credential(request: web.Request) -> ClientCredential | None:
+    """The credential of the client token that ``request`` presented, or None when it presented no client token."""
+    return request.get(CLIENT_CREDENTIAL)
+
+
+#: The method and the canonical path of each public route that a client token opens.
+CLIENT_ROUTES = frozenset(
+    (route.method, route.canonical()) for route in ROUTES.values() if "client_token" in route.credentials
+)
 
 #: The harness pages a person opens by a link: the only routes that read a credential from the query string.
 PAGE_ROUTES = routes_opened_by("page_key")
@@ -439,20 +518,8 @@ def round_token_opens(request: web.Request, credential: str, accepted: tuple[byt
     calls_model = request.method == "POST" and ROUND_MODEL_ROUTES.match(raw_path) is not None
     if not calls_model and ROUND_ROUTES.match(raw_path) is None:
         return False
-    if not credential.startswith(ROUND_TOKEN_PREFIX):
-        return False
-    encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
-    if not separator:
-        return False
-    try:
-        claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    except (binascii.Error, ValueError):
-        return False
-    expected_signatures = (
-        hmac.new(digest, ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest().encode("utf-8")
-        for digest in accepted
-    )
-    if not constant_time_match(signature.encode("utf-8"), expected_signatures):
+    claims = read_signed_claims(ROUND_TOKEN_PREFIX, ROUND_TOKEN_CONTEXT, credential, accepted)
+    if claims is None:
         return False
     # The signature holds, so Reef made the claims: they parse.
     round_token = RoundCredential(*json.loads(claims))
@@ -490,6 +557,59 @@ class RequestAuthorizer(ABC):
         """
 
 
+def client_refusal(request: web.Request, credential: ClientCredential) -> str | None:
+    """Why the valid client token of ``credential`` does not open ``request``, or None when it does.
+
+    The token opens a request when all of these hold:
+
+    - Its route is one of ``CLIENT_ROUTES``.
+    - It names the token's scenario: in the path that the router matched, or, without one there, in exactly one
+      ``x-reef-scenario`` header. A header beside the path names the same scenario.
+    - It asks for no call without a record (``x-reef-rollout``, ``x-reef-client-records-cut``).
+    """
+    resource = request.match_info.route.resource
+    path = "" if resource is None else resource.canonical
+    method = "GET" if request.method == "HEAD" else request.method
+    if (method, path) not in CLIENT_ROUTES:
+        return f"a client token does not open {request.method} {request.path}"
+    named = [name.strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
+    if len(named) > 1:
+        return f"a client token takes one {SCENARIO_HEADER} header"
+    if "scenario" in request.match_info:
+        named.append(request.match_info["scenario"])
+    if not named:
+        return f"a client token needs the {SCENARIO_HEADER} header on this route"
+    if any(name != credential.scenario for name in named):
+        return f"the client token is for the scenario {credential.scenario!r} only"
+    for header in (ROLLOUT_HEADER, CLIENT_RECORDS_CUT_HEADER):
+        if any(value.strip().lower() in ("1", "true") for value in request.headers.getall(header, ())):
+            return f"a client token does not take the header {header}: Reef records each of its calls"
+    return None
+
+
+def client_token_caller(request: web.Request, credential: str, accepted: tuple[bytes, ...]) -> Caller | None:
+    """The ``Caller`` of a valid client token that opens ``request``, or None when ``credential`` is no client token
+    that one of the ``accepted`` digests signed.
+
+    For a client token that opens the request, the function stores its claims under ``CLIENT_CREDENTIAL`` and returns
+    a non-admin ``Caller`` named ``client:<scenario>``. It raises ``RequestStatusError`` with status 401 and code
+    ``unauthenticated`` for an expired client token, and with status 403 and code ``forbidden`` and the reason of
+    ``client_refusal`` for a valid one that does not open the request.
+    """
+    claims = read_signed_claims(CLIENT_TOKEN_PREFIX, CLIENT_TOKEN_CONTEXT, credential, accepted)
+    if claims is None:
+        return None
+    # The signature holds, so a holder of the service token made the claims: they parse.
+    client = ClientCredential(*json.loads(claims))
+    if client.expires_at < time.time():
+        raise RequestStatusError("the client token expired", code="unauthenticated", status=401)
+    reason = client_refusal(request, client)
+    if reason is not None:
+        raise RequestStatusError(reason, code="forbidden", status=403)
+    request[CLIENT_CREDENTIAL] = client
+    return Caller(principal=f"client:{client.scenario}", admin=False)
+
+
 def scoped_credential_caller(
     request: web.Request, accepted: tuple[bytes, ...], evaluation_accepted: tuple[bytes, ...]
 ) -> Caller | None:
@@ -497,10 +617,12 @@ def scoped_credential_caller(
 
     Input: a request, the SHA-256 digests of the configured service tokens, and the SHA-256 digests of the
     configured evaluation tokens. Output: a non-admin ``Caller`` for a valid round token (setting
-    ``ROUND_CREDENTIAL``), page key, download signature, or evaluation token on a POST of an ``EVALUATION_ROUTES``
-    path; else None. When the presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the
-    route with ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom
-    authorizer can never bypass round token checks.
+    ``ROUND_CREDENTIAL``), page key, download signature, evaluation token on a POST of an ``EVALUATION_ROUTES``
+    path, or client token that opens the request (``client_token_caller``, setting ``CLIENT_CREDENTIAL``); else
+    None. When the presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the route with
+    ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom authorizer
+    can never bypass round token checks. A valid client token that is expired or does not open the request raises
+    as ``client_token_caller`` says, so a custom authorizer can never widen a client token either.
     """
     presented = presented_credential(request)
     if (
@@ -523,6 +645,8 @@ def scoped_credential_caller(
         return Caller(principal="page", admin=False)
     if download_signature_opens(request, accepted):
         return Caller(principal="download", admin=False)
+    if presented is not None:
+        return client_token_caller(request, presented, accepted)
     return None
 
 
@@ -659,8 +783,12 @@ def create_authentication_middleware(
     page keys and download signatures (setting ``TOKEN_DIGEST``), followed by
     ``scoped_credential_caller`` (``reef-round.*`` round token via
     ``round_token_opens``, page key via ``page_key_opens``, download signature
-    via ``download_signature_opens``, and evaluation token on
-    ``EVALUATION_ROUTES`` POST). A failed check raises 401 ``unauthenticated``.
+    via ``download_signature_opens``, evaluation token on ``EVALUATION_ROUTES``
+    POST, and client token via ``client_token_caller``). A client token opens,
+    until it expires, the routes of a client of its own scenario: recorded
+    model calls, reports and reads. A failed check raises 401
+    ``unauthenticated``, or 403 ``forbidden`` for a valid client token on a
+    route that it does not open.
     """
 
     sorted_tokens = tuple(sorted(normalize_tokens(tokens)))
@@ -753,10 +881,14 @@ __all__ = [
     "SIGNED_DOWNLOADS",
     "BearerTokenAuthorizer",
     "Caller",
+    "ClientCredential",
     "RequestAuthorizer",
     "RoundCredential",
     "add_signed_download",
     "authorized_caller",
+    "client_credential",
+    "client_token_caller",
+    "client_token_for",
     "create_authentication_middleware",
     "download_signature",
     "evaluation_token_for",

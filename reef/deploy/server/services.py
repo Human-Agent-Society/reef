@@ -191,7 +191,7 @@ class InferenceApp(ServiceApp):
                 add_replica_routing(
                     app,
                     settings,
-                    ReplicaRecords(ServedModelsCache(coordination.served_models), storage),
+                    ReplicaRecords(ServedModelsCache(coordination.served_models), storage, scenarios),
                     for_codex=harness_adapter(live) == "codex",
                     environ=environ,
                 )

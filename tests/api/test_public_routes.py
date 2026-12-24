@@ -191,6 +191,7 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
         ("GET", "/s/{scenario}", {"access": "use", "credentials": frozenset({"evaluation_token"})}, "POST"),
         ("POST", "/s/{name}", {"access": "use", "credentials": frozenset({"round_token"})}, "scenario"),
         ("GET", "/p", {"access": "read", "credentials": frozenset({"page_key"})}, "header"),
+        ("GET", "/p", {"access": "read", "credentials": frozenset({"client_token"})}, "scenario"),
         ("POST", "/s/{scenario}", {"access": "use", "scenario_header": True}, "path"),
         ("GET", "/reef/namespaces/{owner}/data", {"access": "read", "scenario_header": True}, "path"),
     ],

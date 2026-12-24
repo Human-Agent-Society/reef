@@ -15,10 +15,13 @@ from reef.core.http.auth import (
     ROUND_TOKEN_PREFIX,
     BearerTokenAuthorizer,
     Caller,
+    ClientCredential,
     RequestAuthorizer,
     RoundCredential,
     add_signed_download,
     authorized_caller,
+    client_credential,
+    client_token_for,
     create_authentication_middleware,
     download_signature,
     evaluation_token_for,
@@ -1134,5 +1137,48 @@ def test_explicit_bearer_authorizer_keeps_startup_evaluation_tokens() -> None:
             svc_ok = await client.get("/protected", headers={"Authorization": "Bearer svc"})
             assert svc_ok.status == 200
             assert await svc_ok.json() == {"principal": "service", "admin": True}
+
+    asyncio.run(run())
+
+
+def test_a_custom_authorizer_runs_behind_the_client_token_check() -> None:
+    """With service tokens, Reef checks a client token itself: a valid one opens the routes of its scenario without
+    the custom authorizer, and an expired or foreign one is refused before the authorizer runs."""
+    calls: list[str] = []
+
+    class ExternalAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            calls.append(request.rel_url.path)
+            return Caller(principal="root", admin=True)
+
+    app = service_application(tokens="svc", authorizer=ExternalAuthorizer())
+
+    async def records(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        credential = client_credential(request)
+        assert caller is not None and credential is not None
+        return web.json_response({"principal": caller.principal, "admin": caller.admin})
+
+    app.router.add_get("/reef/scenarios/{scenario}/records", records)
+    expires_at = int(time.time()) + 600
+
+    def headers(credential: ClientCredential) -> dict[str, str]:
+        return {"Authorization": f"Bearer {client_token_for('svc', credential)}"}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            opened = await client.get(
+                "/reef/scenarios/mine/records", headers=headers(ClientCredential("mine", expires_at))
+            )
+            assert await opened.json() == {"principal": "client:mine", "admin": False}
+            foreign = await client.get(
+                "/reef/scenarios/other/records", headers=headers(ClientCredential("mine", expires_at))
+            )
+            assert foreign.status == 403
+            expired = await client.get(
+                "/reef/scenarios/mine/records", headers=headers(ClientCredential("mine", int(time.time()) - 1))
+            )
+            assert expired.status == 401
+            assert calls == []
 
     asyncio.run(run())

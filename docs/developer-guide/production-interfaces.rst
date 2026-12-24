@@ -342,8 +342,9 @@ recipe serves, and routes the harness's model calls through this contract
 
 **Guarantees and limits.**
 
-- Every token opens every route, except the round routes, which take a round token. For permissions of one user or one
-  scenario, put a gateway in front of Reef.
+- A service token opens every route, except the round routes, which take a round token. A client token opens the client
+  routes of one scenario (`Client tokens <../reference/http-api.rst#client-tokens>`__). For permissions of one user, put
+  a gateway in front of Reef.
 - Reef has no TLS setting: it serves HTTP. Put a proxy that ends TLS in front of it.
 - A stream that fails after its first event gives no receipt, so its run cannot be reported.
 
