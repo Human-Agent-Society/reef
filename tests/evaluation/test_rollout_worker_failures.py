@@ -305,44 +305,58 @@ def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(la
 
 @pytest.mark.unit
 def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypatch) -> None:
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    endpoints = UnreachableEndpoints()
+    calls = RolloutCalls(endpoints, rollout(), 1, PendingCalls())
     submit = calls.writer.submit
     in_submit, release = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
 
     def held_submit(*args):
         in_submit.set()
         assert release.wait(5)
         return submit(*args)
 
+    def capture() -> None:
+        try:
+            calls.call_captured(timed_turn(200, 1000.0, 1.0))
+        except BaseException as error:
+            errors.append(error)
+
     monkeypatch.setattr(calls.writer, "submit", held_submit)
-    capture = threading.Thread(target=calls.call_captured, args=(timed_turn(200, 1000.0, 1.0),))
-    capture.start()
+    capturing = threading.Thread(target=capture)
+    capturing.start()
     assert in_submit.wait(5)
     submitted_at_close: list[int] = []
     closing = threading.Thread(target=lambda: (calls.close(), submitted_at_close.append(calls.submitted)))
     closing.start()
     closing.join(0.2)
+    close_waited = closing.is_alive()
     release.set()
     closing.join(5)
-    capture.join(5)
-    assert submitted_at_close == [1]
+    capturing.join(5)
+    calls.writer.shutdown(wait=True)
+    assert (close_waited, submitted_at_close, errors) == (True, [1], [])
+    assert [call.summary.index for call in endpoints.calls] == [0]
 
 
 @pytest.mark.unit
-def test_a_call_whose_writer_thread_does_not_start_keeps_its_own_index(monkeypatch) -> None:
+def test_a_call_whose_writer_thread_does_not_start_is_kept_once_with_its_own_index(monkeypatch) -> None:
     endpoints = UnreachableEndpoints()
     pending = PendingCalls()
     calls = RolloutCalls(endpoints, rollout(), 1, pending)
-    submit = calls.writer.submit
+    queued: list[tuple] = []
 
     def queued_without_thread(*args):
         # The executor queues the call, and then the start of its thread fails.
-        submit(*args)
+        queued.append(args)
         raise RuntimeError("can't start new thread")
 
     monkeypatch.setattr(calls.writer, "submit", queued_without_thread)
-    with pytest.raises(RuntimeError):
-        calls.call_captured(timed_turn(200, 1000.0, 1.0))
+    calls.call_captured(timed_turn(200, 1000.0, 1.0))
+    assert ([call.summary.index for call in endpoints.calls], pending.count) == ([0], 0)
+    # A thread that starts later runs the queued call, which is already kept.
+    [(keep, *arguments)] = queued
+    keep(*arguments)
     monkeypatch.undo()
     calls.call_captured(timed_turn(200, 1002.0, 1.0))
     calls.close()

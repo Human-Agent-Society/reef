@@ -430,9 +430,16 @@ class RolloutCalls(CaptureObserver):
             # Only the calls that the store gets count, as in ``submitted``: the calls route lists those.
             self.truncated += call.summary.finish_reason in TRUNCATED_FINISH_REASONS
             self.pending.add()
-            # The executor queues the call before it starts its thread, so a thread that does not start raises here
-            # with the call counted once.
-            self.writer.submit(self.keep, call)
+            claim = threading.Lock()
+            try:
+                self.writer.submit(self.keep, call, claim)
+            except RuntimeError:
+                # The executor queued the call and could not start its thread. Keep the call here: a thread that
+                # runs the queued call later finds it claimed.
+                logger.warning(
+                    "the writer thread of rollout %s did not start; call %d is kept now", self.rollout.item_id(), index
+                )
+                self.keep(call, claim)
 
     def service_failure(self) -> str | None:
         """The error of a rollout whose score would judge the inference service rather than the model, or None.
@@ -452,7 +459,11 @@ class RolloutCalls(CaptureObserver):
                 f"took {self.service_failure_seconds:.0f} s of {span:.0f} s of model calls; the rollout has no score"
             )
 
-    def keep(self, call: EvaluationCall) -> None:
+    def keep(self, call: EvaluationCall, claim: threading.Lock) -> None:
+        """Give ``call`` to the store and count it as done in ``pending``, once: only the first caller that takes
+        ``claim``, the call's own lock, does this."""
+        if not claim.acquire(blocking=False):
+            return
         try:
             self.endpoints.add_call(self.rollout, call)
         except Exception:
