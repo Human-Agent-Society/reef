@@ -44,7 +44,7 @@ README_HEADINGS = (
 )
 #: The modules that a round's script may import beside its own ``src/`` and what its image installs.
 REPOSITORY_PACKAGES = ("reef", "recipes", "tests")
-HARNESSES = [path.parent for path in cookbook_files(REPO_ROOT) if path.match("examples/*/harness/__init__.py")]
+HARNESSES = sorted({path.parent for path in cookbook_files(REPO_ROOT) if path.match("examples/*/harness/*.py")})
 
 
 def absolute_imports(source: str) -> Iterator[str]:
@@ -100,7 +100,9 @@ def test_a_recipe_readme_has_the_standard_headings_in_order(recipe: Path) -> Non
     headings = [line.removeprefix("## ") for line in text.splitlines() if line.startswith("## ")]
     assert [heading for heading in headings if heading in README_HEADINGS] == list(README_HEADINGS)
     results = text.split("\n## Results\n", 1)[1].split("\n## ", 1)[0]
-    assert "](" in results or "No measured results" in results, "link each result, or write: No measured results."
+    assert (
+        "](" in results or "][" in results or "No measured results" in results
+    ), "link each result, or write: No measured results."
 
 
 @pytest.mark.unit
@@ -122,6 +124,7 @@ def test_an_example_harness_is_a_package_of_its_own_that_loads_harbor_late(harne
     example = harness.parent
     assert not (example / "__init__.py").exists(), "the example directory is not a package; harness/ is"
     assert (example / "pyproject.toml").is_file()
+    assert (harness / "__init__.py").is_file()
     for path in sorted(harness.rglob("*.py")):
         imported = [
             name

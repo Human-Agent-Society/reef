@@ -31,6 +31,7 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
         ("try:\n    run()\nexcept Exception:\n    pass", "broad-except"),
         ("try:\n    run()\nexcept (OSError, BaseException):\n    pass", "broad-except"),
         ("try:\n    run()\nexcept:\n    pass", "broad-except"),
+        ("try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n", "broad-except"),
         ("class Store: ...", "class-docstring"),
         ("import missing  # type: ignore[import]", "suppression"),
         ("import unused  # noqa: F401", "suppression"),
@@ -52,6 +53,7 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "try:\n    run()\nexcept OSError:\n    pass",
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
         "message = '# noqa'",
+        "gate_proj = 1",
     ],
 )
 def test_correct_code_has_no_finding(policy: ModuleType, source: str) -> None:
@@ -60,10 +62,16 @@ def test_correct_code_has_no_finding(policy: ModuleType, source: str) -> None:
 
 @pytest.mark.unit
 def test_a_rule_applies_only_under_its_roots(policy: ModuleType) -> None:
-    helper = "from tests.api.test_routes import client"
-    assert [finding.rule for finding in policy.inspect_source(helper, "tests/api/test_jobs.py")] == [
-        "test-module-import"
-    ]
+    for helper in (
+        "from tests.api.test_routes import client",
+        "from tests.api import test_routes",
+        "from .test_routes import client",
+        "from . import test_routes",
+        "import tests.api.test_routes as routes",
+    ):
+        found = policy.inspect_source(helper, "tests/api/test_jobs.py")
+        assert [finding.rule for finding in found] == ["test-module-import"], helper
+    assert policy.inspect_source("from aiohttp.test_utils import TestClient", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("from tests.support.cookbook import cookbook_files", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("class Stand: ...", "tests/api/test_jobs.py") == []
 
@@ -83,3 +91,10 @@ def test_a_baseline_moves_with_its_file_and_never_rises(policy: ModuleType) -> N
     assert policy.raised_totals(Counter({("broad-except", "reef/new.py"): 2}), before) == []
     assert policy.raised_totals(Counter({("broad-except", "reef/new.py"): 3}), before) == ["broad-except"]
     assert policy.parse_baseline(policy.render_baseline(before)) == before
+
+
+@pytest.mark.unit
+def test_a_missing_baseline_fails(policy: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(policy, "BASELINE", policy.ROOT / "no-baseline.txt")
+    monkeypatch.setattr("sys.argv", ["check_code_conventions.py"])
+    assert policy.main() == 1

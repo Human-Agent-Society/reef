@@ -63,6 +63,10 @@ RULES = {
     "test-module-import": Rule("move the shared helper to tests/support or the suite's conftest.py", ("tests/",)),
 }
 UNCOMMON_WORDS = frozenset({"verdict", "verdicts", "gate", "gates"})
+#: Standard names of other fields that hold such a word, such as the gate of a neural network's layer.
+TECHNICAL_NAMES = frozenset({"gate_proj", "gate_projection", "router_gate"})
+#: A module that pytest collects, or a name of one.
+TEST_MODULE = re.compile(r"tests\.(\w+\.)*test_\w+$")
 SUPPRESSION = re.compile(r"#\s*(noqa\b|type:\s*ignore\b|pragma:\s*no cover\b)")
 WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|_+")
 
@@ -97,7 +101,8 @@ def is_broad(handler: ast.ExceptHandler) -> bool:
     caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     names = {node.id for node in caught if isinstance(node, ast.Name)}
     is_wide = handler.type is None or bool(names & {"Exception", "BaseException"})
-    return is_wide and not any(isinstance(node, ast.Raise) for node in ast.walk(handler))
+    # Only a raise that every path reaches lets no error go: a raise below a condition does not.
+    return is_wide and not any(isinstance(statement, ast.Raise) for statement in handler.body)
 
 
 def assigned_names(target: ast.expr) -> Iterator[str]:
@@ -134,6 +139,17 @@ def definitions(node: ast.AST, in_function: bool = False) -> Iterator[tuple[int,
         yield from definitions(child, inside)
 
 
+def imported_names(node: ast.Import | ast.ImportFrom, path: str) -> Iterator[str]:
+    """The full name of each module and of each name that ``node`` of the file ``path`` imports."""
+    if isinstance(node, ast.Import):
+        yield from (alias.name for alias in node.names)
+    else:
+        package = path.split("/")[: -node.level] if node.level else []
+        module = ".".join([*package, *([node.module] if node.module else [])])
+        yield module
+        yield from (f"{module}.{alias.name}" for alias in node.names)
+
+
 def inspect_source(source: str, path: str) -> list[Finding]:
     """The findings of the Python text ``source``, of the rules that apply to ``path``."""
     tree = ast.parse(source, filename=path)
@@ -141,7 +157,7 @@ def inspect_source(source: str, path: str) -> list[Finding]:
     for line, name, may_be_private in definitions(tree):
         if is_private(name) and not may_be_private:
             found.append((line, "underscore-name", name))
-        if UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
+        if name not in TECHNICAL_NAMES and UNCOMMON_WORDS & {word.lower() for word in WORD_BOUNDARY.split(name)}:
             found.append((line, "uncommon-word", name))
     for node in ast.walk(tree):
         if isinstance(node, (ast.arg, ast.AnnAssign)) and is_bare_any(node.annotation):
@@ -152,8 +168,9 @@ def inspect_source(source: str, path: str) -> list[Finding]:
             found.append((node.lineno, "broad-except", ast.unparse(node.type) if node.type else "bare except"))
         elif isinstance(node, ast.ClassDef) and not ast.get_docstring(node):
             found.append((node.lineno, "class-docstring", node.name))
-        elif isinstance(node, ast.ImportFrom) and re.match(r"tests\.(.*\.)?test_\w+$", node.module or ""):
-            found.append((node.lineno, "test-module-import", node.module or ""))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = (name for name in imported_names(node, path) if TEST_MODULE.match(name))
+            found.extend((node.lineno, "test-module-import", name) for name in list(modules)[:1])
     # Few files have a suppression, and reading the tokens of every file takes most of the time.
     tokens = tokenize.generate_tokens(io.StringIO(source).readline) if SUPPRESSION.search(source) else ()
     comments = [token for token in tokens if token.type == tokenize.COMMENT and SUPPRESSION.search(token.string)]
@@ -212,10 +229,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Check the code conventions of Reef.")
     parser.add_argument("--write", action="store_true", help="record the counts, when no rule has more findings")
     arguments = parser.parse_args()
+    if not BASELINE.is_file():
+        print(f"{BASELINE.relative_to(ROOT)} is missing: restore it from Git")
+        return 1
     findings = [
         finding for path in python_files() for finding in inspect_source((ROOT / path).read_text("utf-8"), path)
     ]
-    allowed = parse_baseline(BASELINE.read_text("utf-8")) if BASELINE.is_file() else counts(findings)
+    allowed = parse_baseline(BASELINE.read_text("utf-8"))
     raised = raised_totals(counts(findings), allowed)
     if arguments.write and not raised:
         BASELINE.write_text(render_baseline(counts(findings)), encoding="utf-8")

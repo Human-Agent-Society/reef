@@ -241,6 +241,16 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "GUIDANCE_STATE_DIR": "/tmp/reef-config-test/guidance",
+    "OPENCLAWRL_HOST_IP": "172.17.0.1",
+    "OPENCLAWRL_RUN_DIR": "/tmp/reef-config-test/openclawrl",
+    "REEF_AUTOENVSCALING_STATE_DIR": "/tmp/reef-config-test/autoenvscaling",
+    "REEF_CONTINUAL_ENVS_STATE_DIR": "/tmp/reef-config-test/continual-envs",
+    "REEF_MULTIMODAL_API_KEY": "config-test-key",
+    "REEF_SPADE_STATE_DIR": "/tmp/reef-config-test/spade",
+    "REEF_TINKER_STATE_DIR": "/tmp/reef-config-test/tinker",
+    "REEF_UPSTREAM_API_KEY": "config-test-key",
+    "SAO_RECIPE_API_URL": "http://172.17.0.1:28900",
     "REEF_CORAL_STATE_DIR": "/tmp/reef-config-test/coral",
     "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
@@ -546,6 +556,15 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/tttd/examples/tttd/serve.yaml",
         "recipes/tttd/examples/tttd/serve-tinker.yaml",
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
+def test_the_variables_of_an_example_deployment_are_in_the_test_environment(config_path: Path) -> None:
+    # A variable without a default reads as an empty string, or stops the load, when nobody sets it.
+    text = "\n".join(line for line in config_path.read_text().splitlines() if not line.lstrip().startswith("#"))
+    required = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)(?:\}|:\?)", text))
+    assert required <= set(_CONFIG_ENV), f"add to _CONFIG_ENV: {sorted(required - set(_CONFIG_ENV))}"
 
 
 @pytest.mark.unit
