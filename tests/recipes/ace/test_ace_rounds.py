@@ -737,6 +737,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     assert "From a." in ace.rules() and "From b." in ace.rules()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("part", SLOW_PARTS)
 def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
     models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "models.py")))
