@@ -55,7 +55,7 @@ def pooled_http_client() -> httpx.Client:
 
 
 class DataServiceCredentials(Plugin, ABC):
-    """Where a data service read of recipe code takes its bearer token.
+    """Where a read of the data service takes its bearer token.
 
     Operations: ``credential(scenario)`` gives the bearer token of a read of ``scenario``'s data, or None to send no
     token. A source that cannot give one now raises ``TaskStoreError``, and the read fails with it. The data service

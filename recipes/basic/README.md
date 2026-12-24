@@ -41,8 +41,8 @@ The task asks for `17 * 23` in `/workspace/answer.txt`. The verifier writes rewa
 
 The harness creates the scenario `basic-arithmetic` with `run.py`'s `MODEL`: neither deployment file names a model.
 It sends the task to Reef's `/v1/chat/completions` in that scenario, and writes the answer.
-Then it posts the reward as a report that references the receipt. The example mounts no recipe on its scenario, so
-the scenario only records: Reef keeps the call and the report, and trains nothing.
+Then it posts the reward as a report that references the receipt. No recipe runs on the scenario, so it
+only records: Reef keeps the call and the report, and trains nothing.
 
 ## Files
 

@@ -4,8 +4,7 @@ ACE grows a playbook of short lessons in the agent's `rules.md` from its live se
 Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The method
 follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zhang et al.), with its own prompts;
 [ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only. It is a recipe directory,
-`recipe/`, whose script runs the method in rounds. Reef's earlier built-in method `ace` is gone
-([Move from the built-in method](#move-from-the-built-in-method)).
+`recipe/`, whose script runs the method in rounds.
 
 - **You will:** serve a pi agent whose `rules.md` gains a `## Playbook` block after each reported session.
 - **You need:**
@@ -31,7 +30,7 @@ The two flags are for Linux ([Run the example](../minimal/README.md#run-the-exam
 Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
 that only you can read.
 
-In another terminal, run the directory on a scenario that mounts no recipe file, here `ace`:
+In another terminal, run the directory on a scenario, here `ace`:
 
 ```bash
 export REEF_TOKEN=$(cat ~/.reef-token)
@@ -133,11 +132,7 @@ example with `--config`:
 
 ## Results
 
-No measured results of the recipe directory. The built-in method that it replaces ran once with Qwen3-32B on the first
-`banking_l1` window of ServeLearnBench: 24 of 41 held-out tasks, against 27 of 41 without learning. One run shows no
-effect either way. The
-[record of that run](https://github.com/Human-Agent-Society/reef/blob/4f14e4653619b491477bdb95900e107a9ed45f0a/recipes/ace/examples/servelearnbench/RESULTS.md)
-has its setup and limits.
+No measured results
 
 ## Differences from the paper
 
@@ -165,43 +160,6 @@ has its setup and limits.
 - A report needs no score. A second report on a conversation teaches nothing more; the script remembers the last 2000
   model calls for this.
 - A new run of the recipe reads every report that the scenario still keeps, also those that an earlier run learned from.
-
-## Move from the built-in method
-
-Reef's built-in harness method `ace` is gone. A scenario whose recipe file names it does not load after the upgrade:
-each request to the scenario returns 400 with `unknown evolution.method 'ace'`. The other scenarios of the deployment
-are not affected. A training request with the objective `ace`, and a job of the method that waited for the upgrade,
-fail with the same error.
-
-1. Unmount the recipe from each such scenario, before or after the upgrade. The scenario keeps its records and its
-   artifacts, and serves the same harness:
-
-   ```bash
-   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
-   export REEF_TOKEN=reef-local             # its token
-   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
-   ```
-
-2. Give the deployment file a token, `reef.recipe-sources` and `reef.recipe-api-url`, as in
-   [`serve.yaml`](examples/serve.yaml), and Docker on the host of Reef. Keep its `harness` section.
-3. Move the settings to `config` of the recipe directory, and start it on the same scenario:
-
-   | Recipe file and deployment file | Recipe directory |
-   |---|---|
-   | `evolution.method.config.sections`, `max_bullets`, `prune_margin`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` |
-   | `recipe.jobs.job-samples` | `job_samples` |
-   | `evolution.seed` with a `rules.md` | `base_rules`, for a harness that has no rules |
-   | `evolution.evaluation` with the policy `compare` or `floor` | no setting: each new playbook serves |
-   | `pipeline.samples.module: reef.plugins.samples:InferenceSamples` | no setting: report each run, without a score if you have none |
-
-The first round goes on from the playbook in the served `rules.md`, with its counts. A playbook that the built-in method
-kept in its state, but did not serve, is lost. The run reads the reports that the scenario still keeps, so it learns
-again from those that the built-in method learned from.
-
-**ServeLearnBench has no replacement.** The example that ran this benchmark asked the built-in method for a job after
-each block, and is gone with it.
 
 ## Files
 

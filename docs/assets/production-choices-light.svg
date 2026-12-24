@@ -16,13 +16,13 @@
 <text x="356" y="269" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">reports, jobs, versions</text>
 <rect x="342" y="294" width="236" height="60" rx="7" fill="#efedea" stroke="#9a5f0b" stroke-width="1.3"/>
 <text x="356" y="319" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="600" fill="#9a5f0b" text-anchor="start">samples</text>
-<text x="356" y="339" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">reports into samples</text>
+<text x="356" y="339" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">records into samples</text>
 <rect x="342" y="364" width="236" height="60" rx="7" fill="#efedea" stroke="#8f3168" stroke-width="1.3"/>
 <text x="356" y="389" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="600" fill="#8f3168" text-anchor="start">training</text>
 <text x="356" y="409" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">runs each job</text>
 <rect x="342" y="434" width="236" height="60" rx="7" fill="#efedea" stroke="#3a7428" stroke-width="1.3"/>
 <text x="356" y="459" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="600" fill="#3a7428" text-anchor="start">evaluation</text>
-<text x="356" y="479" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">scores a version on tasks</text>
+<text x="356" y="479" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">runs rounds, scores versions</text>
 <rect x="342" y="504" width="236" height="60" rx="7" fill="#efedea" stroke="#6a4fb0" stroke-width="1.3"/>
 <text x="356" y="529" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="600" fill="#6a4fb0" text-anchor="start">data</text>
 <text x="356" y="549" font-family="'DM Sans', ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#1c1917" text-anchor="start">uploads and imports</text>

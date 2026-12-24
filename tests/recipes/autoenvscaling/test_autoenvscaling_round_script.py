@@ -49,6 +49,8 @@ from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGO
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS as TINKER_ALGORITHMS
 
 EXAMPLE = RECIPE.parent / "examples" / "tmax_seeds"
+#: The recipe files of the recipe classes, whose settings the configs of the example hold too.
+RECIPE_FILES = Path(__file__).resolve().parent / "fixtures" / "tmax_seeds"
 #: Batches and jobs of two seeds.
 SMALL = {"count": 2, "job_tasks": 2, "min_job_tasks": 2}
 REFERENCE = (
@@ -622,9 +624,9 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
     ("name", "recipe_file", "rollouts"),
     [("config.json", "recipe.yaml", "harbor"), ("config-tinker.json", "recipe-tinker.yaml", "rollout")],
 )
-def test_the_configs_of_the_example_hold_what_its_recipe_files_set(name: str, recipe_file: str, rollouts: str) -> None:
+def test_the_configs_of_the_example_hold_what_the_recipe_files_set(name: str, recipe_file: str, rollouts: str) -> None:
     config = json.loads((EXAMPLE / name).read_text())
-    file = yaml.safe_load((EXAMPLE / recipe_file).read_text())["recipe"]
+    file = yaml.safe_load((RECIPE_FILES / recipe_file).read_text())["recipe"]
     samples, generator = file["samples"], file["samples"]["generator"]["config"]
     manifest = read_recipe_manifest(RECIPE)
     assert set(config) <= set(manifest.config)

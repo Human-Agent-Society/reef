@@ -139,7 +139,9 @@ def recipe_file_for(config_path: Path) -> Path:
     recipe = {
         "recipe": {
             "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-            "config": {"job-parameters": {**config["job_parameters"], "objective": objective}},
+            "config": {
+                "job-parameters": {**config["job_parameters"], "objective": config.get("objective", objective)}
+            },
         }
     }
     path = Path(RECIPE_FILES.name) / f"{_config_id(config_path).replace('/', '-')}.recipe.yaml"
@@ -512,7 +514,6 @@ def test_user_facing_example_deployments_are_discovered() -> None:
     paths = {_config_id(path) for path in EXAMPLE_DEPLOYMENTS}
     assert paths == {
         "recipes/basic/external-provider.yaml",
-        "recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",

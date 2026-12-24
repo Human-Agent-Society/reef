@@ -31,12 +31,9 @@ recipes/<name>/
 
 Some recipes put `serve.yaml` directly in `examples/`.
 
-A recipe has one of two forms:
-
-| Form | Started by | Recipes |
-|---|---|---|
-| [Recipe directory](../docs/user-guide/recipes/recipe-directory.rst): a manifest, an image and a script, which Reef runs in rounds | `reef recipe run` | Every recipe except Reefine |
-| [Recipe file](../docs/user-guide/recipes/recipe-file.rst): `recipe.yaml`, which names recipe classes | `reef scenario mount` | Reefine; the second form of AutoEnvScaling, Continual environments and SPADE; the examples of SAO, and SDFT's skill stream |
+A recipe is a [recipe directory](../docs/user-guide/recipes/recipe-directory.rst): a manifest, an image and a script,
+which Reef runs in rounds. It can also have `tests/`, a script that decides which candidate serves. Reefine has no
+`recipe/`: its method runs inside Reef, and [its README](beta/reefine/README.md) says how to start it.
 
 ## Run an example
 
@@ -55,11 +52,9 @@ To run an example without `run.sh`, start Reef, then start the recipe in a secon
 
 ```bash
 reef serve -c recipes/<directory>/examples/<example>/serve.yaml
-# In the second terminal, for a recipe directory:
+# In the second terminal:
 reef recipe run <scenario> recipes/<directory>/recipe --model <model> \
   --config @recipes/<directory>/examples/<example>/config.json
-# Or for a recipe file:
-reef scenario mount <scenario> recipes/<directory>/examples/<example>/recipe.yaml
 ```
 
 A recipe directory needs Docker on the host of Reef, unless `sandbox.tasks.provider` names another sandbox, and a
@@ -89,28 +84,23 @@ have the name of their algorithm: find them under [Algorithms](#algorithms).
 | [ReasoningBank](reasoning_bank/README.md) | Online learning from usage | Each round labels the agent's finished runs by a score or a judge model, and writes memory items from them, served as skills. | None: its script learns | [pi](reasoning_bank/examples/) |
 | [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | No example: [how to connect a CORAL run](beta/coral/README.md#run-the-example) |
 | [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
-| [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | A coding agent writes Harbor tasks from seed tasks or recorded coding-agent sessions. Only tasks that pass the oracle and nop checks train. | `slime_dataset` on Slime; on Tinker `group_mean_baseline`, or the recipe file's own class of it | [Recorded sessions and TMax seeds](beta/autoenvscaling/examples/) |
+| [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | Seed tasks that pass the oracle and nop checks train. A coding agent can write variants of the tasks that are too easy or too hard. | `slime_dataset` on Slime, `group_mean_baseline` on Tinker | [TMax seeds](beta/autoenvscaling/examples/tmax_seeds/) |
 | [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
-| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | The recipe directory trains `group_mean_baseline`; the example needs a Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
+| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | `group_mean_baseline` | [Tinker](beta/spade/examples/tinker/) |
 
-AutoEnvScaling, Continual environments and SPADE generate tasks. Their recipe files name Reef's generated-task classes
-and the generator in `recipe.samples.generator` ([Generated tasks](../docs/user-guide/recipes/generated-tasks.rst)).
+AutoEnvScaling, Continual environments and SPADE generate tasks: their scripts register Harbor tasks on the scenario as
+a benchmark, and train on them.
 
 ### Algorithms
 
 A training algorithm, such as a loss on Slime or Tinker, trains each job of a recipe. It is a built-in of its training
-backend and ships with `reef-infra`. A recipe names it by the name in the first column:
-
-| In | Weights | Harness |
-|---|---|---|
-| A recipe directory | `objective` of `reef.train` in the script, listed in `permissions.objectives` of `recipe.yml` | None: the script makes the new harness |
-| A recipe file | `recipe.config.job-parameters.objective`, with the generic recipe `reef.plugins.samples:WeightTrainingRecipe` | `recipe.config.evolution.method`, with `reef.plugins.recipe_host:HarnessEvolutionRecipe` |
-
-A recipe class can name its algorithm itself, as Reefine's does.
+backend and ships with `reef-infra`. A recipe names it by the name in the first column: `permissions.objectives` of
+`recipe.yml` lists it, and the script passes it to `reef.train` as `objective`. A recipe that changes a harness needs no
+algorithm: its script makes the new harness.
 
 | Algorithm | Backend | Task type | What it trains | Example |
 |---|---|---|---|---|
-| `sft` | Slime, Tinker | Every task type | Weights: cross-entropy on demonstrations, responses or conversations | [SFT](../docs/user-guide/recipes/sft.rst); the [minimal](minimal/README.md) recipe names it |
+| `sft` | Slime, Tinker | Every task type | Weights: cross-entropy on demonstrations, responses or conversations | The [minimal](minimal/README.md) recipe names it |
 | `sao` | Slime | Offline tasks with a known answer | Weights: one scored rollout per prompt, with a critic as the baseline | [SAO](sao/README.md): IMOAnswerBench, CEO-Bench |
 | `sdft` | Slime | Offline tasks with a known answer | Weights: the model with a demonstration in its prompt teaches the model without it | [SDFT](sdft/README.md): a skill stream |
 | `sdpo` | Slime | Offline tasks with a known answer | Weights: the correct attempts at a question teach the other attempts | [SDPO](sdpo/README.md): SciKnowEval Chemistry |
@@ -128,7 +118,7 @@ A recipe class can name its algorithm itself, as Reefine's does.
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal. ACE and
   ReasoningBank learn without ground truth and run no evaluation rollout.
-- **Generated tasks**: Harbor tasks that a task generator writes. The recipe runs them and trains on their verifier
+- **Generated tasks**: Harbor tasks that a model writes or varies. The recipe runs them and trains on their verifier
   scores.
 - **Requests in plain language**: a person asks for a change to the harness, and each request starts one job.
 
@@ -137,7 +127,7 @@ A recipe class can name its algorithm itself, as Reefine's does.
 - **A new recipe** gives a method its own control: which runs train, how they make a job, or when a version serves.
   Copy [`minimal/`](minimal/) and read [Write a recipe](../docs/developer-guide/write-a-recipe.rst). The recipe names
   a built-in algorithm by its name.
-- **A new training algorithm** is a loss or a harness evolution method. Add it to its backend as a built-in, under
+- **A new training algorithm** is a loss. Add it to its backend as a built-in, under
   `reef/train/<backend>/`, and register its name ([Write an
   algorithm](../docs/developer-guide/write-an-algorithm.rst)). Then add `recipes/<algorithm>/` with a README and the
   examples that run it. Do not put the algorithm's code in `recipes/`: the Reef wheel does not hold it, so a
@@ -149,8 +139,8 @@ A recipe class can name its algorithm itself, as Reefine's does.
 
 - [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe.
 - [`basic/`](basic/) is the smallest complete loop, with no recipe: one Harbor task (`harbor/`), a harness that
-  calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. Its scenario
-  mounts no recipe, so Reef records the traffic and trains nothing. It has two deployment files:
+  calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. No recipe
+  runs on its scenario, so Reef records the traffic and trains nothing. It has two deployment files:
   - `external-provider.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
   - `local-sglang.yaml`: a local SGLang engine, and no training.
 
@@ -159,6 +149,6 @@ Copy a deployment file and adapt it. A flag overrides one key of the file, for e
 ([The deployment file](../docs/reference/configuration.rst)).
 
 [`tests/recipes/sao/test_sao_configs.py`](../tests/recipes/sao/test_sao_configs.py) resolves every deployment file of
-the cookbook, with its recipe file or the job parameters of its recipe directory. Add a new deployment file to the
+the cookbook, with the job parameters of its recipe. Add a new deployment file to the
 expected set of `test_user_facing_example_deployments_are_discovered`, or the test fails. The module skips where
 `torch` is not installed, so run it where torch is, as CI does.

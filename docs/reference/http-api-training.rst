@@ -1,16 +1,14 @@
 HTTP API: training
 ==================
 
-A training job trains one component of a scenario on samples. The samples are data items that the scenario uses, such as
-uploaded trajectories and imported tasks, and the samples that the recipe makes from records.
+A training job trains one component of a scenario on samples. The samples are data items that the scenario uses:
+trajectories, such as those of a trajectory set, and the ``train`` tasks of a benchmark.
 
-The training mode of the scenario says when a job starts:
+A job starts for a training. The ``src`` script of a recipe starts one with `reef.train
+<recipe-script-api.rst#train>`__. A person starts one with ``POST /reef/train``. Both put a training request in the same
+queue, and this page describes it.
 
-- ``manual``: for each training request (``POST /reef/train``).
-- ``auto``: for each training request, when ``job_samples`` untrained samples wait, and when the plugin of
-  ``training.manager`` asks.
-
-Requests run before automatic jobs, the oldest first.
+The requests of a scenario run the oldest first.
 
 The headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__.
 
@@ -31,8 +29,8 @@ requests`_ shows it, and `List jobs`_ shows its job.
 .. container:: config
 
    ``text`` : string : required
-       What the person asks for, 1 to 4000 characters. A weight recipe keeps it in the commit metrics. A harness method
-       reads it with the traces that it selects.
+       What the person asks for, 1 to 4000 characters. A weight job keeps it in the commit metrics. A harness method
+       reads it as its instruction.
 
    ``session`` : string : required
        The session that the request comes from. It can be empty.
@@ -46,14 +44,14 @@ requests`_ shows it, and `List jobs`_ shows its job.
        ``training:`` and contains ``:recipe:``.
 
    ``sets`` : list
-       What the job trains on: trajectory sets or benchmarks, not both (`Choose the data`_). Required, except for a
-       trainer that reads requests directly.
+       What the job trains on: trajectory sets or benchmarks, not both (`Choose the data`_). Weight training requires
+       it. A harness method can work from ``text`` alone.
 
    ``train_from`` : string : the training start
        The artifact that the job starts from (`Choose the start`_).
 
    ``parameters`` : object : {}
-       Job parameters over those of the recipe, at most 16 KiB (`Set the job parameters`_).
+       Job parameters over the defaults of the training backend, at most 16 KiB (`Set the job parameters`_).
 
    ``requires`` : list : []
        At most 8 things that the change needs where the harness runs (the table below).
@@ -105,8 +103,7 @@ Each entry of ``requires`` has:
 
    400
        The request itself: an empty or too long ``text``, no ``session`` or ``artifact_id``, an empty or reserved
-       ``agent_record_id``, ``parameters`` over 16 KiB, or the
-       field ``isolated``, which only a recipe sets. A credential, an instruction override or a chat-template
+       ``agent_record_id``, or ``parameters`` over 16 KiB. A credential, an instruction override or a chat-template
        token in ``text`` or ``requires``; the error names the rule, not the text.
 
        The data: no ``sets`` for data training, an empty selection, a set named twice, member IDs, samples of two kinds,
@@ -139,8 +136,7 @@ Each entry of ``requires`` has:
 **When a request is done.** The training commit that uses it has ``training_request`` in its metrics.
 
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
-``error``, and the samples stay untrained. ``recipe.config.evolution.max-steps`` and ``max-failure-streak`` count the
-steps of requests, but stop only automatic steps.
+``error``, and the samples stay untrained.
 
 Choose the data
 ~~~~~~~~~~~~~~~
@@ -191,7 +187,7 @@ A retry must have the same ``sets``. It uses the saved members, also when a set 
 - Reef chooses the share at random when it accepts the request. The trajectories of one comparison group stay together.
 - Two sets that share a trajectory or a comparison group need the same ``repeat``. Two sets that share a comparison
   group take no fractional one.
-- A recipe that needs complete steps of several groups can fail a request with a ``repeat`` below 1.
+- An algorithm that needs complete steps of several groups can fail a request with a ``repeat`` below 1.
 - Reef sets no upper limit. Each copy is a full row of the job data, so a large value on long trajectories takes much
   disk space.
 
@@ -218,15 +214,10 @@ Choose the start
 If the scenario has no training start, give ``train_from`` or set the training start first. A request that waits blocks
 the later ones.
 
-An isolated candidate is an artifact that a recipe trained without changing the active artifact or the training start.
-Before a job without isolation starts from one, select it as the active artifact or as the training start. Isolated jobs
-can build on one another without either.
-
 Set the job parameters
 ~~~~~~~~~~~~~~~~~~~~~~
 
-The parameters of the request go over those of the recipe, and those go over the defaults of the backend. Objects merge
-by key; other values replace.
+The parameters of the request go over the defaults of the backend. Objects merge by key; other values replace.
 
 **Weight jobs.** `The job parameters <configuration-training.rst#the-job-parameters>`__ explains them. The backend
 checks the keys. `SlimeJobParameters <../../reef/train/slime_backend/parameters.py>`__ and
@@ -238,15 +229,14 @@ checks the keys. `SlimeJobParameters <../../reef/train/slime_backend/parameters.
 .. container:: config
 
    ``objective`` : string
-       The method: a built-in name (``reefine``) or a ``package.module:Name`` reference. It replaces the method of a
-       harness recipe. Required in a scenario that runs no recipe of its own.
+       The method: a built-in name (``reefine``) or a ``package.module:Name`` reference. A recipe can name only a
+       built-in one.
 
    ``algorithm_options`` : object
        The config of the method.
 
-The evaluation of the job and its tasks come from a harness recipe, so ``evaluation`` is refused. In a scenario without
-a recipe, the job runs no evaluation of its own, and the activation rule of the scenario decides whether the tree
-serves. Reef refuses such a job when its method needs the evaluation of a harness recipe.
+The job runs no evaluation of its own, so ``evaluation`` is refused, and so is a method that needs one. The `activation
+rule <http-api-scenarios.rst#activation-rules>`__ of the scenario decides whether the new tree serves.
 
 List jobs
 ---------
@@ -279,7 +269,7 @@ UTC. A job has:
        Why the job failed.
 
    ``parameters`` : object
-       The job parameters, those of the request over those of the recipe.
+       The job parameters: those of the request, over the defaults of the backend.
 
    ``sample_count`` : integer
        The samples that train. A repeated trajectory counts each time.
@@ -290,10 +280,10 @@ UTC. A job has:
    ``sources`` : list
        The sets of the request, each ``{kind, name, scenario?, repeat?, count}``. ``kind`` is ``set`` or ``benchmark``,
        and ``count`` the distinct samples that train. Sets can overlap, so read ``sample_count`` for the total.
-       Automatic jobs and older ones do not have this field.
+       A job without ``sets`` does not have this field.
 
    ``request`` : object or null
-       ``{id, text, parameters}`` of the training request; null for an automatic job.
+       ``{id, text, parameters}`` of the training request.
 
    ``train_from_artifact_id`` : string
        The artifact that the job started from.
@@ -636,7 +626,7 @@ Lists the scenario's samples in the order in which it got them. A sample has one
        How many committed jobs trained it, by trainer.
 
    ``stale`` : boolean
-       True when no automatic job takes it.
+       Whether the trainer marked it as too old to train.
 
 **Errors:**
 
@@ -672,7 +662,8 @@ Preview the next job
 
    **Served by:** `control <services.rst#control>`__
 
-Shows the samples that the next automatic job would train, in the order of use.
+Shows the samples that a trainer would take for a job without a training request, in the order of use. A trainer in the
+``manual`` mode starts no such job, so its list is empty.
 
 **Request:** no body. Query parameter:
 
@@ -692,7 +683,7 @@ Shows the samples that the next automatic job would train, in the order of use.
        The component of the request.
 
    ``training_mode`` : string
-       ``auto`` or ``manual``.
+       ``manual``: a job starts only for a training request.
 
    ``samples`` : list
        Each ``{sample_id, kind, group, component, train_count}``.
@@ -716,7 +707,7 @@ Shows the samples that the next automatic job would train, in the order of use.
 
    .. code:: json
 
-      {"scenario": "coding", "component": null, "training_mode": "auto", "samples": []}
+      {"scenario": "coding", "component": null, "training_mode": "manual", "samples": []}
 
 List sample processing tasks
 ----------------------------
@@ -727,9 +718,9 @@ List sample processing tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists control's sample processing tasks, newest first. Each task reads the new records of a trainer, forms record sets,
-and stores the samples that the recipe's samples class made of them. When the samples service runs in another process,
-it makes the samples, and a later task of the trainer stores them. The work items of that service are not tasks.
+Lists control's sample processing tasks, newest first. Each task reads the new records of a trainer and stores the
+samples that it makes of them. When the samples service runs in another process, it makes the samples, and a later task
+of the trainer stores them. The work items of that service are not tasks.
 
 **Request:** no body. Query parameters:
 

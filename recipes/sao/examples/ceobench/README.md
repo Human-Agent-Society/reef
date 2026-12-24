@@ -174,8 +174,8 @@ score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
   Turns that only read are recorded but do not train. Turns over `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's
   window) do not train either.
 
-The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, which is `recipe.jobs.job-samples` of
-`recipe.yaml`, 8. Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
+The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, the reports of one training
+job, 8. Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
 until every filled job has committed a snapshot. So a policy trained on every week reported so far plays each week.
 
 - A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20 minutes) is forgiven.
@@ -315,10 +315,10 @@ harness/               the benchmark's bash agent (imports reef_client, not reef
   report.py              the reward, from weeks and valuation to scaled scores, posting, and the pacer
   values.py              the JSON value type that the harness modules share
 serve.yaml             Reef + Ray + Slime/Megatron + SGLang, Qwen3.6-27B through LoRA, critic on the actor GPUs
-recipe.yaml            the recipe file of the sao algorithm, which run.sh mounts on the rollout's scenario
+recipe.yaml            the training settings of the sao algorithm, which run.sh uses
 docker-compose.yaml    the stack in the reef image with host networking and six GPUs
 run.py                 one rollout, trained while it is played
-run.sh                 brings the stack up, mounts the recipe, and runs run.py through reef-eval
+run.sh                 brings the stack up, starts the training, and runs run.py through reef-eval
 pyproject.toml         makes the harness importable
 results/               the untrained baseline and the trained rollout (weeks.csv, holds.csv, manifest.json)
 ```

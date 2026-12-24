@@ -76,7 +76,10 @@ from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
 
-EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
+#: The deployments and the recipe files of the recipe classes.
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+#: The deployment of the recipe directory on Slime, whose training and inference sections are those of the fixture.
+SLIME_DEPLOYMENT = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml"
 TINKER_EXAMPLES = ("recorded_sessions/serve-tinker.yaml", "tmax_seeds/serve-tinker.yaml")
 SLIME_EXAMPLE = "tmax_seeds/serve.yaml"
 
@@ -950,7 +953,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
     }.items():
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
-    recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
+    recipe = recipe_settings_from_mapping(mounted_deployment(FIXTURES / "recorded_sessions/serve-tinker.yaml"))
     assert recipe.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
@@ -966,7 +969,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
 @pytest.mark.unit
 @pytest.mark.parametrize("name", TINKER_EXAMPLES)
 def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(name: str) -> None:
-    config = example_sections(EXAMPLES / name)
+    config = example_sections(FIXTURES / name)
     rollout_agent = config["recipe"]["config"]["job_parameters"]["rollout"]["agent"]
     # The calibration measures a task with the agent that trains on it.
     assert config["generator"]["agent"] == rollout_agent
@@ -985,15 +988,15 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_generation_deadline_covers_the_designer_and_the_calibration(name: str) -> None:
-    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
+    stage = example_sections(FIXTURES / name)["recipe"]["samples"]
     # A generation took about 93 minutes in the Tinker training run; the default ends it during the calibration.
     assert stage["generation-deadline-seconds"] > DEFAULT_GENERATION_DEADLINE_SECONDS
 
 
 @pytest.mark.unit
 def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimizer_step_per_job() -> None:
-    slime = example_sections(EXAMPLES / SLIME_EXAMPLE)
-    tinker = example_sections(EXAMPLES / "tmax_seeds/serve-tinker.yaml")
+    slime = {**example_sections(FIXTURES / SLIME_EXAMPLE), **yaml.safe_load(SLIME_DEPLOYMENT.read_text())}
+    tinker = example_sections(FIXTURES / "tmax_seeds/serve-tinker.yaml")
     parameters = slime["recipe"]["config"]["job_parameters"]
     # The calibration measures a task with the agent that trains on it, and both backends train the same agent.
     harbor, rollout = parameters["harbor"], tinker["recipe"]["config"]["job_parameters"]["rollout"]
@@ -1037,7 +1040,7 @@ def test_the_slime_example_trains_the_tinker_examples_agent_and_tasks_one_optimi
 
 @pytest.mark.unit
 def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
-    config = example_sections(EXAMPLES / SLIME_EXAMPLE)
+    config = {**example_sections(FIXTURES / SLIME_EXAMPLE), **yaml.safe_load(SLIME_DEPLOYMENT.read_text())}
     parameters = config["recipe"]["config"]["job_parameters"]
     options = parameters["options"]
     assert not options.keys() & config["training"]["options"].keys()
@@ -1056,7 +1059,7 @@ def test_the_slime_example_trains_with_slimes_own_qwen35_loss() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("name", (*TINKER_EXAMPLES, SLIME_EXAMPLE))
 def test_an_examples_stage_settings_parse(name: str) -> None:
-    stage = example_sections(EXAMPLES / name)["recipe"]["samples"]
+    stage = example_sections(FIXTURES / name)["recipe"]["samples"]
     settings = GeneratedTaskSettings.parse(stage, plugin_class=GeneratedTaskSamples)
     if name == SLIME_EXAMPLE:
         # Generation runs ahead of training, and a generation's candidates are checked at the same time.

@@ -68,10 +68,10 @@ class ServiceSettings:
         None,
         public_path=("reef", "served_url"),
         help=(
-            "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
-            "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
-            "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
-            "model that its scenario serves at this URL too (default: reef.recipe-api-url). Other recipes ignore it."
+            "URL at which the src script of a recipe run's round calls the model that its scenario serves "
+            "(default: reef.recipe-api-url). Set it to the inference service's address in a split deployment. A "
+            "harness training job calls the served model there too (default: the bind address, loopback for a "
+            "wildcard)."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -399,8 +399,8 @@ class ServiceSettings:
         "docker",
         public_path=("sandbox", "tasks", "provider"),
         help=(
-            "Where Harbor task trials run, for the evaluations and the generator: docker, e2b or modal. An "
-            "evaluation request that names no sandbox uses it."
+            "Where Harbor task trials run, for the evaluations and for the rounds of a recipe run: docker, e2b "
+            "or modal. An evaluation request that names no sandbox uses it."
         ),
     )
     #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
@@ -579,7 +579,7 @@ class ServiceSettings:
     task_file_backend: str | Mapping[str, Any] = config_option(
         "local",
         public_path=("storage", "task_file_backend"),
-        help="Store of the files of generated tasks: local, or a TaskFileStore plugin reference.",
+        help="Store of the files of task items: local, or a TaskFileStore plugin reference.",
     )
     #: Unset, ``local``, or a ``SegmentStore`` plugin: ``package.module:ClassName`` or module and config.
     segment_backend: str | Mapping[str, Any] | None = config_option(
@@ -594,7 +594,7 @@ class ServiceSettings:
     task_file_dir: str = config_option(
         ".reef/task-files",
         public_path=("storage", "task_file_dir"),
-        help="Directory of the generated task files, or the local cache of a plugin store.",
+        help="Directory of the files of task items, or the local cache of a plugin store.",
     )
     #: The most bytes of the body of a task archive that the data routes take; a larger task uses a create by
     #: reference. The body goes to a local file, so the limit bounds the disk that one upload uses.
@@ -607,10 +607,10 @@ class ServiceSettings:
         None,
         public_path=("data", "url"),
         help=(
-            "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
-            "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
-            "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
-            "unless its host is loopback or in data.plain-http-hosts."
+            "Base URL of the data service, where control's trainers read a scenario's samples, tasks and "
+            "records, so the reads load the data service, not control. Unset reads them in the control process. "
+            "The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is "
+            "loopback or in data.plain-http-hosts."
         ),
     )
     data_plain_http_hosts: tuple[str, ...] = config_option(
@@ -648,10 +648,9 @@ class ServiceSettings:
         None,
         public_path=("reef", "recipe_sources"),
         help=(
-            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
-            "recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin "
-            "reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if "
-            "it sets them, else the deployment keeps none and refuses a recipe run."
+            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which "
+            "a recipe run names: a RecipeSources plugin reference, such as module directory with config path. "
+            "Unset, the deployment keeps none and refuses a recipe run."
         ),
     )
     #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.

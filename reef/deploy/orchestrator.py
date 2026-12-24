@@ -130,8 +130,8 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
     for key in overrides:
         if key.partition(".")[0] in RECIPE_SECTIONS:
             raise DeployConfigError(
-                f"--{key} sets a recipe, and the deployment file holds none: set it in a recipe file and mount it "
-                "with reef scenario mount (docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
+                f"--{key} sets a recipe, and the deployment file holds none: set it in the config of the recipe "
+                "directory (docs/user-guide/recipes/recipe-directory.rst)"
             )
     selected, source_root = _component_selection(config, overrides, resolved_config_path)
     if source_root is not None:
@@ -537,7 +537,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.model is not None:
             raise DeployConfigError(
                 "reef serve --model was removed: each scenario names its model. Start Reef with "
-                "--provider or -c <file>, and create each scenario with its model (reef scenario mount --model, or "
+                "--provider or -c <file>, and create each scenario with its model (reef recipe run --model, or "
                 "the model of POST /reef/scenarios)"
             )
         if args.provider:

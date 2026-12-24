@@ -58,7 +58,7 @@ in the foreground: run the commands of this page in another terminal, with ``REE
 
 ``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
 file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
-scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
+scenario names its model when it is created, as below.
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``. For a provider that answers several, set the list ``inference.upstream-apis``. The
 default is then ``openai`` when the list has it, and else the first entry.
@@ -200,12 +200,10 @@ You get back the ID of the stored report:
 
    {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "scenario": "demo", "request_type": "report"}
 
-A recipe class can declare the keys of its report (`Write a recipe
-<../developer-guide/write-a-recipe.rst#the-report>`__). Reef then answers 400 for a report that does not fit, with the
-name of the field. A recipe directory can name a JSON Schema of its reports, and Reef checks each report against it in
-the same way while the recipe runs (`The reports that a recipe takes
-<recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__). Without one, Reef stores every report, and the
-recipe's script reads it.
+A recipe can say what a report must hold, in a JSON Schema (`The reports that a recipe takes
+<recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__). While the recipe runs, Reef answers 400 for a report
+that does not fit, with the name of the field. Without a schema, Reef stores every report, and the recipe's script
+reads it.
 
 When your client knows which call a call follows, it can say so: send the earlier call's receipt in the header
 ``x-reef-parent`` of the later call. Reef then links the two exactly, instead of choosing among calls with the same
@@ -271,8 +269,7 @@ You need three things:
 - A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
   ``--provider`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
   files.
-- A scenario that runs a harness recipe: it mounts a recipe file, or runs a recipe directory. The model behind Reef
-  must answer the agent's API (`The adapters`_).
+- A scenario that runs a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
 - A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
 
 `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ gives the agent a memory that it builds from its own work,

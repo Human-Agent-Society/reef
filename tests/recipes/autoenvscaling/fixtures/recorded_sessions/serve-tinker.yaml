@@ -1,12 +1,12 @@
 # AutoEnvScaling on Tinker: a coding agent rebuilds recorded sessions as Harbor tasks, and the served model trains on them.
 # The generated-task method hands the tasks to Tinker, which rolls them out and trains; AutoEnvScaling is the task generator.
-# The harness and training settings are those of examples/tmax_seeds/serve-tinker.yaml.
+# The harness and training settings are those of ../tmax_seeds/serve-tinker.yaml.
 # Supply TINKER_API_KEY, E2B_API_KEY and REEF_AUTOENVSCALING_DESIGNER_TOKEN through the shell, never here.
 # REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state; REEF_AUTOENVSCALING_SOURCES_PATH lists the
 # recorded sessions; REEF_AUTOENVSCALING_DESIGNER_URL is the Reef that serves the agent's model and holds the sessions.
 # The generator runs under the same interpreter as Reef. Start it, then mount the recipe file beside it:
-#   reef serve -c recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml
-#   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/recorded_sessions/recipe-tinker.yaml
+#   reef serve -c tests/recipes/autoenvscaling/fixtures/recorded_sessions/serve-tinker.yaml
+#   reef scenario mount autoenvscaling tests/recipes/autoenvscaling/fixtures/recorded_sessions/recipe-tinker.yaml
 reef:
   host: 127.0.0.1
   port: 8900

@@ -216,7 +216,7 @@ These statuses mean the same on every route. The code is the one of the table wh
      - When
      - What to do
    * - 400 ``invalid_request``
-     - An invalid body, query or header, or a value that the recipe or store refuses.
+     - An invalid body, query or header, or a value that Reef or its store refuses.
      - Correct the request.
    * - 401 ``unauthenticated``
      - A missing or wrong credential, or one that does not open the route.

@@ -4,9 +4,9 @@
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
-- recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
+- recipe-by-service-*.svg: one round of a recipe directory through the services, for "Codebase structure";
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
-- production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
+- production-interfaces-*.svg: the plug points of a deployment, each with the setting that selects it, for
   "Production interfaces".
 
 The colors of the services and the fonts are those of render_service_architecture.py.
@@ -29,57 +29,43 @@ LANES = [
     ("store", "Your agent"),
     ("inference", "inference"),
     ("control", "control"),
-    ("samples", "samples"),
+    ("evaluation", "evaluation"),
     ("training", "training"),
 ]
-LANE_LEFT, LANE_PITCH, CARD_WIDTH, CARD_HEIGHT = 20, 152, 140, 74
+LANE_LEFT, CARD_HEIGHT = 20, 74
 LANES_TOP, FIRST_ROW, ROW_PITCH = 92, 136, 88
-LOOP_ROWS = 7
-# A harness recipe names one more class, the evaluation policy, so its figures have one more column. Six columns
-# of this pitch are 916 px wide.
-HARNESS_LANES = [*LANES, ("evaluation", "evaluation")]
-HARNESS_LANE_PITCH, HARNESS_CARD_WIDTH = 146, 134
 
 # A card: (lane, row, step number or None, title, lines). A line that starts with a backquote is code.
-# The loop of "Use Reef", with the evaluation service: step 7 runs only with the activation rule ``evaluated``.
+# The loop of "Use Reef": the evaluation service runs the script of the recipe's round at steps 4 and 7.
 LOOP_CARDS = [
     (0, 0, None, "Calls the model", ["through Reef"]),
     (0, 1, None, "Reports the run", ["its receipt", "and a score"]),
     (0, 8, None, "Calls again", ["gets the", "new version"]),
     (1, 0, 1, "Answers the call", ["stores the record,", "returns its receipt"]),
-    (2, 1, 2, "Checks the report", ["with the recipe's", "report type"]),
-    (3, 2, 3, "Makes samples", ["from the report", "and its calls"]),
-    (2, 3, 4, "Makes a job", ["when enough", "samples wait"]),
+    (2, 1, 2, "Stores the report", ["beside the records", "of the run's calls"]),
+    (2, 2, 3, "Opens a round", ["when enough reports", "wait"]),
+    (3, 3, 4, "Runs the script", ["it picks the runs and", "starts a job"]),
     (4, 4, 5, "Trains the job", ["saves a checkpoint"]),
     (2, 5, 6, "Commits it", ["as a new version"]),
-    (5, 6, 7, "Scores it on tasks", ["only with the rule", "`evaluated"]),
-    (2, 7, 8, "Activates it", ["by the activation", "rule"]),
+    (3, 6, 7, "Ends the round", ["the script proposes", "the version"]),
+    (2, 7, 8, "Activates it", ["as the round", "decided"]),
     (1, 8, 9, "Serves it", ["on the same", "endpoint"]),
 ]
-# The arrow from step 6 to step 8 is the default: the rule ``always`` asks for no evaluation.
-REEF_LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# The parts of a recipe at the steps of the loop: the cards of "Write a recipe". Steps 2, 3 and 8 are classes that
-# the recipe names; step 5 is a built-in algorithm of the training backend, which the recipe names by its name. At
-# step 7 the evaluation service scores the version, only when the evaluation class reads scores. At step 8 control
-# asks the evaluation class whether the version serves.
-RECIPE_CARDS = [
-    (0, 0, None, "Calls the model", ["through Reef"]),
-    (0, 1, None, "Reports the run", ["the fields of the", "report type"]),
-    (0, 8, None, "Calls again", ["gets the", "new version"]),
-    (1, 0, 1, "Stores the call", ["nothing to write"]),
-    (2, 1, 2, "report", ["`Report", "a report's fields"]),
-    (3, 2, 3, "samples", ["`make_sample", "a report's sample"]),
-    (2, 3, 4, "jobs, of samples", ["`Jobs", "a job's samples"]),
-    (4, 4, 5, "algorithm", ["`objective: sft", "a backend built-in"]),
-    (2, 5, 6, "Commits it", ["as a new version:", "nothing to write"]),
-    (5, 6, 7, "Scores it on tasks", ["if needed:", "nothing to write"]),
-    (2, 7, 8, "evaluation", ["`accepts", "whether it serves"]),
-    (1, 8, 9, "Serves it", ["nothing to write"]),
+LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 11), (11, 2)]
+# One round of a recipe directory. The evaluation service runs its scripts, src and tests, in containers. A script
+# calls control's round API; the training backend runs the job with one of its built-in algorithms.
+ROUND_CARDS = [
+    (1, 0, 1, "Opens the round", ["when its condition", "holds"]),
+    (2, 1, 2, "Runs src", ["`src/run.py", "in a container"]),
+    (1, 2, 3, "Queues a job", ["`reef.register_set", "`reef.train"]),
+    (3, 3, 4, "Trains the job", ["`objective: sft", "a built-in algorithm"]),
+    (1, 4, 5, "Commits it", ["as a new version"]),
+    (2, 5, 6, "src proposes it", ["`reef.propose"]),
+    (2, 6, 7, "Runs tests", ["`tests/run.py", "picks one, or none"]),
+    (1, 7, 8, "Decides the round", ["the picked version", "becomes active"]),
+    (0, 8, 9, "Serves it", ["to your agent"]),
 ]
-# The arrow from step 6 to step 8 is the default: AlwaysActivate reads no scores, so nothing runs at step 7.
-RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# The arrows between the cards, as (from card index, to card index).
-LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
+ROUND_ARROWS = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)]
 
 
 @dataclass(frozen=True)
@@ -88,15 +74,14 @@ class LoopLayout:
 
     Values: ``lanes`` are the columns from left to right, each as (palette key, name). ``arrows`` are the arrows
     between the cards, each as (from card index, to card index). ``rows`` > 0 is the count of card rows.
-    ``lane_pitch`` > ``card_width`` > 0 are in px.
-    Purpose: ``loop_figure`` draws a figure by it. ``LOOP_LAYOUT`` is the layout of a weight recipe.
+    ``lane_pitch`` > ``card_width`` > 0 are in px. Purpose: ``loop_figure`` draws a figure by it.
     """
 
     lanes: tuple[tuple[str, str], ...]
     arrows: tuple[tuple[int, int], ...]
-    rows: int = LOOP_ROWS
-    lane_pitch: int = LANE_PITCH
-    card_width: int = CARD_WIDTH
+    rows: int
+    lane_pitch: int
+    card_width: int
 
     @property
     def width(self) -> int:
@@ -112,21 +97,8 @@ class LoopLayout:
         return x, FIRST_ROW + row * ROW_PITCH
 
 
-LOOP_LAYOUT = LoopLayout(tuple(LANES), tuple(LOOP_ARROWS))
-REEF_LOOP_LAYOUT = LoopLayout(
-    tuple(HARNESS_LANES),
-    tuple(REEF_LOOP_ARROWS),
-    rows=9,
-    lane_pitch=HARNESS_LANE_PITCH,
-    card_width=HARNESS_CARD_WIDTH,
-)
-RECIPE_LAYOUT = LoopLayout(
-    tuple(HARNESS_LANES),
-    tuple(RECIPE_ARROWS),
-    rows=9,
-    lane_pitch=HARNESS_LANE_PITCH,
-    card_width=HARNESS_CARD_WIDTH,
-)
+LOOP_LAYOUT = LoopLayout(tuple(LANES), tuple(LOOP_ARROWS), rows=9, lane_pitch=172, card_width=156)
+ROUND_LAYOUT = LoopLayout(tuple(LANES[1:]), tuple(ROUND_ARROWS), rows=9, lane_pitch=190, card_width=160)
 
 
 def opening(
@@ -149,10 +121,8 @@ def opening(
     ]
 
 
-def loop_figure(
-    theme: str, fonts, cards, label: str, title: str, subtitle: str, layout: LoopLayout = LOOP_LAYOUT
-) -> str:
-    """The steps of one model call and its report, each as a card in the column of the service that does it."""
+def loop_figure(theme: str, fonts, cards, label: str, title: str, subtitle: str, layout: LoopLayout) -> str:
+    """The steps of a loop, each as a card in the column of the service that does it."""
     palette = THEMES[theme]
     lanes, lane_pitch, card_width, card_box = layout.lanes, layout.lane_pitch, layout.card_width, layout.card_box
     out = opening(palette, fonts, layout.width, layout.height, label, title, subtitle)
@@ -230,15 +200,14 @@ def reef_loop(theme: str, fonts) -> str:
         LOOP_CARDS,
         "One model call and its report through the services of Reef, from top to bottom. The agent calls the model "
         "through Reef. Inference answers the call, stores the record and returns its receipt. The agent reports "
-        "the run with its receipt and a score. Control checks the report with the recipe's report type. Samples "
-        "makes samples from the report and its calls. Control makes a job when enough samples wait. Training "
-        "trains the job and saves a checkpoint. Control commits a version. With the activation rule evaluated, "
-        "evaluation scores the version on tasks. Control activates the version by the activation rule: at once "
-        "with the default rule, or after the evaluation. Inference serves it on the same endpoint, and the "
-        "agent's next call gets the new version.",
+        "the run with its receipt and a score. Control stores the report, and opens a round of the recipe when "
+        "enough reports wait. Evaluation runs the recipe's script, which picks the runs and starts a job. Training "
+        "trains the job and saves a checkpoint. Control commits it as a new version. The script proposes the "
+        "version, and the round ends. Control activates the version as the round decided. Inference serves it on "
+        "the same endpoint, and the agent's next call gets the new version.",
         "One call, one report, one new version",
-        "Each step is the work of one service. Step 7 runs only when the activation rule asks for an evaluation.",
-        REEF_LOOP_LAYOUT,
+        "Each step is the work of one service. The recipe's script runs in the evaluation service.",
+        LOOP_LAYOUT,
     )
 
 
@@ -246,19 +215,16 @@ def recipe_by_service(theme: str, fonts) -> str:
     return loop_figure(
         theme,
         fonts,
-        RECIPE_CARDS,
-        "The four parts that a recipe names, at their steps of the loop, from top to bottom. Inference stores "
-        "the call: nothing to write. Control checks each report with the class report, a Report: what a "
-        "report holds. The samples service calls make_sample of the class samples: the sample of a report. "
-        "Control makes a job from the samples that wait with the jobs class of the samples, Jobs: by default the "
-        "samples as they come. The training service trains the job with the algorithm that the recipe names, such "
-        "as objective sft: a built-in of the training backend, not a class of the recipe. Control commits a "
-        "version: nothing to write. If the evaluation class reads scores, the evaluation service scores the "
-        "version on tasks: nothing to write. Control calls accepts of the class evaluation, which decides whether "
-        "the version serves. Inference serves it: nothing to write.",
-        "The four parts of a recipe",
-        "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
-        RECIPE_LAYOUT,
+        ROUND_CARDS,
+        "One round of a recipe directory through the services, from top to bottom. Control opens the round when its "
+        "condition holds. Evaluation runs the script src in a container. The script calls register_set and train, "
+        "and control queues the job. Training trains the job with a built-in algorithm, such as sft. Control "
+        "commits the result as a new version, and src proposes it. Evaluation runs the tests, which pick one "
+        "proposed version, or none. Control decides the round: the picked version becomes active, and inference "
+        "serves it.",
+        "One round of a recipe",
+        "The recipe directory gives the scripts of steps 2, 6 and 7. Reef does the rest.",
+        ROUND_LAYOUT,
     )
 
 
@@ -270,9 +236,9 @@ CHOICE_WIDTHS = (246, 260, 250)
 SERVICES = [
     ("inference", "inference", "serves the model, stores each call"),
     ("control", "control", "reports, jobs, versions"),
-    ("samples", "samples", "reports into samples"),
+    ("samples", "samples", "records into samples"),
     ("training", "training", "runs each job"),
-    ("evaluation", "evaluation", "scores a version on tasks"),
+    ("evaluation", "evaluation", "runs rounds, scores versions"),
     ("data", "data", "uploads and imports"),
     ("harness", "harness", "gives agents the harness"),
 ]
@@ -413,8 +379,8 @@ def production_choices(theme: str, fonts) -> str:
 
 
 # The plug points of a deployment: the clients that call Reef, Reef's services, the classes that the services call,
-# and the stores below. The deployment file selects each plug point, except the activation rule: the recipe file that
-# a scenario mounts selects it.
+# and the stores below. The deployment file selects each plug point, except the activation rule: a setting of each
+# scenario selects it.
 INTERFACES_WIDTH, INTERFACES_HEIGHT = 920, 818
 # The left column: the clients. (title, lines, the indexes of the services that it calls) A line that starts with a
 # backquote is code.
@@ -422,14 +388,14 @@ CLIENTS = [
     ("Any client", ["`POST /v1/chat/completions", "`POST /reef/report", "the client contract (HTTP)"], (0, 1)),
     ("A coding agent", ["Claude Code · Codex", "OpenCode · pi", "`reef-client harness connect"], (6,)),
 ]
-# The right column: the plug points. (palette key, title, the setting, the file of the setting, the base class, the
-# index of the service that calls it)
+# The right column: the plug points. (palette key, title, the setting, the note after the setting or "", the base class
+# or the built-in values, the index of the service that calls it)
 PLUG_POINTS = [
-    ("inference", "Serving runtime", "inference.serving", "deployment file", "RuntimeFactory", 0),
-    ("control", "Activation rule", "activation", "recipe file", "ActivationRule", 1),
-    ("training", "Training backend", "training.backend", "deployment file", "TrainingDeployment", 3),
-    ("evaluation", "Sandbox", "sandbox", "deployment file", "RemoteExecutor", 4),
-    ("harness", "Harness adapter", "harness.adapter", "deployment file", "AdapterDescriptor", 6),
+    ("inference", "Serving runtime", "inference.serving", "", "RuntimeFactory", 0),
+    ("control", "Activation rule", "activation", "of each scenario", "always · never · evaluated", 1),
+    ("training", "Training backend", "training.backend", "", "TrainingDeployment", 3),
+    ("evaluation", "Sandbox", "sandbox", "", "RemoteExecutor", 4),
+    ("harness", "Harness adapter", "harness.adapter", "", "AdapterDescriptor", 6),
 ]
 # The advance of one DM Mono character, in pixels, at the size of a card's setting (12 px): 0.6 em.
 MONO_ADVANCE_12 = 7.2
@@ -450,17 +416,17 @@ def production_interfaces(theme: str, fonts) -> str:
         INTERFACES_HEIGHT,
         "The plug points of a Reef deployment around its seven services. On the left, any client calls inference "
         "with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent "
-        "connects to the harness service with reef-client harness connect. On the right, each plug point has a "
-        "setting and a base class. The deployment file holds each setting, except activation: the recipe file "
-        "that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. "
-        "Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the "
+        "connects to the harness service with reef-client harness connect. On the right, a setting of the deployment "
+        "file selects each plug point, except activation, which is a setting of each scenario. "
+        "Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation "
+        "rule: activation, with the built-in rules always, never and evaluated. Training calls the "
         "training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: "
         "sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: "
         "harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: "
         "storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; "
         "storage.task-file-backend, TaskFileStore.",
         "The production interfaces",
-        "Each card is one plug point: the setting that selects it, and the base class of a class of your own.",
+        "Each card is one plug point: the setting that selects it, and its base class or its built-in rules.",
     )
     left, middle, right = CHOICE_COLUMNS
     left_width, middle_width, right_width = CHOICE_WIDTHS
@@ -521,7 +487,7 @@ def production_interfaces(theme: str, fonts) -> str:
     # Right: the plug points. Each card sits beside the service that calls it, in the color of that service.
     out.append(cap(right, top + 44, "what Reef calls", palette["muted"], size=12))
     card_height, card_gap, bottom = 86, 14, top + 62
-    for kind, name, setting, setting_file, base, service in PLUG_POINTS:
+    for kind, name, setting, note, base, service in PLUG_POINTS:
         y = max(bottom, service_y[service] - card_height / 2)
         bottom = y + card_height + card_gap
         out.append(
@@ -530,9 +496,9 @@ def production_interfaces(theme: str, fonts) -> str:
         )
         out.append(write(right + 16, y + 28, name, 16, palette[kind], 600))
         out.append(write(right + 16, y + 50, setting, 12, palette["ink"], mono=True))
-        if setting_file == "recipe file":
+        if note:
             setting_end = right + 16 + MONO_ADVANCE_12 * len(setting)
-            out.append(write(setting_end + 6, y + 50, "in the recipe file", 12, palette[kind], 600))
+            out.append(write(setting_end + 6, y + 50, note, 12, palette[kind], 600))
         out.append(write(right + 16, y + 70, base, 12, palette["muted"], mono=True))
         start_y, target, elbow = y + card_height / 2, service_y[service], right - 20
         out.append(

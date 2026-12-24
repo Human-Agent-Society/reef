@@ -640,7 +640,7 @@ def test_the_seed_task_examples_build_claude_code_on_the_seeds_with_a_refusing_c
         "TINKER_API_KEY": "tinker-test",
     }.items():
         monkeypatch.setenv(variable, value)
-    example = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples/tmax_seeds" / name
+    example = Path(__file__).resolve().parent / "fixtures" / "tmax_seeds" / name
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(example))
     assert recipe.recipe == "reef.plugins.samples:WeightTrainingRecipe"

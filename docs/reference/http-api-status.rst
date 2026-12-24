@@ -136,14 +136,14 @@ Each value of ``scenarios``:
        Each component's ``active`` artifact and ``training_start``, the artifact that the next job starts from.
 
    ``training_mode`` : string
-       ``auto`` or ``manual``.
+       ``manual``: a job starts only for a training request.
 
    ``job_data_ready`` : boolean
        Whether a job has the data to start.
 
    ``pipeline`` : object
-       The state of sample processing. ``ready_samples`` counts the samples that wait. ``job_samples`` is the number
-       that starts a job, and ``buffer_size`` how many a job takes; both can be null. ``pending_requests`` counts the
+       The state of sample processing. ``ready_samples`` counts the samples that wait. ``job_samples`` and
+       ``buffer_size`` are null: each training request names its samples. ``pending_requests`` counts the
        training requests that wait. After retention removed records that no job had read, ``evicted_record_count``
        counts them.
 

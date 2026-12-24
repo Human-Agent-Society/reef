@@ -118,15 +118,14 @@ class SampleWork(Message):
 
     - ``component`` (string): the non-empty name of the trainer's component.
     - ``trainer`` (string): the trainer's key in its scenario: empty for a scenario with one trainer, else
-      ``component``. The samples class reads the task stores and the samples of that trainer.
-    - ``samples`` (string): the samples class, as ``package.module:ClassName``.
+      ``component``. The class reads the task stores and the samples of that trainer.
+    - ``samples`` (string): the class that makes the samples, as ``package.module:ClassName``.
     - ``samples_config`` (object): the config that the class parses in ``Samples.from_config``.
-    - ``report_type`` (string or null): the recipe's report type, as ``package.module:ClassName``; null for a recipe
-      without one.
+    - ``report_type`` (string or null): the class that reads the reports, as ``package.module:ClassName``; null for
+      none.
     - ``sets`` (list of object): one or more ``SetToMake`` with distinct set IDs.
-    - ``source`` (string or null, optional): the digest of the recipe source that ``samples`` is a class of
-      (``reef.control.recipe.sources``); null or absent for an installed class. Only a sample worker builds such a
-      class (``SampleMaker``).
+    - ``source`` (string or null, optional): the digest of the uploaded source that holds the class; null or absent for
+      an installed class.
 
     Purpose: control writes it for a page of the record sets that a trainer's stage formed; the samples service's
     ``SampleMaker`` reads it.
@@ -267,7 +266,7 @@ class MadeSamples(Message):
 #: The kind of the samples queue that makes the samples of record sets.
 MAKE_SAMPLES_KIND_CONTRACT = WorkKind(
     MAKE_SAMPLES_KIND,
-    "Make the samples of record sets that control formed, with the samples class that the item names.",
+    "Make the samples of record sets that control formed, with the class that the item names.",
     SampleWork,
     MadeSamples,
     EmptyMessage,
@@ -287,17 +286,16 @@ class TaskWork(Message):
     - ``component`` (string): the non-empty name of the trainer's component.
     - ``trainer`` (string): the trainer's key in its scenario: empty for a scenario with one trainer, else
       ``component``. The job uses the trainer's task store.
-    - ``samples`` (string): the samples class, a ``GeneratedTaskSamples``, as ``package.module:ClassName``.
+    - ``samples`` (string): the class that keeps the tasks and their results, as ``package.module:ClassName``.
     - ``samples_config`` (object): the config that the class parses in ``Samples.from_config``.
-    - ``report_type`` (string or null): the recipe's report type, as ``package.module:ClassName``; null for a recipe
-      without one.
+    - ``report_type`` (string or null): the class that reads the reports, as ``package.module:ClassName``; null for
+      none.
     - ``generation`` (integer or null): the non-negative number of the generation to run; null for a job that only
       sends the generator the results that it has not received.
     - ``source_record_ids`` (list of string): the distinct IDs of the round's source records, in the order that the
       generator gets them; empty for a delivery, and for a generation without sources.
-    - ``generation_settings`` (object or null): the settings of the recipe's generation runner
-      (``GenerationSettings``). The service builds the runner from them and builds no samples class. Null, or no
-      key, in an item of an older control, which the service runs with the samples class.
+    - ``generation_settings`` (object or null): the settings of the generation runner. Null, or no key, in an item of an
+      older control, which the service runs with the class of ``samples``.
 
     Purpose: control writes it (``QueuedGenerations``); the samples service's ``TaskGeneration`` reads it.
     """

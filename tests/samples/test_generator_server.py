@@ -279,12 +279,12 @@ def test_a_proposal_without_a_model_asks_for_the_active_model_and_a_blank_model_
         run_with(built, blank)
 
 
-def test_the_spade_example_asks_for_the_model_of_its_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The SPADE example names its model in the recipe file, so its deployment names none and sets no served_model."""
+def test_the_spade_fixture_asks_for_the_model_of_its_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SPADE fixture names its model in the recipe file, so its deployment names none and sets no served_model."""
     monkeypatch.setenv("REEF_TOKEN", "t")
     monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
     monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
-    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker"
+    example = Path(__file__).parents[1] / "recipes/spade/fixtures"
     resolved, _ = resolve_deployment_config(
         yaml.safe_load((example / "serve.yaml").read_text()), None, example / "serve.yaml"
     )
