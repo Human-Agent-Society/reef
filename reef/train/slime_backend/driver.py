@@ -14,7 +14,7 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
-details to ``driver-error.json`` when available, and logs the error.
+details to ``driver-error.json``, and logs the error.
 
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
@@ -34,7 +34,7 @@ from types import FrameType
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
-from reef.train.local_jobs import JOB_FILE, submitted_job
+from reef.train.local_jobs import JOB_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
 from reef.train.slime_backend.jobs import (
     DRIVER_ERROR_FILE,
@@ -99,6 +99,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                 # The error file tells the component why the job failed, so the job's log is complete before it.
                 sys.stdout.flush()
                 write_json(directory / DRIVER_ERROR_FILE, error_payload)
+                raise
+            except Exception:
+                # The runner records the steps of a failed training loop. Without that record the job failed before
+                # its loop, so it trained only what an earlier driver saved.
+                if not (directory / DRIVER_ERROR_FILE).exists():
+                    saved = saved_checkpoints(directory)
+                    trained_steps = saved[-1].step if saved else 0
+                    write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
                 raise
             metrics = {**run_metrics, "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.

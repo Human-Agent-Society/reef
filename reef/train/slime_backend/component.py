@@ -90,6 +90,7 @@ from reef.train.slime_backend.jobs import (
     SlimeJobs,
     continued_rollout_id,
     objective_loss_family,
+    recorded_refusal,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
@@ -113,6 +114,9 @@ logger = logging.getLogger(__name__)
 
 #: Seconds a driver has to stop after SIGTERM before it is killed.
 DRIVER_STOP_TIMEOUT_S = 60
+#: The end of the name of a ``DRIVER_ERROR_FILE`` that the component moved aside to check it. It differs from the
+#: ``.tmp`` of ``write_json``, whose file a stopped driver can leave incomplete.
+STAGED_SUFFIX = ".staged"
 #: The output of the disposal of the component's Slime serving session, in the save root.
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
@@ -561,16 +565,16 @@ class SlimeTrainingComponent(SlimeJobs):
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
         # A component that stopped while it checked a moved error file left the file under its staged name.
-        for staged_path in directory.glob(f".{DRIVER_ERROR_FILE}.*"):
+        for staged_path in directory.glob(f".{DRIVER_ERROR_FILE}.*{STAGED_SUFFIX}"):
             staged = read_json(staged_path)
             if staged is not None and staged.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
                 os.replace(staged_path, directory / DRIVER_ERROR_FILE)
             else:
                 staged_path.unlink(missing_ok=True)
         # A refusal is the job's result: a restart before the job recorded it runs the job no more and needs no model.
-        earlier = read_json(directory / DRIVER_ERROR_FILE)
-        if earlier is not None and earlier.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
-            raise TooManyRolloutsFailedError(earlier["error"], earlier["metrics"])
+        refusal = recorded_refusal(directory)
+        if refusal is not None:
+            raise refusal
         model = self.model_of(job)
         root.mkdir(parents=True, exist_ok=True)
         write_json(root / SCENARIO_FILE, {"scenario": job.scenario, **({} if model is None else {"model": model})})
@@ -592,7 +596,7 @@ class SlimeTrainingComponent(SlimeJobs):
             write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         error_path = directory / DRIVER_ERROR_FILE
-        stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}"
+        stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}{STAGED_SUFFIX}"
         try:
             os.replace(error_path, stale_path)
         except FileNotFoundError:
@@ -630,7 +634,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
                     raise
                 error_path = directory / DRIVER_ERROR_FILE
-                stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}"
+                stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}{STAGED_SUFFIX}"
                 try:
                     os.replace(error_path, stale_path)
                 except FileNotFoundError:

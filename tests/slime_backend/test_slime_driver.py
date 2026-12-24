@@ -24,7 +24,7 @@ from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.local_jobs import JOB_FILE
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
@@ -532,7 +532,8 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
 
 
 @pytest.mark.unit
-def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved_step", [0, 2])
+def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch, saved_step):
     calls: dict[str, Any] = {}
 
     class Failing(Runner):
@@ -543,13 +544,14 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
         driver, "start_slime_runner", lambda settings, job, directory, *, serving: Failing(settings, calls)
     )
     directory = job_directory(tmp_path, batch_for(0), False)
+    if saved_step:
+        checkpoint = {"step": saved_step, "path": "start", "artifact_path": "start", "metrics": {}}
+        write_json(directory / CHECKPOINTS_FILE, {"checkpoints": [checkpoint]})
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
-    assert (
-        calls["closed"]
-        and not (directory / DRIVER_RESULT_FILE).exists()
-        and not (directory / DRIVER_ERROR_FILE).exists()
-    )
+    assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+    # The runner recorded no steps, so the job failed before its training loop.
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": saved_step}}
 
 
 @pytest.mark.unit
@@ -1015,13 +1017,16 @@ def test_write_driver_files_restores_a_refusal_left_under_a_staged_name(parsed) 
         directory = component.job_directory(job.job_id)
         directory.mkdir(parents=True)
         # A component stopped after it moved the refusal aside and before it moved the refusal back.
-        write_json(directory / f".{DRIVER_ERROR_FILE}.1.1", refusal)
-        write_json(directory / f".{DRIVER_ERROR_FILE}.1.2", {"metrics": {"trained_steps": 0}})
+        write_json(directory / f".{DRIVER_ERROR_FILE}.1.1.staged", refusal)
+        write_json(directory / f".{DRIVER_ERROR_FILE}.1.2.staged", {"metrics": {"trained_steps": 0}})
+        # A driver stopped while write_json wrote its temporary file.
+        incomplete = directory / f".{DRIVER_ERROR_FILE}.abc.tmp"
+        incomplete.write_text('{"err')
         with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
             component.write_driver_files(job, directory)
         assert caught.value.metrics == metrics
         assert read_json(directory / DRIVER_ERROR_FILE) == refusal
-        assert not list(directory.glob(f".{DRIVER_ERROR_FILE}.*"))
+        assert list(directory.glob(f".{DRIVER_ERROR_FILE}.*")) == [incomplete]
     finally:
         component.close()
 

@@ -29,7 +29,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import latest_m
 from reef.train.slime_backend.rollouts import check_task_job_options
 from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import task_name
+from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
 #: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
 #: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward.
@@ -49,6 +49,15 @@ TOO_MANY_ROLLOUTS_FAILED = "too_many_rollouts_failed"
 DRIVER_LOG = "driver.log"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
+
+
+def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
+    """The refusal that ``DRIVER_ERROR_FILE`` in the job directory ``directory`` records, with its message and
+    metrics, or None when the file is missing or records another failure."""
+    recorded = read_json(directory / DRIVER_ERROR_FILE)
+    if recorded is None or recorded.get("error_type") != TOO_MANY_ROLLOUTS_FAILED:
+        return None
+    return TooManyRolloutsFailedError(recorded["error"], recorded["metrics"])
 
 
 class SlimeJobs(LocalJobComponent):

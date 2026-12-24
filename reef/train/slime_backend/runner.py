@@ -37,6 +37,7 @@ from reef.train.slime_backend.jobs import (
     SlimeJobs,
     continued_rollout_id,
     objective_loss_family,
+    recorded_refusal,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
@@ -609,7 +610,8 @@ class SlimeJobRunner(SlimeJobs):
         save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose cumulative unscored
         fraction (including earlier resumed drivers) exceeds ``tasks.harbor.max_failed_fraction`` raises
         ``TooManyRolloutsFailedError`` before training (``check_rollout_failure_rate``) while preserving any earlier
-        saved checkpoints, and a rollout whose prompt groups cannot train fails the job with
+        saved checkpoints. A refusal that another driver of the job recorded (``recorded_refusal``) also raises, before
+        each rollout trains and before the loop returns. A rollout whose prompt groups cannot train fails the job with
         ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
         completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``; on any
         other ``Exception``, the loop writes ``{"metrics": {"trained_steps": trained_steps}}`` to
@@ -663,6 +665,10 @@ class SlimeJobRunner(SlimeJobs):
                         raise JobFailedWithMetricsError(str(exc), {}) from exc
                     results_read = len(results)
                     task_reward = fmean(result.reward for result in new_results if result.reward is not None)
+                    # An earlier driver of the job can still run after a restart and refuse the job meanwhile.
+                    refusal = recorded_refusal(directory)
+                    if refusal is not None:
+                        raise refusal
                 else:
                     task_reward = None
                 self.resolve(self.group.async_train(rollout_id, data))
@@ -692,6 +698,10 @@ class SlimeJobRunner(SlimeJobs):
                     write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
                     self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
                 metrics["rollout_id"] = rollout_id
+            if tasks is not None:
+                refusal = recorded_refusal(directory)
+                if refusal is not None:
+                    raise refusal
         except TooManyRolloutsFailedError as exc:
             raise TooManyRolloutsFailedError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
         except JobFailedWithMetricsError as exc:

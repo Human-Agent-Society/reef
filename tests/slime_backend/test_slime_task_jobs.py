@@ -23,11 +23,11 @@ from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import LocalJobData
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.durable_files import read_json
+from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
-from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, TOO_MANY_ROLLOUTS_FAILED
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
@@ -402,6 +402,35 @@ def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_p
     assert caught.value.metrics["trained_steps"] == 1
     assert caught.value.metrics["failed_rollouts"] == 3
     assert caught.value.metrics["failed_by_cause"] == {"harness_error": 3}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("refused_during", "trained_steps"), [("generate", 0), ("train", 1)])
+def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
+    tmp_path, task_stack, monkeypatch, refused_during, trained_steps
+) -> None:
+    """The replacement's own rollouts all have scores, so only the recorded refusal can fail the job."""
+    stack, _, group = task_stack
+    job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.5})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    refusal = {
+        "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
+        "error_type": TOO_MANY_ROLLOUTS_FAILED,
+        "metrics": {"failed_rollouts": 3, "trained_steps": 7},
+    }
+    owner, name = {"generate": (group, "generate"), "train": (stack.group, "async_train")}[refused_during]
+    original = getattr(owner, name)
+
+    def refuse_meanwhile(*arguments):
+        write_json(directory / DRIVER_ERROR_FILE, refusal)
+        return original(*arguments)
+
+    monkeypatch.setattr(owner, name, refuse_meanwhile)
+    with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
+        stack.component.run(job, directory)
+    assert len(stack.group.train_calls) == trained_steps
+    assert caught.value.metrics == {"failed_rollouts": 3, "trained_steps": trained_steps}
 
 
 @pytest.mark.unit
