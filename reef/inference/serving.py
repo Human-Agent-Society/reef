@@ -707,8 +707,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     @property
     def replaces_unbound_engines(self) -> bool:
         """False after ``release_checkpoint``. An engine start can take an hour, and a shutdown waits for the
-        watcher, so the start would keep the GPUs from the group that needs them. The next activation fails in the
-        lost engines instead, and its caller starts new ones."""
+        watcher, so the start would keep the GPUs from the group that needs them. The next activation
+        replaces lost engines itself (``backend.recover``) before it loads."""
         return self.release_count == 0
 
     def served_model_name(self, scenario: str) -> str:

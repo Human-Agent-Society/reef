@@ -1710,6 +1710,20 @@ def test_full_weights_reach_the_component_before_the_engines_pause(component, se
     runtime.shutdown()
 
 
+def test_a_pause_whose_answer_is_lost_waits_for_the_drain_and_not_for_an_upload(component, server, monkeypatch):
+    _, backend = pinned_service(component, server)
+    call, timeouts = RemoteControl.call, []
+
+    def recorded(control, method, route, **values):
+        if (method, route) == service_module.remote.PAUSE:
+            timeouts.append(values["timeout_s"])
+        return call(control, method, route, **values)
+
+    monkeypatch.setattr(RemoteControl, "call", recorded)
+    backend.pause()
+    assert timeouts == [backend.service.drain_timeout_s + service_module.PAUSE_MARGIN_S]
+
+
 def test_discarded_staged_weights_change_no_engine_and_leave_no_files(component, server, tmp_path):
     _, events, work, services = component
     _, backend = pinned_service(component, server)
