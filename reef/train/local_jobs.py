@@ -259,13 +259,27 @@ class LocalJobComponent(TrainingComponent):
         return JobStatus(job_id, result["state"], checkpoints, metrics=result["metrics"], error=result.get("error"))
 
     def cancel(self, job_id: str) -> None:
-        """A queued job never starts; a running job ends at its next save; an unknown or ended job stays as it is."""
-        with self.cancellation(job_id) as cancellation:
+        """A queued job never starts; a running job ends at its next save; an unknown or ended job stays as it is.
+
+        A subclass can override this method and call it: it never calls ``cancellation``, which can call the override.
+        """
+        with self.local_cancellation(job_id) as cancellation:
             cancellation.confirm()
 
     @contextmanager
     def cancellation(self, job_id: str) -> Iterator[JobCancellation]:
-        """Prepare the result of the cancelled job (``TrainingComponent.cancellation``). It is durable after the block.
+        """``local_cancellation``, or the default for a subclass that overrides ``cancel``: ``confirm`` then calls the
+        override, which can do more than end the job."""
+        if type(self).cancel is LocalJobComponent.cancel:
+            prepared = self.local_cancellation(job_id)
+        else:
+            prepared = super().cancellation(job_id)
+        with prepared as cancellation:
+            yield cancellation
+
+    @contextmanager
+    def local_cancellation(self, job_id: str) -> Iterator[JobCancellation]:
+        """Prepare the result of the cancelled job, which ``confirm`` gives its name. It is durable after the block.
 
         The block holds ``jobs_lock``. So ``confirm`` waits for no write of the job thread, which records neither a
         checkpoint nor a result in between.

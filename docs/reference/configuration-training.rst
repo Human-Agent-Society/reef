@@ -135,8 +135,9 @@ These are the parameters of a Slime job. Set them in ``recipe.config.job-paramet
    * - ``load_optimizer_state``
      - boolean
      - Unset
-     - ``true`` needs a start checkpoint that holds the optimizer state, and ``false`` starts Adam again. Unset loads the
-       state when the checkpoint holds it.
+     - ``true`` needs a start checkpoint that holds the optimizer state, and ``false`` starts Adam again. Unset keeps the
+       live state when the job continues on the same workers. New workers load the state when the checkpoint holds it.
+       With a weights-only checkpoint, they start Adam again.
    * - ``harbor``
      - object
      - Unset

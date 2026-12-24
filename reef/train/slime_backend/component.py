@@ -83,7 +83,6 @@ from reef.train.slime_backend.jobs import (
     DRIVER_FILE,
     DRIVER_LOG,
     DRIVER_RESULT_FILE,
-    RELEASE_FAILED_EXIT_STATUS,
     ROLE_CONFIG_FILE,
     ROLLOUT_FILE,
     SlimeJobs,
@@ -180,11 +179,11 @@ class SlimeTrainingComponent(SlimeJobs):
     by itself. If it ended after it accepted a job, that job must also not have started a rollout (``ROLLOUT_FILE``).
     Cancelled jobs, jobs whose scenario was archived during training and jobs whose result cannot be written leave no
     idle driver.
-    When a stopped or idle driver does not confirm the release, or a driver reports that the release failed, the
-    workers can still hold their GPUs and write to the save root. The component then starts no driver and
-    archives no scenario, and each job, archive and ``close`` raises the failure (``release_failure``). An operator
-    checks that the old workers ended and restarts the component. A job that was cancelled, or that ``close``
-    interrupted, keeps its state, and only the log has the error.
+    When a driver ends without this confirmation, also while it trains, the workers can still hold their GPUs and
+    write to the save root. The component then starts no driver and archives no scenario, and each job, archive and
+    ``close`` raises the failure (``release_failure``). An operator checks that the old workers ended and restarts
+    the component. A job that was cancelled, or that ``close`` interrupted, keeps its state, and only the log has the
+    error.
     A finished job reports the metric ``driver_uptime_s``, the seconds from its driver's start to the job's end. A job
     that finished in a new driver also reports ``driver_started`` as 1. A new driver can load the checkpoint's
     optimizer state, so only ``optimizer_restarted`` (``SlimeJobRunner``) says that Adam started again.
@@ -774,10 +773,7 @@ class SlimeTrainingComponent(SlimeJobs):
             try:
                 return self.driver_metrics(continued, job, directory)
             except RuntimeError:
-                # The pipe accepted the job. Even if the process died before recording a rollout, its workers
-                # can still hold the GPUs. A replacement needs both a confirmed release and an untouched job.
-                if self.release_failure is None:
-                    self.check_release(continued, job)
+                # The pipe accepted the job. A replacement needs both a confirmed release and an untouched job.
                 if (
                     self.release_failure is not None
                     or self.stopping(directory)
@@ -839,15 +835,12 @@ class SlimeTrainingComponent(SlimeJobs):
                 time.sleep(1)
         finally:
             if not is_idle:
-                was_running = True
                 try:
-                    was_running = stop_driver(driver)
+                    stop_driver(driver)
                 finally:
-                    # After an error, this driver can still run, and no later call stops it. A driver with a pipe
-                    # already waits for its next job after the result, so it needs the confirmation like an idle one.
-                    was_waiting = driver.stdin is not None and (directory / DRIVER_RESULT_FILE).exists()
-                    if was_running or was_waiting or driver.returncode == RELEASE_FAILED_EXIT_STATUS:
-                        self.check_release(driver, job)
+                    # The workers can outlive a driver that a signal killed, also during training. After an error,
+                    # this driver can still run too, and no later call stops it.
+                    self.check_release(driver, job)
         if metrics is not None and (is_idle or driver.returncode in RELEASED_EXIT_STATUSES):
             return metrics
         if driver.returncode != 0:

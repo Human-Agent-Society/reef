@@ -1029,6 +1029,60 @@ def test_the_slow_writes_of_a_cancellation_block_no_other_queue_writer(tmp_path,
         worker.stop()
 
 
+class OwnCancelSteps(HeldSteps):
+    """A component from before ``TrainingComponent.cancellation``: its ``cancel`` also stops what a job started."""
+
+    def __init__(self, jobs_root: Path) -> None:
+        super().__init__(jobs_root)
+        self.cancelled: list[str] = []
+
+    def cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+        super().cancel(job_id)
+        self.release.set()
+
+
+@pytest.mark.unit
+def test_a_cancelled_attempt_calls_the_cancel_that_a_component_overrides(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    component = OwnCancelSteps(tmp_path / "jobs")
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        registered_backends(tmp_path / "artifacts"),
+        checks=ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.02,
+    )
+    locked_item = queue.locked_item
+
+    @contextmanager
+    def retry_then_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
+        # Control retries the job after the worker found it cancelled and before the worker locks its row.
+        monkeypatch.setattr(queue, "locked_item", locked_item)
+        assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
+        with locked_item(queue_name, item_id) as current:
+            yield current
+
+    try:
+        lost = queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope)
+        component.submit(job("j1"))
+        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+        monkeypatch.setattr(queue, "locked_item", retry_then_lock)
+        worker.check_lost_runs(lost)
+        assert component.status("j1").state == "running" and not component.cancelled
+
+        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+        worker.check_lost_runs()
+        assert component.status("j1").error == "cancelled" and component.cancelled == ["j1"]
+        assert component.release.is_set() and not worker.lost_runs
+    finally:
+        component.release.set()
+        worker.stop()
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("is_adopted", [False, True])
 def test_a_job_that_is_retried_during_the_slow_writes_of_its_cancellation_runs_on(tmp_path, monkeypatch, is_adopted):

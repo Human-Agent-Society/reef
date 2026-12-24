@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
-from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
+from reef.train.component import JobCancellation, JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
 WAIT_SECONDS = 5.0
@@ -259,6 +260,65 @@ def test_a_cancellation_without_its_confirmation_or_after_a_result_changes_nothi
     assert component.status("a").state == "finished"
     # No prepared result stays in the job's directory.
     assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
+
+
+class OwnCancelComponent(GatedComponent):
+    """A component from before ``cancellation``, which overrides only ``cancel``. ``calls`` has its cancelled jobs."""
+
+    def __init__(self, jobs_root: Path) -> None:
+        super().__init__(jobs_root)
+        self.calls: list[str] = []
+
+    def cancel(self, job_id: str) -> None:
+        self.calls.append(job_id)
+        super().cancel(job_id)
+
+
+class OwnCancellationComponent(GatedComponent):
+    """A component that overrides only ``cancellation``. ``calls`` lists the jobs whose cancellation it prepared."""
+
+    def __init__(self, jobs_root: Path) -> None:
+        super().__init__(jobs_root)
+        self.calls: list[str] = []
+
+    @contextmanager
+    def cancellation(self, job_id: str) -> Iterator[JobCancellation]:
+        self.calls.append(job_id)
+        with super().cancellation(job_id) as cancellation:
+            yield cancellation
+
+
+class OwnCancelAndCancellationComponent(OwnCancellationComponent, OwnCancelComponent):
+    """A component that overrides both, so ``calls`` lists each confirmed job twice."""
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("component_class", "unconfirmed", "confirmed"),
+    [
+        (OwnCancelComponent, [], ["a"]),
+        (OwnCancellationComponent, ["a"], ["a"]),
+        (OwnCancelAndCancellationComponent, ["a"], ["a", "a"]),
+    ],
+)
+def test_a_cancellation_calls_each_override_of_a_subclass_once(tmp_path, component_class, unconfirmed, confirmed):
+    component = component_class(tmp_path)
+    for job_id in ("a", "b"):
+        component.submit(training_job(job_id))
+    with component.cancellation("a"):
+        pass
+    assert component.calls == unconfirmed
+    assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
+
+    component.calls.clear()
+    with component.cancellation("a") as cancellation:
+        cancellation.confirm()
+    assert component.calls == confirmed
+    # A direct cancel works too.
+    component.cancel("b")
+    for job_id in ("a", "b"):
+        assert (component.status(job_id).state, component.status(job_id).error) == ("failed", "cancelled")
+    assert not component.queue
 
 
 @pytest.mark.unit

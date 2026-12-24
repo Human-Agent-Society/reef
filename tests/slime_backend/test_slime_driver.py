@@ -450,17 +450,29 @@ def test_a_job_may_continue_an_earlier_rollout_until_retention_deletes_it(tmp_pa
 
 
 @pytest.mark.unit
-def test_a_failed_driver_fails_its_job_with_the_end_of_its_output(tmp_path, parsed):
-    component = Component(SETTINGS)
-    component.start_jobs()
-    component.script = "import sys; print('Megatron could not load the checkpoint'); sys.exit(3)"
-    try:
-        component.submit(sft_job(component))
-        status = finished(component, "job-0")
-        assert status.state == "failed"
-        assert "exited with 3" in status.error and "Megatron could not load the checkpoint" in status.error
-    finally:
-        component.close()
+@pytest.mark.parametrize(
+    ("ending", "exit_status", "is_released"),
+    [("sys.exit(1)", 1, True), ("os.kill(os.getpid(), signal.SIGKILL)", -signal.SIGKILL, False)],
+)
+def test_a_failed_driver_fails_its_job_with_the_end_of_its_output(
+    stepped, monkeypatch, ending, exit_status, is_released
+):
+    output = "Megatron could not load the checkpoint"
+    with monkeypatch.context() as patch:
+        patch.setattr(stepped, "script", f"import os, signal, sys; print({output!r}, flush=True); {ending}")
+        failed = ran(stepped, sft_job(stepped))
+    assert failed.state == "failed"
+    assert f"exited with {exit_status};" in failed.error and output in failed.error
+
+    # A killed driver leaves workers that can still run, also without a result. Only a confirmed release lets another
+    # driver start.
+    following = ran(stepped, sft_job(stepped, "job-1"))
+    if is_released:
+        assert following.state == "finished", following.error
+    else:
+        assert following.state == "failed"
+        assert "driver of job job-0 did not confirm the release" in following.error and output not in following.error
+        assert not (stepped.root / "driver-events").exists()
 
 
 @pytest.mark.unit
@@ -2227,30 +2239,49 @@ def test_the_exit_status_tells_whether_a_new_driver_can_replace_the_idle_one(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("has_pipe", "has_result", "is_blocked"),
+    ("has_pipe", "has_result", "status", "is_released"),
     [
         # The driver waited for its next job, but the component had not read the result yet.
-        (True, True, True),
-        # The driver ended while it trained, or it had no next job. The job fails, and the next one gets a new driver.
-        (True, False, False),
-        (False, True, False),
+        (True, True, -signal.SIGKILL, False),
+        # The driver trained the job.
+        (True, False, -signal.SIGKILL, False),
+        (False, False, -signal.SIGKILL, False),
+        # The driver had no next job, and its release of the workers did not end.
+        (False, True, -signal.SIGKILL, False),
+        # ``driver.main`` never ends with this status.
+        (False, False, 3, False),
+        # The job failed, or a signal ended the driver, and the driver then released its workers.
+        (True, False, 1, True),
+        (False, False, 1, True),
+        (False, False, int(signal.SIGTERM), True),
     ],
 )
-def test_a_killed_driver_that_waited_for_its_next_job_blocks_a_new_one(stepped, has_pipe, has_result, is_blocked):
+def test_a_driver_that_ended_by_itself_must_confirm_the_release(stepped, has_pipe, has_result, status, is_released):
     process = FakeDriver("nothing")
-    process.returncode = -signal.SIGKILL
+    process.returncode = status
     if not has_pipe:
         process.stdin = None
-    job = sft_job(stepped)
-    stepped.submit(job)
-    directory = stepped.job_directory(job.job_id)
-    (directory / DRIVER_LOG).touch()
+    save_root, directory = scenario_save_root(stepped.root, "s"), stepped.job_directory("job-0")
+    save_root.mkdir(parents=True)
+    directory.mkdir()
+    (directory / DRIVER_LOG).write_text("out of memory")
     if has_result:
         write_json(directory / DRIVER_RESULT_FILE, {"metrics": {}})
 
-    with pytest.raises(RuntimeError, match=f"exited with {-signal.SIGKILL};"):
-        stepped.driver_metrics(process, job, directory)
-    assert (stepped.release_failure is not None) is is_blocked
+    with pytest.raises(RuntimeError, match=f"exited with {status}; the end of {DRIVER_LOG}:\nout of memory"):
+        stepped.driver_metrics(process, sft_job(stepped), directory)
+
+    if is_released:
+        stepped.archive_scenario("s")
+        assert not save_root.exists()
+        return
+    failure = f"driver of job job-0 did not confirm the release of its workers (exit status {status};"
+    refused = ran(stepped, sft_job(stepped, "job-1"))
+    assert refused.state == "failed" and failure in refused.error
+    with pytest.raises(RuntimeError, match="driver of job job-0 did not confirm the release"):
+        stepped.archive_scenario("s")
+    # No call archived the scenario or started a driver.
+    assert save_root.is_dir() and not (stepped.root / "driver-events").exists()
 
 
 @pytest.mark.unit
