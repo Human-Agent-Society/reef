@@ -146,12 +146,14 @@ def prebaked_manifest(
     ref: str = "",
     packages: Sequence[str] = (),
     commands: Mapping[str, str] | None = None,
+    extras: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return the canonical manifest describing a pre-baked container runtime and agent layer."""
     if install_kind == "uv":
         return {"install_kind": "uv", "version": version}
     if install_kind == "git":
-        return {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
+        manifest = {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
+        return {**manifest, "extras": list(extras)} if extras else manifest
     return {
         "install_kind": "npm",
         "package": package,
@@ -390,7 +392,7 @@ class AdapterAgent(BridgedAgent):
 
     Values: ``package`` and ``version`` name the package to install, and
     ``install_kind`` its channel: ``npm``, ``uv`` for uv itself, or ``git``
-    for a checkout of ``repository`` at ``ref``, installed editable into a venv;
+    for a checkout of ``repository`` at ``ref``, installed editable into a venv with ``extras``;
     ``binary`` is the command the package installs; ``argv`` is the adapter's
     ``run.task`` argument template, with ``{task}`` slots; ``task_on_stdin``
     leaves the ``{task}`` tokens out and hands the agent the instruction
@@ -438,6 +440,7 @@ class AdapterAgent(BridgedAgent):
         task_on_stdin: bool = False,
         packages: Sequence[str] = (),
         commands: Mapping[str, str] | None = None,
+        extras: Sequence[str] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
@@ -448,6 +451,7 @@ class AdapterAgent(BridgedAgent):
             raise ValueError("a git install needs a repository and a ref")
         self.install_kind = install_kind
         self.repository = repository
+        self.extras = tuple(extras)
         self.ref = ref
         self.task_skills = task_skills
         self.bridge_port = bridge_port
@@ -487,6 +491,7 @@ class AdapterAgent(BridgedAgent):
             ref=self.ref,
             packages=self.packages,
             commands=self.commands,
+            extras=self.extras,
         )
 
     async def has_prebaked_runtime(self, environment: BaseEnvironment) -> bool:
@@ -542,7 +547,13 @@ class AdapterAgent(BridgedAgent):
             pip_platform = python_pip_platform(machine, musl=False, glibc=glibc)
         py_archive = await asyncio.to_thread(relay_python_archive, machine, musl, uv_cache_directory())
         bundle = await asyncio.to_thread(
-            git_agent_bundle, self.repository, self.ref, self.binary, pip_platform, agent_cache_directory()
+            git_agent_bundle,
+            self.repository,
+            self.ref,
+            self.binary,
+            pip_platform,
+            agent_cache_directory(),
+            extras=self.extras,
         )
         await environment.upload_file(py_archive, CONTAINER_PYTHON_ARCHIVE)
         await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)

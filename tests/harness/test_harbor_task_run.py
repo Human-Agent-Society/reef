@@ -372,7 +372,10 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         archive.write_text(f"the {label} python build")
         return archive
 
-    def fake_git_bundle(repository: str, ref: str, binary: str, pip_platform: str, cache: Path) -> Path:
+    def fake_git_bundle(
+        repository: str, ref: str, binary: str, pip_platform: str, cache: Path, *, extras: tuple[str, ...]
+    ) -> Path:
+        assert extras == ("mcp",)
         git_bundles.append((repository, ref, binary, pip_platform))
         archive = tmp_path / f"git-{pip_platform}.tar.gz"
         archive.write_text(f"the {pip_platform} git bundle")
@@ -772,7 +775,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         if "broken-uv" in command:
             raise subprocess.CalledProcessError(1, command, stderr="error: no wheel found")
         prefix = Path(command[command.index("--prefix") + 1])
-        editable_source = Path(command[command.index("--editable") + 1])
+        editable_source = Path(command[command.index("--editable") + 1].removesuffix("[mcp]"))
         site_packages = prefix / "lib" / "python3.12" / "site-packages"
         dist_info = site_packages / "hermes_agent-0.21.0.dist-info"
         dist_info.mkdir(parents=True)
@@ -849,6 +852,11 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     assert len(runs) == 2
     musl = git_agent_bundle(repo, "v2026.8.31", "hermes", "aarch64-unknown-linux-musl", tmp_path / "cache")
     assert musl != bundle and len(runs) == 4
+    # An archive without the extras must not answer a request for them.
+    extra = git_agent_bundle(
+        repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache", extras=("mcp",)
+    )
+    assert extra != bundle and runs[-1][-1].endswith("/git/src[mcp]")
 
     with pytest.raises(AgentBundleError, match="git cannot clone broken-repo@v1: fatal: repository not found"):
         git_agent_bundle("broken-repo", "v1", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
@@ -856,7 +864,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         git_agent_bundle(repo, "v2", "hermes", "broken-uv", tmp_path / "cache")
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
-    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name, extra.name])
 
 
 @pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
@@ -1592,13 +1600,16 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
         "search": {"url": "http://search:8000/mcp"},
         "files": {"command": "files-server", "args": ["--root", "/app"]},
     }
-    assert overlay("codex") == ("primary", {"mcp_servers": expected})
+    # A run has no person to approve a call, and Codex refuses a call that it would ask about.
+    approved = {name: {**entry, "default_tools_approval_mode": "approve"} for name, entry in expected.items()}
+    assert overlay("codex") == ("primary", {"mcp_servers": approved})
     target, data = overlay("dsh")
     assert target == "primary" and {name: row["transport"] for name, row in data["task-mcp-servers"].items()} == {
         "search": "streamable-http",
         "files": "stdio",
     }
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
+    assert get_adapter("hermes").install.extras == ("mcp",)
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()
     assert overlay("pi") == overlay("claude")
@@ -1702,6 +1713,7 @@ def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
         ref=agent.ref,
         packages=agent.packages,
         commands=agent.commands,
+        extras=agent.extras,
     )
 
     class PrebakedEnvironment(RecordingEnvironment):
