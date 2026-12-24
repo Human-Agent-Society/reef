@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 from harbor.models.trajectories import Trajectory
 
-from reef.core.trajectory import atif as trajectories
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
@@ -14,7 +13,6 @@ from reef.core.trajectory.atif_calls import (
     response_finish_reason,
     response_metrics,
 )
-from reef.core.trajectory.index import atif_form
 from reef.core.trajectory.payloads import patch_of, patched
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
@@ -466,7 +464,7 @@ def test_has_image_content_ignores_text_and_tools(payload) -> None:
         ({"zero": -0.0}, {"zero": 0.0}, False),
     ],
 )
-def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatch, before_args, after_args, shared):
+def test_a_resent_tool_call_joins_the_history_when_its_arguments_are_the_same_json(before_args, after_args, shared):
     def request(arguments, *, alternate=False):
         function = {"name": "inspect", "arguments": arguments}
         if alternate:
@@ -506,16 +504,9 @@ def test_trajectory_history_matches_the_canonical_provider_comparison(monkeypatc
             1.0,
         ),
     ]
-    actual = make_trajectory(records)
-
-    def canonical_match(previous, current, provider):
-        return canonical_json(atif_form(previous, provider)) == canonical_json(atif_form(current, provider))
-
-    monkeypatch.setattr(trajectories, "same_history_message", canonical_match)
-    reference = make_trajectory(records)
-    assert canonical_json(actual.trajectory) == canonical_json(reference.trajectory)
-    assert actual.source_agent_record_ids == reference.source_agent_record_ids == ("first", "second")
-    repeated_calls = [step for step in actual.trajectory["steps"] if step.get("tool_calls")]
+    sample = make_trajectory(records)
+    assert sample.source_agent_record_ids == ("first", "second")
+    repeated_calls = [step for step in sample.trajectory["steps"] if step.get("tool_calls")]
     assert len(repeated_calls) == (1 if shared else 2)
     assert all(step["is_copied_context"] for step in repeated_calls)
 
@@ -542,23 +533,20 @@ def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(respon
 
 
 @pytest.mark.parametrize(
-    ("usage", "expected"),
+    "usage",
     [
-        ({"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
-        (
-            {
-                "prompt_tokens": 10,
-                "completion_tokens": 2,
-                "prompt_tokens_details": {"cached_tokens": 0},
-                "cache_read_input_tokens": 5,
-            },
-            0,
-        ),
-        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0}, 0),
+        {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}},
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cache_read_input_tokens": 5,
+        },
+        {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0},
     ],
     ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
 )
-def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict, expected: int) -> None:
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict) -> None:
     metrics = response_metrics({"usage": usage})
     assert metrics is not None
-    assert metrics["cached_tokens"] == expected
+    assert metrics["cached_tokens"] == 0

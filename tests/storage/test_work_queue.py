@@ -2181,22 +2181,17 @@ def test_append_many_batches_and_detects_conflicts(open_coordination):
         queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
 
 
-def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
+def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordination):
     queue = open_coordination().queue
-    works = [NewWork("jobs", f"kept-{i}", "s", "job", {}) for i in range(1050)]
-    works.append(NewWork("jobs", "drop-me", "s", "job", {}))
-    queue.append_many(works, now=0)
-    for _ in range(1051):
-        taken = queue.take("jobs", "w1", ["job"], now=1)
-        assert taken is not None
-        queue.finish("jobs", taken.id, "w1", {}, claim=taken, now=2)
-    deleted = queue.maintenance.delete_final(
-        finished_before=10,
-        keep={"jobs": [f"kept-{i}" for i in range(1050)]},
-    )
-    assert deleted == 1
-    assert queue.read("jobs", "drop-me") is None
-    assert queue.read("jobs", "kept-1049") is not None
+    kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
+    queue.append_many([NewWork("jobs", item_id, "s", "job", {}) for item_id in (*kept, *dropped)], now=0)
+    table = queue.database.tables.work_item
+    with queue.database.write(WORK_SEQUENCE) as (connection, _counter):
+        connection.execute(sqlalchemy.update(table).values(state="finished", ended_at=2))
+
+    assert queue.maintenance.delete_final(finished_before=10, keep={"jobs": kept}) == len(dropped)
+    with queue.database.read() as connection:
+        assert set(connection.execute(sqlalchemy.select(table.c.item_id)).scalars()) == set(kept)
 
 
 def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
@@ -2767,6 +2762,41 @@ def test_a_backlog_follows_the_serial_order_the_time_and_the_lease(open_coordina
     assert queue.backlog("jobs", now=100) == WorkBacklog(0, 1, 1, None)
     queue.maintenance.requeue_expired(now=100)
     assert queue.backlog("jobs", now=100).ready == 1
+
+
+def test_the_postgres_backlog_view_gives_the_backlog_of_each_queue_at_the_database_s_time(postgres_config) -> None:
+    url, schema = postgres_config
+    choices = random.Random(7)
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
+        queue = SQLWorkQueue(database)
+        with database.read() as connection:
+            now = float(connection.exec_driver_sql("SELECT extract(epoch FROM clock_timestamp())").scalar_one())
+        for number in range(60):
+            name = choices.choice(["jobs", "other"])
+            serial_key = choices.choice([None, "serial-1", "serial-2"])
+            available_at = choices.choice([now - 5, now - 90, now + 3600])
+            queue.append(NewWork(name, f"item-{number}", "math", "job", {}, serial_key, available_at), now=now - 100)
+        for _ in range(4):
+            assert queue.take("jobs", "w", ["job"], now=now) is not None
+        # An ended item, alone in its queue, gives no row.
+        queue.append(NewWork("ended", "item", "math", "job", {}), now=now)
+        assert queue.take("ended", "w", ["job"], now=now) is not None
+        queue.finish("ended", "item", "w", {}, now=now)
+        with database.read() as connection:
+            query = f"SELECT * FROM {schema}.reef_queue_backlog_v1 ORDER BY queue"
+            rows = connection.exec_driver_sql(query).mappings().all()
+            # Another service starts while this reader's transaction is open, and does not wait for it.
+            limited = sqlalchemy.make_url(url).update_query_dict({"options": "-c lock_timeout=2000"})
+            limited_url = limited.render_as_string(hide_password=False)
+            with closing(PostgresCoordinationDatabase(limited_url, schema=schema)):
+                pass
+        assert [row["queue"] for row in rows] == ["jobs", "other"]
+        for row in rows:
+            expected = queue.backlog(row["queue"], now=now)
+            assert expected.ready and expected.waiting
+            assert (row["ready"], row["waiting"], row["held"]) == (expected.ready, expected.waiting, expected.held)
+            assert expected.oldest_ready_age_seconds is not None
+            assert row["oldest_ready_age_seconds"] == pytest.approx(expected.oldest_ready_age_seconds, abs=30)
 
 
 def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:

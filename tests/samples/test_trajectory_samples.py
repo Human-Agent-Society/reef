@@ -10,7 +10,8 @@ from tests.support.conversations import conversation
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import ReportSamples
 from reef.samples.trajectories import TrajectorySamples
 
 

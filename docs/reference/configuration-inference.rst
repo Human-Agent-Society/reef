@@ -78,7 +78,7 @@ the section.
      - integer
      - ``1``
      - The adapters that an engine keeps loaded. Set at least the number of training scenarios. One more lets a new
-       adapter load beside the served one.
+       adapter load beside the served one, without a pause of generation.
    * - ``inference.prefix-sharing``
      - boolean
      - ``false``

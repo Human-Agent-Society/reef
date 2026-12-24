@@ -3,7 +3,7 @@
 A recipe is *how records and their feedback become a new version of the
 weights or the harness*. This package holds everything a method binds to:
 
-- ``base`` — ``Recipe`` (the record-only recipe of a scenario that mounts none, and the base contract:
+- ``base`` — ``Recipe`` (the recipe value of a scenario that mounts none, and the base contract:
   its stages, its report type and ``trained_component``) and
   ``WeightTrainingRecipe``, with its default job parameters.
 - ``stages`` — ``PipelineSettings``, the samples class and the jobs class of a
@@ -25,7 +25,7 @@ weights or the harness*. This package holds everything a method binds to:
 - ``classic`` — ``ClassicRecipe``: a recipe of the classes ``Samples``, ``Jobs`` and ``ActivationRule`` through the
   decision interface. Control's training pipeline runs every recipe through it.
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
-  and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
+  and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive`` (``reef.core.activation``). The committer and the evaluation results act on
   its answer.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
@@ -47,10 +47,9 @@ from it.
   ``rounds.worker`` holds ``RoundTrialWorker``, the evaluation service's worker that runs each round as a Harbor
   trial.
 
-The activation rule is part of this contract, not a separate subsystem:
-every ``Recipe`` carries ``activation``, built from the top-level
-``activation`` section of its config, and the scenario asks it, through
-events (``activation``), whether an artifact serves. The contract lives in
+The activation rule is not part of this contract: a scenario without a recipe has its own rule, or ``always``. While a
+scenario mounts a recipe and sets no rule of its own, the recipe's applies: ``Recipe.activation``, built from the
+top-level ``activation`` section of its config. The rule's contract, with its events and answers, lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
 A recipe file can make a method of the classes that Reef ships, with no class of its own: it mounts
