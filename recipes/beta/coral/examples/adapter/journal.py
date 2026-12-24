@@ -80,29 +80,6 @@ class CallJournal:
                     continue  # torn write from a crash — skip, never fail reads
         return out
 
-    def size(self) -> int:
-        """Current record count — a cursor for :meth:`record_ids_since`.
-
-        Two sibling attempts run from the same worktree state, so their calls
-        share the (agent, commit) coordinate; a caller that snapshots the
-        cursor before an attempt's calls and resolves with it afterwards gets
-        exactly that attempt's records.
-        """
-        return len(self.records())
-
-    def record_ids_since(self, cursor: int, agent_id: str, commit_hash: str) -> list[str]:
-        """Captured record ids for one attempt, starting at ``cursor``."""
-        seen: dict[str, None] = {}
-        for record in self.records()[cursor:]:
-            if (
-                record.agent_id == agent_id
-                and record.commit_hash == commit_hash
-                and record.agent_record_id
-                and record.agent_record_id not in seen
-            ):
-                seen[record.agent_record_id] = None
-        return list(seen)
-
 
 def commit_matches(recorded: str, wanted: str) -> bool:
     """True when two commit identifiers name the same commit.

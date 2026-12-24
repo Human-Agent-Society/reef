@@ -3,13 +3,15 @@
 OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its normal use, while it serves.
 A judge model, the process reward model (PRM), reads the user's next message as feedback on the agent's last reply: a
 follow-up that moves on accepts it, a complaint rejects it. The agent learns what its users want without a task that
-checks each attempt. The recipe is a recipe directory, `recipe/`, which the example runs.
+checks each attempt. The OpenClaw-RL recipe is a recipe directory, `recipe/`: each round judges the new turns, and
+trains Slime's built-in `openclawrl` algorithm on them.
 
 - **You will:** run 72 GSM8K homework sessions of a Hermes agent with a simulated student, and train the agent on the
   student's reactions.
 - **You need:**
   - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+    started with the
+    [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
     with Slime, for Reef, which runs on the host. The other models run in the same image, tagged for the example:
     `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
   - A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.

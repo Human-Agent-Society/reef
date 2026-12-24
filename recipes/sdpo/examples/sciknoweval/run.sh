@@ -52,7 +52,8 @@ done
 
 # The rollout's scenario runs the SDPO recipe directory. A run of an earlier start of this script continues.
 reef_url="http://127.0.0.1:$REEF_PORT"
-if ! python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null | grep -q '"state": "running"'; then
+runs="$(python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null || true)"  # none on a first start
+if [[ "$runs" != *'"state": "running"'* ]]; then
   python -m reef recipe run "$REEF_SCENARIO" "$PWD/../../recipe" --model "$SDPO_MODEL_PATH" \
       --config "@$PWD/config.json" --url "$reef_url"
 fi

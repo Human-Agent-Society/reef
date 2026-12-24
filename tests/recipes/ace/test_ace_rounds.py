@@ -2,9 +2,8 @@
 pi harness and a scripted model.
 
 The first test compares what the recipe asks the model, the harness that it writes and the playbook with
-``data/built_in_jobs.json``. That file holds the jobs of Reef's built-in harness method ``ace`` on the same runs and
-replies, before Reef removed the method (its last version on ``main`` is that of commit 4f14e4653). The other tests
-cover what only a round has: a failed attempt, a version that does not serve, and records that retention removed.
+``data/expected_jobs.json``. The other tests cover a failed attempt, a version that does not serve, and records that
+retention removed.
 """
 
 from __future__ import annotations
@@ -54,10 +53,10 @@ from reef.protocol.records import AgentRecord
 
 ACE_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "ace"
 RECIPE = ACE_DIRECTORY / "recipe"
-#: The jobs of the built-in method on the runs and the replies of ``test_the_rounds_do_what_the_built_in_method_did``:
-#: for each job, what it asked the Reflector and the Curator (``asked_texts``), its notes, its ``rules.md``, and its
-#: playbook without the job of each bullet.
-BUILT_IN_JOBS = Path(__file__).with_name("data") / "built_in_jobs.json"
+#: The expected jobs of ``test_the_rounds_ask_write_and_remember_the_expected_jobs``: for each job, what it asks the
+#: Reflector and the Curator (``asked_texts``), its notes, its ``rules.md``, and its playbook without the job of each
+#: bullet.
+EXPECTED_JOBS = Path(__file__).with_name("data") / "expected_jobs.json"
 TOKEN = "service-token"
 #: A harness of a person without rules.
 WITHOUT_RULES = {"config/primary.json": PI_SEED.files["config/primary.json"]}
@@ -410,7 +409,9 @@ def script_playbook(rounds: AceRounds) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-def test_the_rounds_do_what_the_built_in_method_did(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
+def test_the_rounds_ask_write_and_remember_the_expected_jobs(
+    rounds: Callable[..., AceRounds], model: ScriptedModel
+) -> None:
     ace = rounds(job_samples=2, max_bullets=3, base_rules=BASE_RULES)
     # The first round has no report: it gives the empty harness the base rules.
     assert ace.passed().candidates == (ace.serving(),)
@@ -450,23 +451,23 @@ def test_the_rounds_do_what_the_built_in_method_did(rounds: Callable[..., AceRou
             ["no lesson", "no lesson"],
         ),
     ]
-    for (sessions, replies), built_in in zip(batches, json.loads(BUILT_IN_JOBS.read_text()), strict=True):
+    for (sessions, replies), expected in zip(batches, json.loads(EXPECTED_JOBS.read_text()), strict=True):
         ace.accept(*(record for records in sessions for record in records))
         model.requests.clear()
         served = ace.serving()
         record = ace.passed(*replies)
 
-        assert asked_texts(model.requests) == built_in["asked"]
+        assert asked_texts(model.requests) == expected["asked"]
         assert {path for path, _ in model.requests} == {"/v1/chat/completions"}
-        assert ace.notes() == {**built_in["notes"], "skipped_more": 0, "refusal": None}
-        assert ace.tree() == {"rules.md": built_in["rules"]}
-        assert script_playbook(ace) == built_in["playbook"]
+        assert ace.notes() == {**expected["notes"], "skipped_more": 0, "refusal": None}
+        assert ace.tree() == {"rules.md": expected["rules"]}
+        assert script_playbook(ace) == expected["playbook"]
         # Each batch that changed the rules serves a new version, and the other one keeps the version.
         assert (record.candidates == ()) == (ace.serving() == served) == (set(replies) == {"no lesson"})
 
 
 @pytest.mark.unit
-def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() -> None:
+def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
     digests = {
         "reflector.md": "3c3c054b7b17bb724ccf62b98b2b75f595346bafea72e175ff965e9ed70662bc",
         "curator.md": "d5ed0616cb7325769041ca894cc5fbdfb25e747e7862c6b391bbb0dc0ce23065",

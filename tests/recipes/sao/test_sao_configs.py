@@ -242,6 +242,7 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "REEF_CORAL_STATE_DIR": "/tmp/reef-config-test/coral",
     "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
     "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
@@ -249,6 +250,8 @@ _CONFIG_ENV = {
     "OPD_RECIPE_API_URL": "http://host.docker.internal:8900",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
+    "PROPOSER_MODEL": "config-test-proposer",
+    "PROPOSER_URL": "http://127.0.0.1:8001",
     "REEF_INFERENCE_HOST": "127.0.0.1",
     "REEF_TOKEN": "config-test-token",
     "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
@@ -517,6 +520,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
+        "recipes/beta/coral/examples/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
         "recipes/basic/examples/arithmetic/serve-sglang.yaml",
         "recipes/minimal/examples/slime/serve.yaml",
@@ -524,7 +528,8 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
-        "recipes/gepa/examples/aime/rounds/serve.yaml",
+        "recipes/gepa/examples/aime/serve.yaml",
+        "recipes/meta_harness/examples/pi/serve.yaml",
         "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",
         "recipes/reasoning_bank/examples/serve.yaml",

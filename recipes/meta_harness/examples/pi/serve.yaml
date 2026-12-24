@@ -1,0 +1,39 @@
+# The deployment of a Meta-Harness search over a pi harness, with one served model and a separate proposer model. Run it
+# from the repository root; ../../README.md gives the commands. All state stays under recipes/meta_harness/work/.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN:?}"]
+  run-dir: recipes/meta_harness/work/stack
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: recipes/meta_harness/work/recipe-sources
+  # The Docker container of each round reaches Reef here. On Linux, set this and host with flags: see the README.
+  recipe-api-url: http://host.docker.internal:8900
+
+harness:
+  adapter: pi
+  state_dir: recipes/meta_harness/work/harness
+
+evaluation:
+  # The tasks that run at once, each in a Docker container.
+  max-sandboxes: 8
+
+inference:
+  # The model under test, which the harness calls.
+  upstream-url: ${REEF_UPSTREAM_URL:?}
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+  models:
+    # The proposer: "model" of config.json has this name.
+    proposer:
+      url: ${PROPOSER_URL:?}
+      model: ${PROPOSER_MODEL:?}
+      api-key-env: PROPOSER_API_KEY
+      timeout-s: 1800
+storage:
+  agent-record-dir: recipes/meta_harness/work/agent-record
+  artifact-repository: recipes/meta_harness/work/artifacts.git
+  artifact-work-dir: recipes/meta_harness/work/artifact-work
+  artifact-cache-dir: recipes/meta_harness/work/artifact-cache

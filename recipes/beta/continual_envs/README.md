@@ -120,7 +120,7 @@ windows hold traffic of the trained policy. [How a round goes](#how-a-round-goes
 ## When to use it
 
 - A policy that serves live traffic with a scored outcome for each session, where the failures can become tasks.
-- A deployment changes how tasks are built by changing the generation spec, not this package.
+- A deployment changes how tasks are built by changing the generation spec, not this recipe.
 
 For tasks that the policy writes itself, use [SPADE](../spade/README.md). To train on tasks that you have, such
 as TMax, and vary them, use [AutoEnvScaling](../autoenvscaling/README.md).

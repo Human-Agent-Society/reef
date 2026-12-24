@@ -22,7 +22,7 @@ REEF_EVAL_EXAMPLE_DIRS = (
     ROOT / "recipes" / "openclawrl" / "examples" / "openclawrl",
     ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval",
     # The terminus adapter, whose runner calls reef-eval beside Reef.
-    ROOT / "recipes" / "meta_harness" / "terminus",
+    ROOT / "recipes" / "meta_harness" / "examples" / "terminus",
 )
 
 

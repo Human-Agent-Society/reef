@@ -11,7 +11,9 @@ algorithm on the first complete step of reports.
 - **You need:**
   - Linux, Docker and the [Reef GPU
     image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-    started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with Slime.
+    started with the
+    [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+    with Slime.
   - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
     memory for the 8 by 64 grid.
   - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: Docker, a Tinker account

@@ -1,5 +1,5 @@
 {
-  "source": "The built-in method gepa at commit 4f14e4653619b491477bdb95900e107a9ed45f0a: 12 iterations of the search of test_gepa_rounds.py.",
+  "source": "12 iterations of the search of test_gepa_rounds.py.",
   "iterations": 12,
   "prompt_sha256": [
     "85c0139b54eb41f4295e8c3efeeb934b76901dd4bce92e359df206f269cb09b5",

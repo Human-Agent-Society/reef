@@ -9,7 +9,7 @@ runtime's output.
 
 For each newly finalized attempt the watcher resolves the attempt's
 inference references from the call journal and posts one
-:class:`~recipes.beta.coral.reporter.AttemptReport`. What gets reported:
+:class:`~recipes.beta.coral.examples.adapter.reporter.AttemptReport`. What gets reported:
 
 - ``real`` attempts, whatever their score — the recipe's round script decides what
   trains; the report is the record of what happened.
@@ -45,8 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from recipes.beta.coral.journal import CallJournal, commit_matches
-from recipes.beta.coral.reporter import AttemptReport, report_attempt
+from recipes.beta.coral.examples.adapter.journal import CallJournal, commit_matches
+from recipes.beta.coral.examples.adapter.reporter import AttemptReport, report_attempt
 
 logger = logging.getLogger(__name__)
 

@@ -22,9 +22,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.inference import wait_for_inference
 
-from recipes.beta.coral.journal import CallJournal
-from recipes.beta.coral.middleware import ReefGatewayMiddleware
-from recipes.beta.coral.reporter import AttemptReport
+from recipes.beta.coral.examples.adapter.journal import CallJournal
+from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
+from recipes.beta.coral.examples.adapter.reporter import AttemptReport
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
@@ -139,9 +139,8 @@ def test_full_loop_against_real_reef_service(tmp_path):
                 score=0.9,
                 status="improved",
                 run_id="run-1",
-                references=tuple(journal.record_ids_since(0, "agent-1", "commit-a")),
+                references=(record.agent_record_id,),
             )
-            assert report.references == (record.agent_record_id,)
 
             first = await reef_client.post(
                 "/reef/report", json=report.payload(), headers={"x-reef-scenario": "coral-demo"}

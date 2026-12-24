@@ -3,8 +3,8 @@ generation service, the checks of its tasks, and the jobs that train them, as th
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import hashlib
 import json
 import shutil
 import signal
@@ -20,30 +20,23 @@ from typing import Any
 import pytest
 import yaml
 from reef_client.recipe import ScriptState
-from tests.control.recipe.support import ScriptedGenerator, finished_job
-from tests.control.recipe.support import rounds as pipeline_of
-from tests.control.recipe.support import submit_job
 from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
 from tests.recipes.continual_envs.support import MemoryGenerationService, report
 from tests.support.script_stops import Stop
-from tests.support.task_service_stubs import generator_state, task_for
+from tests.support.task_service_stubs import task_for
 
-from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
-from recipes.beta.continual_envs import generator as generator_module
-from recipes.beta.continual_envs.generation_service import GenerationRefusedError, PublishedTask
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS
+from recipes.beta.continual_envs.recipe.src.service import Publication, RefusedError
+from recipes.beta.continual_envs.recipe.src.sessions import source_folder, start_request_id
 from recipes.beta.continual_envs.recipe.src.task_files import name_source_records
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.storage.data.local_tasks import task_directory_digest
 from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
-#: The recipe file of the recipe classes, whose settings the config of the example holds too.
-RECIPE_FILE = Path(__file__).resolve().parent / "fixtures" / "recipe.yaml"
 #: A pool without reviews, whose jobs train two tasks, and windows of two sessions.
 SMALL = {"window_sessions": 2, "job_tasks": 2, "pool_capacity": 8, "review_interval": 0}
 
@@ -121,61 +114,90 @@ class NamedTasks(MemoryGenerationService):
             self.tasks[run.run_id] = self.names[known]
         return run
 
-    async def published_tasks(self, run_id: str, stage: str) -> tuple[PublishedTask, ...]:
+    async def published_tasks(self, run_id: str, stage: str) -> tuple[Publication, ...]:
         # An item belongs to its run: two runs can publish one task name.
         found = await super().published_tasks(run_id, stage)
         return tuple(replace(task, item_id=f"{run_id}-{task.item_id}") for task in found)
 
-    async def download_task(self, published: PublishedTask, directory: Path) -> Path:
+    async def download_task(self, published: Publication, directory: Path) -> Path:
         port = 9000 + sum(ord(char) for char in published.name + published.run_id)
         return write_harbor_task(task_for(published.name, "a-report", port), directory)
 
 
-# --------------------------------------------------------------------------------------------------------- parity
+# ------------------------------------------------------------------------------------- the windows and the order of jobs
 
 
 @pytest.mark.integration
-def test_the_failed_sessions_of_each_window_go_out_as_the_generator_sends_them(
-    start: Callable[..., Rounds], tmp_path: Path
-) -> None:
+def test_the_failed_sessions_of_each_window_go_out_in_one_run(start: Callable[..., Rounds]) -> None:
     windows = [
         [session("a", 0.0), session("b", 1.0), session("team/c", 0.5, turns=3), session("d", None)],
         # A window without a failed session starts no run, and takes a number.
         [session(name, 1.0) for name in ("e", "f", "g", "h")],
+        # The files of the long session do not fit in max_source_bytes.
         [session("i", 0.0), session("j", 0.25), session("big" + "x" * 3000, 0.0), session("k", 0.0)],
     ]
-    config: dict[str, Any] = {"params": {"per_failure": 2}, "max_source_bytes": 6000}
-    old = MemoryGenerationService(polls_to_end=1)
-    settings = TrafficGeneratorSettings(
-        service_url="https://console.example", spec="terminal-failures", generator="tw-ours", **config
-    )
-    generator = TrafficTaskGenerator(old, settings, generator_state(tmp_path / "state"))
-    for number, window in enumerate(windows):
-        records = tuple(record for records in window for record in records)
-        asyncio.run(generator.generate(TaskGenerationRequest(records, "terminal work", generation=number)))
-    assert len(old.started) == 2
-
-    new = MemoryGenerationService(polls_to_end=1)
-    rounds = start(new, window_sessions=4, **config)
+    service = MemoryGenerationService(polls_to_end=1)
+    rounds = start(service, window_sessions=4, params={"per_failure": 2}, max_source_bytes=6000)
     # Other traffic is no session: a report on calls without the tag, and one without calls.
     rounds.accept(*session("other", 0.0, source="benchmark"))
     for window in windows:
         for records in window:
             rounds.accept(*records)
-    drain(rounds, lambda: len(new.started) == 2)
-    assert new.started == old.started
+    drain(rounds, lambda: len(service.started) == 2)
     assert rounds.progress()["window"] == 3
     assert not rounds.platform.signed_with_token
 
+    sent: dict[str, list[str]] = {}
+    for body in service.started:
+        (source,) = body["sources"]  # type: ignore[misc]
+        assert body == {
+            "request_id": start_request_id("tw-ours", source, 0),
+            "spec": "terminal-failures",
+            "generator": "tw-ours",
+            "sources": [{"name": "traffic", "kind": "records", "id": source["id"], "files": source["files"]}],
+            "params": {"per_failure": 2},
+        }
+        sent[source["id"]] = [*source["files"]]
+    # An ID that is no safe directory name gives a name of its hash.
+    hashed = "reef-id-" + hashlib.sha256(b"team/c-report").hexdigest()
+    assert sent == {
+        "generation-00000": ["a-report/session.json", f"{hashed}/session.json"],
+        "generation-00002": ["i-report/session.json", "j-report/session.json", "k-report/session.json"],
+    }
+    (source,) = service.started[0]["sources"]  # type: ignore[misc]
+    # The last call as the provider saw it, and of the report its score and feedback alone.
+    assert json.loads(source["files"]["a-report/session.json"]) == {
+        "record_id": "a-report",
+        "score": 0.0,
+        "feedback": "the agent stopped early",
+        "calls": 2,
+        "request": {
+            "model": "policy",
+            "messages": [
+                {"role": "user", "content": "task a"},
+                {"role": "assistant", "content": "reply 0 of a: é"},
+                {"role": "user", "content": "turn 0"},
+            ],
+        },
+        "response": {"choices": [{"message": {"role": "assistant", "content": "reply 1 of a: é"}}]},
+    }
+
+
+@pytest.mark.unit
+def test_two_sessions_never_share_a_folder() -> None:
+    names = ["team/a", "team/b", "測試", "a" * 256, "reef-id-literal", "plain", "..", "."]
+    folders = [source_folder(name) for name in names]
+    assert len(set(folders)) == len(names) and folders[5] == "plain"
+    assert all("/" not in folder and folder not in (".", "..") for folder in folders)
+
 
 @pytest.mark.integration
-def test_the_tasks_that_pass_both_checks_train_in_the_jobs_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path
+def test_the_tasks_that_pass_both_checks_train_in_turn_until_a_review_retires_them(
+    start: Callable[..., Rounds],
 ) -> None:
     names = [("t0", "t1", "bad", "t2", "free"), ("t3", "t4", "t1")]
     pool = {"pool_capacity": 6, "review_interval": 2, "review_window": 2}
     band = {"review_band_low": 0.25, "review_band_high": 0.75, "review_min_reward_std": 0.1}
-    refused = {"bad": "the oracle scored 0", "free": "doing nothing scored 1"}
     # The rewards of each task in each of the jobs that it trains in.
     rewards = {
         "t0": [(1.0, 0.0)] * 9,
@@ -192,48 +214,23 @@ def test_the_tasks_that_pass_both_checks_train_in_the_jobs_of_the_recipe_classes
             counts[name] = counts.get(name, 0) + 1
         return found
 
-    # The recipe classes: a generation for each window, its candidates checked, and jobs of two tasks from the pool.
-    tasks = [
-        tuple(task_for(name, "a-report", 9000 + 100 * run + index) for index, name in enumerate(found))
-        for run, found in enumerate(names)
-    ]
-    stages, _ = pipeline_of(
-        tmp_path / "classes",
-        ScriptedGenerator(tasks, invalid=refused),
-        rounds=2,
-        job_samples=2,
-        buffer_size=2,
-        jobs_per_round=0,
-        **pool,
-        **band,
-    )
-    old_jobs: list[list[str]] = []
-    counts: dict[str, int] = {}
-    for number in range(8):
-        for _ in range(4):
-            stages.ready(2)
-        job = submit_job(stages)
-        old_jobs.append(job)
-        stages.job_ended(finished_job(f"job-{number}", of_job(job, counts)))
-
     lab = CheckLab({("oracle", "bad"): 0.0, ("nop", "free"): 1.0})
     rounds = start(NamedTasks(*names), lab, **pool, **band)
-    # Both windows wait before the first job, as both generations of the classes ended before theirs.
+    # Both windows wait before the first job.
     rounds.accept(*failed_window("a", "b", "c", "d"))
     drain(rounds, lambda: not rounds.progress().get("runs", [1]) and not rounds.progress()["batches"])
-    new_jobs: list[list[str]] = []
-    counts = {}
+    jobs: list[list[str]] = []
+    counts: dict[str, int] = {}
     for _ in range(8):
         rounds.settle()
         job = rounds.job()
         assert job is not None, rounds.progress()
         assert sorted(map(task_name, rounds.component.tasks[-1])) == sorted(job)
-        new_jobs.append(job)
+        jobs.append(job)
         rounds.end_job(of_job(job, counts))
         rounds.step()
-    assert new_jobs == old_jobs
-    # The reviews retired t1 (above the band), t3 (below it) and t4 (no spread): the other two train on.
-    assert len({tuple(job) for job in new_jobs}) > 2 and set(new_jobs[-1]) == {"t0", "t2"}
+    # The reviews after the jobs 2 and 4 retired t1 (above the band), t3 (below it) and t4 (no spread).
+    assert jobs == [["t0", "t1"], ["t2", "t3"], ["t4", "t0"], ["t2", "t3"], *[["t0", "t2"]] * 4]
     # A task that the oracle does not solve gets no second sandbox, and a second task of one name does not train.
     assert ("nop", "bad") not in lab.checks and lab.checks.count(("nop", "free")) == 1
 
@@ -316,7 +313,7 @@ def test_a_task_without_a_score_is_checked_again_and_then_refused(start: Callabl
 @pytest.mark.integration
 def test_a_task_that_reef_cannot_load_is_left_out_of_its_batch(start: Callable[..., Rounds]) -> None:
     class OneBroken(NamedTasks):
-        async def download_task(self, published: PublishedTask, directory: Path) -> Path:
+        async def download_task(self, published: Publication, directory: Path) -> Path:
             path = await super().download_task(published, directory)
             if published.name == "broken":
                 (path / "task.toml").write_text("not = [toml")
@@ -359,7 +356,7 @@ def test_a_second_report_of_a_session_starts_no_run(start: Callable[..., Rounds]
 @pytest.mark.integration
 def test_a_task_that_two_runs_publish_with_the_same_files_trains_as_one(start: Callable[..., Rounds]) -> None:
     class SameFiles(NamedTasks):
-        async def download_task(self, published: PublishedTask, directory: Path) -> Path:
+        async def download_task(self, published: Publication, directory: Path) -> Path:
             return write_harbor_task(task_for(published.name, "a-report", 9000), directory)
 
     rounds = start(SameFiles(("one", "two"), ("one", "three")))
@@ -519,14 +516,14 @@ def test_a_start_whose_answer_was_lost_finds_its_run_and_a_changed_spec_gets_a_n
 
     async def conflicting(**body: Any):
         if refuse.pop() if refuse else False:
-            raise GenerationRefusedError("POST", "/runs", 409, "the request ID has another body")
+            raise RefusedError("POST /runs", 409, "the request ID has another body")
         return await original(**body)
 
     service.start = conflicting  # type: ignore[method-assign]
     rounds.accept(*failed_window("c", "d"))
     drain(rounds, lambda: len(service.started) == 2)
     (source,) = service.started[1]["sources"]  # type: ignore[misc]
-    assert service.started[1]["request_id"] == generator_module.start_request_id("tw-ours", source, 1)
+    assert service.started[1]["request_id"] == start_request_id("tw-ours", source, 1)
 
 
 @pytest.mark.integration
@@ -576,20 +573,8 @@ def test_a_registration_without_an_answer_waits_for_its_archives_alone(start: Ca
 
 
 @pytest.mark.integration
-def test_a_registered_task_names_the_records_of_its_sessions_as_the_recipe_classes_do(
-    start: Callable[..., Rounds], tmp_path: Path
-) -> None:
+def test_a_registered_task_names_the_records_of_its_session(start: Callable[..., Rounds], tmp_path: Path) -> None:
     window = [record for name in ("a", "team/b") for record in session(name, 0.0)]
-    settings = TrafficGeneratorSettings(
-        service_url="https://console.example", spec="terminal-failures", generator="tw-ours"
-    )
-    generator = TrafficTaskGenerator(MemoryGenerationService(), settings, generator_state(tmp_path / "state"))
-    made = asyncio.run(generator.generate(TaskGenerationRequest(tuple(window), "terminal work", generation=0)))
-    old = {task.name: task for task in made}
-    assert {ids for task in made for ids in task.source_agent_record_ids} == {
-        record.agent_record_id for record in window
-    }
-
     rounds = start(MemoryGenerationService())
     rounds.accept(*window)
     drain(rounds, lambda: len(rounds.accepted()) == 2)
@@ -600,7 +585,10 @@ def test_a_registered_task_names_the_records_of_its_sessions_as_the_recipe_class
         copy = tmp_path / "read" / task_name(item.item_id)
         shutil.copytree(store.task_path(item), copy)
         found[copy.name] = read_harbor_task(copy)
-    assert {name: task.digest for name, task in found.items()} == {name: task.digest for name, task in old.items()}
+    assert {task.source_agent_record_ids for task in found.values()} == {
+        ("a-call-0", "a-call-1", "a-report"),
+        ("team/b-call-0", "team/b-call-1", "team/b-report"),
+    }
 
 
 @pytest.mark.integration
@@ -638,7 +626,7 @@ def test_a_run_that_ended_without_a_task_starts_again_with_a_new_request(start: 
     # The second run failed too, after it published its tasks: they train.
     assert rounds.job() == ["one", "two"] and rounds.progress()["runs"] == []
     (source,) = service.started[1]["sources"]  # type: ignore[misc]
-    assert service.started[1]["request_id"] == generator_module.start_request_id("tw-ours", source, 1)
+    assert service.started[1]["request_id"] == start_request_id("tw-ours", source, 1)
 
 
 @pytest.mark.integration
@@ -862,25 +850,16 @@ def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_the_config_of_the_example_holds_what_the_recipe_file_sets() -> None:
+def test_the_config_of_the_example_fits_its_jobs() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
-    file = yaml.safe_load(RECIPE_FILE.read_text())["recipe"]
-    samples, generator = file["samples"], file["samples"]["generator"]["config"]
-    parameters = dict(file["config"]["job_parameters"])
-    assert parameters.pop("objective") == "slime_dataset"
-    assert config["job_parameters"] == parameters
     manifest = yaml.safe_load((RECIPE / "recipe.yml").read_text())["config"]
     assert set(config) <= set(manifest)
     used = {**manifest, **config}
-    assert used["window_sessions"] == samples["source-records-per-round"] == samples["min-source-records-per-round"]
-    assert used["job_tasks"] == file["jobs"]["job-samples"] == file["jobs"]["buffer-size"]
-    assert (
-        used["source_tag"] == samples["source-tag"] and used["check_concurrency"] == samples["validation-concurrency"]
-    )
-    for name in ("pool_capacity", "review_interval", "review_window", "review_band_low", "review_band_high"):
-        assert used[name] == samples[name.replace("_", "-")]
-    for name in ("max_score", "params", "stall_seconds"):
-        assert used[name] == generator[name]
+    options = used["job_parameters"]["options"]
+    # One rollout batch of Slime is the tasks of one job, and it trains whole.
+    assert used["job_tasks"] == int(options["rollout-batch-size"])
+    assert used["job_tasks"] * int(options["n-samples-per-prompt"]) == int(options["global-batch-size"])
+    assert "objective" not in used["job_parameters"]
 
 
 @pytest.mark.integration

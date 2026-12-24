@@ -229,12 +229,12 @@ harness recipe 根据 agent 的运行写出一个新的 tree，并且可以让�
 
 ```bash
 uv pip install datasets
-PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
-reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
-第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/rounds/README.md) 给出 Linux 上要做的改动和其余的命令：创建
+第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/README.md) 给出 Linux 上要做的改动和其余的命令：创建
 scenario、上传任务，并启动 recipe。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
