@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
@@ -92,18 +92,19 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
 
 
 def sse_payloads(frame: bytes) -> list[str]:
-    """The payloads of one SSE ``frame``: ``frame_payloads``, also for data of several lines that json cannot read.
+    """The payloads of one SSE ``frame``: its data, or each line of its data when the data is not one JSON value.
 
-    ``frame_payloads`` reads data of several lines as one JSON value first, and raises when json cannot read it
-    (``JSON_READ_ERRORS``). The data is then read again with each integer kept as text, so that its digits do not
-    count. Data that is one JSON value stays one payload, which parses to None, so a line inside it is never an event
-    of its own. Other data is read line by line, as ``frame_payloads`` reads it. Data nested too deep to read is one
-    payload, because where its values end is not known.
+    Data of one line is one payload. Data of several lines is read with each integer kept as text, so that the digits
+    of an integer do not count. Data that is one JSON value is one payload, also when ``json.loads`` refuses an
+    integer in it: that payload parses to None, so a line inside it is never an event of its own. Other data is read
+    line by line. Data nested too deep to read is one payload, because where its values end is not known.
+
+    ``frame_payloads`` of the client reads other data the same way. But it reads, line by line, all data that json
+    cannot read, whatever the reason, so this function does not call it.
     """
-    try:
-        return frame_payloads(frame)
-    except JSON_READ_ERRORS:
-        data = frame_data(frame)
+    data = frame_data(frame)
+    if "\n" not in data:
+        return [data]
     try:
         json.loads(data, parse_int=str)
     except json.JSONDecodeError:
