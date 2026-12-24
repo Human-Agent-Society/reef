@@ -569,6 +569,39 @@ def test_a_request_that_reef_did_not_serve_starts_again_from_the_harness_of_the_
     assert [text for text, _, _ in run.method.jobs] == ["speak", "rules", "rules"]
 
 
+def test_a_proposal_that_the_harness_of_a_person_refuses_starts_the_request_again(rounds) -> None:
+    """The scenario's own rule reviews extensions. A person serves one while the round that proposes runs. The harness
+    of the request does not have it, so Reef refuses to remove it."""
+    run = rounds(review_kinds=["extension"])
+    other = run.waiting()
+    report = run.ask("rules", answer={"rules.md": "Rules.\n"})
+    item = run.last_of_request()
+    run.serve(other)
+    decision = run.attempt(item)["decision"]
+    assert decision["reason"].endswith("is under way") and decision["feedback"] == {}
+    assert f":again-2-request-{report}: " in run.finished()
+    assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
+
+
+def test_a_filed_job_goes_on_when_its_report_is_gone(rounds) -> None:
+    """The first attempt filed the job and stopped before it kept that, and then the report was deleted."""
+    run = rounds()
+    run.ask("rules", answer={"rules.md": "Rules.\n"})
+    script = run.recipe / "src" / "run.py"
+    text = script.read_text()
+    filed = "    file_job(request, key)\n"
+    assert text.count(filed) == 1
+    script.write_text(text.replace(filed, filed + "    raise SystemExit(0)\n"))
+    item = run.due()
+    assert item is not None
+    run.attempt(item, stops=True)
+    # A read of the report's text now fails as one of a deleted report does.
+    gone = "    raise ReefClientError('gone', status=404)\n"
+    script.write_text(text.replace(filed, gone))
+    assert "passed the health task" in run.finished()
+    assert run.files() == {"rules.md": "Rules.\n"} and len(run.method.jobs) == 1
+
+
 def test_a_harness_that_reef_did_not_serve_is_proposed_again_when_the_first_one_serves_again(rounds) -> None:
     run = rounds()
     first, other = run.serving(), run.waiting()

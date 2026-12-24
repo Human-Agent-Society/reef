@@ -95,18 +95,19 @@ def next_request() -> dict[str, Any] | None:
 def start_from_serving(request: dict[str, Any]) -> None:
     """Begin the next job of ``request`` from the harness that serves, and forget what the last one gave.
 
-    ``parent`` is the harness that the job starts from, and ``filed`` says whether the job is filed. ``health`` counts
-    the health evaluations, and ``started`` says whether the last one is started. ``first_wait`` is the first of the
-    rounds in a row that waited for the model, or None. ``result`` is None until the job has one (``ended``).
+    ``parent`` is the harness that the job starts from. ``health`` counts the health evaluations, and ``started`` says
+    whether the last one is started. ``first_wait`` is the first of the rounds in a row that waited for the model, or
+    None. ``result`` is None until the job has one (``ended``), and ``refused_in`` is the first round whose proposal of
+    it Reef refused, or None.
     """
     request.update(
         job=request["job"] + 1,
         parent=serving,
-        filed=False,
         health=1,
         started=False,
         first_wait=None,
         result=None,
+        refused_in=None,
     )
 
 
@@ -143,9 +144,20 @@ def ended(result: str, reason: str, training: Training | None = None) -> dict[st
     }
 
 
-def file_job(request: Mapping[str, Any]) -> None:
-    """File the request's job, with the runs that the report references. A repeat files nothing."""
+def job_of(request: Mapping[str, Any]) -> Training:
+    """The request's job. It is filed only when there is none, for the report of one may be deleted meanwhile."""
     key = key_of(request)
+    try:
+        return reef.training(key)
+    except ReefClientError as exc:
+        if exc.status != 404:
+            raise
+    file_job(request, key)
+    return reef.training(key)
+
+
+def file_job(request: Mapping[str, Any], key: str) -> None:
+    """File the request's job, with the runs that the report references."""
     body: dict[str, Any] = {
         "key": key,
         "objective": "reefine",
@@ -240,19 +252,15 @@ def job_result(request: dict[str, Any], training: Training) -> dict[str, Any]:
 
 def advance(request: dict[str, Any]) -> dict[str, Any]:
     """Take ``request`` as far as this round can. Answer its end, or the condition of the next round."""
-    if not request["filed"]:
-        try:
-            file_job(request)
-        except ReefClientError as exc:
-            # 404: the report is deleted.
-            if exc.status not in (400, 404):
-                raise
-            return ended("refused", f"report {request['report']}: Reef refused the request: {exc.message}")
-        request["filed"] = True
-    key = key_of(request)
-    training = reef.training(key)
+    try:
+        training = job_of(request)
+    except ReefClientError as exc:
+        # 404: the report is deleted.
+        if exc.status not in (400, 404):
+            raise
+        return ended("refused", f"report {request['report']}: Reef refused the request: {exc.message}")
     if not training.ended:
-        return {"done": key}
+        return {"done": training.key}
     if training.artifact_id == serving:
         return ended("served", f"request {training.request_id}: a person serves {serving}", training)
     if request["parent"] != serving:
@@ -283,14 +291,21 @@ def continued(request: dict[str, Any]) -> dict[str, Any]:
     return {**result, "round": number}
 
 
-def proposed(result: dict[str, Any]) -> dict[str, Any]:
-    """Propose the harness of ``result``, and return what became of it."""
+def proposed(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
+    """Propose the harness of ``result``, and return what became of it, or None when the next round must tell.
+
+    Reef refuses a harness that changes a part which the scenario's own activation rule reviews. It compares with the
+    harness that serves now, so a harness that a person served since this round opened can be the reason too. The next
+    round sees which one serves: the request then starts again, or a second refusal says that a person must serve it.
+    """
     try:
         reef.propose(result["artifact"])
     except ReefClientError as exc:
         if exc.status != 400:
             raise
-        # Such as a part that the scenario's own activation rule reviews.
+        if request["refused_in"] in (None, number):
+            request["refused_in"] = number
+            return None
         return {**result, "result": "waits", "reason": f"{result['reason']}, and waits for a person: {exc.message}"}
     return result
 
@@ -309,18 +324,22 @@ after = {"new_records": 1, "after_sequence": progress["through"], "request_type"
 reason, end = "no request waits", {}
 if request is not None:
     result = continued(request)
-    if "round" in result:
-        if result["result"] == "served":
-            result = proposed(result)
-        if result["result"] == "served":
-            # The next round reads what Reef decided.
-            after = {"at": time.time()}
-        request["result"] = result
-        reason = result["reason"]
-        end = {"report": request["report"], **{name: result[name] for name in ("result", "request_id", "artifact")}}
-    else:
+    end_of_request: dict[str, Any] | None = None
+    if "round" not in result:
         after = result
+    else:
+        request["result"] = result
+        end_of_request = proposed(request, result) if result["result"] == "served" else result
+        if end_of_request is None or end_of_request["result"] == "served":
+            # The next round reads which harness serves.
+            after = {"at": time.time()}
+    if end_of_request is None:
         reason = f"request {key_of(request)} is under way"
+    else:
+        request["result"] = end_of_request
+        reason = end_of_request["reason"]
+        end = {name: end_of_request[name] for name in ("result", "request_id", "artifact")}
+        end["report"] = request["report"]
     save()
 print(reason)
 reef.state.update(reason=reason, ended=end)

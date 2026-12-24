@@ -130,8 +130,8 @@ ended:
 
 The reason starts with the ID of the training request, `recipe:round:RUN_ID:request-REPORT_ID`. `REPORT_ID` is the
 `agent_record_id` of your request, so you know the ID before the request ends. For a report that you gave an ID with
-other characters than letters, digits, `.`, `_` and `-`, `sequence-N` with the report's `sequence` replaces
-`request-REPORT_ID`. The `decision.feedback` of the same round gives a program the end as fields: `report`, `result`
+more than 90 characters, or with other characters than letters, digits, `.`, `_` and `-`, `sequence-N` with the
+report's `sequence` replaces `request-REPORT_ID`. The `decision.feedback` of the same round gives a program the end as fields: `report`, `result`
 (`waits`, `served`, `unhealthy`, `no version` or `refused`), `request_id` and `artifact`. A `served` tree serves when
 the round's `decision.outcome` is `served` too.
 `GET /reef/scenarios/my-harness/requests` lists these requests with their texts.
