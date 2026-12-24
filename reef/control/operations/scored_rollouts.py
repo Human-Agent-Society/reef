@@ -25,6 +25,7 @@ from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.items import NewItem
+from reef.storage.data.sets import RECIPE_RUN_SOURCE_KEY_PREFIX
 from reef.storage.data.store import DataStore
 
 REQUEST_KEYS = frozenset({"evaluation_id", "name", "min_score"})
@@ -76,7 +77,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         written, _ = store.stored_sets.create(
             owner,
             TRAJECTORY_SET,
-            source_key=f"recipe-run:{scenario}:{run_id}",
+            source_key=f"{RECIPE_RUN_SOURCE_KEY_PREFIX}{scenario}:{run_id}",
             attributes={"title": name, "source": source},
         )
         read = kept = trajectory_count = 0
