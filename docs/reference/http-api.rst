@@ -370,6 +370,8 @@ Training requests, jobs, the training start, samples and sample processing.
      - Request training
    * - `GET /reef/scenarios/{scenario}/jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
      - List jobs
+   * - `GET /reef/scenarios/{scenario}/jobs/{job_id} <http-api-training.rst#get-reef-scenarios-scenario-jobs-job-id>`__
+     - Read a job
    * - `GET /reef/scenarios/{scenario}/requests <http-api-training.rst#get-reef-scenarios-scenario-requests>`__
      - List training requests
    * - `POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel <http-api-training.rst#post-reef-scenarios-scenario-jobs-job-id-cancel>`__

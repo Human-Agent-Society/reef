@@ -49,6 +49,7 @@ from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.data.worker import DataImport
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
+from reef.train.service.job_queue import job_json
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -518,5 +519,33 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
         assert (await client.post("/reef/scenarios/s/jobs/missing/cancel", headers=AUTH)).status == 404
         assert (await client.post("/reef/scenarios/nothing/jobs/job-1/cancel", headers=AUTH)).status == 404
         assert dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-t").state == "queued"
+
+    served(dispatcher, check)
+
+
+def test_a_client_reads_a_single_training_job_of_its_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
+    dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
+
+    async def check(client: TestClient) -> None:
+        for name in ("s", "t"):
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
+        response = await client.get("/reef/scenarios/s/jobs/job-1", headers=AUTH)
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        expected = job_json(dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-1"))
+        assert await response.json() == expected
+        for path, code in (
+            ("/reef/scenarios/nothing/jobs/job-1", "scenario_not_found"),
+            ("/reef/scenarios/s/jobs/missing", "not_found"),
+            ("/reef/scenarios/s/jobs/job-t", "not_found"),
+        ):
+            missing = await client.get(path, headers=AUTH)
+            assert missing.status == 404, path
+            body = await missing.json()
+            assert body["error"]["code"] == code
+            assert body["error"]["retryable"] is False
+            assert body["request_id"]
 
     served(dispatcher, check)

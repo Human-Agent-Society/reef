@@ -23,6 +23,7 @@ from reef.control.operations.collections import (
     delete_collection,
     hold_set,
     list_collections,
+    list_holders,
     list_holds,
     read_collection,
     release_set,
@@ -50,7 +51,6 @@ from reef.control.operations.data_sets import (
     deleted_listing,
     purge_item,
     read_stored_set,
-    read_stored_sets,
     restore_items,
     set_listing,
     update_stored_set,
@@ -359,18 +359,19 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
             body = await read_object(request)
             made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
             return web.json_response(made, status=201 if created else 200)
-        source_key, names = request.query.get("source_key") or None, request.query.getall("name", [])
-        if source_key or names:
-            found = await asyncio.to_thread(read_stored_sets, data, owner, kind, source_key=source_key, names=names)
-            return web.json_response(found)
+        if "before" in request.query or "before_name" in request.query:
+            raise web.HTTPBadRequest(
+                text="the set listing is in name order: give the next_name of a page as after_name"
+            )
         listing = await asyncio.to_thread(
             set_listing,
             data,
             owner,
             kind=kind,
             scenario=request.query.get("scenario") or None,
-            before=query_int(request, "before", 0) or None,
-            before_name=request.query.get("before_name") or None,
+            names=request.query.getall("name", []),
+            source_key=request.query.get("source_key") or None,
+            after_name=request.query.get("after_name") or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
         return web.json_response(listing)
@@ -477,8 +478,9 @@ def register_collection_routes(app: web.Application, data: DataAccess) -> None:
 
 
 def register_hold_routes(app: web.Application, data: DataAccess) -> None:
-    """The routes of the benchmarks and trajectory sets that a scenario holds: list the holds, hold a set, and end a
-    hold."""
+    """The routes of the benchmarks, trajectory sets and collections that a scenario holds: list the holds, hold a
+    set or a collection, and end a hold. One more route lists the holds of one set or collection by all scenarios
+    of the owner."""
 
     async def holds(request: web.Request) -> web.Response:
         owner, scenario = request.match_info["owner"], request.match_info["scenario"]
@@ -486,7 +488,7 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         return web.json_response(await asyncio.to_thread(list_holds, data, owner, scenario, kind))
 
     async def hold(request: web.Request) -> web.Response:
-        """Hold one benchmark or trajectory set, or end its hold, by the method."""
+        """Hold one benchmark, trajectory set or collection, or end its hold, by the method."""
         names = (
             request.match_info["owner"],
             request.match_info["scenario"],
@@ -499,9 +501,15 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         split = request.query.get("split")
         return web.json_response(await asyncio.to_thread(release_set, data, *names, split))
 
+    async def set_holds(request: web.Request) -> web.Response:
+        """The holds of one set or collection by the scenarios of the owner, from the query ``kind`` and ``name``."""
+        kind, name = request.query.get("kind", ""), request.query.get("name", "")
+        return web.json_response(await asyncio.to_thread(list_holders, data, request.match_info["owner"], kind, name))
+
     add_public_route(app, "data.get_holds", holds)
     add_public_route(app, "data.put_hold", hold)
     add_public_route(app, "data.delete_hold", hold)
+    add_public_route(app, "data.get_set_holds", set_holds)
 
 
 __all__ = ["download_seconds", "register_data_routes"]

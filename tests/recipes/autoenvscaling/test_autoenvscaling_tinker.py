@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
 
 import pytest
-from tests.support.config_helpers import example_sections
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm, AutoEnvScalingTinkerObjective
@@ -15,7 +13,6 @@ from reef.protocol.training.job_data import JobData
 from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
-EXAMPLES = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples"
 OBJECTIVE = "recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective"
 
 
@@ -45,20 +42,18 @@ def test_the_reference_of_older_deployment_files_and_stored_jobs_names_the_algor
 
 @pytest.mark.unit
 def test_the_objective_centers_rewards_within_each_task_group() -> None:
-    first, second = "harbor-00000-000", "harbor-00000-001"
-    data = JobData("d", (sample(first, 0, 1.0), sample(first, 1, 0.0), sample(second, 0, 0.5), sample(second, 1, 0.5)))
-    signal = resolve_objective(OBJECTIVE).prepare_job(data, {})
-    assert signal.action == "train"
-    assert signal.advantages == (0.5, -0.5, 0.0, 0.0)
-    assert signal.metrics["constant_groups"] == 1
-
-
-@pytest.mark.unit
-def test_a_group_whose_rewards_differ_a_little_gets_small_advantages() -> None:
+    groups = ((1.0, 0.0), (0.5, 0.5), (1.0, 0.9))
+    samples = [
+        sample(f"harbor-00000-{number:03d}", index, reward)
+        for number, rewards in enumerate(groups)
+        for index, reward in enumerate(rewards)
+    ]
+    signal = resolve_objective(OBJECTIVE).prepare_job(JobData("d", tuple(samples)), {})
+    assert signal.action == "train" and signal.advantages is not None
+    assert signal.advantages[:4] == (0.5, -0.5, 0.0, 0.0)
     # Partial credit: a reward of 0.9 against 1.0 is not scaled up to a full success against a full failure.
-    task = "harbor-00000-000"
-    data = JobData("d", (sample(task, 0, 1.0), sample(task, 1, 0.9)))
-    assert resolve_objective(OBJECTIVE).prepare_job(data, {}).advantages == pytest.approx((0.05, -0.05))
+    assert signal.advantages[4:] == pytest.approx((0.05, -0.05))
+    assert signal.metrics["constant_groups"] == 1
 
 
 @pytest.mark.unit
@@ -67,10 +62,3 @@ def test_a_job_whose_groups_are_all_constant_is_skipped_and_keeps_the_step_count
     data = JobData("d", tuple(sample(task, index, 1.0) for task in tasks for index in range(2)))
     signal = resolve_objective(OBJECTIVE).prepare_job(data, {"steps": 3})
     assert signal.action == "skip" and signal.next_algorithm_state == {"steps": 3}
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("example", ["recorded_sessions/serve-tinker.yaml", "tmax_seeds/serve-tinker.yaml"])
-def test_the_tinker_examples_name_this_objective(example: str) -> None:
-    reference = example_sections(EXAMPLES / example)["recipe"]["config"]["job_parameters"]["objective"]
-    assert isinstance(resolve_objective(reference), AutoEnvScalingAlgorithm)

@@ -335,6 +335,45 @@ UTC. A job has:
          "train_from_artifact_id": "artifact-1", "created_at": "2025-12-29T09:20:00+00:00",
          "started_at": "2025-12-29T09:20:12+00:00", "ended_at": null, "experiment": null}]}
 
+Read a job
+----------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/jobs/{job_id}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Reads one training job of the scenario from the jobs queue.
+
+**Request:** no body.
+
+**Response:** 200 with one job object, as `List jobs`_ gives it, and ``Cache-Control: no-store``.
+
+**Errors:**
+
+.. container:: errors
+
+   404
+       An unknown scenario or job.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/coding/jobs/job-1 -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"id": "job-1", "state": "running", "attempt_count": 1, "checkpoints": [], "result": null, "error": null,
+       "parameters": {"objective": "sft"}, "sample_count": 128,
+       "sources": [{"kind": "set", "name": "tickets", "count": 128}], "sample_kind": "trajectory",
+       "request": {"id": "change-001", "text": "Train on the solved tickets", "parameters": {}},
+       "train_from_artifact_id": "artifact-1", "created_at": "2025-12-29T09:20:00+00:00",
+       "started_at": "2025-12-29T09:20:12+00:00", "ended_at": null, "experiment": null}
+
 List training requests
 ----------------------
 

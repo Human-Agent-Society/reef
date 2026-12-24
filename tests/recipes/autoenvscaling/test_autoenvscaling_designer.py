@@ -232,11 +232,15 @@ def test_a_repository_snapshot_starts_no_gc_that_could_prune_it_while_it_is_copi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "gitconfig"
-    config.write_text("[gc]\n\tauto = 1\n\tautoDetach = false\n")
+    # Both kinds of upkeep are due at once: the gc, and the maintenance task that packs loose objects.
+    config.write_text(
+        '[gc]\n\tauto = 1\n\tautoDetach = false\n[maintenance "loose-objects"]\n\tenabled = true\n\tauto = 1\n'
+    )
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     (tmp_path / "origin").mkdir()
-    for index in range(1000):
-        (tmp_path / "origin" / f"{index}.txt").write_text(str(index))
+    # Git counts its loose objects by those of the directory objects/17, where it stores each of these texts.
+    for number in (32, 119, 334, 782, 907, 922, 1113, 1173):
+        (tmp_path / "origin" / f"{number}.txt").write_text(str(number))
     for command in (
         ["init", "-q"],
         ["add", "-A"],
@@ -250,6 +254,7 @@ def test_a_repository_snapshot_starts_no_gc_that_could_prune_it_while_it_is_copi
         "r", "sessions", Repository(url=f"file://{tmp_path / 'origin'}", commit=commit, path="/app")
     )
     snapshot = repository_snapshot(source, tmp_path / "cache")
+    assert len(list((snapshot / ".git" / "objects" / "17").iterdir())) >= 8, "too few objects for a gc"
     assert not list((snapshot / ".git" / "objects" / "pack").glob("*.pack"))
 
 

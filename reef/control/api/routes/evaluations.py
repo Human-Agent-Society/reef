@@ -229,8 +229,15 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         timed_out = changes.pop("timed_out", False)
         if not isinstance(timed_out, bool):
             raise ValueError("timed_out is true or false")
+        expected_attempts = changes.pop("expected_attempts", None)
         stored = await asyncio.to_thread(
-            evaluations.run_again, request.match_info["scenario"], evaluation_id, "retry", changes, timed_out=timed_out
+            evaluations.run_again,
+            request.match_info["scenario"],
+            evaluation_id,
+            "retry",
+            changes,
+            expected_attempts=expected_attempts,
+            timed_out=timed_out,
         )
         if stored is None:
             raise web.HTTPNotFound(text=f"no evaluation {evaluation_id!r}")

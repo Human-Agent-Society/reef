@@ -2,7 +2,8 @@
 (``ScenarioHold``, RFC #1420), with their checks.
 
 A benchmark is a set of task items, and a trajectory set is a set of trajectory items (``HOLD_ITEM_KINDS``). An item
-lists its sets in its metadata (``SET_KEYS``).
+lists its sets in its metadata (``SET_KEYS``). A scenario can also hold a collection of benchmarks (``HOLD_KINDS``,
+RFC #2658): it then holds each benchmark that the collection has, now and after a change to the collection.
 """
 
 from __future__ import annotations
@@ -30,6 +31,11 @@ class SetNotFoundError(MissingResourceError):
 #: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a
 #: trajectory set is a set of trajectories.
 HOLD_ITEM_KINDS: Mapping[str, ItemKind] = {"benchmark": "task", "trajectory_set": "trajectory"}
+
+
+#: The kinds of holds of a scenario: a set of ``HOLD_ITEM_KINDS``, or a collection, which holds each benchmark that
+#: it has (``collection_benchmarks``) for as long as it has the benchmark.
+HOLD_KINDS: tuple[str, ...] = (*HOLD_ITEM_KINDS, "collection")
 
 
 #: The metadata key of an item that lists the sets of each kind that the item is in (``check_set_names``): the
@@ -120,6 +126,68 @@ class StoredSet:
         }
 
 
+@dataclass(frozen=True)
+class ListedSet:
+    """One set of the set listing (``DataStore.sets``): a set that has an item, or a stored set, or both.
+
+    Values: ``kind`` is a key of ``HOLD_ITEM_KINDS`` and ``name`` a non-empty string, the set's name. ``item_count`` is
+    a non-negative int, the number of the set's items that the listing counts. When it is at least 1,
+    ``first_sequence`` and ``last_sequence`` are the smallest and the largest sequence of these items, positive ints
+    with ``first_sequence <= last_sequence``, and ``metadata`` is the metadata of the item at ``first_sequence``. When
+    it is 0, the three are None, and ``stored`` is not None: only a stored set can have no item. ``stored`` is the
+    set's ``StoredSet``, of the same kind and name, or None for a set that only the metadata of its items names.
+
+    Purpose: ``DataStore.sets`` returns it, and the set listing route gives it to a client, so that a client sees
+    each set of a kind in one listing, also a stored set without an item.
+    """
+
+    kind: str
+    name: str
+    item_count: int
+    first_sequence: int | None
+    last_sequence: int | None
+    metadata: Mapping[str, Any] | None
+    stored: StoredSet | None
+
+    def __post_init__(self) -> None:
+        check_set_key(self.kind, self.name, None)
+        if not isinstance(self.name, str):
+            raise ValueError("a set's name is a non-empty string")
+        if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
+            raise ValueError("a listed set's item_count is a non-negative int")
+        if self.stored is not None and (self.stored.kind, self.stored.name) != (self.kind, self.name):
+            raise ValueError("a listed set and its stored set have one kind and one name")
+        if self.item_count == 0:
+            if (self.first_sequence, self.last_sequence, self.metadata) != (None, None, None):
+                raise ValueError("a listed set without an item has no sequences and no metadata")
+            if self.stored is None:
+                raise ValueError("a listed set without an item is a stored set")
+            return
+        first, last = self.first_sequence, self.last_sequence
+        if any(isinstance(number, bool) or not isinstance(number, int) or number < 1 for number in (first, last)):
+            raise ValueError("a listed set's first_sequence and last_sequence are positive ints")
+        if not isinstance(first, int) or not isinstance(last, int) or first > last:
+            raise ValueError("a listed set's first_sequence is at most its last_sequence")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("a listed set with items has the metadata of its first item")
+
+    def to_json(self) -> dict[str, Any]:
+        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at}``.
+        The last three are those of ``stored``, or null without it."""
+        stored = self.stored
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "item_count": self.item_count,
+            "first_sequence": self.first_sequence,
+            "last_sequence": self.last_sequence,
+            "metadata": None if self.metadata is None else dict(self.metadata),
+            "source_key": None if stored is None else stored.source_key,
+            "attributes": None if stored is None else dict(stored.attributes),
+            "created_at": None if stored is None else stored.created_at,
+        }
+
+
 def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
     """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
     None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""
@@ -139,19 +207,26 @@ def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None
 
 @dataclass(frozen=True)
 class ScenarioHold:
-    """A scenario's hold of one set of items (RFC #1420).
+    """A scenario's hold of one set of items (RFC #1420) or of one collection (RFC #2658).
 
-    Values: ``scenario`` and ``name`` are non-empty strings. ``kind`` is ``benchmark`` or ``trajectory_set``
-    (``HOLD_ITEM_KINDS``): ``name`` is then a benchmark, the task items of the owner whose ``benchmarks`` metadata
-    has it, or a trajectory set, the trajectory items whose ``trajectory_sets`` metadata has it. ``split`` is
-    ``train`` or ``eval``, and ``train`` for a trajectory set: a trajectory always trains. A scenario can hold one
-    benchmark in both splits, as two holds. ``item_count`` is a
-    non-negative int, the number of items of the set when the value was made. The scenario uses each of those items
-    in ``split`` through the set (``ItemUse.held_set``); the membership is live, so an item that joins the set
-    later is used too.
+    Values: ``scenario`` and ``name`` are non-empty strings. ``kind`` is one of ``HOLD_KINDS``. For ``benchmark``,
+    ``name`` is a benchmark, the task items of the owner whose ``benchmarks`` metadata has it. For
+    ``trajectory_set``, it is a trajectory set, the trajectory items whose ``trajectory_sets`` metadata has it. For
+    ``collection``, it is a collection of the owner, and the hold holds each benchmark of the collection
+    (``collection_benchmarks``) in ``split``. ``split`` is ``train`` or ``eval``, and ``train`` for a trajectory set: a
+    trajectory always trains. A scenario can hold one benchmark or collection in both splits, as two holds.
+    ``item_count`` is a non-negative int, the number of items of the set when the value was made; for a collection,
+    the number of distinct task items of its benchmarks. The scenario uses each of those items in ``split`` through
+    their benchmark or trajectory set (``ItemUse.held_set``). The membership is live: an item that joins the set
+    later is used too, and so is a benchmark that joins the collection later.
 
-    Purpose: ``ScenarioHolds.hold`` and ``ScenarioHolds.of_scenario`` return it, and the routes of a scenario's benchmarks and
-    trajectory sets give it to a client.
+    ``via`` is None or a non-empty string. It is None exactly when the value is a direct hold: a row of the scenario's
+    holds. Otherwise ``kind`` is ``benchmark``, and ``via`` is a collection that the scenario holds in ``split`` and
+    that has the benchmark ``name`` (``collection_benchmarks``): the hold that gives the scenario the benchmark.
+
+    Purpose: ``ScenarioHolds.hold``, ``ScenarioHolds.of_scenario`` and ``ScenarioHolds.holds_of_set`` return it, and
+    the routes of a scenario's benchmarks, trajectory sets and collections and of the holds of a set give it to a
+    client.
     """
 
     scenario: str
@@ -159,11 +234,16 @@ class ScenarioHold:
     name: str
     split: str
     item_count: int
+    via: str | None = None
 
     def __post_init__(self) -> None:
         check_hold(self.scenario, self.kind, self.name, self.split)
         if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
             raise ValueError("a hold's item_count is a non-negative int")
+        if self.via is not None and (not isinstance(self.via, str) or not self.via):
+            raise ValueError("a hold's via is None or a non-empty string")
+        if self.via is not None and self.kind != "benchmark":
+            raise ValueError("only a benchmark hold has a via collection")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -172,17 +252,25 @@ class ScenarioHold:
             "name": self.name,
             "split": self.split,
             "item_count": self.item_count,
+            "via": self.via,
         }
 
 
+def check_held(kind: object, name: object) -> None:
+    """Raise ``ValueError`` unless ``kind`` is one of ``HOLD_KINDS`` and ``name`` is a non-empty string: the set or
+    collection that a hold can name."""
+    if kind not in HOLD_KINDS:
+        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_KINDS)}")
+    if not isinstance(name, str) or not name:
+        raise ValueError("a hold's name is a non-empty string")
+
+
 def check_hold(scenario: object, kind: object, name: object, split: object = "train") -> None:
-    """Raise ``ValueError`` unless the arguments name a hold by a scenario of the set ``name`` of ``kind`` in
-    ``split``: a benchmark in ``train`` or ``eval``, or a trajectory set in ``train``."""
-    if kind not in HOLD_ITEM_KINDS:
-        raise ValueError(f"a hold's kind is one of {', '.join(HOLD_ITEM_KINDS)}")
-    for label, value in (("scenario", scenario), ("name", name)):
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"a hold's {label} is a non-empty string")
+    """Raise ``ValueError`` unless the arguments name a hold by a scenario of the set or collection ``name`` of
+    ``kind`` in ``split``: a benchmark or a collection in ``train`` or ``eval``, or a trajectory set in ``train``."""
+    check_held(kind, name)
+    if not isinstance(scenario, str) or not scenario:
+        raise ValueError("a hold's scenario is a non-empty string")
     if split not in SPLIT_NAMES:
         raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
     if kind == "trajectory_set" and split != "train":
@@ -196,20 +284,26 @@ def in_set(metadata: Mapping[str, Any], set_kind: str, name: str) -> bool:
 
 
 class ScenarioHolds(ABC):
-    """The holds of sets by the scenarios of the owners of one data store (``DataStore.holds``).
+    """The holds of sets and collections by the scenarios of the owners of one data store (``DataStore.holds``).
 
     A hold writes no item. An invalid owner, scenario, kind, name or split is a ``ValueError`` (``check_hold``).
+
+    The benchmarks that a scenario holds in a split are the union of its benchmark holds in the split and of the
+    benchmarks of its collection holds in the split (``collection_benchmarks``). The scenario uses each task of each
+    of these benchmarks once through the benchmark, so a benchmark that a scenario holds in two ways gives one use.
+    A write of a collection changes the uses of the scenarios that hold it (``TaskCollectionStore.write``).
     """
 
     @abstractmethod
     def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
-        """Make ``scenario`` hold the set ``name`` of ``kind`` in ``split``, and return the hold. A scenario can hold
-        one benchmark in both splits: the two holds are apart, and a hold that exists stays as it is."""
+        """Make ``scenario`` hold the set or collection ``name`` of ``kind`` in ``split``, and return the hold. A
+        scenario can hold one benchmark or collection in both splits: the two holds are apart, and a hold that
+        exists stays as it is. ``CollectionNotFoundError`` for a collection that the owner does not store."""
 
     @abstractmethod
     def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
-        """End the hold in ``split`` and its uses, and return True; return False when the scenario does not hold the
-        set in that split."""
+        """End the hold in ``split`` and the uses that no other hold of the scenario gives, and return True; return
+        False when the scenario does not hold the set or collection in that split."""
 
     @abstractmethod
     def of_scenario(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
@@ -217,8 +311,20 @@ class ScenarioHolds(ABC):
 
     @abstractmethod
     def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
-        """The scenarios that hold one of the sets ``names`` of ``kind``, in name order. A write that changes the
-        items of a set wakes them."""
+        """The scenarios that hold one of the sets or collections ``names`` of ``kind``, in name order. For
+        ``benchmark``, a scenario also holds each benchmark of the collections that it holds. A write that changes
+        the items of a set wakes them."""
+
+    @abstractmethod
+    def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
+        """The holds of the set or collection ``name`` of ``kind`` by the scenarios of ``owner``, in the order of
+        their scenarios, splits and ``via``, a direct hold first.
+
+        Each direct hold of ``name`` gives one value with ``via`` None. For ``benchmark``, each hold of a collection
+        that has the benchmark (``collection_benchmarks``) gives one more value, with the held collection as
+        ``via``. A collection that has the benchmark through a collection under it counts too. A set or collection
+        that no scenario holds, or that ``owner`` does not have, gives no value. ``item_count`` counts the items of
+        ``name``. A ``ValueError`` for an invalid owner, kind or name (``check_held``)."""
 
 
 class StoredSets(ABC):

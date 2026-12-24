@@ -65,8 +65,8 @@ SANDBOX_CREATE_ARGUMENTS = frozenset({"template", "timeout", "api_key", "metadat
 #: The metadata key of a sandbox that holds the idempotency key of its create call. A create call whose outcome E2B
 #: does not know finds its sandbox by this key.
 CREATE_KEY_LABEL = "reef_create_key"
-#: Retry parameters when ``Sandbox.create`` is refused for capacity (HTTP 429 or 503), or while an earlier call with
-#: the same idempotency key still runs (HTTP 409).
+#: Retry parameters when ``Sandbox.create`` is refused for capacity (HTTP 429 or 503), while an earlier call with
+#: the same idempotency key still runs (HTTP 409), or after a timeout or connection drop.
 CREATE_CAPACITY_FIRST_PAUSE_S = 1.0
 CREATE_CAPACITY_MAX_PAUSE_S = 16.0
 CREATE_CAPACITY_WAIT_S = 60.0
@@ -80,18 +80,25 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
     makes at most one sandbox for all the calls. ``request_timeout_s`` is the time in seconds that one request may take;
     with None, a create call gets the rest of the capacity window (:data:`CREATE_CAPACITY_WAIT_S`).
 
-    A refusal for want of capacity (HTTP 429 or 503), or an answer that an earlier call with the key still runs (HTTP
-    409), is sent again after a growing pause until the window ends. When E2B answers that the outcome of an earlier
-    call with the key is unknown (HTTP 422), or still answers 409 at the end of the window, the running sandbox with
-    the key in its metadata is the result.
+    The call is sent again after a growing pause until the window ends on a capacity refusal (HTTP 429 or 503), an
+    in-progress idempotency key (HTTP 409), a timeout, or a connection drop (``TimeoutException``, ``TimeoutError``,
+    ``ConnectionError``, or ``httpx.TransportError``).
+
+    After a timeout, connection drop, or HTTP 409 or 422, an earlier call may have created the sandbox. When the
+    window ends, Reef lists running sandboxes with :data:`CREATE_KEY_LABEL` equal to ``idempotency_key`` and connects
+    to the first one. It runs this check immediately on HTTP 422, or on another non-400 HTTP error after an uncertain
+    outcome. This check also runs when a later retry returns HTTP 429 or 503.
 
     Raises:
-        SandboxCapacityError: E2B still refused the sandbox for want of capacity at the end of the window.
+        SandboxCapacityError: The last error was a capacity refusal (HTTP 429 or 503) at the end of the window, and
+            no running sandbox matched the key when recovery ran.
         SandboxRequestError: E2B answered that the request is bad (HTTP 400).
-        SandboxCreateError: E2B gave no outcome of an earlier call (HTTP 409 or 422) and has no running sandbox with
-            the key, or answered another HTTP error status. ``status`` is that status.
+        SandboxCreateError: E2B answered a non-400 HTTP error status. For HTTP 409, HTTP 422, or another non-400
+            status after an uncertain outcome, this is raised only when recovery finds no running sandbox matching the
+            key. ``status`` is that status.
 
-    The other errors of the SDK, such as an authentication error or a request timeout, are not changed.
+    If recovery finds no running sandbox after a timeout or connection drop, that last error is raised unchanged.
+    Other SDK errors, such as authentication errors, are raised unchanged without retrying.
     """
     from e2b import (
         ApiParams,
@@ -101,11 +108,14 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
         SandboxQuery,
         SandboxState,
         ServiceBusyException,
+        TimeoutException,
     )
+    from httpx import TransportError
 
     deadline = time.monotonic() + CREATE_CAPACITY_WAIT_S
     pause_s = CREATE_CAPACITY_FIRST_PAUSE_S
     last_refusal: Exception | None = None
+    uncertain_outcome = False
     while True:
         remaining_s = deadline - time.monotonic()
         if remaining_s <= 0:
@@ -115,6 +125,9 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
             return Sandbox.create(**create_arguments, request_timeout=call_request_timeout_s)
         except (RateLimitException, ServiceBusyException) as exc:
             last_refusal = exc
+        except (TimeoutException, TimeoutError, ConnectionError, TransportError) as exc:
+            last_refusal = exc
+            uncertain_outcome = True
         except SandboxException as exc:
             # The SDK keeps the HTTP status of the service's answer; an error without one is the SDK's own.
             if exc.status_code is None:
@@ -122,8 +135,14 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
             if exc.status_code == 400:
                 raise SandboxRequestError(f"E2B refused the sandbox's request: {exc}") from exc
             if exc.status_code not in (409, 422):
-                raise SandboxCreateError(f"the E2B create call failed: {exc}", exc.status_code) from exc
+                create_error = SandboxCreateError(f"the E2B create call failed: {exc}", exc.status_code)
+                create_error.__cause__ = exc
+                if not uncertain_outcome:
+                    raise create_error from exc
+                last_refusal = create_error
+                break
             last_refusal = exc
+            uncertain_outcome = True
             if exc.status_code == 422:
                 break
         remaining_s = deadline - time.monotonic()
@@ -131,7 +150,7 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
         logger.info("E2B sandbox create waits %.2f s and sends the call again: %s", wait_s, last_refusal)
         time.sleep(wait_s)
         pause_s = min(pause_s * 2, CREATE_CAPACITY_MAX_PAUSE_S)
-    if not isinstance(last_refusal, SandboxException) or last_refusal.status_code not in (409, 422):
+    if not uncertain_outcome:
         raise SandboxCapacityError(
             f"E2B had no capacity for the sandbox after waiting {CREATE_CAPACITY_WAIT_S:g} s: {last_refusal}"
         ) from last_refusal
@@ -145,9 +164,17 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
     )
     sandboxes = Sandbox.list(query=query, **api_options).next_items()
     if not sandboxes:
-        raise SandboxCreateError(
-            f"E2B gave no outcome of the create call, and has no running sandbox of the call: {last_refusal}",
-            last_refusal.status_code,
+        if isinstance(last_refusal, SandboxCreateError):
+            raise last_refusal
+        if isinstance(last_refusal, SandboxException) and last_refusal.status_code in (409, 422):
+            raise SandboxCreateError(
+                f"E2B gave no outcome of the create call, and has no running sandbox of the call: {last_refusal}",
+                last_refusal.status_code,
+            ) from last_refusal
+        if last_refusal is not None and not isinstance(last_refusal, (RateLimitException, ServiceBusyException)):
+            raise last_refusal
+        raise SandboxCapacityError(
+            f"E2B had no capacity for the sandbox after waiting {CREATE_CAPACITY_WAIT_S:g} s: {last_refusal}"
         ) from last_refusal
     logger.info("E2B gave no outcome of the create call; using its running sandbox %s", sandboxes[0].sandbox_id)
     return Sandbox.connect(sandboxes[0].sandbox_id, timeout=create_arguments["timeout"], **api_options)
