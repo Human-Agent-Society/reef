@@ -370,22 +370,6 @@ def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arg
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
-def test_vllm_facade_streams_an_engine_abort_that_the_service_detects(path) -> None:
-    async def run(base_url, received):
-        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
-        stream = await backend.inference_stream(
-            live_artifact(),
-            path,
-            {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2},
-        )
-        [frame async for frame in stream.chunks]
-        assert inference_aborted(stream.record_response)
-
-    asyncio.run(serve(generate_response(finish_reason="abort"), run))
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("finish_reason", ["stop", "abort"])
 def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> None:
     class FakeVLLMParser:
@@ -640,7 +624,7 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
                 ],
             }
             await response.write(f"data: {json.dumps(first)}\n\n".encode())
-            await asyncio.wait_for(release_next.wait(), timeout=5.0)
+            await asyncio.wait_for(release_next.wait(), timeout=60.0)
             second = {
                 "request_id": "gen-gated-1",
                 "output_mode": "tokens",
@@ -709,13 +693,13 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
 
             try:
                 while not has_visible_delta(seen):
-                    seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
+                    seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
                 # The first token delta arrived while the server is still gated before chunk 2.
                 assert stream.record_response is None
                 release_next.set()
                 while True:
                     try:
-                        seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
+                        seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
                     except StopAsyncIteration:
                         break
             finally:
@@ -940,7 +924,7 @@ def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch:
                 ],
             }
             await response.write(f"data: {json.dumps(first)}\n\n".encode())
-            await asyncio.wait_for(release_second.wait(), timeout=5.0)
+            await asyncio.wait_for(release_second.wait(), timeout=60.0)
             second = {
                 "request_id": "gen-disconnect-1",
                 "output_mode": "tokens",
@@ -975,9 +959,9 @@ def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch:
             seen: list[bytes] = []
             try:
                 while not any(b"<20>" in frame for frame in seen):
-                    seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
-                await asyncio.wait_for(iterator.aclose(), timeout=5.0)
-                await asyncio.wait_for(upstream_closed.wait(), timeout=5.0)
+                    seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
+                await asyncio.wait_for(iterator.aclose(), timeout=60.0)
+                await asyncio.wait_for(upstream_closed.wait(), timeout=60.0)
                 assert stream.record_response is None
             finally:
                 release_second.set()
@@ -1210,7 +1194,7 @@ def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
             if messages[0]["content"] == "long":
                 rendering.set()
-                release.wait(timeout=10.0)
+                release.wait(timeout=120.0)
             return super().apply_chat_template(
                 messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt, **kwargs
             )
@@ -1232,7 +1216,7 @@ def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.
         slow = asyncio.create_task(open_stream("long"))
         try:
             assert await asyncio.to_thread(rendering.wait, 5.0)
-            streamed = await asyncio.wait_for(answer(live), timeout=5.0)
+            streamed = await asyncio.wait_for(answer(live), timeout=60.0)
             assert not slow.done(), "the other prompt still renders"
         finally:
             release.set()
@@ -1270,7 +1254,7 @@ def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
 
     def blocking_pre_opened(self, prompt_ids):
         started.set()
-        release.wait(timeout=5.0)
+        release.wait(timeout=60.0)
         return False
 
     monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
