@@ -62,7 +62,7 @@ Config overrides:
     reef serve --provider openai
     reef serve --inference.backend sglang
     reef serve --inference.upstream-url http://localhost:8000
-    reef serve -c path/to/local-sglang.yaml --reef.port 9000
+    reef serve -c path/to/serve-sglang.yaml --reef.port 9000
     reef serve -c stack.yaml --training.options.save /tmp/ckpt
 """
 

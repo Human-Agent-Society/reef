@@ -3,9 +3,7 @@
 SPADE is self play for task generation: one policy writes Harbor tasks as the Environment Designer and learns in them
 as the Reasoning Agent. The recipe follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive
 synthetic executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). SPADE
-is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
-[#482](https://github.com/Human-Agent-Society/reef/issues/482) and
-[#498](https://github.com/Human-Agent-Society/reef/issues/498)).
+is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
 
 - **You will:** train `Qwen/Qwen3-8B` on Tinker on shell tasks that the model writes for itself, one generation after
   the other.

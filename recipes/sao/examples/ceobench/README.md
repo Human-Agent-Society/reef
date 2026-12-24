@@ -28,17 +28,26 @@ export ANTHROPIC_API_KEY="<your Anthropic key>"
 CEOBENCH_SEED=42 CEOBENCH_DAYS=500 ./run.sh
 ```
 
-`run.sh` writes a new token to `$RUN_DIR/token` and starts the stack with `docker compose up --wait`. It then runs
-`run.py` in a temporary `uv` environment with `reef-eval[harbor]` and this harness. The rollout row goes to
-`work/lab`, and the trial's run directory to the trial's `agent/ceobench/`.
+`run.sh` writes a new token to `$RUN_DIR/token` and starts the stack with `docker compose up --wait`. It starts the
+[recipe directory](../../recipe/recipe.yml) with `reef recipe run` on the rollout's scenario, with
+[`config.json`](config.json). It then runs `run.py` in a temporary `uv` environment with `reef-eval[harbor]` and this
+harness. The rollout row goes to `work/lab`, and the trial's run directory to the trial's `agent/ceobench/`.
 
 `run.sh` reads these variables:
 
 - `REEF_IMAGE`: the stack image (default `reef`).
 - `MODEL_DIR`: the models (default `~/models`).
-- `RUN_DIR`: the run's state (default `./work`).
+- `RUN_DIR`: the run's state (default `./work`). The stack mounts it at the same path as on the host.
+- `REEF_SERVICE_URL`: the address of Reef for this host and for the containers of the recipe's rounds (default
+  `http://<the first address of the host>:28900`).
 - `REEF_GPU_0..5`: the six devices of the stack. Four are actor GPUs at TP4, with the critic on the same GPUs. Two
   hold the serving engine.
+
+Reef runs each round of the recipe in a container of the host's Docker. So the stack's image, `reef-ceobench`, adds the
+`docker` command to the `reef` image (`stack/Dockerfile`), and the stack mounts the Docker socket.
+
+> **Warning:** The Docker socket gives every process of the stack full control of the host's Docker. Run nothing in the
+> stack that you do not trust.
 
 The policy is `Qwen3.6-27B`, trained through Megatron Bridge LoRA. The base stays frozen in the actor and in the SAO
 critic. The adapters and the critic's value head train, and the serving engine serves the published adapter.
@@ -46,8 +55,9 @@ critic. The adapters and the critic's value head train, and the serving engine s
 Turns longer than `CEOBENCH_TRAIN_MAX_TOKENS` (24k tokens) are served and recorded, but do not train. 24k is the largest
 step that fits beside the two resident bases; the header of `serve.yaml` gives the budget.
 
-After the rollout, `run.py` waits until the scenario's training snapshots stop growing for fifteen quiet minutes.
-This is longer than one step, so the adapter on disk is the one that the rollout ended with. List the versions:
+After the rollout, `run.py` waits until no new trained version served for fifteen minutes. This is longer than one step
+and the round that proposes its version, so the adapter on disk is the one that the rollout ended with. List the
+versions:
 
 ```bash
 curl -sS -H "Authorization: Bearer $(cat work/token)" \
@@ -58,14 +68,15 @@ curl -sS -H "Authorization: Bearer $(cat work/token)" \
 
 Each replicate is an independent run from the base model, with one stack. Between replicates, run
 `docker compose down` or use a fresh `RUN_DIR`. A Slime deployment trains one scenario for its lifetime: a second
-seed on the same stack would start from the first seed's adapter.
+seed on the same stack would start from the first seed's adapter. A second `./run.sh` on a running stack goes on with
+the recipe run of the first.
 
 ### Start the critic warm
 
 The value model does not have to start cold. To reuse an earlier critic:
 
 1. Copy its `checkpoints/megatron-critic/iter_N` and `latest_checkpointed_iteration.txt` into `$RUN_DIR/critic-init`.
-2. Uncomment `critic-init: /var/lib/reef/critic-init` under `training.options` in `serve.yaml`.
+2. Uncomment `critic-init: ${RUN_DIR}/critic-init` under `training.options` in `serve.yaml`.
 
 Both the weights and the optimizer load at the first start. The critic then trains alone for two commits before the
 actor's first update (`num-critic-only-steps`). When `critic-init` is set, an empty directory fails startup. For a
@@ -174,11 +185,13 @@ score_N    = clip(credit_N, +-C) / max(median |credit| so far, F), capped at +-3
   Turns that only read are recorded but do not train. Turns over `CEOBENCH_TRAIN_MAX_TOKENS` (24k, the trainer's
   window) do not train either.
 
-The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, the reports of one training
-job, 8. Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
-until every filled job has committed a snapshot. So a policy trained on every week reported so far plays each week.
+The game is paced to the trainer through `CEOBENCH_PACE_BATCH`, the reports of one training job, 8 (`job_samples` of
+`config.json`). Before each model call, the harness reports the weeks whose credit window has closed. Then it waits
+until the version of every filled job serves: the round after the job proposes it. So a policy trained on every week
+reported so far plays each week.
 
-- A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20 minutes) is forgiven.
+- A wait longer than `CEOBENCH_PACE_TIMEOUT_S` (20 minutes) is forgiven. The turns of a job that failed do not train
+  again.
 - `CEOBENCH_REPORTS=0` turns reporting and pacing off, which gives the untrained baseline.
 
 ### The patch to CEO-Bench
@@ -315,10 +328,11 @@ harness/               the benchmark's bash agent (imports reef_client, not reef
   report.py              the reward, from weeks and valuation to scaled scores, posting, and the pacer
   values.py              the JSON value type that the harness modules share
 serve.yaml             Reef + Ray + Slime/Megatron + SGLang, Qwen3.6-27B through LoRA, critic on the actor GPUs
-recipe.yaml            the training settings of the sao algorithm, which run.sh uses
-docker-compose.yaml    the stack in the reef image with host networking and six GPUs
+config.json            the config of the recipe run: the batch, the staleness bound and the Slime options of each job
+docker-compose.yaml    the stack with host networking, six GPUs and the host's Docker
+stack/Dockerfile       the image of the stack: the reef image with the docker command
 run.py                 one rollout, trained while it is played
-run.sh                 brings the stack up, starts the training, and runs run.py through reef-eval
+run.sh                 brings the stack up, starts the recipe run, and runs run.py through reef-eval
 pyproject.toml         makes the harness importable
 results/               the untrained baseline and the trained rollout (weeks.csv, holds.csv, manifest.json)
 ```

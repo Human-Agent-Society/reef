@@ -136,7 +136,8 @@ directory on disk (`CLI <cli.rst>`__):
 
    400
        An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
-       ``recipe.yml``. The deployment does not have the recipe's ``target`` component.
+       ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
+       ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
        ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
        deployment, then start again.

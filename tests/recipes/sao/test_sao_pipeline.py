@@ -1,7 +1,7 @@
-"""SAO's recipe files on Reef: the recipe that each one makes, and a full accept -> train -> commit loop against a
+"""The built-in SAO classes of Reef: the recipe that they make, and a full accept -> train -> commit loop against a
 stub training component.
 
-A recipe file of SAO names the generic weight recipe, the built-in ``sao`` algorithm and the samples class
+The recipe is the generic weight recipe with the built-in ``sao`` algorithm and the samples class
 ``ScoredRolloutSamples``. Everything here is torch/ray free so it runs in the minimal CI gate. The samples class is
 covered by ``tests/samples/test_scored_rollout_samples.py``, and the Slime algorithm by the ``test_sao_*`` modules
 of ``tests/slime_backend/``.
@@ -9,16 +9,13 @@ of ``tests/slime_backend/``.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.component_trainers import advance_job
-from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
@@ -32,11 +29,9 @@ from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
-from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects
@@ -45,13 +40,10 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.deploy.scenario_cli import recipe_object
-from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
@@ -62,14 +54,12 @@ from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 
-EXAMPLES = Path(__file__).resolve().parents[3] / "recipes" / "sao" / "examples"
-
-#: The samples class that SAO's recipe files name in their ``pipeline`` section.
+#: The samples class of a scored rollout.
 SAMPLES_MODULE = "reef.plugins.samples:ScoredRolloutSamples"
 
 
 def sao_recipe(pipeline: Mapping[str, Any] | None = None, **sections: Any) -> WeightTrainingRecipe:
-    """The weight recipe that an SAO recipe file makes: the ``sao`` objective and ``ScoredRolloutSamples``, with the
+    """The weight recipe of SAO: the ``sao`` objective and ``ScoredRolloutSamples``, with the
     ``pipeline`` section's other stages and the other config ``sections``."""
     return load_recipe(
         WeightTrainingRecipe,
@@ -119,34 +109,6 @@ def _sao_inference(agent_record_id: str, *, artifact_id: str | None = "artifact-
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("example", "max_artifact_lag"),
-    [
-        ("ceobench/serve.yaml", 64),
-        ("imo_answerbench/serve.yaml", 18),
-        ("imo_answerbench/serve-30b.yaml", 18),
-        ("imo_answerbench/serve-30b-multi.yaml", 4),
-    ],
-)
-def test_example_recipe_file_names_the_sao_algorithm(example: str, max_artifact_lag: int) -> None:
-    deployment = EXAMPLES / example
-    with patch.dict(os.environ, {"SAO_BATCH": "128", "SAO_CKPT_DIR": "/tmp/sao", "REEF_TOKEN": "token"}):
-        settings = service_config_from_mapping(load_deployment(deployment))
-        recipe = DeploymentRecipes(settings, os.environ).load(recipe_object(recipe_file_of(deployment)))
-
-    assert type(recipe) is WeightTrainingRecipe
-    assert recipe.report_type is ScoredRolloutReport
-    stages = recipe.stages()
-    assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ScoredRolloutSamples, DistillJobData)
-    # The recipe file sets the staleness bound that control reads; the jobs do not carry it.
-    assert recipe.max_artifact_lag == max_artifact_lag
-    parameters = recipe.parameters_by_kind("slime")
-    assert set(parameters) == {"trajectory", "task"}
-    assert parameters["trajectory"]["objective"] == "sao"
-    assert parameters["trajectory"]["algorithm_options"] == {"length-adaptive-lambda": True, "lambda-alpha": "1.5"}
-
-
-@pytest.mark.unit
 def test_sao_recipe_defaults_are_reef_side_only() -> None:
     recipe = sao_recipe()
 
@@ -165,26 +127,6 @@ def test_sao_recipe_reads_reef_side_config() -> None:
 
     jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (2, 16)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("example", ["imo_answerbench/serve.yaml", "ceobench/serve.yaml"])
-def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
-    # The deployment file and its recipe file, recipe.yaml.
-    deployment = example_sections(EXAMPLES / example)
-    recipe = load_recipe(WeightTrainingRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
-    # One job is one optimizer step: the recipe file's job-samples is Slime's global batch size.
-    global_batch_size = deployment["recipe"]["jobs"]["job-samples"]
-    assert int(deployment["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"]) == global_batch_size
-
-    pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
-    assert pipeline.facts.job_samples == global_batch_size
-
-    classic = pipeline.classic_recipe
-    assert isinstance(classic.samples, ScoredRolloutSamples)
-    assert classic.samples.exclusive_sources, "every rollout owns its inference records"
-    assert isinstance(classic.jobs, DistillJobData)
-    assert pipeline.facts.buffer_size is not None and pipeline.facts.buffer_size >= global_batch_size
 
 
 @pytest.mark.unit

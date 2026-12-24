@@ -39,7 +39,7 @@ def tasks(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The directory with the task directories of ``PROBLEMS``, from the archive that the converter writes. The tests
     only read it."""
     directory = tmp_path_factory.mktemp("aime")
-    load("aime_tasks", AIME / "rounds" / "tasks.py").write_split("train", PROBLEMS, directory / "out")
+    load("aime_tasks", AIME / "tasks.py").write_split("train", PROBLEMS, directory / "out")
     with tarfile.open(directory / "out" / "train.tar.gz") as tar:
         tar.extractall(directory / "unpacked", filter="data")
     return directory / "unpacked"
@@ -118,7 +118,7 @@ print(json.dumps([
 ]))
 """
     read = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(AIME / "rounds"), str(RECIPE_SOURCE), str(tasks)],
+        [sys.executable, "-B", "-c", code, str(AIME), str(RECIPE_SOURCE), str(tasks)],
         capture_output=True,
         text=True,
     )
@@ -138,7 +138,7 @@ print(json.dumps([
 
 
 def test_the_loader_refuses_splits_whose_content_or_size_changed(monkeypatch: pytest.MonkeyPatch) -> None:
-    loader = load("aime_tasks", AIME / "rounds" / "tasks.py")
+    loader = load("aime_tasks", AIME / "tasks.py")
     rows = {
         "AI-MO/aimo-validation-aime": [{"problem": f"p{n}", "solution": "s", "answer": n} for n in range(90)],
         "MathArena/aime_2025": [{"problem": f"t{n}", "answer": n} for n in range(30)],

@@ -14,6 +14,8 @@ from a Reef checkout.
 
 ## What a recipe holds
 
+Every recipe has the same layout, however simple it is:
+
 ```text
 recipes/<name>/
   README.md             what the recipe trains, how to run it, its settings and its results
@@ -23,13 +25,16 @@ recipes/<name>/
       Dockerfile        the image of each round
     src/
       run.py            the script of each round
+    tests/              optional: a script that decides which candidate serves
+    report.schema.json  optional: what Reef requires of a report
   examples/<example>/
     serve.yaml          the deployment file, which reef serve reads
     config.json         optional: the config of the recipe's run
     run.sh              optional: starts Reef and the recipe, and runs the loop
 ```
 
-Some recipes put `serve.yaml` directly in `examples/`.
+A recipe with one small example puts the files of the example directly in `examples/`. `examples/` also holds the code
+that runs on the side of the agent, such as CORAL TTT's adapter: Reef uploads `recipe/` alone.
 
 A recipe is a [recipe directory](../docs/user-guide/recipes/recipe-directory.rst): a manifest, an image and a script,
 which Reef runs in rounds. It can also have `tests/`, a script that decides which candidate serves. Reefine has no
@@ -78,11 +83,11 @@ have the name of their algorithm: find them under [Algorithms](#algorithms).
 | [minimal](minimal/README.md) | Every task type; the template for a new recipe | Each round trains on the reported runs that pass your check. The next round serves the new version. | `sft` | [Slime and Tinker](minimal/examples/) |
 | [TTT-Discover](tttd/README.md) | Open-ended discovery | The scored attempts of one step form a grid of groups. One complete grid is one job. | `tttd` | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md); [Guidance-TTT](tttd/examples/guidance_ttt/README.md) on TriMul, where a guidance model trains and the executor stays frozen |
 | [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | A judge model scores each turn of a session from what follows it. Each judged turn is one sample. The agent sends no report. | `openclawrl` | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
-| [Meta-Harness](meta_harness/README.md) | Offline tasks with a known answer | In each iteration, a proposer model reads the whole search so far and writes one new harness tree, code included. The tree serves when its mean score on a benchmark is higher. | None: its script runs the search | No example: [how to run it](meta_harness/README.md#run-the-example) |
-| [GEPA](gepa/README.md) | Offline tasks with a known answer | In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on a benchmark is higher. | None: its script runs the search | [AIME](gepa/examples/aime/rounds/README.md) |
+| [Meta-Harness](meta_harness/README.md) | Offline tasks with a known answer | In each iteration, a proposer model reads the whole search so far and writes one new harness tree, code included. The tree serves when its mean score on a benchmark is higher. | None: its script runs the search | [pi](meta_harness/examples/pi/) |
+| [GEPA](gepa/README.md) | Offline tasks with a known answer | In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on a benchmark is higher. | None: its script runs the search | [AIME](gepa/examples/aime/README.md) |
 | [ACE](ace/README.md) | Online learning from usage | Each round learns from reported sessions, with or without a score, and writes short lessons into a playbook in the harness rules. | None: its script learns | [pi](ace/examples/) |
 | [ReasoningBank](reasoning_bank/README.md) | Online learning from usage | Each round labels the agent's finished runs by a score or a judge model, and writes memory items from them, served as skills. | None: its script learns | [pi](reasoning_bank/examples/) |
-| [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | No example: [how to connect a CORAL run](beta/coral/README.md#run-the-example) |
+| [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | [Your CORAL run](beta/coral/README.md#run-the-example) |
 | [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
 | [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | Seed tasks that pass the oracle and nop checks train. A coding agent can write variants of the tasks that are too easy or too hard. | `slime_dataset` on Slime, `group_mean_baseline` on Tinker | [TMax seeds](beta/autoenvscaling/examples/tmax_seeds/) |
 | [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
@@ -138,14 +143,14 @@ algorithm: its script makes the new harness.
 ## Start from a small example
 
 - [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe.
-- [`basic/`](basic/) is the smallest complete loop, with no recipe: one Harbor task (`harbor/`), a harness that
-  calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. No recipe
-  runs on its scenario, so Reef records the traffic and trains nothing. It has two deployment files:
-  - `external-provider.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
-  - `local-sglang.yaml`: a local SGLang engine, and no training.
+- [`basic/`](basic/) is the simplest recipe, with the smallest example. The recipe reads the reports and trains nothing.
+  The example has one Harbor task (`harbor/`), a harness that calls the model through Reef and reports the verifier's
+  reward (`harness/`), `run.py` and `run.sh`. It has two deployment files:
+  - `serve.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
+  - `serve-sglang.yaml`: a local SGLang engine, and no training.
 
 Copy a deployment file and adapt it. A flag overrides one key of the file, for example
-`reef serve -c recipes/basic/external-provider.yaml --reef.port 9000`
+`reef serve -c recipes/basic/examples/arithmetic/serve.yaml --reef.port 9000`
 ([The deployment file](../docs/reference/configuration.rst)).
 
 [`tests/recipes/sao/test_sao_configs.py`](../tests/recipes/sao/test_sao_configs.py) resolves every deployment file of

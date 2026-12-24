@@ -1,7 +1,6 @@
 """The Environment Designer: what the model is asked for a Harbor task, and how its reply becomes one.
 
-The prompt, the parse of the reply and the checks of the task are those of Reef's generator (``reef/samples/generator``).
-The files of ``prompts/`` hold the task contract, word for word.
+The files of ``prompts/`` hold the system prompt, the rules of a task and the form of the reply.
 """
 
 import fnmatch

@@ -10,8 +10,9 @@ A training algorithm, such as a loss on Slime or Tinker, belongs to its backend.
 
 ## A new recipe
 
-Copy `recipes/minimal/`. A cookbook recipe keeps its recipe directory in `recipe/`, which `reef recipe run` uploads.
-Its `README.md` and `examples/` are beside it, and Reef does not upload them:
+Copy `recipes/minimal/`. Every recipe has the layout below, complete, however simple its method is: a `README.md`, the
+recipe directory in `recipe/`, and `examples/` with at least one deployment file. `reef recipe run` uploads `recipe/`
+alone:
 
 ```text
 my_recipe/
@@ -24,10 +25,15 @@ my_recipe/
       run.py             the script of each round
     tests/               optional: decides which candidate serves
       run.py
-  examples/              deployment files, configs of runs, and clients
+  examples/              deployment files, configs of runs, and the code on the side of the agent: one directory for
+                         each example, or the files of the only example
   README.md              what the recipe trains and how to run it
 ```
 
+- Put nothing else beside these three. A script of a round imports only from `src/`, `reef_client` and the image, never
+  from `recipes` or `reef`. Code that no script or example uses does not belong here.
+- The README starts the directory that ships, with one `reef recipe run` command.
+- Each deployment file sets `reef.tokens`, `reef.recipe-sources` and `reef.recipe-api-url`.
 - `config` of `recipe.yml` declares each key that a script reads.
 - `permissions` lists the actions that the scripts may take, and the built-in objectives that they may train, such as
   `sft`.
@@ -113,8 +119,8 @@ files in `reef/`, each with the service that runs it.
 
 Most examples are a self-contained Harbor task and a Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).
-Copy `recipes/basic/` as a starting point: it is the minimal valid structure. The examples of a recipe or an
-algorithm live under `recipes/<directory>/examples/<example>/`.
+Copy `recipes/basic/` as a starting point: it has the smallest recipe and the
+smallest example. The examples of a recipe or an algorithm live under `recipes/<directory>/examples/<example>/`.
 
 ## Directory layout
 

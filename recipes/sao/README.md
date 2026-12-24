@@ -23,41 +23,32 @@ hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruc
 
 `run.py` solves three IMOAnswerBench problems in order, with six scored rollouts each. With a batch of one, each
 rollout makes one job and one snapshot. The first ten steps train only the critic. After each problem, `run.py`
-prints its reward and `trained: N/M rollouts committed`. The service log is `work/reef.log`.
+prints its reward and `trained: N/M steps served`. The service log is `work/reef.log`.
 
 - [SAO on IMOAnswerBench](examples/imo_answerbench/README.md) also has the paper-scale configurations.
 - [SAO on CEO-Bench](examples/ceobench/README.md) trains on long conversations.
 
 ### Run it on your own deployment
 
-The deployment needs Docker on the host of Reef for the rounds, and two keys to run recipes. The example's
-[`serve.yaml`](examples/imo_answerbench/serve.yaml) shows the rest, for two GPUs. In a copy of it, set these keys of the
-`reef` section:
+The deployment needs Docker on the host of Reef for the rounds, and the keys `tokens`, `recipe-sources` and
+`recipe-api-url` of the `reef` section to run recipes. The example's
+[`serve.yaml`](examples/imo_answerbench/serve.yaml) shows them, for two GPUs. Start a copy of it with a random token and
+the address at which a container reaches this host, `172.17.0.1` by default on Linux:
 
-```yaml
-reef:
-  tokens: ["${REEF_TOKEN:?}"]
-  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
-  recipe-sources:
-    module: reef.plugins.recipe_host:DirectorySources
-    config:
-      path: work/recipe-sources
-  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
-  recipe-api-url: http://host.docker.internal:8900
+```bash
+export REEF_TOKEN="$(openssl rand -hex 32)" SAO_RECIPE_API_URL=http://172.17.0.1:8900
+reef serve -c serve.yaml
 ```
 
-On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
-[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
-
-Write the keys of the recipe's `config` to change to `sao-config.json`, with Slime's options of each job. These are the
-values of the example, one rollout for each job:
+Write the keys of the recipe's `config` to change to a JSON file, with Slime's options of each job. The example's
+[`config.json`](examples/imo_answerbench/config.json) has one rollout for each job:
 
 ```json
 {
   "job_samples": 1,
   "max_artifact_lag": 18,
   "job_parameters": {
-    "algorithm_options": {"lambda-alpha": "1.5"},
+    "algorithm_options": {"length-adaptive-lambda": true, "lambda-alpha": "1.5"},
     "options": {
       "num-rollout": "100000000", "rollout-batch-size": "1", "global-batch-size": "1", "n-samples-per-prompt": "1",
       "rollout-max-response-len": "2048",
@@ -70,11 +61,12 @@ values of the example, one rollout for each job:
 }
 ```
 
-The objects merge key by key, so `length-adaptive-lambda` of the recipe stays on. Start the recipe directory
-on a scenario:
+The objects merge key by key into those of the recipe. In another terminal with the same `REEF_TOKEN`, start the recipe
+directory on a scenario, from the checkout root:
 
 ```bash
-reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct --config @sao-config.json
+reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
+  --config @recipes/sao/examples/imo_answerbench/config.json
 ```
 
 Read the runs of the scenario, and stop one:

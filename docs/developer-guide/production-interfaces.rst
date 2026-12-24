@@ -264,7 +264,7 @@ Reef answers 200 with ``{agent_record_id, scenario, request_type}``.
 
 **Setting.** The client sets its base URL to Reef's address, and its API key to a token of the deployment. The
 deployment file, ``serve.yaml``, sets the address and the tokens
-(`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
+(`serve.yaml <../../recipes/basic/examples/arithmetic/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -473,7 +473,7 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - The client gets that HTTP status
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
-(`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
+(`serve-sglang.yaml <../../recipes/basic/examples/arithmetic/serve-sglang.yaml>`__):
 
 .. code:: yaml
 
@@ -1405,7 +1405,7 @@ its keys can name optional classes.
 key, a missing key or a wrong type. The message names the key. A render step raises ``RenderError`` to refuse a tree.
 
 **Setting.** ``harness.adapter`` in the deployment file, ``serve.yaml``, names the adapter; the default is ``pi``
-(`serve.yaml <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__):
+(`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -1508,7 +1508,7 @@ changes the harness code.
 A deployment names an adapter by its name only. A package registers the name with an entry point of the group
 ``reef.harness_adapters``, which names a function that returns the descriptor. The package of the Terminus 2 adapter
 registers the name ``terminus`` this way
-(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
+(`reef_terminus <../../recipes/meta_harness/examples/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: python
 

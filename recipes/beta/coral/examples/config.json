@@ -1,0 +1,16 @@
+{
+  "job_parameters": {
+    "options": {
+      "num-rollout": 100000000,
+      "rollout-batch-size": 1,
+      "n-samples-per-prompt": 4,
+      "global-batch-size": 4,
+      "optimizer": "adam",
+      "lr": 4e-5,
+      "lr-decay-style": "constant",
+      "kl-coef": 0.1,
+      "rollout-temperature": 1,
+      "rollout-max-response-len": 4096
+    }
+  }
+}

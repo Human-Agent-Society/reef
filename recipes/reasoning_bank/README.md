@@ -94,7 +94,8 @@ To keep the lessons in one file that every session reads, with helpful and harmf
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
+Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

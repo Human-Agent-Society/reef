@@ -57,7 +57,7 @@ With `Ollama <https://ollama.com>`__, run ``reef serve --provider ollama``; it n
 in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
 
 ``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
-file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
+file sets the same keys (`serve.yaml of the basic recipe <../../recipes/basic/examples/arithmetic/serve.yaml>`__). Each
 scenario names its model when it is created, as below.
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``. For a provider that answers several, set the list ``inference.upstream-apis``. The
@@ -526,7 +526,7 @@ because other processes can read a command line.
 
 To use the adapter, ship ``adapter.yaml`` as package data, and register an entry point of the group
 ``reef.harness_adapters`` that names an ``AdapterDescriptor``, or a function without arguments that returns one
-(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
+(`reef_terminus <../../recipes/meta_harness/examples/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: toml
 

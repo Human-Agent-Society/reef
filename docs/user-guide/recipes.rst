@@ -28,6 +28,10 @@ The last column says what the recipe needs beside Docker, or another sandbox pro
      - What it learns from, and what it decides
      - Algorithm
      - Needs
+   * - `basic <../../recipes/basic/README.md>`__
+     - Reads the reports, and ends with their mean score. It trains nothing. Use it to check a deployment.
+     - None
+     - A model endpoint
    * - `minimal <../../recipes/minimal/README.md>`__
      - Trains on the reported runs that pass your check. The template for a new recipe.
      - ``sft``

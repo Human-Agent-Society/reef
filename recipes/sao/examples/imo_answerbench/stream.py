@@ -9,7 +9,7 @@ test. This driver is the paper's shape at the two-node budget of serve-30b.yaml:
 keeps ``IN_FLIGHT`` requests open at all times, each on a problem drawn from a
 training pool, grades each completion with the same strict rule the Harbor
 verifier uses, and reports the score against that rollout's receipt. Reef
-trains whenever the recipe file's ``job-samples`` reports have accumulated.
+trains whenever ``job_samples`` reports of the recipe run's config have accumulated.
 
 Problems come from a JSONL file with ``problem_idx``, ``problem`` and ``gold``
 columns (``export_problems.py`` writes it from the Hugging Face dump). The
@@ -27,8 +27,9 @@ Environment:
   SAO_RECORDS_PATH  where one JSON line per scored rollout is appended
   SAO_SEED          sampling seed for the problem order (default 0)
   SAO_BATCH         rollouts per optimizer step (the global batch size); the
-                    driver waits for BUDGET // SAO_BATCH training snapshots
-                    before exiting, so the stack is not torn down mid-step
+                    driver waits until BUDGET // SAO_BATCH new versions served
+                    before exiting, so the stack is not torn down mid-step.
+                    run.sh sets it to the batch of the recipe run
   SAO_TRAIN_DRAIN_TIMEOUT_S  how long to wait for that drain (default 14400)
   SAO_PROGRESS_FILE  optional file holding the number of optimizer steps done
                     (written by whoever can see the trainer's checkpoints); with
@@ -48,8 +49,6 @@ import random
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -57,11 +56,10 @@ from reef_client import ReefClient, ReefClientError
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from training_state import SCENARIO, SERVICE_URL, TrainingProgress, read_scenario
+
 from harness.grader import answers_equal, extract_answer
 
-SERVICE_URL = "http://127.0.0.1:8900"
-TOKEN = "reef-local"
-SCENARIO = "sao-smoke"
 RECIPE = "sao"
 
 IN_FLIGHT = int(os.environ.get("SAO_IN_FLIGHT", "8"))
@@ -109,43 +107,16 @@ def problem_order(problems: list[dict], budget: int) -> list[dict]:
     return order[:budget]
 
 
-def artifacts() -> list[dict] | None:
-    """The scenario's artifacts, newest first, or None while the service cannot answer."""
-    request = urllib.request.Request(
-        f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/artifacts", headers={"Authorization": f"Bearer {TOKEN}"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.loads(response.read())["artifacts"]
-    except (urllib.error.URLError, TimeoutError):
-        return None
-
-
-def training_step_count() -> int | None:
-    """The scenario's training steps so far, or None while the service cannot answer.
-
-    The stream activates nothing and sets no training start, so each commit of the scenario is a training step.
-    """
-    request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read())
-    except (urllib.error.URLError, TimeoutError):
-        return None
-    scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
-
-
 def serving_artifact() -> str | None:
-    """The active artifact ID observed before submitting a rollout."""
-    rows = artifacts()
-    return next((str(row["artifact_id"]) for row in rows or () if row["active"]), None)
+    """The active artifact ID observed before submitting a rollout, or None while Reef is busy."""
+    listed = read_scenario("artifacts")
+    return next((str(row["artifact_id"]) for row in (listed or {}).get("artifacts", ()) if row["active"]), None)
 
 
 class TrainerPacer:
     """Hold new submissions while more than AHEAD batches are out beyond the trainer.
 
-    Reef drops rollouts that exceed recipe.algorithm.max-artifact-lag, and the driver
+    The recipe leaves out rollouts that exceed its max_artifact_lag, and the driver
     cannot see that, so an idle trainer (no progress for STALL_S) releases one
     batch of credit; otherwise a burst of dropped rollouts would deadlock.
     """
@@ -182,19 +153,6 @@ class TrainerPacer:
             time.sleep(10)
 
 
-def wait_for_training(expected: int) -> None:
-    """Block until ``expected`` training commits exist, so the last step is not cut off."""
-    deadline = time.time() + TRAIN_DRAIN_TIMEOUT_S
-    trained = None
-    while time.time() < deadline:
-        trained = training_step_count()
-        if trained is not None and trained >= expected:
-            print(f"trained: {trained}/{expected} steps committed", flush=True)
-            return
-        time.sleep(15)
-    raise TimeoutError(f"Only {trained}/{expected} steps trained within {TRAIN_DRAIN_TIMEOUT_S}s")
-
-
 def one_rollout(client: ReefClient, model: str, problem: dict, position: int) -> dict:
     started = time.time()
     artifact_id = serving_artifact()
@@ -212,7 +170,7 @@ def one_rollout(client: ReefClient, model: str, problem: dict, position: int) ->
     completion = response["choices"][0]["message"]["content"]
     predicted = extract_answer(completion)
     score = 1.0 if answers_equal(str(problem["gold"]), predicted) else 0.0
-    client.report(SCENARIO, {"score": score, "references": [receipt]}, recipe=RECIPE)
+    client.report(SCENARIO, {"score": score, "references": [receipt]})
     record = {
         "position": position,
         "problem_idx": problem["problem_idx"],
@@ -242,9 +200,9 @@ def one_rollout(client: ReefClient, model: str, problem: dict, position: int) ->
 def main() -> None:
     problems = load_problems()
     order = problem_order(problems, BUDGET)
-    client = ReefClient(SERVICE_URL, token=TOKEN, timeout_s=7200)
-    # The inference routes serve only a scenario that exists: create it before the first rollout.
-    client.post("/reef/scenarios", SCENARIO, {"name": SCENARIO})
+    client = ReefClient(SERVICE_URL, token=os.environ["REEF_TOKEN"], timeout_s=7200)
+    # The versions of an earlier start of run.sh do not count.
+    progress = TrainingProgress(TRAIN_DRAIN_TIMEOUT_S, poll_s=15)
     model = os.environ.get("SAO_MODEL_NAME", "reef")  # the name run.py sends; Reef's SGLang serves it
     pacer = TrainerPacer(PROGRESS_FILE)
     print(
@@ -295,7 +253,7 @@ def main() -> None:
             finished, pending = wait(pending, return_when=FIRST_COMPLETED)
             queue = settle(finished) + queue  # failed prompts go back to the front
     print(f"finished: {done} rollouts, {failures} failures", flush=True)
-    wait_for_training(done // BATCH)
+    progress.wait(done // BATCH)
 
 
 if __name__ == "__main__":

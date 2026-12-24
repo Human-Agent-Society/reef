@@ -65,8 +65,6 @@ if healthy; then
     if [ -z "$reef_pid" ] && [ "${OPENCLAWRL_USE_RUNNING_REEF:-}" != 1 ]; then
         echo "run.sh: $REEF_URL answers already, but this script did not start it." >&2
         echo "run.sh: set OPENCLAWRL_USE_RUNNING_REEF=1 to use your own Reef there, or stop that server." >&2
-        echo "run.sh: a version of this example that ran Reef in Compose left it in the container" \
-            "reef-openclawrl: docker rm -f reef-openclawrl" >&2
         exit 1
     fi
 else

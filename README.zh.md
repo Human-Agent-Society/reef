@@ -229,12 +229,12 @@ harness recipe 根据 agent 的运行写出一个新的 tree，并且可以让�
 
 ```bash
 uv pip install datasets
-PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
-reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
-第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/rounds/README.md) 给出 Linux 上要做的改动和其余的命令：创建
+第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/README.md) 给出 Linux 上要做的改动和其余的命令：创建
 scenario、上传任务，并启动 recipe。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
@@ -285,7 +285,7 @@ scenario、上传任务，并启动 recipe。
 - **有已知答案的离线任务**：来自固定集合的独立任务，每个都有参考答案。
 - **从使用中在线学习**：与用户的会话，交互本身就是信号。
 
-[`recipes/basic/`](recipes/basic/) 是只记录、不学习的起始栈，不在目录之内。每个结果页面都会说明任务、评估设置、测量结果和局限性。
+[`recipes/basic/`](recipes/basic/) 是最简单的 recipe：只读取 report，不训练。每个结果页面都会说明任务、评估设置、测量结果和局限性。
 
 ## 📐 架构
 

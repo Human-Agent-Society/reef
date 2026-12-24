@@ -10,8 +10,9 @@ at `dfe4d77e8e8c`; Reef runs it on Slime.
 - **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
 - **You need:**
   - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
-    Slime.
+    started with the
+    [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+    with Slime.
   - Eight 80 GB GPUs for the example.
   - Docker on the host of Reef: each round of the recipe runs in a container.
   - One of two teachers:

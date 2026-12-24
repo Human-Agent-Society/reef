@@ -12,10 +12,11 @@ in rounds.
 
 ## Run the example
 
-[AIME with GEPA](examples/aime/rounds/README.md) gives every command, from the tasks to the run.
+[AIME with GEPA](examples/aime/README.md) gives every command, from the tasks to the run.
 
 For your own tasks, the recipe directory needs two benchmarks of Harbor tasks: one for the minibatches and one for the
-validation pass. The scenario uses both benchmarks in `train`:
+validation pass. The scenario `my-agent` exists already and uses both benchmarks in `train`, so the command needs no
+`--model`:
 
 ```bash
 reef recipe run my-agent recipes/gepa/recipe \
@@ -73,7 +74,7 @@ key):
 | `model` | string | `active` | The reflection model: `active` is the model that the scenario serves. Another value is a [name of `inference.models`](#a-reflection-model-outside-reef) |
 | `model_timeout_s` | number | 600 | The seconds of one call, at most 900, so that the repeats of a call end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
 
-Deployment file ([`serve.yaml`](examples/aime/rounds/serve.yaml),
+Deployment file ([`serve.yaml`](examples/aime/serve.yaml),
 [the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, and `reef.recipe-sources` and
 `reef.recipe-api-url`, which run recipe directories. `inference.models` names models outside Reef.
 
@@ -106,7 +107,7 @@ the config of the run:
 
 ## Results
 
-No measured results
+No measured results.
 
 ## Limits
 
@@ -159,7 +160,7 @@ gepa/
     src/reflection.py   the rendering of the reflection prompt and the new text in the reply
     src/reflection_prompt.md  the upstream reflection prompt, verbatim
     src/model.py        the calls to the reflection model
-  examples/aime/rounds/  the AIME problems as Harbor tasks, their feedback, the config of the run and the deployment
+  examples/aime/        the AIME problems as Harbor tasks, their feedback, the config of the run and the deployment
 ```
 
 The tests are in [`tests/recipes/gepa/`](../../tests/recipes/gepa/).
