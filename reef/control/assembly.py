@@ -375,6 +375,7 @@ def assemble_dispatcher(
         data_store=data_store,
         admission=scenario_admission,
         allow_implicit_creation=allow_implicit_creation,
+        work_retention_seconds=work_retention_seconds,
         runs_control=services.runs_control,
         automatic_jobs=training_manager is None,
     )

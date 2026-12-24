@@ -17,7 +17,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from enum import Enum
 from threading import Lock, RLock
@@ -33,12 +33,18 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
+from reef.core.work.scenario import DELETES_QUEUE
 from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
 
 logger = logging.getLogger(__name__)
+
+#: The longest time, in seconds, that one read of a scenario's deletion mark lets the deletes queue answer for it
+#: (``ScenarioRegistry.was_deleted``).
+MARK_READ_SECONDS = 60.0
 
 
 class ScenarioLifecycle(ABC):
@@ -146,6 +152,8 @@ class ScenarioRegistry:
     training-binding invariant (``TrainingSlot``: at most one training scenario per process, unless the training
     and the runtime share their scenarios). All table access goes through this registry; the dispatcher delegates
     scenario resolution and uses the registry for lookups. Each loaded name maps to one instance.
+    The queue holds the cleanup items of deleted scenarios, and work_retention_seconds is the positive time that
+    control keeps an ended item in it; was_deleted reads both.
     Changes to its recipe or sample settings hold its lock through replacement. If replacement
     fails, the registry restores the prior settings and removes any newly published instance.
     """
@@ -155,10 +163,15 @@ class ScenarioRegistry:
         factory: ScenarioFactory,
         *,
         lifecycle: ScenarioLifecycle,
+        queue: WorkQueue,
+        work_retention_seconds: float,
         allow_implicit_creation: bool = True,
         admission: ScenarioAdmission | None = None,
     ) -> None:
+        if not work_retention_seconds > 0:
+            raise ValueError("work_retention_seconds is positive")
         self.factory = factory
+        self.queue = queue
         self.directory = ScenarioDirectory(self)
         self.storage = factory.storage
         self.experiment_reports = factory.experiment_reports
@@ -176,6 +189,12 @@ class ScenarioRegistry:
         self.admission_lock = Lock()
         #: The ``time.monotonic()`` value of the last request, record or local cycle of each loaded scenario.
         self.last_used_at: dict[str, float] = {}
+        #: The ``time.time()`` value before the last read of the artifact store that found no deletion mark, for each
+        #: loaded scenario that ``was_deleted`` checked.
+        self.unmarked_at: dict[str, float] = {}
+        #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``. Half of the retention stays for the
+        #: time between a delete's cleanup item and its mark, and for clocks that differ between hosts.
+        self.queue_answer_seconds = min(MARK_READ_SECONDS, work_retention_seconds / 2)
         #: The scenarios that admission let load and that are not loaded yet. Each one holds a load slot.
         self.loading: set[str] = set()
 
@@ -417,6 +436,7 @@ class ScenarioRegistry:
         with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
+            self.unmarked_at.pop(scenario, None)
             self.training_slot.release(scenario)
             self._preload_errors.pop(scenario, None)
         return dropped
@@ -430,6 +450,7 @@ class ScenarioRegistry:
         with self.procedure_lock(scenario), self._lock:
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
+            self.unmarked_at.pop(scenario, None)
         return dropped
 
     def require_archivable(self) -> None:
@@ -440,14 +461,42 @@ class ScenarioRegistry:
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
         """Move the scenario's durable registration aside and forget its cached backend; what was archived. The
-        archived registration marks the scenario deleted (``was_deleted``)."""
+        archived registration marks the scenario deleted (``was_deleted``). The caller first adds the scenario's
+        cleanup item (``request_cleanup``), because ``was_deleted`` relies on that order."""
         self.require_archivable()
         return self.factory.backend_factory.archive_registration(scenario)
 
     def was_deleted(self, scenario: str) -> bool:
         """Whether a delete archived the scenario's registration
-        (``ArtifactBackend.has_archived_registration``). It stays true for good."""
-        return self.factory.backend_factory.has_archived_registration(scenario)
+        (``ArtifactBackend.has_archived_registration``). It stays true for good.
+
+        Only the artifact store says that a scenario was deleted. For a loaded scenario, the deletes queue can say
+        that it was not, which is cheaper than a read of a Git repository. A delete adds a cleanup item before it
+        archives the registration, and control keeps an ended item for the work retention. So a scenario has no mark
+        while two conditions hold: the artifact store had none at most ``queue_answer_seconds`` ago, and the queue
+        holds no item of the scenario. In every other case, and when the queue is not available, this method reads the
+        artifact store. A failed read of the artifact store raises, so no caller takes a failure for a scenario that
+        exists. A mark without an item, such as one that a person made in the repository, is found
+        ``queue_answer_seconds`` after the last read at the latest.
+        """
+        with self._lock:
+            unmarked_at = self.unmarked_at.get(scenario)
+        if unmarked_at is not None:
+            # The queue only saves a read of the artifact store, which still answers without it.
+            with suppress(*self.queue.unavailable_errors):
+                cleanups = self.queue.items(DELETES_QUEUE, scenario=scenario, payload=False)
+                # The clock comes after the queue: a process that slept through the retention before its read must not
+                # trust the empty queue.
+                if not cleanups and 0 <= time.time() - unmarked_at < self.queue_answer_seconds:
+                    return False
+        read_at = time.time()
+        deleted = self.factory.backend_factory.has_archived_registration(scenario)
+        with self._lock:
+            if deleted or scenario not in self._scenarios:
+                self.unmarked_at.pop(scenario, None)
+            else:
+                self.unmarked_at[scenario] = read_at
+        return deleted
 
     def drop_deleted(self, scenario: str) -> bool:
         """When ``was_deleted(scenario)``, close its loaded instance, if any, drop its backend and its local state

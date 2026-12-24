@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
+from types import SimpleNamespace
 
 import pytest
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
@@ -15,20 +18,26 @@ from reef.control import dispatcher as dispatcher_module
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations.activations import EvaluationActivations
+from reef.control.scenario import registry as registry_module
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.scenario.scenario import Scenario
 from reef.control.workers import training
+from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.store_changes import ScenarioWork
+from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
-def make_dispatcher(tmp_path: Path) -> Dispatcher:
+def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -> Dispatcher:
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         local_artifact_dir=tmp_path / "artifacts",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
+        work_retention_seconds=work_retention_seconds,
     )
 
 
@@ -367,3 +376,140 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
         calls.clear()
         dispatcher.lifecycle.scenario_committed(current)
         assert calls == ["math"]
+
+
+class MarkReads:
+    """The clock of ``registry``, and its reads of the deletion mark in the artifact store.
+
+    ``now`` is the time that the registry sees. ``scenarios`` names the scenario of each read, in order.
+    ``backends`` is the artifact backend of the registry, and ``has_mark`` its own read, which ``read`` counts.
+    Purpose: a test moves ``now``, and learns when the deletes queue answered in place of the artifact store.
+    """
+
+    def __init__(self, registry: ScenarioRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = time.time()
+        self.scenarios: list[str] = []
+        self.backends = registry.factory.backend_factory
+        self.has_mark = self.backends.has_archived_registration
+        monkeypatch.setattr(self.backends, "has_archived_registration", self.read)
+        monkeypatch.setattr(registry_module, "time", SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic))
+
+    def read(self, scenario: str) -> bool:
+        self.scenarios.append(scenario)
+        return self.has_mark(scenario)
+
+
+@pytest.mark.unit
+def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_or_the_mark_read_is_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with make_dispatcher(tmp_path) as dispatcher:
+        registry, queue = dispatcher.lifecycle.registry, dispatcher.coordination.work_queue
+        reads = MarkReads(registry, monkeypatch)
+        assert not registry.was_deleted("math") and not registry.was_deleted("math")
+        assert reads.scenarios == ["math", "math"], "the queue answered for a scenario that is not loaded"
+        assert registry.get_or_create("math") is not None
+        reads.scenarios.clear()
+        assert not any(registry.was_deleted("math") for _ in range(3))
+        assert reads.scenarios == ["math"]
+        for step, read_count in ((59.0, 1), (1.0, 2), (-5.0, 3)):
+            reads.now += step
+            assert not registry.was_deleted("math")
+            assert len(reads.scenarios) == read_count, f"after a step of {step} seconds"
+
+        with monkeypatch.context() as patch:
+
+            def failed_read(*args, **kwargs):
+                raise OSError("the queue is not reachable")
+
+            patch.setattr(queue, "items", failed_read)
+            assert not registry.was_deleted("math")
+            assert len(reads.scenarios) == 4, "the artifact store did not answer for the queue"
+
+        # The delete of another process stops between its cleanup item and its mark, then goes on.
+        request_cleanup(queue, "math")
+        assert not registry.was_deleted("math") and not registry.was_deleted("math")
+        assert len(reads.scenarios) == 6
+        reads.backends.archive_registration("math")
+        assert registry.was_deleted("math")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("leave", [ScenarioRegistry.unload, ScenarioRegistry.remove])
+def test_the_artifact_store_answers_for_a_scenario_that_is_not_loaded_any_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leave: Callable[[ScenarioRegistry, str], Scenario | None]
+) -> None:
+    with make_dispatcher(tmp_path) as dispatcher:
+        registry = dispatcher.lifecycle.registry
+        reads = MarkReads(registry, monkeypatch)
+        assert registry.get_or_create("math") is not None
+        assert not registry.was_deleted("math")
+        with registry.lock_for("math"):
+            left = leave(registry, "math")
+        assert left is not None
+        left.close()
+        reads.scenarios.clear()
+        assert not registry.was_deleted("math")
+        assert reads.scenarios == ["math"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("work_retention_seconds", [0.0, -1.0, float("nan")])
+def test_the_registry_refuses_a_work_retention_that_is_not_positive(
+    idle_dispatcher: Dispatcher, work_retention_seconds: float
+) -> None:
+    registry = idle_dispatcher.lifecycle.registry
+    with pytest.raises(ValueError, match="work_retention_seconds is positive"):
+        ScenarioRegistry(
+            registry.factory,
+            lifecycle=registry.lifecycle,
+            queue=registry.queue,
+            work_retention_seconds=work_retention_seconds,
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("asleep_in", ["no read", "queue read", "mark read"])
+@pytest.mark.parametrize("work_retention_seconds", [10.0, 3600.0])
+def test_a_deleted_scenario_is_found_after_its_cleanup_item_left_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, work_retention_seconds: float, asleep_in: str
+) -> None:
+    """Another process deletes a scenario that this process holds loaded, and its cleanup item goes after the work
+    retention. This process did not look meanwhile, or it slept through that time in its read of the queue or of the
+    mark."""
+    with make_dispatcher(tmp_path, work_retention_seconds=work_retention_seconds) as dispatcher:
+        registry, queue = dispatcher.lifecycle.registry, dispatcher.coordination.work_queue
+        reads = MarkReads(registry, monkeypatch)
+        assert registry.get_or_create("math") is not None
+        queue_items, has_mark = queue.items, reads.has_mark
+
+        def delete_and_wait_for_the_retention() -> None:
+            request_cleanup(queue, "math")
+            reads.backends.archive_registration("math")
+            item = queue.take(DELETES_QUEUE, "sweep", (DELETE_KIND,))
+            assert item is not None
+            queue.finish(DELETES_QUEUE, item.id, "sweep", ScenarioCleanupResult(True, ("archived",)).to_json())
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
+            assert queue_items(DELETES_QUEUE) == ()
+            reads.now += work_retention_seconds
+
+        if asleep_in == "mark read":
+
+            def slow_mark_read(scenario: str) -> bool:
+                deleted = has_mark(scenario)
+                delete_and_wait_for_the_retention()
+                reads.has_mark = has_mark
+                return deleted
+
+            reads.has_mark = slow_mark_read
+        assert not registry.was_deleted("math")
+        if asleep_in == "queue read":
+
+            def slow_queue_read(*args, **kwargs):
+                delete_and_wait_for_the_retention()
+                return queue_items(*args, **kwargs)
+
+            monkeypatch.setattr(queue, "items", slow_queue_read)
+        elif asleep_in == "no read":
+            delete_and_wait_for_the_retention()
+        assert registry.was_deleted("math")
