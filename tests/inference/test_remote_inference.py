@@ -21,6 +21,7 @@ import pytest
 import yaml
 from aiohttp import ClientSession, web
 from tests.support.inference_qualification import InferenceQualification, OutputOracle, qualify_inference
+from tests.support.polling import wait_until
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
@@ -43,7 +44,12 @@ from reef.inference.remote.pins import StreamCompletionVerifier, generation_stop
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
-from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
+from reef.inference.remote.service import (
+    ComponentUnreachableError,
+    RemoteControl,
+    RemoteInferenceBackend,
+    RemoteInferenceService,
+)
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
 from reef.inference.types import InferenceArtifact, RuntimeContractError, full_weight_name
@@ -1662,6 +1668,161 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     assert served.url == engine_group_url(url, full(1)) and server.control.groups[full(1)].pins.full_load_id == version
     runtime.shutdown()
     assert "close" not in events
+
+
+def marker_files(tmp_path: Path, marker: str) -> WeightFiles:
+    """Full weights whose ``marker.txt`` is ``marker``."""
+    directory = tmp_path / marker
+    directory.mkdir()
+    (directory / "marker.txt").write_text(marker)
+    return WeightFiles(directory, "full")
+
+
+def test_full_weights_reach_the_component_before_the_engines_pause(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url, events, work, _ = component
+    runtime = RuntimeRegistry().build(
+        serving_config(url, artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    runtime.set_owner_sequence(1)
+    runtime.open()
+    runtime.activate_checkpoint(Artifact.local(marker_files(tmp_path, "first").path), scenario="math")
+    arrived = []
+    pause = FakeEngines.pause
+
+    def recording_pause(engines):
+        # Every byte was sent. The component can still write the last ones, so wait for its files.
+        wait_until(lambda: [path.read_text() for path in work.glob("*/marker.txt")] == ["second"])
+        # The previous weights still serve.
+        arrived.append((engines.marker, [path.read_text() for path in work.glob("*/marker.txt")]))
+        pause(engines)
+
+    monkeypatch.setattr(FakeEngines, "pause", recording_pause)
+    version = runtime.activate_checkpoint(Artifact.local(marker_files(tmp_path, "second").path), scenario="math")
+    assert arrived == [("first", ["second"])]
+    assert events[-1] == "resume" and events[-2][3:5] == (version, {"marker.txt": "second"})
+    assert list(work.iterdir()) == []
+    runtime.shutdown()
+
+
+def test_discarded_staged_weights_change_no_engine_and_leave_no_files(component, server, tmp_path):
+    _, events, work, services = component
+    _, backend = pinned_service(component, server)
+    before = list(events)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "unused"), runtime_load_id="base:1")
+    assert staged.thread.is_alive()
+    staged.discard()
+    staged.discard()
+    assert not staged.thread.is_alive()
+    wait_until(lambda: list(work.iterdir()) == [], message="the component kept the files of a discarded upload")
+    assert events == before and services[0].engines.marker == "base"
+    # The group stays usable: the next load needs no recovery.
+    staged = backend.stage_weight_files(marker_files(tmp_path, "used"), runtime_load_id="base:2")
+    staged.load()
+    staged.discard()
+    assert services[0].engines.marker == "used" and backend.runtime_load_ids() == ["base:2"]
+
+
+def test_a_lost_staged_upload_is_sent_again_by_the_load(component, server, tmp_path, monkeypatch):
+    services = component[3]
+    service, backend = pinned_service(component, server)
+    call = service.control.call
+    uploads = []
+
+    def lose_first_upload(method, route, **options):
+        if "upload_stream" in options:
+            uploads.append(route)
+            if len(uploads) == 1:
+                raise ComponentUnreachableError("the connection closed")
+        return call(method, route, **options)
+
+    monkeypatch.setattr(service.control, "call", lose_first_upload)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
+    staged.load()
+    assert uploads == ["weights", "weights"] and services[0].engines.marker == "retried"
+
+
+def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
+    component, server, tmp_path, monkeypatch
+):
+    services = component[3]
+    service, backend = pinned_service(component, server)
+    call = service.control.call
+    uploads = []
+
+    def lose_first_answer(method, route, **options):
+        answer = call(method, route, **options)
+        if "upload_stream" in options:
+            uploads.append(route)
+            if len(uploads) == 1:
+                # A connection that closes during a load leaves the component without proof of what its engines hold.
+                default_group(server).pins.quarantine()
+                raise ComponentUnreachableError("the connection closed")
+        return answer
+
+    monkeypatch.setattr(service.control, "call", lose_first_answer)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
+    staged.load()
+    assert uploads == ["weights", "weights"]
+    assert len(services) == 2 and services[1].engines.marker == "retried"
+    assert not default_group(server).pins.uncertain
+
+
+@pytest.mark.parametrize("abandoned", ["base:0", "base:2"])
+def test_a_load_that_control_gave_up_never_starts_to_serve(component, server, tmp_path, abandoned):
+    service, backend = pinned_service(component, server)
+    served = marker_files(tmp_path, "served")
+    # Another client object stands for a request whose answer control lost, and which arrives late.
+    lost = service.backend(InferenceConnection(None))
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    lost.load_weight_files(marker_files(tmp_path, "abandoned"), adapter_name=None, runtime_load_id=abandoned)
+    with pytest.raises(RuntimeError, match=f"the engines hold load {abandoned}, not the expected base:1"):
+        backend.resume()
+    assert not default_group(server).pins.accepting and not default_group(server).pins.uncertain
+    # The restoration that follows a failed resume loads the served weights again.
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    backend.resume()
+    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
+        lost.load_weight_files(marker_files(tmp_path, "late"), adapter_name=None, runtime_load_id=abandoned)
+    assert component[3][0].engines.marker == "served" and default_group(server).pins.accepting
+
+
+def test_a_staged_load_becomes_the_load_that_resume_expects(component, server, tmp_path):
+    _, backend = pinned_service(component, server)
+    backend.load_weight_files(marker_files(tmp_path, "served"), adapter_name=None, runtime_load_id="base:1")
+    backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2").load()
+    backend.resume()
+    assert component[3][0].engines.marker == "newer" and default_group(server).pins.accepting
+
+
+@pytest.mark.parametrize(
+    ("status", "unreachable"), [(408, True), (502, True), (504, True), (500, False), (503, False)]
+)
+def test_a_proxy_failure_is_no_answer_from_the_component(status, unreachable):
+    async def fail(request):
+        return web.Response(status=status, text="failed")
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", fail)
+    with serving(app) as url:
+        control = RemoteControl(url, CONTROL_TOKEN)
+        with pytest.raises(RuntimeError, match=str(status)) as raised:
+            control.call("GET", "health")
+        control.close()
+    assert isinstance(raised.value, ComponentUnreachableError) is unreachable
+
+
+def test_a_staged_load_that_the_component_refuses_raises_without_a_second_upload(component, server, tmp_path):
+    events, services = component[1], component[3]
+    _, backend = pinned_service(component, server)
+    services[0].engines.fail_load = True
+    staged = backend.stage_weight_files(marker_files(tmp_path, "partial"), runtime_load_id="base:1")
+    with pytest.raises(RuntimeError, match="partial toy load"):
+        staged.load()
+    staged.discard()
+    assert len([event for event in events if event[0] == "load"]) == 1
 
 
 def test_a_base_root_reaches_the_component_as_the_base_models_files_or_as_no_load(
