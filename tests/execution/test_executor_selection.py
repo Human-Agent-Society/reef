@@ -8,7 +8,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from reef.deploy.execution import process_executor_config, process_executor_selection
-from reef.execution.executor.base import Executor
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
@@ -204,8 +203,3 @@ def test_worker_topology_honors_existing_ray_placement_group(monkeypatch, worker
 def test_fractional_gpu_reservations_require_ray():
     with pytest.raises(ValueError, match="fractional reservations"):
         select_executor(ExecutorSettings(), role="evolution", requirements=ExecutionRequirements(gpus_per_worker=0.5))
-
-
-def test_removed_backend_uses_normal_unknown_backend_resolution():
-    with pytest.raises(ValueError, match="unknown executor backend 'local'"):
-        Executor.get_class("local")

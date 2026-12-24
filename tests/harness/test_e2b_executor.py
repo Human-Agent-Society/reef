@@ -482,21 +482,55 @@ def test_open_does_not_retry_a_final_answer(monkeypatch, e2b_sdk, status, error_
     assert len(fake.create_calls) == 1 and e2b_sdk.clock.sleeps == []
 
 
-def test_open_uses_the_sandbox_of_its_key_when_e2b_does_not_know_the_outcome(monkeypatch, e2b_sdk):
+def unknown_outcome(e2b):
+    return e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
+
+
+@pytest.mark.parametrize(
+    ("answers", "create_calls", "sleeps"),
+    [
+        pytest.param(lambda e2b: [unknown_outcome(e2b)], 1, [], id="unknown outcome"),
+        pytest.param(
+            lambda e2b: [ConnectionError("connection dropped"), unknown_outcome(e2b)],
+            2,
+            [1.0],
+            id="connection drop, then unknown outcome",
+        ),
+        pytest.param(
+            lambda e2b: [
+                e2b.TimeoutException("timed out"),
+                e2b.SandboxException("internal server error", status_code=500),
+            ],
+            2,
+            [1.0],
+            id="timeout, then server error",
+        ),
+        # The window of 60 s ends after seven calls.
+        pytest.param(lambda e2b: [e2b.TimeoutException("timed out")] * 10, 7, None, id="timeouts only"),
+        pytest.param(
+            lambda e2b: [e2b.TimeoutException("timed out"), *[e2b.ServiceBusyException("busy")] * 9],
+            7,
+            None,
+            id="timeout, then no capacity",
+        ),
+    ],
+)
+def test_open_uses_the_sandbox_of_its_key_when_a_call_may_have_made_it(
+    monkeypatch, e2b_sdk, answers, create_calls, sleeps
+):
     e2b = e2b_sdk.module
     sandbox = Mock()
-    unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
-    fake = fake_sandbox_class([unknown], sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
+    fake = fake_sandbox_class(answers(e2b), sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
     monkeypatch.setattr(e2b, "Sandbox", fake)
     session = E2BExecutor(api_key="test-key", template="custom").open()
     try:
         assert session.sandbox is sandbox
-        key = fake.create_calls[0]["idempotency_key"]
-        assert len(fake.create_calls) == 1
+        assert len(fake.create_calls) == create_calls
+        assert sleeps is None or e2b_sdk.clock.sleeps == sleeps
+        [key] = {call["idempotency_key"] for call in fake.create_calls}
         assert fake.list_queries[0].metadata == {"reef_create_key": key}
         assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-        assert fake.connect_calls[0][1]["api_key"] == "test-key"
+        assert fake.connect_calls[0][0] == "sandbox-1" and fake.connect_calls[0][1]["api_key"] == "test-key"
     finally:
         session.close()
 
@@ -562,71 +596,6 @@ def test_open_retries_timeout_and_transport_error_with_one_idempotency_key(monke
         session.close()
 
 
-def test_open_attaches_after_connection_drop_and_422(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
-    fake = fake_sandbox_class(
-        [ConnectionError("connection dropped"), unknown],
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert e2b_sdk.clock.sleeps == [1.0]
-        assert len(fake.create_calls) == 2
-        key = fake.create_calls[0]["idempotency_key"]
-        assert fake.create_calls[1]["idempotency_key"] == key
-        assert fake.list_queries[0].metadata == {"reef_create_key": key}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
-def test_open_attaches_when_repeated_timeouts_exhaust_window_and_sandbox_exists(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    fake = fake_sandbox_class(
-        [e2b.TimeoutException("timed out")] * 10,
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert len(fake.create_calls) == 7
-        keys = {call["idempotency_key"] for call in fake.create_calls}
-        assert len(keys) == 1
-        assert fake.list_queries[0].metadata == {"reef_create_key": keys.pop()}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
-def test_open_checks_running_sandboxes_when_timeout_is_followed_by_service_busy(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    answers = [e2b.TimeoutException("timed out")] + [e2b.ServiceBusyException("busy")] * 9
-    fake = fake_sandbox_class(answers, sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert len(fake.create_calls) == 7
-        keys = {call["idempotency_key"] for call in fake.create_calls}
-        assert len(keys) == 1
-        assert fake.list_queries[0].metadata == {"reef_create_key": keys.pop()}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
 def test_open_raises_timeout_when_window_expires_and_no_running_sandbox_exists(monkeypatch, e2b_sdk):
     e2b = e2b_sdk.module
     timeouts = [e2b.TimeoutException(f"timeout {index}") for index in range(10)]
@@ -636,30 +605,6 @@ def test_open_raises_timeout_when_window_expires_and_no_running_sandbox_exists(m
         E2BExecutor(api_key="test-key", template="custom").open()
     assert len(fake.create_calls) == 7 and len(fake.list_queries) == 1
     assert raised.value.__cause__ is timeouts[6]
-
-
-def test_open_recovers_running_sandbox_when_timeout_is_followed_by_server_error(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    server_error = e2b.SandboxException("internal server error", status_code=500)
-    fake = fake_sandbox_class(
-        [e2b.TimeoutException("timed out"), server_error],
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert e2b_sdk.clock.sleeps == [1.0]
-        assert len(fake.create_calls) == 2
-        key = fake.create_calls[0]["idempotency_key"]
-        assert fake.create_calls[1]["idempotency_key"] == key
-        assert fake.list_queries[0].metadata == {"reef_create_key": key}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
 
 
 def test_open_raises_create_error_when_timeout_is_followed_by_server_error_and_no_sandbox_exists(monkeypatch, e2b_sdk):
