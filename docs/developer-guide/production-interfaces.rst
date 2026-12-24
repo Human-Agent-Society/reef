@@ -1936,8 +1936,8 @@ own takes the mapping form, with ``module`` and ``config``.
      - ``reef-infra[s3]``
      - The credential chain of boto3
      - Not a store: no version, record or task file lives in S3
-     - Fake: `test_artifact_sources.py <../../tests/artifact/test_artifact_sources.py>`__ replaces the S3
-       client for reads. The writer of exports has no test in the repository.
+     - Fake: `test_artifact_sources.py <../../tests/artifact/test_artifact_sources.py>`__ reads with boto3 from
+       a stand-in HTTP server. The writer of exports has no test in the repository.
 
 `Keep the state <../user-guide/production.rst#keep-the-state>`__ has the Hugging Face config, the backup and the
 upgrade.

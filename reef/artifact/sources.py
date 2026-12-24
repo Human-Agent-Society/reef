@@ -18,6 +18,7 @@ import stat
 import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Self, cast
@@ -37,6 +38,9 @@ REFERENCE_FILE = "hf-reference.json"
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 #: Read size used when streaming S3 objects for SHA-256 hashing (1 MiB).
 S3_HASH_CHUNK_BYTES = 1 << 20
+#: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
+#: threads are faster, but they delay the requests that the service answers in the same process.
+S3_DOWNLOAD_THREADS = 16
 
 
 class SourceFiles(ArtifactFiles):
@@ -114,7 +118,9 @@ class S3PrefixFiles(SourceFiles):
     ``paths()``.
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
-    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory.
+    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
+    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. A download that fails stops those that did not start, and
+    ``copy_into`` raises ``ArtifactSourceError`` with its key. No thread writes after ``copy_into`` returns or raises.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -125,6 +131,7 @@ class S3PrefixFiles(SourceFiles):
         self.bucket = bucket
         prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
         self.keys: dict[str, str] = {}
+        self.size_bytes: dict[str, int] = {}
         # The raw key of each path, by the path's canonical caseless form.
         caseless_keys: dict[str, str] = {}
         etags: list[tuple[str, str]] = []
@@ -147,6 +154,7 @@ class S3PrefixFiles(SourceFiles):
                             "differ by more than './', letter case or Unicode normalization"
                         )
                     self.keys[path] = item["Key"]
+                    self.size_bytes[path] = item.get("Size", 0)
                     etags.append((path, str(item["ETag"])))
         except client_errors as exc:
             raise ArtifactSourceError(f"failed to read {uri}: {exc}") from exc
@@ -199,13 +207,34 @@ class S3PrefixFiles(SourceFiles):
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
     def copy_into(self, directory: Path) -> None:
-        for path in self.listed:
-            target = directory / path
-            target.parent.mkdir(parents=True, exist_ok=True)
+        from boto3.s3.transfer import TransferConfig
+
+        def _download(path: str, config: TransferConfig) -> None:
+            key = self.keys[path]
             try:
-                self.client.download_file(self.bucket, self.keys[path], str(target))
+                self.client.download_file(self.bucket, key, str(directory / path), Config=config)
             except self.client_errors as exc:
-                raise ArtifactSourceError(f"failed to read {self.keys[path]} of {self.uri}: {exc}") from exc
+                raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+
+        for path in self.listed:
+            (directory / path).parent.mkdir(parents=True, exist_ok=True)
+        # boto3 downloads a large object in parts, in threads of its own, so large objects go one after the other.
+        # It reads the data of a small object with one request, so several small objects go at once.
+        in_parts, in_one_thread = TransferConfig(), TransferConfig(use_threads=False)
+        small = [path for path in self.listed if self.size_bytes[path] < in_parts.multipart_threshold]
+        large = [path for path in self.listed if self.size_bytes[path] >= in_parts.multipart_threshold]
+        pool = ThreadPoolExecutor(S3_DOWNLOAD_THREADS, thread_name_prefix="reef-s3-download")
+        try:
+            downloads = [pool.submit(_download, path, in_one_thread) for path in small]
+            wait(downloads, return_when=FIRST_EXCEPTION)
+        finally:
+            # Also after a KeyboardInterrupt, cancel what did not start, and wait for the rest: the caller deletes the
+            # directory after a failure.
+            pool.shutdown(cancel_futures=True)
+        for download in downloads:
+            download.result()
+        for path in large:
+            _download(path, in_parts)
 
     def key(self, path: str) -> str:
         """The object key of ``path``; ``FileNotFoundError`` unless ``path`` is one of ``paths()``."""
@@ -506,12 +535,21 @@ class S3Reader(ArtifactSourceReader):
     def open(self, uri: str) -> SourceFiles:
         try:
             import boto3
+            from boto3.exceptions import RetriesExceededError
+            from botocore.config import Config
             from botocore.exceptions import BotoCoreError, ClientError
+            from s3transfer.exceptions import S3DownloadFailedError, S3ValidationError
         except ImportError as exc:
             error = ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'")
             error.retryable = False
             raise error from exc
-        return S3PrefixFiles(uri, boto3.client("s3", endpoint_url=self.endpoint_url), (BotoCoreError, ClientError))
+        # Each download thread keeps its connection. By default the client keeps 10 and closes others after use.
+        config = Config(max_pool_connections=S3_DOWNLOAD_THREADS)
+        client = boto3.client("s3", endpoint_url=self.endpoint_url, config=config)
+        # download_file raises the last three when the data of an object stops early in each attempt, when an object
+        # changes between two of its parts, and when the server answers with another part than the one asked for.
+        client_errors = (BotoCoreError, ClientError, RetriesExceededError, S3DownloadFailedError, S3ValidationError)
+        return S3PrefixFiles(uri, client, client_errors)
 
 
 @dataclass(frozen=True)
