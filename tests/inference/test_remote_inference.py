@@ -2034,8 +2034,10 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         runtime.stop_serving(beside)
         released = other.control.groups[full(3)]
         assert released.reserved_gpus == 1 and not released.pins.accepting
+        starts = [event for event in events if event[0] == "start"]
         reused = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
         assert reused is not None and reused.url == beside.url and reused.model_name != beside.model_name
+        assert [event for event in events if event[0] == "start"] == starts
         assert released.pins.accepting
         # A group of another model needs its GPUs: the idle group stops, and the new one starts there.
         runtime.stop_serving(reused)

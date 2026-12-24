@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 CONTROL_TIMEOUT_S = 14_400
 HEALTH_TIMEOUT_S = 30
 #: How long a pause may take beyond the drain of the running requests: the wait for an earlier control call, and the
-#: pause of the engines themselves.
+#: pause of the engines themselves. Two health checks of ``HEALTH_TIMEOUT_S`` come before it.
 PAUSE_MARGIN_S = 300
 UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
 

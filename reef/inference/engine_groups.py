@@ -518,6 +518,10 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def release(self, name: str) -> None:
         """Forget the binding of the group ``name`` and make the group idle, with its engines paused.
 
+        A component that lost track of a request has quarantined the group: it admits no request, and it pauses
+        nothing. The group becomes idle too. The next load into it replaces its engines first, which ends the requests
+        that still run.
+
         A group whose engines do not pause stops instead (``retire``). ``ReefError`` when they did not stop either:
         the group's route may still answer, so the caller must not count it as stopped. The group is then in
         ``retiring`` and its route in ``unconfirmed``. ``InferenceOwnerLostError`` when another owner
