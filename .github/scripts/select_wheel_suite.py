@@ -100,30 +100,30 @@ def top_level_imports(source: str) -> set[str]:
 
 
 def literal_paths(source: str) -> set[str]:
-    """The text of each argument in ``source`` that gives ``open`` or ``Path`` a path, or a part of one, and has a
-    string or bytes literal in it.
+    """The path of each call of ``open`` or ``Path`` in ``source`` that has a string or bytes literal in its path.
 
-    A relative path starts at the working directory, which is the checkout in the source suite only. Raises
+    A path is the text of the arguments that make it, so a call that loses or gains a part has another path. A
+    relative path starts at the working directory, which is the checkout in the source suite only. Raises
     ``SyntaxError`` if ``source`` does not parse."""
     paths = set()
-    for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Call):
+    for call in ast.walk(ast.parse(source)):
+        if not isinstance(call, ast.Call):
             continue
-        called = ast.unparse(node.func)
+        called = ast.unparse(call.func)
         # Every argument of ``Path`` is a part of the path. The second argument of ``open``, and the first of
         # ``path.open``, is a mode.
-        if called in {"open", "io.open", "Path", "pathlib.Path"}:
-            positional = node.args if called.endswith("Path") else node.args[:1]
-            arguments = positional + [keyword.value for keyword in node.keywords if keyword.arg == "file"]
-            paths.update(
-                ast.unparse(argument)
-                for argument in arguments
-                if any(
-                    isinstance(part, ast.JoinedStr)
-                    or (isinstance(part, ast.Constant) and isinstance(part.value, str | bytes))
-                    for part in ast.walk(argument)
-                )
-            )
+        if called in {"Path", "pathlib.Path"}:
+            parts = list(call.args)
+        elif called in {"open", "io.open"}:
+            parts = call.args[:1] + [keyword.value for keyword in call.keywords if keyword.arg == "file"]
+        else:
+            continue
+        nodes = [node for part in parts for node in ast.walk(part)]
+        if any(
+            isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str | bytes))
+            for node in nodes
+        ):
+            paths.add(", ".join(ast.unparse(part) for part in parts))
     return paths
 
 

@@ -108,6 +108,13 @@ def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contra
     assert result.full is True
 
 
+def test_a_path_that_loses_its_root_runs_every_contract(selection: ModuleType) -> None:
+    base = BASE_MODULE + "TEXT = Path(PACKAGE, 'README.md').read_text()\n"
+    sources = {"reef/core/example.py": (base, base.replace("PACKAGE, ", ""))}
+    result = selection.wheel_suite([modified(selection, "reef/core/example.py")], sources, frozenset())
+    assert result.reasons == ("reef/core/example.py: reads the literal path 'README.md'",)
+
+
 LISTED = "tests/core/test_listed.py"
 
 
