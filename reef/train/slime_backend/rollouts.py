@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import threading
@@ -55,10 +54,10 @@ from reef.train.slime_backend.objectives.native import (
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
-    TASK_ROLLOUTS_FILE,
     SampleFields,
     TaskJobSource,
     TaskRolloutResult,
+    append_rollout_row,
     apply_fields,
     assembled_fields,
     removed_fields,
@@ -335,7 +334,7 @@ class HarborRolloutSession:
         self.chat = chat
         self.top_k = top_k
         self.assembly = rollout_assembly(settings)
-        self.results_path = Path(source.job_directory) / TASK_ROLLOUTS_FILE
+        self.results_directory = Path(source.job_directory)
         self.results_lock = threading.Lock()
         self.threads = ThreadPoolExecutor(max_workers=settings.concurrency, thread_name_prefix="task-rollout")
         self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
@@ -467,8 +466,8 @@ class HarborRolloutSession:
         result_record = asdict(result)
         if result.cause is None:
             result_record.pop("cause", None)
-        with self.results_lock, open(self.results_path, "a", encoding="utf-8") as results:
-            results.write(json.dumps(result_record) + "\n")
+        with self.results_lock:
+            append_rollout_row(self.results_directory, result_record)
         return fields
 
     async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:

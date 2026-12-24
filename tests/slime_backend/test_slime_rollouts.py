@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import fcntl
 import json
 import math
 import threading
@@ -45,6 +46,7 @@ from reef.train.slime_backend.rollout_state import (
     check_rollout_failure_rate,
     read_task_rollout_results,
     read_task_rollout_results_since,
+    remove_unfinished_rollout_row,
     removed_fields,
     task_job_metrics,
 )
@@ -841,6 +843,24 @@ def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: 
         path.write_text(json.dumps(row) + "\n" + damaged)
         with pytest.raises(ValueError):
             read_task_rollout_results(tmp_path)
+
+
+@pytest.mark.unit
+def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:
+    """The rollout manager can outlive a driver and still append rows while the next driver repairs the file."""
+    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text(json.dumps(row) + "\n")
+    with path.open("a", encoding="utf-8") as writer:
+        # The lock that ``append_rollout_row`` takes for each row.
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        repair = threading.Thread(target=remove_unfinished_rollout_row, args=(tmp_path,))
+        repair.start()
+        repair.join(timeout=0.2)
+        assert repair.is_alive()
+        writer.write(json.dumps({**row, "group_index": 1}) + "\n")
+    repair.join(timeout=10)
+    assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
 @pytest.mark.unit

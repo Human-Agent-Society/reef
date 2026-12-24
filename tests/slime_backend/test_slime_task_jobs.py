@@ -401,7 +401,9 @@ def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_
 def test_a_resumed_job_is_refused_first_only_for_a_rollout_that_was_generated(
     tmp_path, task_stack, monkeypatch, is_generated
 ) -> None:
-    """The first driver dies after a rollout with failures: once it is generated, or while it still generates."""
+    """The first driver dies after a rollout with failures: after it records the rollout's result count, or before.
+
+    Before that record, a resumed driver cannot tell the rows from those of a rollout that did not finish."""
     stack, events, group = task_stack
     job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.4})
     directory = stack.component.job_directory("job-0")

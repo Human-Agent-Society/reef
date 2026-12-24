@@ -608,12 +608,16 @@ class SlimeJobRunner(SlimeJobs):
         save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose cumulative unscored
         fraction (including earlier resumed drivers) exceeds ``tasks.harbor.max_failed_fraction`` raises
         ``TooManyRolloutsFailedError`` before training (``check_rollout_failure_rate``) while preserving any earlier
-        saved checkpoints. When an earlier driver generated a rollout and stopped before it decided this, the loop
-        decides it before it generates another. A rollout whose prompt groups cannot train fails the job with
-        ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
-        completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``; on any
-        other ``Exception``, the loop writes ``{"metrics": {"trained_steps": trained_steps}}`` to
-        ``DRIVER_ERROR_FILE`` before re-raising.
+        saved checkpoints. When an earlier driver recorded the result count of a generated rollout in
+        ``ROLLOUT_FILE`` and stopped before it decided this, the loop decides it before it generates another. Before
+        that record, the loop cannot tell the results of a generated rollout from those of a rollout that did not
+        finish, so they decide nothing until the next rollout of the loop is generated. A rollout whose prompt groups
+        cannot train fails the job with ``JobFailedWithMetricsError`` (``check_rollout_can_train``).
+        ``metrics["trained_steps"]`` reports the completed rollout count of the job, including when the loop raises
+        ``JobFailedWithMetricsError``; on any other ``Exception``, the loop writes
+        ``{"metrics": {"trained_steps": trained_steps}}`` to ``DRIVER_ERROR_FILE`` before re-raising. A resumed loop
+        counts from the last saved checkpoint (``done``): the steps that a stopped driver trained after that checkpoint
+        ended with it.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.

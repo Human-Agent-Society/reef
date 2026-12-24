@@ -5,6 +5,7 @@ The Harbor rollout session runner that uses them is ``reef.train.slime_backend.r
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import random
@@ -543,13 +544,26 @@ def remove_unfinished_rollout_row(directory: Path) -> None:
     """Remove a last line without its newline from ``TASK_ROLLOUTS_FILE``.
 
     A driver that stopped during a write leaves such a line, and the next row would join it. Only the driver that holds
-    the job calls this, before it generates rollouts.
+    the job calls this, before it generates rollouts. The rollout manager of the serving session can outlive a driver
+    and still append the rows of its rollouts. It writes each row under the lock of the file (``append_rollout_row``),
+    so this repair, which takes the same lock, never removes a complete row.
     """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
         return
     with path.open("r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
         handle.truncate(handle.read().rfind(b"\n") + 1)
+
+
+def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
+    """Append ``row`` as one JSON line to ``TASK_ROLLOUTS_FILE``, under the lock of the file.
+
+    The lock ends when the file closes, after the line is written, or when the process ends.
+    """
+    with (directory / TASK_ROLLOUTS_FILE).open("a", encoding="utf-8") as results:
+        fcntl.flock(results, fcntl.LOCK_EX)
+        results.write(json.dumps(row) + "\n")
 
 
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
