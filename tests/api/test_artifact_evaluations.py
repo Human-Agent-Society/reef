@@ -33,7 +33,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.recipe.base import Recipe
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -64,9 +63,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 def test_package_capabilities_use_no_model_or_work(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     path = "/reef/scenarios/s/evaluation-capabilities?harbor_packages="
 
     async def run() -> None:
@@ -99,9 +96,7 @@ def test_package_capabilities_use_no_model_or_work(
 def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_request(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     route = "/reef/scenarios/s/evaluations"
 
     async def run() -> None:
@@ -169,9 +164,7 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
         return LegacyStore()
 
     monkeypatch.setattr(SQLiteScenarioDatabase, "evaluation_store", open_legacy_store)
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -201,7 +194,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
 ) -> None:
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
+        dispatcher_for(tmp_path, factory=factory, live=served_weights_live(ArtifactRuntime()))
     )
     if interruption == "expired":
         monkeypatch.setattr(dispatcher, "work_retention_seconds", 0.000001)
@@ -270,7 +263,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
         return
 
     restarted = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
+        dispatcher_for(tmp_path, factory=factory, live=served_weights_live(ArtifactRuntime()))
     )
 
     async def after_restart() -> None:
@@ -298,7 +291,7 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
     dispatcher_stack, tmp_path: Path
 ) -> None:
     runtime = ArtifactRuntime()
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
     lab = ModelCallingLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))
 
     async def run() -> None:
@@ -446,9 +439,7 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
 def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     lab = JudgingLab({"add": 1.0}, tmp_path / "trials")
 
     async def run() -> None:
@@ -530,9 +521,7 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
 def test_a_rollout_page_materializes_only_its_range_of_a_large_waiting_evaluation(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -569,9 +558,7 @@ def test_a_rollout_page_materializes_only_its_range_of_a_large_waiting_evaluatio
 
 @pytest.mark.integration
 def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
 
@@ -665,9 +652,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -712,9 +697,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
 def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
@@ -811,9 +794,7 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(
 def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item_is_final(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
@@ -896,9 +877,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
 def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_the_others(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -938,9 +917,7 @@ def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_
 def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_its_first_template_item(
     dispatcher_stack, tmp_path: Path, rollout_kept: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -979,9 +956,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr("reef.control.evaluations.scheduling.TEMPLATE_TASKS_AHEAD", 1)
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1011,9 +986,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
 def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_its_name(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     builder = OwnerTemplates()
     dispatcher.workers.add(
@@ -1047,9 +1020,7 @@ def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     lab = EnvironmentCallingLab({"add": 1.0, "sort": 0.5})
     unprepared = "the templates of task 'add' were not prepared: the registry holds no image of task add"
@@ -1126,9 +1097,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def rollout_of(task: str) -> WorkItem:
@@ -1210,9 +1179,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
 def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_benchmark(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1305,9 +1272,7 @@ def test_collection_average_controls_progress_and_activation(
     expected_score: float | None,
     activates: bool,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1376,9 +1341,7 @@ def test_collection_average_controls_progress_and_activation(
 def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_reopens_it(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1439,9 +1402,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
 def test_an_evaluation_with_num_samples_runs_that_many_tasks_chosen_by_their_names(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         # No worker runs: the test reads the accepted requests only.

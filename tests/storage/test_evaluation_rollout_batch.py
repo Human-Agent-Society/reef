@@ -10,7 +10,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluation_progress import rollout_work
-from reef.control.recipe.base import Recipe
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EvaluationRollout
@@ -18,7 +17,7 @@ from reef.core.work.evaluation import EvaluationRollout
 
 def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results

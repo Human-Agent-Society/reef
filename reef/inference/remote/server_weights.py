@@ -162,7 +162,12 @@ class RemoteInferenceWeights:
         return web.json_response({"ok": True})
 
     async def receiver_operation(self, request: web.Request) -> web.StreamResponse:
-        """Pause, resume, recover or abort the group's engines, as the route names."""
+        """Pause, resume, recover or abort the group's engines, as the route names.
+
+        A resume of pinned full weights may name the ``runtime_load_id`` that control loaded last. It is refused
+        when the group holds another load, such as one of a request that control gave up. No load can start after
+        the resume, because loads need a paused group.
+        """
         group = self.control.authorized_group(request)
         operation = request.match_info["operation"]
         pins = group.pins
@@ -187,6 +192,11 @@ class RemoteInferenceWeights:
                         versions = await control_call(group, backend.runtime_load_ids, mutates=False)
                         if pins.full_load_id is None or set(versions) != {pins.full_load_id}:
                             raise web.HTTPServiceUnavailable(text="no verified full-weight binding to resume")
+                        expected_load_id = request.query.get("runtime_load_id", pins.full_load_id)
+                        if expected_load_id != pins.full_load_id:
+                            raise web.HTTPConflict(
+                                text=f"the engines hold load {pins.full_load_id}, not the expected {expected_load_id}"
+                            )
                 self.control.check_owner(request, group)
                 mutated = True
                 if pins.enabled and operation == "pause" and pins.uncertain:

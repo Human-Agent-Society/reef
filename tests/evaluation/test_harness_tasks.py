@@ -3,7 +3,7 @@
 ``EvaluationTasks.for_job`` takes a job's trace samples and the collection
 state the previous job committed; Reef screens, dedupes and caps what it
 collects. The end-to-end run of collection through a job is in
-``tests/api/harness/test_harness_recipe.py``.
+``tests/api/harness/test_harness_jobs.py``.
 """
 
 from __future__ import annotations

@@ -172,7 +172,7 @@ def test_a_run_of_an_older_reef_and_a_refused_schema_check_nothing(tmp_path: Pat
 
     serve(deployment(tmp_path), run)
 
-    dispatcher = dispatcher_for(tmp_path / "older", LearningRecipe())
+    dispatcher = dispatcher_for(tmp_path / "older")
     with closing(dispatcher):
         dispatcher.lifecycle.round_loop.stop()
         current = dispatcher.lifecycle.registry.get_or_create("s")

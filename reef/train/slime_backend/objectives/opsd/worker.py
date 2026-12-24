@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from reef.train.slime_backend.objectives.distill.algorithm import (
     TEACHER_BATCH_KEYS,
@@ -52,11 +53,13 @@ from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_loss,
     full_vocabulary_divergences,
+    full_vocabulary_divergences_with_sampled,
     leave_out_first_response_tokens,
     loss_metrics,
+    restricted_divergence,
+    sampled_reverse_kl,
     student_response_rows,
     sum_of_weighted_sample_means,
-    top_k_divergences,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import (
@@ -543,20 +546,20 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
         torch.cuda.empty_cache()
 
 
-class RowBlocks(torch.autograd.Function):
-    """``values[i] = row_values(logits[rows[i]])`` for a function of single rows, computed in blocks of rows.
+class BlockTopKDivergence(torch.autograd.Function):
+    """Per-row top-K divergence and detached sampled log-prob, computed in row blocks with coalesced TP collectives.
 
-    Values: ``logits`` is the training pass's tensor, ``[..., V]``, in float32 or in the dtype of the weights;
-    ``rows`` holds indices into its rows, ``[N]``; ``row_values(block, positions)`` returns one value for each row
-    of ``block``, the float32 rows at ``rows[positions]`` (float64 rows stay float64), and reads nothing else that
-    changes between two calls; ``block_size`` is the count of rows of one block.
-    Purpose: ``block_top_k_divergences`` calls it. An attempt at a terminal task is one sample of tens of
-    thousands of tokens, and the vocabulary has 250 thousand ids. A loss that slices the rows out of the logits
-    and takes their softmax keeps several tensors of the size of the logits for the backward pass, which do not
-    fit on one GPU. Here a row's value depends on that row only, so the forward pass computes the values block by
-    block and keeps nothing. The backward pass computes each block again with its gradient and writes the
-    gradient rows into one tensor of the shape and dtype of the logits. Beside the logits the memory is that
-    tensor and one block.
+    Values: ``logits`` is the training pass tensor ``[..., V_local]`` in float32, float64, or the weight dtype;
+    ``rows`` holds 1D indices ``[R]`` into ``logits.reshape(-1, V_local)``; ``gather_ids`` holds global vocabulary
+    ids ``[R, W]`` whose last column is the sampled token; ``teacher_at_ids`` holds ``[R, W - 1]`` teacher
+    log-probs (unused for sampled reverse KL); ``teacher_at_sampled`` holds ``[R]`` teacher log-probs at the sampled
+    token; ``temperature`` is positive; ``settings`` selects the divergence and top-K distribution; ``block_size``
+    is a positive row count; ``tp_group``, ``tp_world``, and ``tp_rank`` describe the tensor-parallel vocab split.
+    Returns ``(values, sampled_log_probs)``, each ``[R]`` in ``promote_types(logits.dtype, float32)``, with
+    ``sampled_log_probs`` non-differentiable.
+    Purpose: ``block_top_k_divergences_with_sampled`` calls it. Two local chunked passes run 2 coalesced forward
+    ``all_reduce`` collectives regardless of chunk count. Backward differentiates the compact ``[R, W]`` divergence
+    once and writes chunked analytical gradients with 0 collectives.
     """
 
     @staticmethod
@@ -564,44 +567,146 @@ class RowBlocks(torch.autograd.Function):
         ctx: Any,
         logits: torch.Tensor,
         rows: torch.Tensor,
-        row_values: Callable[[torch.Tensor, slice], torch.Tensor],
+        gather_ids: torch.Tensor,
+        teacher_at_ids: torch.Tensor,
+        teacher_at_sampled: torch.Tensor,
+        temperature: float,
+        settings: DistillAlgorithmSettings,
         block_size: int,
-    ) -> torch.Tensor:
+        tp_group: Any,
+        tp_world: int,
+        tp_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         flat = logits.reshape(-1, logits.size(-1))
         block_dtype = torch.promote_types(logits.dtype, torch.float32)
-        values: list[torch.Tensor] = []
-        for start in range(0, rows.numel(), block_size):
+        row_count = rows.numel()
+        device = logits.device
+        if row_count == 0:
+            ctx.save_for_backward(logits)
+            ctx.empty = True
+            values = flat.new_zeros(0, dtype=block_dtype)
+            sampled = flat.new_zeros(0, dtype=block_dtype)
+            ctx.mark_non_differentiable(sampled)
+            return values, sampled
+
+        ctx.empty = False
+        v_local = flat.size(-1)
+        shard_start = tp_rank * v_local
+        width = gather_ids.size(-1)
+        in_shard = (gather_ids >= shard_start) & (gather_ids < shard_start + v_local)
+        local_ids = (gather_ids - shard_start).clamp(min=0, max=v_local - 1)
+        row_max = torch.empty(row_count, dtype=block_dtype, device=device)
+        reduced = torch.empty((row_count, width + 1), dtype=block_dtype, device=device)
+
+        # Pass 1: local row maxima and masked gathers at the requested global ids.
+        for start in range(0, row_count, block_size):
             positions = slice(start, start + block_size)
-            values.append(row_values(flat[rows[positions]].to(block_dtype), positions))
-        ctx.save_for_backward(logits)
-        ctx.rows, ctx.row_values, ctx.block_size, ctx.block_dtype = rows, row_values, block_size, block_dtype
-        return torch.cat(values) if values else flat.new_zeros(0, dtype=block_dtype)
+            block = flat[rows[positions]].to(block_dtype)
+            if temperature != 1.0:
+                block = block / temperature
+            row_max[positions] = block.max(dim=-1).values
+            gathered = torch.gather(block, dim=-1, index=local_ids[positions])
+            reduced[positions, :-1] = torch.where(in_shard[positions], gathered, torch.zeros_like(gathered))
+        if tp_world > 1:
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+
+        # Pass 2: local shifted sum-exponentials using the global row maxima.
+        for start in range(0, row_count, block_size):
+            positions = slice(start, start + block_size)
+            block = flat[rows[positions]].to(block_dtype)
+            if temperature != 1.0:
+                block = block / temperature
+            reduced[positions, -1] = (block - row_max[positions, None]).exp().sum(dim=-1)
+        if tp_world > 1:
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=tp_group)
+
+        lse = row_max + reduced[:, -1].log()
+        student_at = reduced[:, :-1] - lse[:, None]
+        sampled_log_probs = student_at[:, -1].detach()
+        if settings.divergence == "reverse" and settings.top_k_distribution == "renormalized":
+            values = sampled_reverse_kl(
+                student_at[:, -1],
+                teacher_at_sampled.to(device=device).float(),
+                advantage_clip=settings.advantage_clip,
+            )
+        else:
+            values = restricted_divergence(
+                student_at[:, :-1],
+                teacher_at_ids.to(device=device),
+                divergence=settings.divergence,
+                jsd_beta=settings.jsd_beta,
+                distribution=settings.top_k_distribution,
+            )
+        ctx.save_for_backward(logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled)
+        ctx.temperature = temperature
+        ctx.settings = settings
+        ctx.block_size = block_size
+        ctx.block_dtype = block_dtype
+        ctx.mark_non_differentiable(sampled_log_probs)
+        return values, sampled_log_probs
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:  # type: ignore[override]
-        (logits,) = ctx.saved_tensors
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_output: torch.Tensor, _grad_sampled: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None, None, None, None, None, None, None]:
+        if ctx.empty:
+            (logits,) = ctx.saved_tensors
+            return (torch.zeros_like(logits), None, None, None, None, None, None, None, None, None, None)
+
+        logits, rows, lse, student_at, in_shard, local_ids, teacher_at_ids, teacher_at_sampled = ctx.saved_tensors
+        device = logits.device
         flat = logits.reshape(-1, logits.size(-1))
-        gradient = torch.zeros(logits.shape, dtype=logits.dtype, device=logits.device)
+        with torch.enable_grad():
+            if ctx.settings.divergence == "reverse" and ctx.settings.top_k_distribution == "renormalized":
+                sampled_lp = student_at[:, -1].detach().requires_grad_(True)
+                divergence = sampled_reverse_kl(
+                    sampled_lp,
+                    teacher_at_sampled.to(device=device).float(),
+                    advantage_clip=ctx.settings.advantage_clip,
+                )
+                (grad_sampled,) = torch.autograd.grad(divergence, sampled_lp, grad_outputs=grad_output)
+                grad_at = grad_sampled[:, None]
+            else:
+                topk_lp = student_at[:, :-1].detach().requires_grad_(True)
+                divergence = restricted_divergence(
+                    topk_lp,
+                    teacher_at_ids.to(device=device),
+                    divergence=ctx.settings.divergence,
+                    jsd_beta=ctx.settings.jsd_beta,
+                    distribution=ctx.settings.top_k_distribution,
+                )
+                (grad_topk,) = torch.autograd.grad(divergence, topk_lp, grad_outputs=grad_output)
+                grad_at = torch.zeros_like(student_at)
+                grad_at[:, :-1] = grad_topk
+        if ctx.temperature != 1.0:
+            grad_at = grad_at / ctx.temperature
+        grad_sum = grad_at.sum(dim=-1)
+
+        gradient = torch.zeros(logits.shape, dtype=logits.dtype, device=device)
         flat_gradient = gradient.view(-1, gradient.size(-1))
-        for start in range(0, ctx.rows.numel(), ctx.block_size):
+        for start in range(0, rows.numel(), ctx.block_size):
             positions = slice(start, start + ctx.block_size)
-            with torch.enable_grad():
-                block = flat[ctx.rows[positions]].detach().to(ctx.block_dtype).requires_grad_(True)
-                (block_gradient,) = torch.autograd.grad(ctx.row_values(block, positions).sum(), block)
-            flat_gradient[ctx.rows[positions]] = (block_gradient * grad_output[positions, None]).to(gradient.dtype)
-        return gradient, None, None, None
+            block = flat[rows[positions]].to(ctx.block_dtype)
+            if ctx.temperature != 1.0:
+                block = block / ctx.temperature
+            chunk_grad = -grad_sum[positions, None] * (block - lse[positions, None]).exp()
+            masked_grad = torch.where(in_shard[positions], grad_at[positions], torch.zeros_like(grad_at[positions]))
+            chunk_grad.scatter_add_(-1, local_ids[positions], masked_grad)
+            flat_gradient[rows[positions]] = chunk_grad.to(gradient.dtype)
+        return (gradient, None, None, None, None, None, None, None, None, None, None)
 
 
-def block_top_k_divergences(
+def block_top_k_divergences_with_sampled(
     args: Namespace, settings: DistillAlgorithmSettings, batch: dict[str, Any], logits: torch.Tensor
-) -> list[torch.Tensor]:
-    """Per sample, the divergence on the teacher's K ids at each trained token, ``[R]``; zero at the other tokens.
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Per sample, the divergence and detached sampled log-prob at each trained token; zero at other tokens.
 
     The values are those of ``top_k_divergences`` on the student's rows of ``student_response_rows``, at the
     tokens whose loss mask is above 0. They are computed in blocks of ``log_probs_chunk_size`` rows
-    (``RowBlocks``), so the memory beside the logits is one block and the gradient of the logits. The logits can
-    be in the dtype of the weights (``keep_logits_dtype``): each block is float32. A chunk size of 0 or less takes
-    all rows as one block. ``NotImplementedError``: the context parallel size is above 1.
+    (``BlockTopKDivergence``), so the forward pass uses 2 coalesced TP collectives and the backward pass uses 0.
+    The logits can be in the dtype of the weights (``keep_logits_dtype``): each block is float32 (float64 stays
+    float64). A chunk size of 0 or less takes all rows as one block. ``NotImplementedError``: the context
+    parallel size is above 1.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.loss import get_responses
@@ -609,6 +714,9 @@ def block_top_k_divergences(
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("the opsd loss supports context parallel = 1 only")
     device = logits.device
+    tp_group = mpu.get_tensor_model_parallel_group()
+    tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
+    tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
     # 1. Which row of the logits predicts each response token: the same slicing as the logits', on row numbers.
     row_count = logits.numel() // logits.size(-1)
     row_numbers = torch.arange(row_count, dtype=torch.float32, device=device).view(*logits.shape[:-1], 1)
@@ -634,7 +742,7 @@ def block_top_k_divergences(
             tokens.to(device)[-sample_rows.numel() :][keep] if sample_rows.numel() else tokens.to(device)[:0]
             for tokens, sample_rows, keep in zip(batch["unconcat_tokens"], response_rows, kept, strict=True)
         ]
-    )
+    ).to(dtype=torch.long)
     teacher_keys = ("distill_teacher_topk_ids", "distill_teacher_topk_log_probs", "distill_teacher_sampled_log_probs")
     for key in teacher_keys:
         if batch.get(key) is None:
@@ -643,25 +751,48 @@ def block_top_k_divergences(
         key: torch.cat([sample.to(device)[keep] for sample, keep in zip(batch[key], kept, strict=True)])
         for key in teacher_keys
     }
+    if settings.divergence == "reverse" and settings.top_k_distribution == "renormalized":
+        gather_ids = sampled[:, None]
+    else:
+        gather_ids = torch.cat([teacher["distill_teacher_topk_ids"].to(dtype=torch.long), sampled[:, None]], dim=-1)
     temperature = float(args.rollout_temperature)
-
-    def row_values(block: torch.Tensor, positions: slice) -> torch.Tensor:
-        student = block if temperature == 1.0 else block / temperature
-        block_batch = {key: [values[positions]] for key, values in teacher.items()}
-        return top_k_divergences(settings, block_batch, [(student, sampled[positions])])[0]
-
-    # 3. The divergence of each trained token, block by block, back at its place in its sample.
     chunk_size = int(args.log_probs_chunk_size)
-    values = RowBlocks.apply(logits, rows, row_values, chunk_size if chunk_size > 0 else max(rows.numel(), 1))
+    # 3. The divergence and sampled log-prob of each trained token, scattered back into its sample.
+    values, sampled_values = BlockTopKDivergence.apply(
+        logits,
+        rows,
+        gather_ids,
+        teacher["distill_teacher_topk_log_probs"],
+        teacher["distill_teacher_sampled_log_probs"],
+        temperature,
+        settings,
+        chunk_size if chunk_size > 0 else max(rows.numel(), 1),
+        tp_group,
+        tp_world,
+        tp_rank,
+    )
     per_sample: list[torch.Tensor] = []
+    per_sample_sampled: list[torch.Tensor] = []
     offset = 0
     for sample_rows, keep in zip(response_rows, kept, strict=True):
-        sample_values = values[offset : offset + keep.numel()]
+        sample_count = keep.numel()
+        sample_values = values[offset : offset + sample_count]
+        sample_lp = sampled_values[offset : offset + sample_count]
         per_sample.append(
             torch.zeros(sample_rows.numel(), dtype=values.dtype, device=device).index_put((keep,), sample_values)
         )
-        offset += keep.numel()
-    return per_sample
+        per_sample_sampled.append(
+            torch.zeros(sample_rows.numel(), dtype=sampled_values.dtype, device=device).index_put((keep,), sample_lp)
+        )
+        offset += sample_count
+    return per_sample, per_sample_sampled
+
+
+def block_top_k_divergences(
+    args: Namespace, settings: DistillAlgorithmSettings, batch: dict[str, Any], logits: torch.Tensor
+) -> list[torch.Tensor]:
+    """Per sample, the divergence on the teacher's K ids at each trained token, ``[R]``; zero at the other tokens."""
+    return block_top_k_divergences_with_sampled(args, settings, batch, logits)[0]
 
 
 def opsd_loss(
@@ -693,16 +824,30 @@ def opsd_loss(
     #    other ids.
     # 2. The top-K values are computed in blocks of rows, at the trained tokens only: a whole attempt is one long
     #    sample. The exact representation keeps the teacher's whole rows, so it is for short samples.
+    sampled_log_probs: list[torch.Tensor] | None
     if settings.exact:
-        divergences = full_vocabulary_divergences(
-            args,
-            batch,
-            student_response_rows(args, batch, logits),
-            divergence=settings.divergence,
-            jsd_beta=settings.jsd_beta,
-        )
+        if settings.importance_sampling_cap > 0:
+            divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+                args,
+                batch,
+                student_response_rows(args, batch, logits),
+                divergence=settings.divergence,
+                jsd_beta=settings.jsd_beta,
+            )
+        else:
+            divergences = full_vocabulary_divergences(
+                args,
+                batch,
+                student_response_rows(args, batch, logits),
+                divergence=settings.divergence,
+                jsd_beta=settings.jsd_beta,
+            )
+            sampled_log_probs = None
+    elif settings.importance_sampling_cap > 0:
+        divergences, sampled_log_probs = block_top_k_divergences_with_sampled(args, settings, batch, logits)
     else:
         divergences = block_top_k_divergences(args, settings, batch, logits)
+        sampled_log_probs = None
 
     # 3. The first ``skip_response_tokens`` tokens of each sample are left out of the loss. OPSD trains every
     #    token by default.
@@ -723,6 +868,7 @@ def opsd_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
 
     # 6. The loss: for each sample, its weight times the reduced divergence of its tokens; then the sum over the

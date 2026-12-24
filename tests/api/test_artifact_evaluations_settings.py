@@ -86,7 +86,6 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
             dispatcher_stack.enter_context(
                 dispatcher_for(
                     tmp_path / "current",
-                    Recipe(),
                     live=served_weights_live(current),
                 )
             ),
@@ -101,7 +100,6 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
             dispatcher_stack.enter_context(
                 dispatcher_for(
                     tmp_path / "harness",
-                    Recipe(),
                     live=served_weights_live(ArtifactRuntime(), harness=HarnessFacts(get_adapter("pi"))),
                 )
             ),
@@ -116,9 +114,7 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
 def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_queue_lost(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -151,9 +147,7 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
 def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_the_queue(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     new_artifacts = NewArtifacts()
 
     async def run() -> None:
@@ -210,9 +204,7 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
 def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_is_done(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
@@ -250,9 +242,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
 def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_another_evaluation(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
     monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 60.0)
@@ -291,9 +281,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
 def test_a_waiting_activation_does_not_replace_a_later_activation_of_its_component(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     results = assemble_evaluations(dispatcher).results
     calls: list[str] = []
     waiting = {"a1"}
@@ -320,9 +308,7 @@ def test_a_waiting_activation_does_not_replace_a_later_activation_of_its_compone
 def test_waiting_activations_of_two_components_of_one_artifact_do_not_replace_each_other(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     results = assemble_evaluations(dispatcher).results
 
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
@@ -337,9 +323,7 @@ def test_waiting_activations_of_two_components_of_one_artifact_do_not_replace_ea
 def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     results = assemble_evaluations(dispatcher).results
     calls: list[str] = []
 
@@ -360,9 +344,7 @@ def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
 def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     results = assemble_evaluations(dispatcher).results
 
     called: list[tuple[str, str, str | None]] = []
@@ -454,9 +436,7 @@ def test_the_evaluated_activation_needs_artifact_evaluation_in_either_order_and_
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluated = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
     evaluation = {"harness": {"name": "terminus-2"}}
 
@@ -520,9 +500,7 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("reef.control.operations.recipe_calls.POLL_SECONDS", 0.05)
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     calls = RecipeCalls()
 
     async def ended(trainer: str = "") -> CallFinished:
@@ -574,9 +552,7 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
 def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_set(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
@@ -700,7 +676,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
 
     monkeypatch.setattr(runtime, "evaluation_model", evaluation_model)
     monkeypatch.setattr(runtime.handler, "request_payload", request_payload)
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
 
     async def run() -> None:
         server, _ = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
@@ -746,9 +722,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
 
 @pytest.mark.integration
 def test_recipe_cancels_only_its_existing_evaluation(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     calls = RecipeCalls()
     evaluations = assemble_evaluations(dispatcher)
     runner = RecipeCallRunner(dispatcher, calls, evaluations)
@@ -781,7 +755,7 @@ def test_dedicated_evaluation_admits_no_rollouts_until_its_one_server_is_ready(
 ):
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
     entered, ready = threading.Event(), threading.Event()
     serve = runtime.serve_artifact
 
@@ -835,7 +809,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
 ):
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
     evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     entered = [threading.Event() for _ in range(3)]
@@ -923,7 +897,7 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
     runtime.serve_error = "server refused the weights"
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
 
     async def run():
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
@@ -967,9 +941,7 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
 def test_partial_append_many_failure_cancels_already_queued_rollouts(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     real_append_many = queue.append_many
 

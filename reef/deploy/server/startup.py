@@ -38,7 +38,8 @@ from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
-from reef.core.http.auth import evaluation_token_for
+from reef.core.closing import CloseErrors, close_after_failure
+from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
@@ -358,7 +359,7 @@ def build_dispatcher(
         # Only a process that runs the training service builds a training component.
         live = deployment_objects(settings, env, runs_training=services.runs_training)
     except BaseException:
-        coordination.close()
+        close_after_failure(coordination.close)
         raise
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
@@ -436,21 +437,19 @@ def build_dispatcher(
     except BaseException:
         if dispatcher is not None:
             # The dispatcher owns these resources now; its workers must stop before their stores close.
-            with suppress(Exception):
-                dispatcher.close()
+            close_after_failure(dispatcher.close)
         else:
             # The data store first: the scenario storage closes the task file store that it shares.
+            errors = CloseErrors()
             if data_store is not None:
-                with suppress(Exception):
-                    data_store.close()
+                errors.attempt(data_store.close)
             if scenario_storage is not None:
-                with suppress(Exception):
-                    scenario_storage.close()
-            close_runtimes(live.job_components(), live.runtime_lifecycle)
+                errors.attempt(scenario_storage.close)
+            errors.extend(close_runtimes(live.job_components(), live.runtime_lifecycle))
             if experiment_tracker is not None:
-                with suppress(Exception):
-                    experiment_tracker.close()
-            coordination.close()
+                errors.attempt(experiment_tracker.close)
+            errors.attempt(coordination.close)
+            errors.log()
         raise
 
 
@@ -549,6 +548,7 @@ def build_app(
     inference_handler: InferenceHandler | None = None,
     lifecycle: LifecycleSettings | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
 
@@ -557,7 +557,8 @@ def build_app(
     inference request; the caller owns it and releases it after the app stops.
     An embedding application adds its middleware and routes to the returned
     app before startup and reaches the dispatcher with ``get_dispatcher(app)``.
-    The service tokens protect the added routes too.
+    The service tokens protect the added routes too, unless ``authorizer``
+    replaces the default bearer-token authorizer.
 
     With ``reef.routing_manifest``, ``lifecycle`` is required: ``reef serve`` starts this service as the
     closed child of a managed routing deployment and hands it the router's selection credential.
@@ -655,12 +656,12 @@ def build_app(
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
             named_models=named_models,
+            authorizer=authorizer,
         )
         app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
         return app
     except BaseException:
-        with suppress(Exception):
-            dispatcher.close()
+        close_after_failure(dispatcher.close)
         raise
 
 

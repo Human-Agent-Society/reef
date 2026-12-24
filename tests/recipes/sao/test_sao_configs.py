@@ -117,7 +117,7 @@ def recipe_file_for(config_path: Path) -> Path:
     recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
     run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it
     (``config-<name>.json`` for a ``serve-<name>.yaml`` that has its own). So the recipe file is Reef's generic weight
-    recipe with these job parameters. A recipe directory without objectives trains no weights, so its deployment has
+    recipe with these job parameters. A recipe directory with another target trains no weights, so its deployment has
     no recipe file. A tutorial runs the recipe directory that ``TUTORIAL_RECIPES`` names.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -130,7 +130,7 @@ def recipe_file_for(config_path: Path) -> Path:
     if beside.is_file() or directory is None:
         return beside
     manifest = read_recipe_manifest(directory)
-    if not manifest.permissions.objectives:
+    if manifest.target != "weights":
         return beside
     own_config = config_path.with_name(f"config{config_path.stem.removeprefix('serve')}.json")
     run_config = own_config if own_config.is_file() else config_path.with_name("config.json")

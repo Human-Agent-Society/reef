@@ -16,8 +16,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.component_trainers import HARNESS, WEIGHTS
 from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
-from tests.support.harness_service import harness_dispatcher, report_records, wait_for_rows
+from tests.support.harness_jobs import PI_SEED, HarnessJobs, IdleMethod, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, train_request, wait_for_rows
 from tests.support.recipe_sources import tar_gz
 from tests.support.round_scripts import TOKEN, bearer
 from tests.support.trajectory_uploads import dispatcher_for
@@ -38,14 +38,12 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
-from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.http.auth import RoundCredential
-from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.requirements import artifact_chain
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
-from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles, HarnessLayout
 from reef.harness.tree.tree import HarnessTree, TreePatch
@@ -70,14 +68,14 @@ def src_credential(run: RecipeRun) -> RoundCredential:
     return RoundCredential("s", run.run_id, 0, 1, "src", int(time.time()) + 600)
 
 
-def pi_dispatcher(tmp_path: Path, *, activation: PluginReference | None = None, method: object = None) -> Dispatcher:
+def pi_dispatcher(tmp_path: Path, *, activation: dict[str, object] | None = None, method: object = None) -> Dispatcher:
     """A dispatcher with the scenario ``s``, whose one component is a pi harness that starts from ``PI_SEED``;
     ``activation`` is its activation rule, and ``method`` the method of its jobs, by default one that changes nothing.
     """
-    recipe, live = harness_recipe(tmp_path, IdleMethod() if method is None else method, activation=activation)
-    dispatcher = harness_dispatcher(tmp_path, recipe, live)
+    _, live = harness_jobs(tmp_path, IdleMethod() if method is None else method)
+    dispatcher = harness_dispatcher(tmp_path, live)
     dispatcher.lifecycle.round_loop.stop()
-    dispatcher.lifecycle.registry.get_or_create("s")
+    create_harness_scenario(dispatcher, "s", activation=activation)
     return dispatcher
 
 
@@ -420,15 +418,14 @@ def test_a_recipe_without_a_target_proposes_no_artifact(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_a_round_cannot_propose_a_trained_artifact_that_waits_for_a_review(tmp_path: Path) -> None:
-    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
     trained = TreePatch({"rules.md": "marker rules\n", **SKILL})
     dispatcher = pi_dispatcher(tmp_path, activation=rule, method=lambda workspace, services: trained)
     scenario = dispatcher.lifecycle.registry.require("s")
 
     async def run_src() -> None:
         async with served(dispatcher) as client:
-            for record in report_records("s", "1"):
-                dispatcher.records.accept_record(record)
+            dispatcher.records.accept_request("s", train_request("write a skill", HarnessJobs()))
             await wait_for_rows(scenario, 2)
             held, creation = rows(dispatcher)
             assert held["operation"] == "training" and not held["active"] and creation["active"]
@@ -455,7 +452,7 @@ def test_a_round_cannot_propose_a_trained_artifact_that_waits_for_a_review(tmp_p
 def test_a_proposal_compares_with_an_empty_tree_when_nothing_serves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rule = activation_reference({"module": "always", "config": {"review_kinds": ["rules"]}})
+    rule = {"module": "always", "config": {"review_kinds": ["rules"]}}
     dispatcher = pi_dispatcher(tmp_path, activation=rule)
     run = open_run(dispatcher)
     (creation,) = rows(dispatcher)
@@ -474,7 +471,7 @@ def test_a_proposal_compares_with_an_empty_tree_when_nothing_serves(
 def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
     dispatcher = pi_dispatcher(tmp_path, activation=rule)
     run = open_run(dispatcher)
     (creation,) = rows(dispatcher)
@@ -514,8 +511,13 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
 
 @pytest.mark.integration
 def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Path) -> None:
-    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
-    dispatcher = pi_dispatcher(tmp_path, activation=rule)
+    dispatcher = pi_dispatcher(tmp_path)
+    # A rule that reads scores needs the evaluation of each new artifact.
+    dispatcher.settings.set_evaluation_and_activation(
+        "s",
+        artifact_evaluation=ArtifactEvaluationSettings(model="served").to_json(),
+        activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
+    )
     run = open_run(dispatcher)
     (creation,) = rows(dispatcher)
     files = {**PI_SEED.files, "rules.md": "Be brief.\n"}
@@ -557,7 +559,7 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Pat
 def test_a_decision_compares_the_choice_with_what_a_person_activated_meanwhile(
     tmp_path: Path, manifest: bytes
 ) -> None:
-    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
     dispatcher = pi_dispatcher(tmp_path, activation=rule)
     loop, run = loop_run(dispatcher, tmp_path, manifest)
     credential = src_credential(run)
@@ -634,7 +636,7 @@ def test_a_choice_replaces_no_harness_that_a_person_activated_meanwhile(tmp_path
 def test_a_choice_without_a_reviewed_change_serves_and_no_activation_comes_between(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
     dispatcher = pi_dispatcher(tmp_path, activation=rule)
     run = open_run(dispatcher)
     (creation,) = rows(dispatcher)

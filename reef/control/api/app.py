@@ -32,7 +32,7 @@ from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
-from reef.core.http.auth import normalize_tokens
+from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
@@ -212,18 +212,19 @@ def create_harness_app(
     tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
     inference_url: str | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """The HTTP app of the harness service: the routes that a harness client calls (RFC #1048, harness supplement).
 
     ``dispatcher`` runs the harness service and no control (``reef serve --service harness``): it loads each
     scenario on demand, without activating it, and reads its commits and artifacts. An import goes to control as a
-    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. The app closes the
-    dispatcher on cleanup.
+    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``authorizer``
+    replaces the default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
     """
     if not dispatcher.services.runs_harness or dispatcher.services.runs_control:
         raise ValueError("the harness app runs the harness service without control")
     request_handling = RequestHandling(dispatcher, inference_url=inference_url)
-    app = service_application(tokens)
+    app = service_application(tokens, authorizer=authorizer)
     configure_browser_access(app, console_origins)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_harness_routes(
@@ -474,13 +475,15 @@ def create_app(
     inference_timeout_s: float = 300.0,
     inference_connection_limit: int | None = None,
     named_models: NamedModels | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
     ``open_local_cycles_at``: the address this app answers at; once it accepts
     a connection, the dispatcher's held local cycles open (see
     ``assemble_dispatcher(hold_local_cycles=True).start()``). ``evaluation_tokens`` open the
-    evaluation routes only (see ``create_authentication_middleware``).
+    evaluation routes only (see ``create_authentication_middleware``). ``authorizer`` replaces the default
+    bearer-token authorizer when given.
     ``routing`` serves chat completions through scenario-scoped targets; its
     automatic requests are selected by the Semantic Router's routing preview
     that ``preview`` names, and the app owns that client's session. A routed
@@ -528,7 +531,7 @@ def create_app(
         selector=selector,
         connection_limit=inference_connection_limit,
     )
-    app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens)
+    app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer)
     app[REQUEST_HANDLING_KEY] = request_handling
     if close_dispatcher:
 

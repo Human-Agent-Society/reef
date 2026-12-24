@@ -39,6 +39,7 @@ from reef.train.slime_backend.rollout_state import (
     apply_fields,
     check_rollout_can_train,
     read_task_rollout_results,
+    read_task_rollout_results_since,
     removed_fields,
     task_job_metrics,
 )
@@ -356,6 +357,35 @@ def test_a_rollout_that_raises_stops_only_itself(tmp_path, sessions) -> None:
     source = source_of(tmp_path)
     fields = run_one(sessions(source, RaisingLab()), source)
     assert fields.remove_sample and "the Modal client failed" in fields.error
+
+
+@pytest.mark.unit
+def test_read_task_rollout_results_since_reads_only_appended_lines(tmp_path) -> None:
+    from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE
+
+    results, offset = read_task_rollout_results_since(tmp_path, 0)
+    assert results == () and offset == 0
+
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    first = TaskRolloutResult("t", "task-0", 0, 1.0, True, "")
+    second = TaskRolloutResult("t", "task-1", 0, 0.0, False, "boom")
+    third = TaskRolloutResult("t", "task-2", 1, 0.5, True, "")
+    path.write_text(
+        json.dumps(first.__dict__) + "\n" + json.dumps(second.__dict__) + "\n",
+        encoding="utf-8",
+    )
+    batch_one, offset = read_task_rollout_results_since(tmp_path, offset)
+    assert batch_one == (first, second)
+
+    empty, offset_again = read_task_rollout_results_since(tmp_path, offset)
+    assert empty == () and offset_again == offset
+
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(third.__dict__) + "\n")
+    batch_two, offset_end = read_task_rollout_results_since(tmp_path, offset)
+    assert batch_two == (third,)
+    assert offset_end == path.stat().st_size
+    assert batch_one + batch_two == read_task_rollout_results(tmp_path)
 
 
 class ForkLab(AgentLab):

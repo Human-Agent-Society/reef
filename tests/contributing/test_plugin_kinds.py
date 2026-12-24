@@ -272,6 +272,7 @@ def test_plugin_kinds_export_wire_headers_and_task_images_variable() -> None:
     from reef.core.http import wire
     from reef.execution.sandbox import task_environment
     from reef.plugins import inference_runtime, training_backend
+    from reef.protocol import headers
 
     wire_header_names = (
         "ARTIFACT_HEADER",
@@ -286,8 +287,10 @@ def test_plugin_kinds_export_wire_headers_and_task_images_variable() -> None:
         "SESSION_KEY_HEADER",
         "TAG_HEADER_PREFIX",
     )
+    assert set(headers.__all__) == set(wire_header_names)
     assert set(wire_header_names) <= set(inference_runtime.__all__)
     for name in wire_header_names:
+        assert getattr(inference_runtime, name) is getattr(headers, name)
         assert getattr(inference_runtime, name) is getattr(wire, name)
     assert "TASK_IMAGES_VARIABLE" in training_backend.__all__
     assert training_backend.TASK_IMAGES_VARIABLE is task_environment.TASK_IMAGES_VARIABLE

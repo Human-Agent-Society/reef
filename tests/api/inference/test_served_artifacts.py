@@ -18,7 +18,8 @@ from tests.api.inference.served_artifacts import (
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import COMPONENT, MODEL, harness_recipe
+from tests.support.harness_jobs import COMPONENT, MODEL, harness_jobs
+from tests.support.harness_service import create_harness_scenario
 from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
@@ -98,7 +99,7 @@ def test_a_served_artifact_answers_at_its_url_while_the_default_url_answers_from
 def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_id(tmp_path) -> None:
     """A harness scenario loads no weights, so one endpoint model answers every route. The route of an artifact that
     serves beside the active one still names that artifact, at its own URL and in a traffic split."""
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: None)
+    _, live = harness_jobs(tmp_path, lambda workspace, services: None)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "agent-record")
@@ -109,7 +110,6 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "staged",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -132,7 +132,7 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
             ]
 
     try:
-        scenario = control.lifecycle.create_scenario("math")[0]
+        scenario = create_harness_scenario(control, "math")
         active = scenario.serving_artifact_id()
         beside = scenario.artifact_changes.import_artifact(
             DirectorySource(tree, source_version="", link=False),

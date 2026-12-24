@@ -68,7 +68,7 @@ from tests.smoke.inference_features import (
     replay_records,
     write_records,
 )
-from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
+from tests.smoke.inference_lifecycle import SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
@@ -2641,15 +2641,11 @@ async def public_app(
 
 
 async def qualify_lifecycle(run: Run) -> None:
-    # The recipes of the two scenarios load only for this profile.
-    from tests.support.harness_jobs import with_harness_component
+    # The recipe of the weight scenario and the harness component load only for this profile.
+    from tests.support.harness_jobs import deployed_live
     from tests.support.policy_recipe import TestPolicyRecipe
 
-    from reef.control.recipe.harness import HarnessEvolutionRecipe
-    from reef.evaluation.harness.settings import EvaluationSettings
     from reef.harness.sync import HARNESS_COMPONENT
-    from reef.harness.tree.tree import HarnessTree
-    from reef.train.harness_backend.settings import EvolutionSettings
 
     native, provider = run.native, run.provider
     assert revision_of(native) != revision_of(provider), "the checkpoints A and B have the same weights"
@@ -2686,19 +2682,12 @@ async def qualify_lifecycle(run: Run) -> None:
     successor_tree = harness_phase / "successor"
     successor_tree.mkdir(parents=True)
     (successor_tree / "rules.md").write_text("Harness B.\n", encoding="utf-8")
-    harness_recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(state_dir=str(harness_phase / "harness"), binary="/bin/false"),
-        evaluation_settings=EvaluationSettings(policy="none"),
-        seed=HarnessTree({"rules.md": "Harness A.\n"}),
-    )
-    # The evaluation policy is none, so the harness training component takes no scorer.
-    harness_live = with_harness_component(
-        harness_recipe,
-        NoTraining(),
-        score=None,
+    # The harness training component gets no training request, so it runs no job.
+    harness_live = deployed_live(
         live=LiveObjects(runtime=InferenceProxyRuntime(base_url=provider_url, model_path=PROVIDER_MODEL)),
+        harness={"state_dir": str(harness_phase / "harness"), "binary": "/bin/false"},
     )
-    async with public_app(run, harness_phase, harness_recipe, harness_live, HARNESS_COMPONENT) as harness_checks:
+    async with public_app(run, harness_phase, Recipe(), harness_live, HARNESS_COMPONENT) as harness_checks:
         harness_ids = await harness_checks.harness_artifacts(provider_url, provider, successor_tree)
     harness_records = harness_checks.stored_records(harness_phase)
 

@@ -754,6 +754,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
         "core": (
             "reef.core",
             "reef.protocol.evaluation",
+            "reef.protocol.headers",
             "reef.protocol.reports",
             "reef.protocol.records",
             "reef.protocol.base",

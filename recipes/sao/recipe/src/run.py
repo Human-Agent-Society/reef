@@ -8,7 +8,8 @@ Each round does two things, in this order:
    it as its serving artifact, and the script adds it to the versions that it keeps in its state.
 2. Read the reports after the cursor, the last report that a job took. Each report is one rollout with its score. A
    rollout trains when the version of its last call is one of the versions that served, at most ``max_artifact_lag``
-   versions before the serving one; an older rollout, or one of an unknown version, is left. Take the next
+   versions before the serving one; an older rollout, or one of an unknown version, is left. So is a rollout whose
+   last call ended abnormally, such as at its token limit: Reef does not train such a reply. Take the next
    ``job_samples`` rollouts that train and register them, each one sample: the reply of its last call, with the
    messages before it as context and its score as its reward. Train the built-in ``sao`` objective on them, and move
    the cursor past the last of them. The next round opens when the job ends; without a job, it opens when a report came
@@ -24,6 +25,7 @@ import math
 
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
+from replies import ended_normally
 
 #: The most records that one register_set takes.
 SET_RECORDS = 1000
@@ -57,17 +59,17 @@ def served_versions() -> list[str]:
     return versions[-(max_artifact_lag + 1) :]
 
 
-def fresh(report: dict, versions: list[str]) -> bool:
+def trains(report: dict, versions: list[str]) -> bool:
     """Whether the rollout of ``report`` trains: a finite score, one conversation, whose last call the report
-    references, and the version of that call at most ``max_artifact_lag`` versions before the serving one. Without a
-    known serving version, no rollout is stale."""
+    references, a reply of that call that ended normally, and the version of that call at most ``max_artifact_lag``
+    versions before the serving one. Without a known serving version, no rollout is stale."""
     score = report.get("score")
     if not isinstance(score, int | float) or isinstance(score, bool) or not math.isfinite(score):
         return False
     if len(report["references"]) != 1:
         return False
     called = kept_record(report["references"][0])
-    if called is None:
+    if called is None or not ended_normally(called["payload"].get("response")):
         return False
     return not versions or called.get("artifact_id") in versions
 
@@ -93,7 +95,7 @@ def make_plan() -> dict:
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
         plan["read"] = report["sequence"]
-        if not fresh(report, versions):
+        if not trains(report, versions):
             continue
         # Only the reply of the last call trains: the earlier calls of the conversation may have scores of their own.
         rollouts.append({"agent_record_id": report["agent_record_id"], "calls": report["references"]})

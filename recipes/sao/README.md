@@ -106,12 +106,18 @@ Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe has
    no `tests/`, so the last candidate of a round serves.
-2. It takes the next `job_samples` scored rollouts since the last job, as they come, without the stale ones. It
-   registers each rollout as one sample: the reply of its last call, with its score as the reward. Then it trains `sao`
-   on them, and the next round opens when the job ends.
+2. It takes the next `job_samples` scored rollouts since the last job, as they come, without the stale ones and those
+   whose last reply ended abnormally. It registers each rollout as one sample: the reply of its last call, with
+   its score as the reward. Then it trains `sao` on them, and the next round opens when the job ends.
 
 A rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
-served. Without enough rollouts, the round starts no job, and the next round opens when as many new reports came as are
+served.
+
+A reply ended abnormally when it reached a token limit, or when an abort, a filter or an error cut it. Reef
+[does not train such a reply](../../docs/reference/configuration-training.rst#what-a-job-of-trajectories-trains). So a
+truncated rollout with a low score teaches nothing: give the calls a token limit that most replies stay below.
+
+Without enough rollouts, the round starts no job, and the next round opens when as many new reports came as are
 missing.
 
 ## When to use it
@@ -166,6 +172,7 @@ sao/
       Dockerfile         the image of each round: Python and reef-client
     src/
       run.py             one round: propose the finished job's artifact, then train sao on the next rollouts
+      replies.py         which recorded replies ended normally, and so can train
   examples/
     imo_answerbench/     three IMOAnswerBench problems as Harbor tasks, and the batch-128 comparison
     ceobench/            CEO-Bench through Reef, trained in the rollout

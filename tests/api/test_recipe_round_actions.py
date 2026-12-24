@@ -18,7 +18,6 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, se
 
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
@@ -80,7 +79,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
     component = SavingComponent(batches, DefaultStart())
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for record in (call("i1", "2+2"), report("r1", "i1", scenario="s", score=1.0), call("i2", "3+1")):
@@ -138,7 +137,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
 
 @pytest.mark.integration
 def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for path, body in (
@@ -148,6 +147,8 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             ("sets", {"key": "k", "records": [{"record": "a", "group": ""}]}),
             ("sets", {"key": "k", "records": ["a", {"record": "a", "group": "g"}]}),
             ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
+            ("train", {"key": "k", "sets": []}),
+            ("train", {"key": "k", "sets": None}),
             ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
             ("resume", {"new_records": 0}),
             ("resume", {"new_records": 1, "at": 5}),
@@ -166,7 +167,7 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
 
 @pytest.mark.integration
 def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2"))
@@ -181,7 +182,7 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
 
 @pytest.mark.integration
 def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_gone(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         with dispatcher.lifecycle.access.locked("s") as current:
@@ -211,9 +212,7 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
 def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path: Path, monkeypatch) -> None:
     batches: list[RecordedJob] = []
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(
-        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
-    )
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(UploadComponent(batches, DefaultStart()), runtime))
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2"))
@@ -237,7 +236,7 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
 
 @pytest.mark.integration
 def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for record_id in ("i1", "i2", "i3", "i4", "i5"):
@@ -309,7 +308,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 
 @pytest.mark.integration
 def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(3):
@@ -333,7 +332,7 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
 
 @pytest.mark.integration
 def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(2):
@@ -475,7 +474,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
 
 @pytest.mark.integration
 def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(2):
@@ -495,7 +494,7 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
 
 @pytest.mark.integration
 def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2?"))
@@ -533,7 +532,7 @@ def trained_replies(trajectory) -> list[str]:
 
 @pytest.mark.integration
 def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     def answered(record_id: str, text: str, *messages: dict):
         reply = {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
