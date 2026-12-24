@@ -35,10 +35,10 @@ PACKAGING_INPUT = re.compile(
     r"^(pyproject\.toml|setup\.py|setup\.cfg|MANIFEST\.in|uv\.lock|third_party/|tests/packaging/|tests/conftest\.py"
     r"|\.github/workflows/ci\.yml|\.github/scripts/select_wheel_suite\.py)"
 )
-#: Added code that names one of these can read a file location or a package resource.
+#: Added code that names one of these can read a file location or a package resource, or import a module by its name.
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
-    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
+    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__"
 )
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
@@ -167,8 +167,8 @@ def python_change_reasons(
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
     ``first_party``, a new literal path, a new name of a checkout path (``fragments``), an added line that names a file
-    location, a package resource or the working directory, or a version that does not parse. ``base_source`` is empty
-    for a module that the change adds.
+    location, a package resource, the working directory or an import by name (``FILE_ACCESS``), or a version that does
+    not parse. ``base_source`` is empty for a module that the change adds.
     """
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
@@ -187,7 +187,7 @@ def python_change_reasons(
         if line.startswith("+") and not line.startswith("+++")
     ]
     if any(FILE_ACCESS.search(line) for line in added):
-        reasons.append(f"{path}: adds a line that reads a file location or a package resource")
+        reasons.append(f"{path}: adds a line that reads a file location or a package resource, or imports by name")
     return reasons
 
 
@@ -247,7 +247,12 @@ def wheel_suite(
         elif change.path not in sources:
             reasons.append(f"{change.path}: its source could not be read")
         else:
-            reasons.extend(python_change_reasons(change.path, *sources[change.path], fragments))
+            base, head = sources[change.path]
+            reasons.extend(python_change_reasons(change.path, base, head, fragments))
+            # A path from the module's own location, such as ``Path(__file__).parents[1]``, can leave the package when
+            # the module moves, with no line changed.
+            if change.path != change.previous_path and FILE_ACCESS.search(head):
+                reasons.append(f"{change.path}: moves code that reads a file location or a package resource")
     return Selection(full=bool(reasons), reasons=tuple(reasons))
 
 

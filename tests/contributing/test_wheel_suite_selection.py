@@ -107,6 +107,8 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "ROOT = 'docs'\nTEXT = Path(ROOT).joinpath('assets', 'fonts', 'OFL-DM-Mono.txt').read_text()\n",
         "from pathlib import Path as P\nTEXT = P('.gitignore').read_text()\n",
         "from io import open as read_file\nDATA = read_file(b'README.md').read()\n",
+        "PLUGIN = importlib.import_module(read.__name__)\n",
+        "PLUGIN = __import__(read.__name__)\n",
     ],
 )
 def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(
@@ -138,6 +140,19 @@ def test_a_new_module_selects_the_contracts_for_the_start_or_the_end_of_a_tracke
         ("NAME = 'reef.core'\n", False),
     ]:
         assert selection.wheel_suite([change], {change.path: ("", head)}, frozenset(), CHECKOUT).full is full
+
+
+@pytest.mark.parametrize("status", ["R", "C"])
+def test_a_module_that_moves_with_a_path_from_its_own_location_runs_every_contract(
+    selection: ModuleType, status: str
+) -> None:
+    """The text of the module does not change, but its parents do."""
+    change = selection.ChangedPath(status, "reef/core/deeper/example.py", "reef/core/example.py")
+    module = BASE_MODULE + "ROOT = Path(__file__).parents[1]\n"
+    sources = {change.path: (module, module)}
+    assert selection.wheel_suite([change], sources, frozenset(), CHECKOUT).reasons == (
+        "reef/core/deeper/example.py: moves code that reads a file location or a package resource",
+    )
 
 
 def test_a_path_that_loses_its_root_runs_every_contract(selection: ModuleType) -> None:
