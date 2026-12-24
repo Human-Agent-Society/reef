@@ -13,7 +13,6 @@ tmux_session = pytest.importorskip("harbor.agents.terminus_2.tmux_session")
 harbor_environments = pytest.importorskip("harbor.environments.base")
 harbor_llms = pytest.importorskip("harbor.llms.base")
 agent_context = pytest.importorskip("harbor.models.agent.context")
-generator_terminus = pytest.importorskip("reef.samples.generator.terminus")
 harness_terminus = pytest.importorskip("reef.harness.harbor.terminus")
 
 
@@ -37,7 +36,7 @@ def run_raising(
             raise error
 
     monkeypatch.setattr(harbor_terminus.Terminus2, "run", parent_run)
-    agent = object.__new__(agent_class or generator_terminus.VerifiedTerminus2)
+    agent = object.__new__(agent_class or harness_terminus.VerifiedTerminus2)
     agent.logger = logging.getLogger("test")
     context = agent_context.AgentContext()
     asyncio.run(agent.run("task", SimpleNamespace(), context))

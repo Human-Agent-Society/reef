@@ -299,6 +299,10 @@ class TaskTraining(ABC):
         """Whether a round may add train tasks now. ``items`` is ``task_items`` now, and ``trainer`` the trainer's
         ``train_counts`` key."""
 
+    def needs_items_for_room(self, unfinished: AbstractSet[str]) -> bool:
+        """Whether ``has_room`` needs ``task_items()`` for ``unfinished``."""
+        return True
+
     @abstractmethod
     def ended_uses(
         self, job_id: str, rewards: Mapping[str, Sequence[float]], items: TaskItems, trainer: str
@@ -350,6 +354,10 @@ class SingleUseTraining(TaskTraining):
     def is_idle(self, unfinished: AbstractSet[str]) -> bool:
         """Whether no train task is unfinished: a finished task does not train again."""
         return not unfinished
+
+    def needs_items_for_room(self, unfinished: AbstractSet[str]) -> bool:
+        """When fewer than ``refill_tasks`` are unfinished, ``waiting`` is strictly below ``refill_tasks``."""
+        return len(unfinished) >= self.refill_tasks
 
     def has_room(self, unfinished: AbstractSet[str], items: TaskItems, trainer: str) -> bool:
         """Whether fewer than ``refill_tasks`` unfinished train tasks wait: no committed job trained any of their

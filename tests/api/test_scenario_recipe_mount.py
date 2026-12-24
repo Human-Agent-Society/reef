@@ -151,7 +151,8 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             # The scenario runs the record-only recipe again.
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
-            assert settings["effective_activation"] == {"module": "always", "config": {}}
+            # It keeps the rule of the recipe as its own.
+            assert settings["activation"] == settings["effective_activation"] == {"module": "never", "config": {}}
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}

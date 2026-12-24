@@ -9,13 +9,11 @@ from typing import Any
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactPublicationError
 from reef.control.recipe.activation import ScenarioActivation
-from reef.control.recipe.interface.decisions import Activate
-from reef.control.recipe.interface.events import ArtifactMade
 from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.commit_sequence import ArtifactHeadSync
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
-from reef.core.activation import MadeArtifact
+from reef.core.activation import Activate, ArtifactMade, MadeArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.observability.base import TrainingExperimentContext
 from reef.observability.commits import CommitExperimentObserver
@@ -110,7 +108,7 @@ class TrainingCommits:
             activated = self.activates(
                 ArtifactMade(
                     f"{self.commits.name}:commit:{next_commit_number}",
-                    MadeArtifact(component, result.changed_kinds),
+                    MadeArtifact(component),
                     None if job is None else job.request_id,
                 )
             )
@@ -326,7 +324,8 @@ class TrainingCommits:
         record = records[-1]
         if (
             record.activated != activated
-            or not self.artifacts.own_record(record, self.artifacts.component_on_record(component))
+            or record.operation != "training"
+            or record.component != self.artifacts.component_on_record(component)
             or not record_matches_prepared(record, prepared)
         ):
             raise ScenarioStoreConflictError(f"commit {next_commit_number} conflicts with the pending training commit")

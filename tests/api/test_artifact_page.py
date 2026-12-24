@@ -88,8 +88,7 @@ def answer(workspace, services) -> TreePatch:
 def _dispatcher(tmp_path: Path) -> tuple[Dispatcher, Scenario, HarnessJobs]:
     jobs, live = harness_jobs(tmp_path, answer, score=evaluate)
     dispatcher = harness_dispatcher(tmp_path, live)
-    activation = {"module": "always", "config": {"review_kinds": ["extension"]}}
-    return dispatcher, create_harness_scenario(dispatcher, SCENARIO, SEED, activation=activation), jobs
+    return dispatcher, create_harness_scenario(dispatcher, SCENARIO, SEED), jobs
 
 
 def _chain(tmp_path: Path) -> Dispatcher:
@@ -111,6 +110,9 @@ def _chain(tmp_path: Path) -> Dispatcher:
                 ),
                 start=2,
             ):
+                if count == 5:
+                    # The version of the last request waits for a person.
+                    dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
                 response = await client.post("/reef/train", headers=headers, json=body)
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, count)
@@ -615,6 +617,8 @@ def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> Non
 
         async def run() -> None:
             async with TestClient(TestServer(create_app(dispatcher))) as client:
+                # The new version waits for a person.
+                dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
                 headers = {"x-reef-scenario": SCENARIO}
                 response = await client.post("/reef/train", headers=headers, json=train_request(FOURTH, jobs))
                 assert response.status == 200, await response.text()

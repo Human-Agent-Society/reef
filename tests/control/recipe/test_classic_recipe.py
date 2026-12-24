@@ -16,14 +16,8 @@ from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import SubprocessHost
-from reef.control.recipe.interface.events import (
-    ArtifactMade,
-    RecordArrived,
-    ServedChanged,
-    TimePassed,
-    TrainingRequested,
-)
-from reef.core.activation import MadeArtifact
+from reef.control.recipe.interface.events import RecordArrived, ServedChanged, TimePassed, TrainingRequested
+from reef.core.activation import ArtifactMade, MadeArtifact
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord
 from reef.samples.context import PipelineContext

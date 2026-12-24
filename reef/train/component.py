@@ -517,10 +517,9 @@ class TrainingComponent(ABC):
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
 
-        The training service calls it at its start for a recipe whose jobs train tasks
-        (``reef.control.scenario.live_objects.check_recipe_objects``), so a deployment that cannot run them fails before
-        any job. ``parameters`` are the recipe's parameters of a task job. The default refuses: the
-        component trains trajectories only. ``check_job`` still checks each job.
+        No service calls it: a component that trains task jobs calls it in its own ``check_job``, so the backends
+        state the conditions of a task job in one place. ``parameters`` are the parameters of the job. The default
+        refuses: the component trains trajectories only.
         """
         raise ValueError(f"the {self.facts.name} training component trains no task jobs")
 
@@ -534,8 +533,8 @@ class TrainingComponent(ABC):
         raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's
-        activation rule reads (``TrainingCommit.changed_kinds``). The default is none."""
+        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the
+        training service records with the checkpoint for the job listing. The default is none."""
         return frozenset()
 
     @abstractmethod

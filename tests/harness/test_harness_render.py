@@ -144,7 +144,6 @@ def test_render_refuses_a_tree_it_cannot_lay_out() -> None:
 def test_a_python_tree_is_a_program_with_an_entry_point_and_gets_its_model_in_a_file() -> None:
     python = get_adapter("python")
     main = "import json\n\nprint(json.load(open('model.json'))['model'])\n"
-    assert python.layout.parts["program"].review
     assert problems({"program/main.py": main, "program/turns.py": "def play():\n    return 1\n"}, python) == ()
     assert problems({"program/turns.py": "TURNS = 20\n"}, python) == (
         "the tree needs program/main.py, the program's entry point",
@@ -1174,6 +1173,11 @@ def test_descriptor_host_env_and_root_placement_are_validated(tmp_path, field: s
     [
         ({"stdin": "yes"}, "run task 'stdin' must be a boolean"),
         ({"stdin": True, "argv": ["-p", "task: {task}"]}, "'stdin' needs an instruction in argv tokens that are"),
+        (
+            {"stdin": True, "container_argv": ["-p", "task: {task}"]},
+            "'stdin' needs an instruction in container_argv tokens that are",
+        ),
+        ({"container_argv": "-p {task}"}, "run task 'container_argv'"),
     ],
 )
 def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_own(tmp_path, task, message) -> None:
@@ -1181,6 +1185,21 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
     data["run"]["task"] = {**data["run"]["task"], **task}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ("task: {task}",)},
+        {"resume_argv": ("task: {task}",)},
+        {"container_argv": ("task: {task}",)},
+        {"takes_task_directory": True},
+    ],
+)
+def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) -> None:
+    # An adapter of another distribution can make its descriptor without a file.
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction"):
+        replace(get_adapter("pi"), **{"task_on_stdin": True, **fields})
 
 
 @pytest.mark.parametrize(

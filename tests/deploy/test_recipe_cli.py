@@ -150,15 +150,8 @@ def test_run_refuses_a_directory_without_a_readable_recipe(tmp_path: Path) -> No
 
 
 @pytest.mark.unit
-def test_a_mix_up_of_the_two_forms_of_a_recipe_names_the_right_command(tmp_path: Path) -> None:
+def test_a_path_that_is_no_recipe_directory_names_what_to_give(tmp_path: Path) -> None:
     server = ReefServer("http://127.0.0.1:9", TOKEN)
-    mounted = tmp_path / "mounted"
-    mounted.mkdir()
-    file = mounted / "recipe.yaml"
-    file.write_text("recipe: {implementation: recipe}\n")
-    for given in (mounted, file):
-        with pytest.raises(DeployConfigError, match=f"run: reef scenario mount SCENARIO {file}$"):
-            run_recipe(server, "s", given)
     directory = recipe_directory(tmp_path)
     with pytest.raises(DeployConfigError, match=f"manifest of a recipe directory: give the directory, {directory}$"):
         run_recipe(server, "s", directory / "recipe.yml")

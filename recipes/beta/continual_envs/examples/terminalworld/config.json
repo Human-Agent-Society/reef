@@ -11,7 +11,7 @@
       "sandbox": "docker",
       "scaffold_tolerance": 8,
       "agent": {
-        "import_path": "reef.plugins.task_generator:VerifiedTerminus2",
+        "import_path": "reef.plugins.harbor_task:VerifiedTerminus2",
         "model_name": "openai/{model}",
         "kwargs": {
           "api_base": "{base_url}/v1",

@@ -137,7 +137,8 @@ algorithm: its script makes the new harness.
   examples that run it. Do not put the algorithm's code in `recipes/`: the Reef wheel does not hold it, so a
   deployment that installs the wheel cannot train it.
 
-[`recipes/AGENTS.md`](AGENTS.md) gives the README template and the layout of an example.
+[`test_recipe_layout.py`](../tests/contributing/test_recipe_layout.py) checks the layout of a recipe, its README and
+its examples.
 
 ## Start from a small example
 

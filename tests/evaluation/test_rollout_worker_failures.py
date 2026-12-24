@@ -475,6 +475,17 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
 
 
 @pytest.mark.unit
+def test_the_verifier_output_skips_json_that_python_cannot_read_or_convert(tmp_path):
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    nested = "[" * 100_000
+    (judge / "calls.jsonl").write_text("\n".join([nested, judge_call(started_at=10**400), judge_call()]))
+    (judge / "trajectory.json").write_text(nested)
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (1, [], 3)
+
+
+@pytest.mark.unit
 def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypatch):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)

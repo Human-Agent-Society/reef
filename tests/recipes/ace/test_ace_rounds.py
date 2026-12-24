@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,9 +34,11 @@ from tests.support.records import inference, report
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
+from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -73,8 +77,8 @@ def curation(*contents: str, section: str = "Others") -> str:
     )
 
 
-#: The replies of a ``ScriptedModel`` that never end (``ScriptedHandler.trickle``).
-TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+#: The reply of a ``ScriptedModel`` that never ends (``ScriptedHandler.trickle``).
+TRICKLING = "trickling"
 
 
 #: Reef's answer for a name that ``inference.models`` does not have.
@@ -84,7 +88,7 @@ Reply = str | int | bytes | tuple[int, dict[str, Any]]
 
 class ScriptedModel(ThreadingHTTPServer):
     """A model endpoint that answers ``replies`` in order: a text as the assistant's reply, a number as that status,
-    a pair as that status with that JSON body, ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends,
+    a pair as that status with that JSON body, ``TRICKLING`` as a reply that never ends,
     and bytes as the whole body. ``requests`` holds the path and the body of each request, and ``keys`` its key.
     """
 
@@ -101,19 +105,15 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def trickle(self, part: str) -> None:
-        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+    def trickle(self) -> None:
+        """Send a body that never ends, in small pieces."""
         self.send_response(200)
-        piece = b"X-Piece: 1\r\n"
-        if part == "body":
-            self.send_header("Content-Length", "1000000")
-            self.end_headers()
-            piece = b" "
+        self.send_header("Content-Length", "1000000")
         self.close_connection = True
         try:
-            self.flush_headers()
+            self.end_headers()
             for _ in range(80):
-                self.wfile.write(piece)
+                self.wfile.write(b" ")
                 time.sleep(0.25)
         except OSError:
             # The client left.
@@ -124,8 +124,8 @@ class ScriptedHandler(BaseHTTPRequestHandler):
         self.server.requests.append((self.path, body))
         self.server.keys.append(self.headers["Authorization"])
         reply = self.server.replies.pop(0) if self.server.replies else 500
-        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
-            self.trickle(reply.split()[-1])
+        if reply == TRICKLING:
+            self.trickle()
             return
         if isinstance(reply, int):
             answer, status = b"refused", reply
@@ -160,9 +160,7 @@ class AceRounds:
     """A run of the ACE recipe directory on the scenario ``s`` of a deployment with a ``pi`` harness, whose new
     scenarios have an empty one. The real round loop opens and decides each round; ``round`` runs its script."""
 
-    def __init__(
-        self, tmp_path: Path, endpoint: ScriptedModel, *, review_kinds: list[str] | None = None, **config: Any
-    ) -> None:
+    def __init__(self, tmp_path: Path, endpoint: ScriptedModel, **config: Any) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint = tmp_path, endpoint
         _, live = harness_jobs(tmp_path, IdleMethod())
@@ -172,9 +170,6 @@ class AceRounds:
         self.dispatcher = harness_dispatcher(tmp_path, live)
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
-        if review_kinds is not None:
-            rule = {"module": "always", "config": {"review_kinds": review_kinds}}
-            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         #: The recipe directory whose script the rounds run.
         self.recipe = RECIPE
@@ -688,14 +683,42 @@ def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
     assert ace.tree().items() >= WITHOUT_RULES.items()
 
 
+def refuse_imports(patch: pytest.MonkeyPatch) -> None:
+    """Reef refuses the files of each imported harness while ``patch`` holds."""
+
+    def refused(*_: object) -> None:
+        raise ValueError("the agent cannot use these files")
+
+    patch.setattr(recipe_artifacts, "import_artifact", refused)
+
+
 @pytest.mark.integration
-def test_the_base_rules_come_with_each_version_that_waits_for_a_review(rounds: Callable[..., AceRounds]) -> None:
-    ace = rounds(base_rules=BASE_RULES, review_kinds=["rules"])
-    assert ace.passed().candidates == () and "the base rules do not serve" in ace.output.stdout
+def test_a_version_that_does_not_serve_leaves_no_lesson_behind(
+    rounds: Callable[..., AceRounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ace = rounds()
+    root = ace.serving()
     ace.accept(*session("a", "First."))
-    ace.passed(reflection(), curation("From a."))
-    held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
-    assert ace.tree(held)["rules.md"].startswith(BASE_RULES) and "From a." in ace.tree(held)["rules.md"]
+    with monkeypatch.context() as patch:
+        refuse_imports(patch)
+        refused = ace.passed(reflection(), curation("From a."))
+    assert refused.candidates == () and "the agent cannot use these files" in ace.notes()["refusal"]
+    assert ace.serving() == root and ace.tree() == {}
+    # A person activates another harness while the round runs, so the version of the round does not serve.
+    ace.accept(*session("b", "Second."))
+    ace.round(reflection(), curation("From b."), meanwhile=lambda: activate_files(ace, WITHOUT_RULES))
+    held = next(row["artifact_id"] for row in ace.current.artifact_catalog.artifacts() if not row["active"])
+    assert "From b." in ace.tree(held)["rules.md"] and ace.tree() == WITHOUT_RULES
+    # The next batch starts from the served harness, with a new number.
+    ace.accept(*session("c", "Third."))
+    ace.passed(reflection(), curation("From c."))
+    assert "From c." in ace.rules() and "From a." not in ace.rules() and "From b." not in ace.rules()
+    # A person activates the version that did not serve: the batch after it goes on from its playbook.
+    ace.dispatcher.serving.activate("s", held, None)
+    ace.accept(*session("d", "Fourth."))
+    ace.passed(reflection(), curation("From d."))
+    assert ace.current.artifact_catalog.artifacts()[0]["parent_artifact_id"] == held
+    assert "From b." in ace.rules() and "From d." in ace.rules() and "From c." not in ace.rules()
 
 
 @pytest.mark.integration
@@ -721,14 +744,13 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, trickling: str
+    rounds: Callable[..., AceRounds], model: ScriptedModel
 ) -> None:
     ace = rounds(job_samples=2, model_timeout_s=2)
     ace.accept(*session("a", "First."), *session("b", "Second."))
     began = time.monotonic()
-    waits = ace.passed(reflection(), curation("From a."), trickling)
+    waits = ace.passed(reflection(), curation("From a."), TRICKLING)
     # The reply sends for 20 seconds, with a piece every quarter of a second.
     assert 2 <= time.monotonic() - began < 12
     assert "no whole reply in 2 seconds" in ace.output.stdout
@@ -739,42 +761,15 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     assert "From a." in ace.rules() and "From b." in ace.rules()
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
 @pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
-    ace = rounds(model="big", model_timeout_s=2)
-    ace.accept(*session("a", "First."))
-    # A proxy of the developer would take the call.
-    environ = stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*", REEF_MODELS_URL="http://two.test")
-    waits = ace.round(environ=environ)
-    # A call that went on to the second address would say that there is no route.
-    assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
-    assert waits is not None and waits.resume is not None and waits.resume.at is not None
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "models.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.ask("Be brief.", "Reflect.")
 
 
 @pytest.mark.unit
@@ -807,29 +802,6 @@ def test_a_long_job_goes_on_in_the_next_round(rounds: Callable[..., AceRounds], 
     assert "1 of 3 runs are done" in ace.output.stdout
     ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
     assert (ace.notes()["runs"], ace.notes()["added"], ace.notes()["bullets"]) == (3, 3, 3)
-
-
-@pytest.mark.integration
-def test_a_version_that_does_not_serve_leaves_no_lesson_behind(rounds: Callable[..., AceRounds]) -> None:
-    ace = rounds(review_kinds=["rules"])
-    root = ace.serving()
-    ace.accept(*session("a", "First."))
-    refused = ace.passed(reflection(), curation("From a."))
-    assert refused.candidates == () and "waits for a person's review" in ace.notes()["refusal"]
-    assert ace.serving() == root and ace.tree() == {}
-    held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
-    # The next batch starts from the served harness, with a new number.
-    ace.accept(*session("b", "Second."))
-    ace.passed(reflection(), curation("From b."))
-    # A person activates the first version: the batch after it goes on from its playbook.
-    ace.dispatcher.serving.activate("s", held, None)
-    ace.accept(*session("c", "Third."))
-    ace.passed(reflection(("ace-00001", "helpful")), curation("From c."))
-    newest = ace.current.artifact_catalog.artifacts()[0]
-    rules = ace.tree(newest["artifact_id"])["rules.md"]
-    assert newest["parent_artifact_id"] == held
-    assert "[ace-00001] helpful=1 harmful=0 :: From a." in rules and "[ace-00003]" in rules
-    assert "From b." not in rules
 
 
 @pytest.mark.integration

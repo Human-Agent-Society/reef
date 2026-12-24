@@ -11,8 +11,8 @@ For each loaded scenario with a running recipe run, one step of the loop does th
   ``MAX_ATTEMPTS``; then the run fails.
 - The trial ended: decide the round. The candidate that the tests activate serves, when ``src`` proposed it; a recipe
   without tests serves the last candidate of the round. The round keeps what serves when that is neither
-  its choice nor the artifact that served when its attempt opened, or when its choice waits for a person's review. The
-  round's summary and carried files go to the next round.
+  its choice nor the artifact that served when its attempt opened. The round's summary and carried files go to the
+  next round.
 
 A run also ends when its budget's deadline passes, or when a person stops it; the next step then closes its open
 round: it cancels the round's trial and decides the round as failed. The loop keeps nothing in memory but the
@@ -77,9 +77,8 @@ class RoundChoiceError(ReefError):
 
 
 class RoundKeepsActiveError(ReefError):
-    """The artifact that a round chose does not serve, and the active artifact stays. Either the active one
-    is neither the choice nor the artifact that it may replace, or the choice changes a part of the active artifact that
-    waits for a person's review. The message says which.
+    """The artifact that a round chose does not serve, and the active artifact stays: the active one is neither the
+    choice nor the artifact that it may replace. The message names it.
 
     Purpose: ``RoundActivation`` raises it; the loop then decides the round and keeps what serves.
     """
@@ -100,9 +99,9 @@ class RoundActivation(ABC):
 
         ``replaces`` is the artifact that the choice may replace, or None when none was active. A choice that is
         active already changes nothing, and is only published again. Raise ``RoundKeepsActiveError`` when a third
-        artifact is active or the choice waits for a person's review, and ``RoundChoiceError`` when the choice cannot
-        serve, both before anything changes. Any other error, such as a commit that waits or a lost control lease, says
-        nothing of the choice: the loop decides the round again at its next step."""
+        artifact is active, and ``RoundChoiceError`` when the choice cannot serve, both before
+        anything changes. Any other error, such as a commit that waits or a lost control lease, says nothing of the
+        choice: the loop decides the round again at its next step."""
 
 
 class RoundLoop(IntervalWorker):
@@ -398,8 +397,8 @@ class RoundLoop(IntervalWorker):
 
         The scripts made the choice from what served when the attempt opened. So the choice replaces only that
         artifact: when another one is active at the decision, that one stays and the round is ``kept``
-        (``RoundKeepsActiveError``), as when the choice waits for a person's review. No attempt fails then: the scripts
-        did their work, and the next round starts from what is active.
+        (``RoundKeepsActiveError``). No attempt fails then: the scripts did their work, and the next round starts from
+        what is active.
 
         Another error of the activation leaves the round open, and the next step decides it again; so does a step that
         stops between the writes. The record keeps where the activation began, so the repeated decision knows whether

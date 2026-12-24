@@ -13,8 +13,6 @@ from threading import Event
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_backend, harness_jobs
-from tests.support.harness_recipes import harness_dispatcher as recipe_dispatcher
-from tests.support.harness_recipes import harness_recipe, mode_mount
 from tests.support.harness_service import (
     backend_step,
     catalog,
@@ -113,50 +111,6 @@ def test_a_request_commits_through_the_train_route(tmp_path: Path) -> None:
             [(traces, asked)] = seen
             assert traces == () and asked.id == request["id"] and asked.text == "run tests first"
             assert row["metrics"]["selected"] is True
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_a_request_commits_whatever_mode_a_mounted_recipe_was_in(tmp_path: Path) -> None:
-    seen: list[tuple] = []
-
-    def method(workspace, services):
-        seen.append((workspace.traces(), workspace.request()))
-        return MARKER
-
-    # A large auto batch must not keep an explicit manual request waiting.
-    dispatcher = recipe_dispatcher(tmp_path, *harness_recipe(tmp_path, method, job_samples=100))
-    dispatcher.lifecycle.registry.get_or_create("agents")
-
-    async def run():
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            # A mount of the recipe in manual selects the mode, and loads a new instance.
-            response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("manual")})
-            assert response.status == 200, await response.text()
-            scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-            response = await post_request(client, train_request("run tests first", artifact_id="rel-3"))
-            assert response.status == 200, await response.text()
-            (row,) = await committed(scenario, 1)
-            request = row["metrics"]["training_request"]
-            assert request["text"] == "run tests first" and request["artifact_id"] == "rel-3"
-            assert request["session"] == "3f1c2a9d0b7e"
-            # A request carries its requires list everywhere it goes, empty when the person named nothing.
-            assert request["requires"] == []
-            [(traces, asked)] = seen
-            assert traces == () and asked.id == request["id"] and asked.text == "run tests first"
-            assert row["metrics"]["selected"] is True
-            response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("auto")})
-            assert response.status == 200, await response.text()
-            assert (
-                dispatcher.lifecycle.registry.get_or_create("agents").trainer.pipeline.context.training_mode == "auto"
-            )
-        finally:
-            await client.close()
 
     try:
         asyncio.run(run())

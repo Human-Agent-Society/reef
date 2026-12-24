@@ -188,7 +188,7 @@ class ServiceSettings:
         help=(
             "Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at "
             "least the number of training scenarios; one more lets a new adapter load beside the "
-            "served one."
+            "served one, without a pause of generation."
         ),
     )
     inference_prefix_sharing: bool | None = config_option(
@@ -197,7 +197,8 @@ class ServiceSettings:
         help=(
             "Share the engines' prefix cache among requests on the same snapshot. Default: true for serving"
             " engines; false turns the prefix cache off. The engines finish their requests and clear the cache"
-            " before each snapshot load."
+            " before each load that pauses them. An adapter that loads beside the others keeps the cache, which holds"
+            " the prefixes of each adapter apart."
         ),
     )
     teacher_model_path: str | None = config_option(
@@ -732,7 +733,10 @@ class ServiceSettings:
     max_loaded_scenarios: int | None = config_option(
         None,
         public_path=("reef", "max_loaded_scenarios"),
-        help="Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit.",
+        help=(
+            "Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no "
+            "limit. With SQLite, each loaded scenario keeps about four files open."
+        ),
     )
     max_scenarios: int | None = config_option(
         None, public_path=("reef", "max_scenarios"), help="Maximum registered scenarios. Default: no limit."

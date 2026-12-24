@@ -1024,9 +1024,9 @@ evaluation, or only when a person activates it. Control asks the rule at two mom
 #. A training job publishes a version. When the rule answers yes, inference loads the version.
 #. An evaluation of a version finishes. When the rule answers yes, control activates the version.
 
-A recipe round decides which of its own versions serves (`Decide which version serves
-<write-a-recipe.rst#decide-which-version-serves>`__). The rule has one effect on a round: Reef refuses a proposal that
-changes a kind of ``review_kinds`` (below).
+The rule alone decides, for a harness as for weights: what a version changes plays no role. A recipe round decides
+which of its own versions serves (`Decide which version serves <write-a-recipe.rst#decide-which-version-serves>`__), and
+the rule has no effect on it.
 
 **Base class.** None to subclass: a scenario takes a built-in rule only. A client sets the rule, and a client must not
 choose the code that the service imports. For a decision of your own, give the recipe `tests
@@ -1040,7 +1040,7 @@ choose the code that the service imports. For a decision of your own, give the r
 
    curl -sS "$REEF_URL/reef/scenarios/demo/update" \
      -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
-     -d '{"activation": {"module": "always", "config": {"review_kinds": ["skill"]}}}'
+     -d '{"activation": {"module": "never"}}'
 
 ``{"activation": null}`` restores the default, ``always``.
 
@@ -1057,8 +1057,7 @@ choose the code that the service imports. For a decision of your own, give the r
      - Control
      - None
      - None
-     - A harness version that changes a kind of ``config.review_kinds`` waits for a person. A round cannot ask a person,
-       so Reef refuses its proposal of such a version.
+     - Takes no config
      - `test_activation_rules.py <../../tests/evaluation/test_activation_rules.py>`__ needs no external service
    * - ``never``
      - Control
@@ -1082,8 +1081,8 @@ for ``evaluated`` without ``artifact_evaluation``.
 
 **Guarantees and limits.**
 
-- The rule decides from the version alone: its component, the kinds of harness files that it changes, and one
-  evaluation. It reads no record, no training metric and no earlier version.
+- The rule decides from the version alone: its component and one evaluation. It reads no record, no training
+  metric and no earlier version.
 - An evaluation whose harness is an item of the data store activates nothing.
 
 `Hold new versions back <../user-guide/operate.rst#hold-new-versions-back>`__ sets each rule step by step.
@@ -1478,7 +1477,7 @@ changes the harness code.
      package: uv
      version: "0.13.4"
      binary_path: "venv/bin/uv"
-   # What Reef may evolve: the program's modules. A program is code, so a change always waits for a person.
+   # What Reef may evolve: the program's modules.
    evolve:
      program: program/{name}.py
    dirs:
