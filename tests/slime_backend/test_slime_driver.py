@@ -763,18 +763,43 @@ def test_no_driver_starts_after_a_failed_release_until_an_operator_confirms_it(r
     assert [event for _, event in driver_events(reusing)] == [*events, "start", "train job-4", "close"]
 
 
-#: The process of a training service on the save root of its argument. It runs ``job-0`` with ``REUSABLE_DRIVER``, and
-#: then waits until a signal kills it.
+#: The process of a training service on the save root of its first argument. It runs ``job-0`` with ``REUSABLE_DRIVER``
+#: and, with a second argument ``job-1``, that job, which continues ``job-0``. Then it waits until a signal kills it.
 SERVICE = """
 import signal, sys
+from dataclasses import replace
 from pathlib import Path
 import pytest
 from tests.support import slime_driver
 slime_driver.stub_slime_parser(Path(sys.argv[1]), pytest.MonkeyPatch())
 component = slime_driver.new_service()
-slime_driver.ran(component, slime_driver.sft_job(component))
+first = slime_driver.ran(component, slime_driver.sft_job(component))
+if sys.argv[2:] == ["job-1"]:
+    job = slime_driver.sft_job(component, "job-1", first.checkpoints[-1].path)
+    slime_driver.ran(component, replace(job, previous_job_id="job-0"))
 signal.pause()
 """
+
+
+def kill_service_at(is_reached: Callable[[], bool], script: str, root: Path, *arguments: str) -> None:
+    """Run the training service ``script`` on the save root ``root`` with ``arguments``, and kill its process once
+    ``is_reached`` returns true. ``root`` also gets the temporary files, which a killed service cannot delete."""
+    service = subprocess.Popen(
+        [sys.executable, "-c", script, str(root), *arguments],
+        cwd=Path(__file__).parents[2],
+        env={**os.environ, "TMPDIR": str(root)},
+    )
+
+    def is_reached_alive() -> bool:
+        assert service.poll() is None, "the service ended before the test killed it"
+        return is_reached()
+
+    try:
+        # The new processes import the training stack first.
+        wait_until(is_reached_alive, timeout_seconds=120)
+    finally:
+        service.kill()
+        service.wait()
 
 
 @pytest.mark.unit
@@ -797,24 +822,11 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
         return events.exists() and "train job-0" in events.read_text()
 
     def is_reached() -> bool:
-        assert service.poll() is None, "the service ended before its driver reached the moment"
         if moment == "the driver starts":
             return (directory / "starting").exists()
         return is_training() if moment == "the driver trains" else (directory / RESULT_FILE).exists()
 
-    service = subprocess.Popen(
-        [sys.executable, "-c", SERVICE, str(tmp_path)],
-        cwd=Path(__file__).parents[2],
-        # The killed service cannot delete its temporary files.
-        env={**os.environ, "TMPDIR": str(tmp_path)},
-    )
-    try:
-        # The new process imports the training stack first.
-        wait_until(is_reached, timeout_seconds=120)
-    finally:
-        service.kill()
-        service.wait()
-
+    kill_service_at(is_reached, SERVICE, tmp_path)
     component = new_service()
     save_root = scenario_save_root(component.root, "s")
     try:
@@ -852,6 +864,43 @@ def test_a_new_service_waits_until_the_driver_of_a_killed_one_released_its_worke
     finally:
         for marker in (held_start, hanging, held_close):
             marker.unlink(missing_ok=True)
+        component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("job_id", "trained"),
+    [("job-0", ["start", "train job-0"]), ("job-1", ["start", "train job-0", "train job-1"])],
+)
+def test_a_checkpoint_that_the_driver_of_a_killed_service_saves_later_belongs_to_the_resumed_job(
+    tmp_path, parsed, caplog, job_id, trained
+):
+    component = new_service()
+    directory, events = component.job_directory(job_id), component.root / "driver-events"
+    directory.mkdir()
+    hanging = directory / "hanging"
+    hanging.touch()
+    try:
+        # One driver trains both jobs, so it still has the lock while it trains the second one.
+        kill_service_at(lambda: events.exists() and f"train {job_id}" in events.read_text(), SERVICE, tmp_path, job_id)
+        component.start_jobs()
+        wait_until(lambda: f"job {job_id} waits" in caplog.text)
+        # The user guide quotes this part of the message.
+        assert "the Slime driver of an earlier component still trains it" in caplog.text
+        assert [event for _, event in driver_events(component)] == trained
+        assert not component.status(job_id).checkpoints
+
+        # The first driver finishes the job. The driver of the resumed job then saves no checkpoint of its own.
+        (directory / "skipping").touch()
+        hanging.unlink()
+        wait_until(lambda: component.status(job_id).state != "running")
+        status = component.status(job_id)
+        assert status.state == "finished" and status.metrics["driver_started"] == 1, status.error
+        assert [Path(checkpoint.path).name for checkpoint in status.checkpoints] == [f"rollout_{job_id[-1]}"]
+        # The second driver started only after the first one released its workers.
+        assert [event for _, event in driver_events(component)] == [*trained, "close", "start"]
+    finally:
+        hanging.unlink(missing_ok=True)
         component.close()
 
 
@@ -944,6 +993,23 @@ def test_a_cancel_ends_a_waiting_job_and_a_close_leaves_it_to_resume(stepped, ca
     assert restarted.status("job-2").state == "finished", restarted.status("job-2").error
     events = ["start", "train job-0", "closing", "close", "start", "train job-2", "close"]
     assert [event for _, event in driver_events(stepped)] == events
+
+
+@pytest.mark.unit
+def test_a_waiting_job_that_is_cancelled_just_before_the_lock_is_free_starts_no_driver(stepped, monkeypatch):
+    lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+
+    def cancel_then_release(seconds):
+        stepped.cancel("job-0")
+        os.close(lock)
+
+    with monkeypatch.context() as patch:
+        # Between two looks at the lock, the component sleeps.
+        patch.setattr(slime_component, "time", types.SimpleNamespace(sleep=cancel_then_release))
+        cancelled = ran(stepped, sft_job(stepped))
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
+    assert not (stepped.job_directory("job-0") / DRIVER_LOG).exists()
+    assert stepped.driver_lock is None and stepped.driver_request is None
 
 
 @pytest.mark.unit
@@ -2251,30 +2317,6 @@ service.close()
 """
 
 
-def kill_service_at_its_disposal(root: Path, *arguments: str) -> None:
-    """Run ``CLOSING_SERVICE`` on ``root`` with ``arguments``, and kill it when its disposal wrote ``disposing``.
-
-    The disposal goes on without its service while ``held-disposal`` exists in ``root``. The caller makes that file
-    before, and removes it. ``root`` also gets the temporary files that the killed service leaves.
-    """
-    service = subprocess.Popen(
-        [sys.executable, "-c", CLOSING_SERVICE, str(root), *arguments],
-        cwd=Path(__file__).parents[2],
-        env={**os.environ, "TMPDIR": str(root)},
-    )
-
-    def is_disposing() -> bool:
-        assert service.poll() is None, "the service ended before its disposal began"
-        return (root / "disposing").exists()
-
-    try:
-        # Both new processes import the training stack first.
-        wait_until(is_disposing, timeout_seconds=120)
-    finally:
-        service.kill()
-        service.wait()
-
-
 def is_driver_lock_taken(root: Path) -> bool:
     """Whether a component, a driver or a disposal of the save root ``root`` holds the lock of the drivers."""
     lock = slime_component.locked_file(root / DRIVER_LOCK_FILE)
@@ -2290,7 +2332,7 @@ def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path,
     held.touch()
     component = None
     try:
-        kill_service_at_its_disposal(tmp_path)
+        kill_service_at((tmp_path / "disposing").exists, CLOSING_SERVICE, tmp_path)
         component = new_service()
         component.start_jobs()
         component.submit(sft_job(component))
@@ -2343,7 +2385,7 @@ def test_a_disposal_whose_import_of_ray_hangs_ends_after_its_service_was_killed(
     # The real command runs in the save root, so it imports this file as Ray.
     held_ray.write_text(HELD_RAY)
     try:
-        kill_service_at_its_disposal(tmp_path, "real")
+        kill_service_at((tmp_path / "disposing").exists, CLOSING_SERVICE, tmp_path, "real")
         assert is_driver_lock_taken(tmp_path), "the disposal ended with its service"
         (tmp_path / "short-deadline").touch()
         wait_until(lambda: not is_driver_lock_taken(tmp_path))

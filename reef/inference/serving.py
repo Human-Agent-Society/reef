@@ -638,6 +638,9 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     explicit activation can establish that target. Until then, the health watcher attempts no restoration.
     ``release_checkpoint`` returns the runtime to that first state: both values are None again, and the engines
     stay paused and allocated for a later activation.
+
+    ``release_count`` is the number of ``release_checkpoint`` calls that took ``lock``. It only grows. An activation
+    reads it when it is called, and a different value later means that a release ended that activation.
     """
 
     def __init__(
@@ -653,6 +656,9 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
+        # One activation at a time, also while it sends files outside ``lock``; taken before ``lock``.
+        self.activation_lock = threading.Lock()
+        self.release_count = 0
         super().__init__(
             engines,
             handler,
@@ -700,31 +706,50 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
 
     def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
         artifact_id = artifact.artifact_id
-        with self.lock:
-            if self.served_artifact_id == artifact_id and not self.recovery_pending:
-                return self.loaded_version
-        # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
-        path = artifact.materialize().local_path
-        if path is None:
-            raise ReefError("serving a snapshot requires a materialized artifact")
-        files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
-        with self.lock:
-            if self.served_artifact_id == artifact_id and not self.recovery_pending:
-                return self.loaded_version
-            version = self.next_version()
-            backend = self.backend
-            self.recovery_pending = True
-            backend.pause()
-            # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
-            backend.recover()
-            backend.load_weight_files(files, adapter_name=None, runtime_load_id=version)
-            check_engines_serve(backend, version)
-            backend.resume()
-            self.served_artifact_id = artifact_id
-            self.served_files = files
-            self.loaded_version = version
-            self.recovery_pending = False
-            return version
+        # Read before any wait, so a release also ends the activations that still wait for their turn.
+        release_count = self.release_count
+        # Held from the first check to the end: activations commit in the order of their calls, and the artifact of the
+        # last call is the one that serves.
+        with self.activation_lock:
+            with self.lock:
+                self.check_not_released(release_count)
+                if self.served_artifact_id == artifact_id and not self.recovery_pending:
+                    return self.loaded_version
+            # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
+            path = artifact.materialize().local_path
+            if path is None:
+                raise ReefError("serving a snapshot requires a materialized artifact")
+            files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
+            with self.lock:
+                self.check_not_released(release_count)
+                version = self.next_version()
+                backend = self.backend
+            # The engines serve the previous weights while the files travel; only the load itself needs the pause.
+            staged = backend.stage_weight_files(files, runtime_load_id=version)
+            try:
+                with self.lock:
+                    if self.stopping.is_set():
+                        raise ReefError("the serving runtime shut down while the weights were sent")
+                    self.check_not_released(release_count)
+                    self.recovery_pending = True
+                    backend.pause()
+                    # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
+                    backend.recover()
+                    staged.load()
+                    check_engines_serve(backend, version)
+                    backend.resume()
+                    self.served_artifact_id = artifact_id
+                    self.served_files = files
+                    self.loaded_version = version
+                    self.recovery_pending = False
+                    return version
+            finally:
+                staged.discard()
+
+    def check_not_released(self, release_count: int) -> None:
+        """Raise ``ReefError`` when a release came after ``release_count`` was read. The caller holds ``lock``."""
+        if self.release_count != release_count:
+            raise ReefError("a release of the checkpoint ended this activation before its load")
 
     def base_weight_files(self) -> WeightFiles:
         """The base model's files, which a base root loads: the directory of ``model_path`` on this host, or the
@@ -751,8 +776,14 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         pause that raises keeps the checkpoint as the recovery target, with ``recovery_pending`` true until a
         recovery or an activation loads it again. A runtime that binds no checkpoint only pauses its engines
         again, so engines that an unfinished first activation left stay paused.
+
+        The call does not wait for an activation that still prepares or sends its files. That activation, and each
+        one that waits for it, then raises ``ReefError`` before its load. A new activation starts when the ended one
+        finishes its current download or upload.
         """
         with self.lock:
+            # An activation that still prepares or sends its files must not resume generation after this release.
+            self.release_count += 1
             backend = self.backend
             # As in an activation, the binding is uncertain from here until the pause is confirmed.
             self.recovery_pending = True

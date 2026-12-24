@@ -188,7 +188,8 @@ class SlimeTrainingComponent(SlimeJobs):
     checkpoints there and its metrics in ``driver-result.json``. A cancel or
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
-    restart.
+    restart. When the component's process dies, its driver goes on with the job. The next component then waits until
+    that driver ends (``wait_for_driver_lock``), and resumes the job from the last checkpoint.
 
     A compatible continuation (``continues_job``) keeps the live fp32 master weights, the Adam state and a
     self-distillation teacher, even with weights-only checkpoints. The idle driver keeps its GPUs until the next job
@@ -205,7 +206,7 @@ class SlimeTrainingComponent(SlimeJobs):
     then, so a new component fails in the same way: a restart alone says nothing about the workers. An operator checks
     that the old driver, its workers and its placement group are gone, deletes the file and restarts the component. A
     job that was cancelled, or that ``close`` interrupted, keeps its state, and only the log has the error.
-    A driver can outlive the component's process. It then keeps the lock of ``DRIVER_LOCK_FILE``, which lets one
+    A driver that outlives the component's process keeps the lock of ``DRIVER_LOCK_FILE``, which lets one
     component of the save root at a time have a driver. Until the lock is free, a job of another component waits,
     ``archive_scenario`` raises after ``ARCHIVE_WAIT_S``, and ``close`` leaves the serving session. A job and an
     archive that wait hold the lock of ``DRIVER_REQUEST_FILE``. The component with the driver looks for this request
@@ -687,8 +688,10 @@ class SlimeTrainingComponent(SlimeJobs):
                 return driver_lock
             if not is_waiting:
                 is_waiting = True
+                # The lock does not tell which job its owner trains.
                 logger.warning(
-                    "job %s waits: a Slime driver of another training service still runs in %s",
+                    "job %s waits: another process has the lock of the Slime drivers in %s; check whether "
+                    "the Slime driver of an earlier component still trains it",
                     job.job_id,
                     self.root,
                 )
