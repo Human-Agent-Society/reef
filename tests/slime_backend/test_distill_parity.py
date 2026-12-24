@@ -300,7 +300,7 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             value = chunked_token_divergence(
                 local, teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
             )
-            expected_forward = 2 if divergence == "forward" else 3
+            expected_forward = 3 if divergence == "jsd" else 2
             assert counts["all_reduce"] == expected_forward, (rank, divergence, counts)
             counts["all_reduce"] = 0
             value.sum().backward()
@@ -516,6 +516,19 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", _DIVERGENCES)
+def test_a_divergence_keeps_its_precision_in_float32_when_the_logits_have_a_large_offset(divergence: str) -> None:
+    """A model's logits can all be far from zero. The divergence does not depend on the offset, and near the end of a
+    distillation it is small, so it must not be the difference of two sums of the offset's size."""
+    student, teacher = _rows(14, vocab=4096, scale=1.0)
+    teacher = torch.log_softmax(student + 0.1 * teacher, dim=-1)
+    exact = token_divergence(student, teacher, divergence=divergence, tp_group=None, tp_world=1)
+    offset = (student + 64.0).float()
+    value = token_divergence(offset, teacher.float(), divergence=divergence, tp_group=None, tp_world=1)
+    assert torch.allclose(value.double(), exact, rtol=0, atol=2e-6)
 
 
 @pytest.mark.unit

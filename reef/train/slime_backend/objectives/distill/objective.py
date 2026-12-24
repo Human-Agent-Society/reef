@@ -113,8 +113,9 @@ class ChunkedTokenDivergence(torch.autograd.Function):
     float32)``. ``sampled_log_probs`` is non-differentiable and empty when ``sampled_tokens`` is ``None``.
     Purpose: ``token_divergence``, ``chunked_token_divergence``, ``full_vocabulary_divergences``, and
     ``full_vocabulary_divergences_with_sampled`` call it. Forward retains only the original per-sample views and
-    builds bounded ``<= chunk_size`` slices inside each loop, running 2 coalesced ``all_reduce`` collectives for
-    ``forward`` KL and 3 for ``reverse`` or ``jsd`` regardless of chunk count; backward runs 0 collectives.
+    builds bounded ``<= chunk_size`` slices inside each loop. It goes over the vocabulary once for ``forward`` and
+    ``reverse`` KL and twice for ``jsd``, and runs 2 coalesced ``all_reduce`` collectives for the KLs and 3 for
+    ``jsd`` regardless of chunk count; backward goes over it once and runs 0 collectives.
     """
 
     @staticmethod
@@ -163,78 +164,69 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             in_shard = first_student.new_empty(0, dtype=torch.bool)
             local_sampled = first_student.new_empty(0, dtype=torch.long)
 
-        row_max = torch.empty(rows, dtype=work_dtype, device=device)
-        if divergence == "forward":
-            # Rows: 0=shard_sum, 1=teacher_mass, 2=cross, 3=negative_entropy, optional 4=raw_sampled.
-            accum = torch.empty((5 if want_sampled else 4, rows), dtype=work_dtype, device=device)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
+        # One pass over the vocabulary takes the log-sum-exp ``shard_lse`` of this shard for each row, and the sums
+        # of ``accum``. Scalars of each row then give the values over all shards.
+        shard_lse = torch.empty(rows, dtype=work_dtype, device=device)
+        # Rows: 0=the shard's share of the softmax, then the sums of the divergence, and last the raw sampled logit.
+        sum_count = {"forward": 3, "reverse": 1, "jsd": 0}[divergence]
+        accum = torch.zeros((1 + sum_count + int(want_sampled), rows), dtype=work_dtype, device=device)
+        for global_start, global_end, spans in spans_list:
+            pos = slice(global_start, global_end)
+            student_chunk = chunk_slice(student_samples, spans, work_dtype)
+            shard_lse[pos] = torch.logsumexp(student_chunk, dim=-1)
+            if want_sampled:
+                gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
+                accum[-1, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
+            if divergence == "jsd":
+                continue
+            # The student normalized over the shard alone: small terms, which keep the precision of float32.
+            student_lp = student_chunk - shard_lse[pos, None]
+            if divergence == "forward":
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
                 teacher_probs = teacher_chunk.exp()
-                row_max[pos] = student_chunk.max(dim=-1).values
                 accum[1, pos] = teacher_probs.sum(dim=-1)
-                accum[2, pos] = (teacher_probs * student_chunk).sum(dim=-1)
+                accum[2, pos] = (teacher_probs * student_lp).sum(dim=-1)
                 accum[3, pos] = (teacher_probs * teacher_chunk).sum(dim=-1)
-                if want_sampled:
-                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
-                    accum[4, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
-            if tp_world > 1:
-                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
-            if tp_world > 1:
-                dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + accum[0].log()
+            else:
+                accum[1, pos] = (
+                    student_lp.exp() * (student_lp - chunk_slice(teacher_samples, spans, work_dtype))
+                ).sum(dim=-1)
+        lse_max = shard_lse.clone()
+        if tp_world > 1:
+            dist.all_reduce(lse_max, op=dist.ReduceOp.MAX, group=tp_group)
+        shard_log_share = shard_lse - lse_max
+        accum[0] = shard_log_share.exp()
+        if divergence == "forward":
+            accum[2] += accum[1] * shard_log_share
+        elif divergence == "reverse":
+            accum[1] = accum[0] * (accum[1] + shard_log_share)
+        if tp_world > 1:
+            dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
+        log_share_sum = accum[0].log()
+        lse = lse_max + log_share_sum
+        sampled_lp = (accum[-1] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+        if divergence == "forward":
             row_scale = accum[1]
-            values = accum[3] - accum[2] + row_scale * lse
-            sampled_lp = (accum[4] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
+            values = accum[3] - accum[2] + row_scale * log_share_sum
+        elif divergence == "reverse":
+            values = accum[1] / accum[0] - log_share_sum
+            row_scale = values
         else:
-            # Rows: 0=shard_sum, optional 1=raw_sampled.
-            lse_accum = torch.empty((2 if want_sampled else 1, rows), dtype=work_dtype, device=device)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                row_max[pos] = student_chunk.max(dim=-1).values
-                if want_sampled:
-                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
-                    lse_accum[1, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
-            if tp_world > 1:
-                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
-            for global_start, global_end, spans in spans_list:
-                pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
-                lse_accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
-            if tp_world > 1:
-                dist.all_reduce(lse_accum, op=dist.ReduceOp.SUM, group=tp_group)
-            lse = row_max + lse_accum[0].log()
-            sampled_lp = (
-                (lse_accum[1] - lse).detach() if want_sampled else first_student.new_zeros(0, dtype=work_dtype)
-            )
+            # The mixture needs the student's probabilities over all shards, so it takes a second pass.
             totals = torch.empty((2, rows), dtype=work_dtype, device=device)
             for global_start, global_end, spans in spans_list:
                 pos = slice(global_start, global_end)
-                student_chunk = chunk_slice(student_samples, spans, work_dtype)
                 teacher_chunk = chunk_slice(teacher_samples, spans, work_dtype)
-                student_lp = student_chunk - lse[pos, None]
-                probs = student_lp.exp()
-                if divergence == "reverse":
-                    factor = student_lp - teacher_chunk
-                    terms = probs * factor
-                else:
-                    mixture = torch.logaddexp(teacher_chunk + math.log(jsd_beta), student_lp + math.log1p(-jsd_beta))
-                    factor = (1.0 - jsd_beta) * (student_lp - mixture)
-                    terms = jsd_beta * teacher_chunk.exp() * (teacher_chunk - mixture) + probs * (
-                        student_lp - mixture
-                    ) * (1.0 - jsd_beta)
-                totals[0, pos] = terms.sum(dim=-1)
-                totals[1, pos] = (probs * factor).sum(dim=-1)
+                student_lp = chunk_slice(student_samples, spans, work_dtype) - lse[pos, None]
+                mixture = torch.logaddexp(teacher_chunk + math.log(jsd_beta), student_lp + math.log1p(-jsd_beta))
+                student_total = (1.0 - jsd_beta) * (student_lp.exp() * (student_lp - mixture)).sum(dim=-1)
+                totals[0, pos] = (
+                    jsd_beta * (teacher_chunk.exp() * (teacher_chunk - mixture)).sum(dim=-1) + student_total
+                )
+                totals[1, pos] = student_total
             if tp_world > 1:
                 dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=tp_group)
-            values = totals[0]
-            row_scale = totals[1]
+            values, row_scale = totals[0], totals[1]
 
         ctx.save_for_backward(lse, row_scale, *student_samples, *teacher_samples)
         ctx.empty = False
