@@ -308,8 +308,9 @@ class SQLiteDataStore(SQLDataStore):
     before the threads that wait. In memory, a second connection would open another database, so there the reads also
     use ``connection`` under ``lock``.
     ``wal_file`` is the absolute path of the WAL of the file, or None in memory. A write empties it first when it has
-    at least ``wal_limit_bytes`` bytes (``empty_large_wal``). A read that has its entry takes ``read_start`` before it
-    begins, so no read begins while a write holds it, and the write does not wait for a read that has no entry.
+    at least ``wal_limit_bytes`` bytes (``empty_large_wal``). A read that has its entry takes ``read_start`` while it
+    begins its transaction and takes its snapshot, so no read gets a snapshot while a write holds it, and the write
+    does not wait for a read that has no entry or no snapshot.
     """
 
     sqlite = True
@@ -362,9 +363,7 @@ class SQLiteDataStore(SQLDataStore):
         self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
     ) -> Iterator[Connection]:
         if read_only and self.wal_file is not None:
-            with self.read_connection() as connection, connection.begin():
-                # The driver begins no transaction for a SELECT: without BEGIN, each read sees its own snapshot.
-                connection.exec_driver_sql("BEGIN")
+            with self.read_connection() as connection:
                 yield connection
         else:
             with self.lock:
@@ -395,8 +394,9 @@ class SQLiteDataStore(SQLDataStore):
 
     @contextmanager
     def read_connection(self) -> Iterator[Connection]:
-        """A read connection of the file for the block, which the block has alone. It waits while ``READ_CONNECTIONS``
-        reads run. Raise ``ReefError`` when the store is closed."""
+        """A read connection of the file for the block, which the block has alone, in a read-only transaction that
+        already has its snapshot. It waits while ``READ_CONNECTIONS`` reads run. Raise ``ReefError`` when the store is
+        closed."""
         with self.read_turn:
             connection = self.read_connections.get()
         try:
@@ -407,7 +407,16 @@ class SQLiteDataStore(SQLDataStore):
                 connection = self.open_connection()
                 connection.exec_driver_sql("PRAGMA query_only = ON")
                 connection.commit()
-            yield connection
+            with connection.begin():
+                with self.read_start:
+                    # The store can close while the connection opens.
+                    if self.connection is None:
+                        raise ReefError("the data store is closed")
+                    # The driver begins no transaction for a SELECT: without BEGIN, each read sees its own snapshot.
+                    connection.exec_driver_sql("BEGIN")
+                    # SQLite takes the snapshot at the first read, so read once while no write empties the WAL.
+                    connection.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").all()
+                yield connection
         finally:
             self.read_connections.put(connection)
 

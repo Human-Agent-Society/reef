@@ -3430,6 +3430,16 @@ def test_a_sqlite_read_gets_a_connection_beside_threads_that_read_without_a_paus
             reader.result(timeout=10)
 
 
+def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
+    # The read takes its snapshot while it holds ``read_start``, so no read gets one while a write empties the WAL.
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        count = select(func.count()).select_from(store.items_table)
+        with store.transaction(read_only=True) as connection:
+            store.create("acme", [trajectory("t1")])
+            assert connection.scalar(count) == 0
+        assert store.count("acme", ItemFilter()) == 1
+
+
 def test_a_write_empties_a_large_sqlite_wal_unless_a_read_outlasts_its_wait(tmp_path, monkeypatch):
     wal = tmp_path / "data-store.sqlite3-wal"
     monkeypatch.setattr(sql_data, "WAL_LIMIT_BYTES", 2**20)

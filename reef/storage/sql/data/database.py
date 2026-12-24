@@ -38,8 +38,10 @@ from reef.storage.sql.tables import ScopedTable, batches
 class ItemText(NamedTuple):
     """The stored content of one item, before it is parsed.
 
-    Values: ``content_json`` is the JSON of the content, or None for an item without content, such as a task.
-    ``node`` is the content of the item's trajectory node when the item is a record with a message list, else None.
+    Values: ``content_json`` is the text of the ``content_json`` column as the database holds it, or None for an item
+    without content, such as a task. Reef writes only JSON there, but this type does not check the text, because the
+    check is the parse. ``node`` is the content of the item's trajectory node when the item is a record with a message
+    list, else None.
 
     Purpose: ``SQLDataDatabase.read_rows`` reads it in a transaction. ``stored_items`` parses it after the
     transaction, because the parse can take much longer than the read.
@@ -52,7 +54,8 @@ class ItemText(NamedTuple):
 def stored_items(rows: Sequence[RowMapping], texts: Mapping[int, ItemText] | None = None) -> tuple[StoredItem, ...]:
     """The items of the ``data_item`` rows ``rows``, in order. With the ``texts`` of the rows
     (``SQLDataDatabase.read_rows``), each has its content, with a record payload rendered from its trajectory node.
-    Without, each item's content is None."""
+    Without, each item's content is None. Raise ``json.JSONDecodeError`` for a ``content_json`` that is not JSON,
+    which only a damaged database holds."""
     items: list[StoredItem] = []
     for row in rows:
         content = None
