@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.harness_jobs import IdleMethod, harness_recipe
-from tests.support.harness_service import harness_dispatcher, mode_mount
+from tests.support.harness_jobs import IdleMethod
+from tests.support.harness_recipes import harness_dispatcher, harness_recipe, mode_mount
 from tests.support.round_scripts import TOKEN, bearer
 from tests.support.task_service_stubs import packed, task_for
 from tests.support.trajectory_uploads import dispatcher_for, served
@@ -360,16 +360,17 @@ def test_a_refused_request_writes_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     with_round(tmp_path, check)
 
 
-def test_a_recipe_without_the_permission_and_a_train_split_that_nothing_trains_are_refused(tmp_path: Path) -> None:
+def test_a_recipe_without_the_permission_registers_no_tasks(tmp_path: Path) -> None:
     async def unlisted(opened: Round) -> None:
         body = {"key": "k", "archive": packed(tmp_path, "one")}
         assert "permissions.actions" in await opened.register(403, **body)
 
-    with_round(tmp_path / "unlisted", unlisted, actions=("train",))
+    with_round(tmp_path, unlisted, actions=("train",))
 
-    (tmp_path / "untrained").mkdir()
-    _, live = harness_recipe(tmp_path / "untrained", IdleMethod())
-    dispatcher = harness_dispatcher(tmp_path / "untrained", Recipe(), live)
+
+def test_a_train_split_that_a_mounted_recipe_does_not_train_is_refused(tmp_path: Path) -> None:
+    _, live = harness_recipe(tmp_path, IdleMethod())
+    dispatcher = harness_dispatcher(tmp_path, Recipe(), live)
     dispatcher.lifecycle.round_loop.stop()
 
     async def served_check(client: TestClient) -> None:

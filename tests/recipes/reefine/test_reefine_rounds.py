@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.records import inference
 from tests.support.script_process import run_script
@@ -32,7 +32,6 @@ from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
@@ -46,7 +45,6 @@ from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.queue import WorkItem
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -142,15 +140,12 @@ class ReefineRounds:
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.method, self.lab = tmp_path, method, HealthLab()
-        rule = None
-        if review_kinds is not None:
-            rule = activation_reference({"module": "always", "config": {"review_kinds": review_kinds}})
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), OneReply)
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{self.model.server_port}")
         live = replace(live, runtime=runtime)
-        self.dispatcher = harness_dispatcher(tmp_path, Recipe(activation=rule), live)
+        self.dispatcher = harness_dispatcher(tmp_path, live)
         self.dispatcher.lifecycle.round_loop.stop()
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.workers.add(
@@ -168,6 +163,9 @@ class ReefineRounds:
             create_app(self.dispatcher, tokens=TOKEN, evaluations=assemble_evaluations(self.dispatcher))
         )
         self.call("POST", "/reef/scenarios", {"name": "s"})
+        if review_kinds is not None:
+            rule = {"module": "always", "config": {"review_kinds": review_kinds}}
+            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.dispatcher.lifecycle.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         self.recipe = tmp_path / "recipe"

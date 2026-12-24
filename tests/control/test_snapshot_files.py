@@ -1,8 +1,8 @@
 """A scenario's committed snapshots as files: the head a harness backend builds on, and a snapshot by id.
 
-The scenarios are real: a dispatcher over a pi harness recipe whose base
-snapshot is the seed, steps committed through the scenario, and activations and
-training starts through the dispatcher.
+The scenarios are real: a dispatcher over a pi harness, whose scenario starts
+from the seed and trains on requests, steps committed through the scenario, and
+activations and training starts through the dispatcher.
 """
 
 from __future__ import annotations
@@ -10,18 +10,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harness_recipe
-from tests.support.harness_service import harness_repository, run_step
+from tests.support.harness_jobs import COMPONENT, PI_SEED, HarnessJobs, changed_rules, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
-from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
-from reef.core.plugins import PluginReference
-from reef.evaluation.activation import NeverActivate
 from reef.harness.tree.tree import TreePatch
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.job_values import ArtifactTextFiles
@@ -30,21 +25,15 @@ MARKER = TreePatch(changed_rules("marker rules\n"))
 MARKED = PI_SEED.apply(MARKER)
 
 
-def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) -> tuple[Dispatcher, Scenario]:
-    recipe, live = harness_recipe(tmp_path, method, **fields)
-    dispatcher = assemble_dispatcher(
-        harness_repository(tmp_path),
-        live=live,
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record" if durable else None),
-        # The tests commit each step themselves (``run_step``), so no local cycle commits the same job.
-        hold_local_cycles=True,
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
-    ).start()
-    scenario = dispatcher.lifecycle.registry.get_or_create("demo")
-    assert scenario is not None
-    return dispatcher, scenario
+def harness_scenario(
+    tmp_path: Path, method, *, durable: bool = True, activation: dict[str, object] | None = None, **fields
+) -> tuple[Dispatcher, Scenario, HarnessJobs]:
+    jobs, live = harness_jobs(tmp_path, method, **fields)
+    # The tests commit each step themselves (``run_step``), so no local cycle commits the same job.
+    dispatcher = harness_dispatcher(
+        tmp_path, live, hold_local_cycles=True, storage=None if durable else SQLiteScenarioStorage(None)
+    )
+    return dispatcher, create_harness_scenario(dispatcher, "demo", activation=activation), jobs
 
 
 def snapshot_files(scenario: Scenario) -> ScenarioArtifactFiles:
@@ -55,10 +44,10 @@ def snapshot_files(scenario: Scenario) -> ScenarioArtifactFiles:
 
 def test_an_inactive_artifact_is_the_head_the_next_step_builds_on(tmp_path: Path) -> None:
     trees = []
-    dispatcher, scenario = harness_scenario(
+    dispatcher, scenario, jobs = harness_scenario(
         tmp_path,
         lambda workspace, services: trees.append(workspace.tree()) or MARKER,
-        activation=PluginReference(NeverActivate, {}),
+        activation={"module": "never"},
     )
     snapshots = snapshot_files(scenario)
     created = scenario.artifact_status()[COMPONENT]["active"]
@@ -67,13 +56,13 @@ def test_an_inactive_artifact_is_the_head_the_next_step_builds_on(tmp_path: Path
         assert scenario.repository.materialize(scenario.repository.start_artifact).artifact_id == created
         assert snapshots.head(COMPONENT) == snapshots.artifact(created, COMPONENT)
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(created, dict(PI_SEED.files))
-        run_step(scenario, "1")
+        run_step(scenario, jobs, "1")
         # The activation rule kept the snapshot inactive, but it is the head: steps build on what training made.
         assert scenario.artifact_status()[COMPONENT]["active"] == created
         inactive = snapshots.head(COMPONENT)
         assert inactive.artifact_id != created and inactive.files == MARKED.files
         # Step 2 starts from the inactive tree, where the same patch changes nothing.
-        assert run_step(scenario, "2").metrics["skipped"] == "the method left the head tree unchanged"
+        assert run_step(scenario, jobs, "2").metrics["skipped"] == "the method left the head tree unchanged"
         assert trees == [PI_SEED, MARKED]
         # A step that published nothing keeps the head.
         assert snapshots.head(COMPONENT) == inactive
@@ -86,14 +75,14 @@ def test_an_inactive_artifact_is_the_head_the_next_step_builds_on(tmp_path: Path
 
 
 def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Path) -> None:
-    dispatcher, scenario = harness_scenario(
-        tmp_path, lambda workspace, services: MARKER, activation=PluginReference(NeverActivate, {})
+    dispatcher, scenario, jobs = harness_scenario(
+        tmp_path, lambda workspace, services: MARKER, activation={"module": "never"}
     )
     snapshots = snapshot_files(scenario)
     created = scenario.artifact_status()[COMPONENT]["active"]
     seed_artifact_id = scenario.artifact_status()[COMPONENT]["training_start"]
     try:
-        run_step(scenario, "1")
+        run_step(scenario, jobs, "1")
         made = snapshots.head(COMPONENT).artifact_id
         assert seed_artifact_id is not None
         dispatcher.artifacts.train_from("demo", seed_artifact_id)
@@ -106,12 +95,12 @@ def test_a_training_start_moves_the_head_and_an_activation_does_not(tmp_path: Pa
 
 
 def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
-    dispatcher, scenario = harness_scenario(tmp_path, lambda workspace, services: MARKER)
+    dispatcher, scenario, jobs = harness_scenario(tmp_path, lambda workspace, services: MARKER)
     snapshots = snapshot_files(scenario)
     person = PI_SEED.apply(TreePatch(changed_rules("person rules\n")))
     person.write(tmp_path / "person")
     try:
-        run_step(scenario, "1")
+        run_step(scenario, jobs, "1")
         active = scenario.artifact_selection()
         synced = dispatcher.artifacts.sync_artifact(
             "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
@@ -129,7 +118,7 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
         dispatcher.close()
 
     # Recovery must restore the sync without appending a second record or overwriting the edited tree.
-    dispatcher, recovered = harness_scenario(tmp_path, lambda workspace, services: MARKER)
+    dispatcher, recovered, _ = harness_scenario(tmp_path, lambda workspace, services: MARKER)
     try:
         assert snapshot_files(recovered).head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
         assert recovered.store.history() == history
@@ -138,11 +127,11 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
 
 
 def test_without_a_durable_history_the_head_is_the_served_artifact(tmp_path: Path) -> None:
-    dispatcher, scenario = harness_scenario(tmp_path, lambda workspace, services: MARKER, durable=False)
+    dispatcher, scenario, jobs = harness_scenario(tmp_path, lambda workspace, services: MARKER, durable=False)
     snapshots = snapshot_files(scenario)
     try:
         assert not scenario.store.durable
-        run_step(scenario, "1")
+        run_step(scenario, jobs, "1")
         served = scenario.artifact_status()[COMPONENT]["active"]
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(served, dict(MARKED.files))
         assert snapshots.artifact(served, COMPONENT).files == MARKED.files
