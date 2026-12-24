@@ -18,11 +18,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import async_wait_until, became_true
-from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -30,7 +27,6 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
-from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
@@ -48,13 +44,7 @@ from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.worker import RoundTrialWorker
-from reef.control.scenario.live_objects import (
-    LiveObjects,
-    check_recipe_components,
-    check_recipe_objects,
-    close_runtimes,
-    scenario_components,
-)
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, scenario_components
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
@@ -638,14 +628,6 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
-#: The recipe that the scenarios of a weight deployment mount: SAO's built-in algorithm, with jobs of one sample.
-SAO_RECIPE = {
-    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-    "config": {"job-parameters": {"objective": "sao"}},
-    "jobs": {"job-samples": 1},
-}
-
-
 def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
     """The settings of a deployment that trains weights on the ``training`` section's backend, with its stores
     under ``tmp_path``."""
@@ -686,7 +668,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
+            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math"})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
             scenario = get_dispatcher(app).lifecycle.registry.get_or_create("math")
@@ -738,7 +720,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math", recipe=SAO_RECIPE)
+            created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math")
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
             while True:
@@ -773,19 +755,6 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
 
     live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
-        # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
-        # algorithm that only Slime has. The built-in tttd can, and so can a class that a job names.
-        recipes = startup_recipes.DeploymentRecipes(deployment, {})
-        with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
-            check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
-        unknown = "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are group_mean_baseline, sft"
-        with pytest.raises(RecipeConfigError, match="SlimeBuiltinRecipe " + unknown.format("openclawrl")):
-            check_recipe_objects(recipes.load({"implementation": SLIME_BUILTIN_RECIPE}), live)
-        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
-            check_recipe_objects(recipes.load(SDFT_MOUNT), live)
-        check_recipe_objects(recipes.load({"implementation": "tests.support.step_recipe:StepRecipe"}), live)
-        reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
-        check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
@@ -814,14 +783,8 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert facts_alone.job_components() == ()
     with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
         LiveObjects(training=object())  # type: ignore[arg-type]
-    recipe = TestPolicyRecipe()
-    # A deployment without the facts of a training backend declares no weights, which a weight recipe trains.
-    with pytest.raises(RecipeConfigError, match="trains the weights component, which the deployment does not declare"):
-        check_recipe_components(recipe, LiveObjects(runtime=runtime()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
         scenario_components(LiveObjects(training=LocalFacts()))
-    with pytest.raises(RecipeConfigError, match="inference runtime"):
-        check_recipe_objects(recipe, LiveObjects(training=LocalFacts()))
     from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
     from_component = scenario_components(live_objects())
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
@@ -894,7 +857,7 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
 
 
 @pytest.mark.unit
-def test_the_harness_service_needs_a_recipe_that_evolves_a_harness(tmp_path: Path) -> None:
+def test_the_harness_service_needs_a_deployment_that_evolves_a_harness(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
         build_service_app("harness", settings(tmp_path))
 
@@ -945,7 +908,6 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
-            recipes=FixedRecipe(TestPolicyRecipe()),
         ).start()
 
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))

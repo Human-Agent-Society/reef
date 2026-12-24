@@ -43,6 +43,8 @@ from reef.storage.data.local_tasks import (
     FilesDigest,
     LocalTaskFileStore,
     TaskDirectoryDigest,
+    TaskLimitChecker,
+    TaskLimitError,
     files_digest,
     task_directory_digest,
     task_file_order,
@@ -76,6 +78,7 @@ from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
 from reef.storage.data.tasks import (
+    MAX_TASK_DIRECTORY_ENTRIES,
     MAX_TASK_FILE_BYTES,
     MAX_TASK_FILES,
     TaskConflictError,
@@ -97,6 +100,7 @@ from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 __all__ = [
     "MAX_ITEMS_PER_CREATE",
     "MAX_QUERY_LIMIT",
+    "MAX_TASK_DIRECTORY_ENTRIES",
     "MAX_TASK_FILES",
     "MAX_TASK_FILE_BYTES",
     "TASK_PARTITION_PREFIX",
@@ -160,6 +164,8 @@ __all__ = [
     "TaskFileStore",
     "TaskFilesNotFoundError",
     "TaskFilesReference",
+    "TaskLimitChecker",
+    "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
     "check_expected_instance_id",

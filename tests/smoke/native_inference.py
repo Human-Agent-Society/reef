@@ -71,13 +71,12 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.http.remote import ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, SESSION_KEY_HEADER
 from reef.core.serving import ServedArtifact
@@ -1823,7 +1822,7 @@ class NativeSlot:
         return self.load_id
 
     def release(self) -> None:
-        """Expect no group on the component from now on: its group stopped."""
+        """Expect no serving group on the component from now on: its group is idle, with its engines paused."""
         self.group = self.arm = self.load_id = None
 
 
@@ -2185,7 +2184,7 @@ class LifecycleChecks(RequestChecks):
             await asyncio.sleep(0.5)
         released = time.time()
         group = leaving.group
-        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still runs"
+        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still serves"
         assert bound_until is not None, f"the wait never saw {retired.name} bound while its stop was pending"
         return {
             "stop_due_s": round(stop.stop_after - asked, 3),
@@ -2402,8 +2401,10 @@ class LifecycleChecks(RequestChecks):
         await self.selection("after the update without A", only, artifact_ids)
         # The first slot expects A until the wait has seen its release: A is off the routes, and still bound.
         await self.slots_hold("after the update without A", runtime, slots, only)
+        group = first.group
         release = await self.released_after_grace(runtime, first, second, asked, stop)
-        # A's group stopped, which freed the first component's GPU: no group runs there, and no stack started.
+        # A's group is idle: its engines stay on the first component's GPU, serve nothing, and no stack started.
+        assert group in runtime.idle, f"A's group {group} did not stay for the next checkpoint: {list(runtime.idle)}"
         first.release()
         await self.slots_hold("after the release of A", runtime, slots, only)
         unbound = runtime.served_artifact(root_id, SCENARIO)
@@ -2412,21 +2413,19 @@ class LifecycleChecks(RequestChecks):
         await self.answers("B alone", beside)
         cache = await self.still_cached("B alone", slots)
         self.run.report.passed(
-            "a public update without A ends its route at once, and the serving worker stops A's engine group after "
-            "the grace time, which frees its GPU, while B serves unchanged",
+            "a public update without A ends its route at once, and the serving worker releases A's engine group "
+            "after the grace time, which then serves no checkpoint and keeps its GPUs, while B serves unchanged",
             grace_s=grace,
             **release,
             cached_tokens=cache,
         )
 
-        # A serves again. The first component is the only one with room: a new group starts there and loads A under
-        # a new runtime load ID, with an empty prefix cache. The second slot expects no change.
+        # A serves again. Its idle group loads A under a new runtime load ID, with an empty prefix cache, and no
+        # engine stack starts (``slots_hold``). The second slot expects no change.
         again = {root_id: 0, successor_id: 100}
         routes = await self.serve("serve A again beside B", again)
         second_load = first.bind(root, routes[root_id])
-        restarted = engine_urls(first.log)
-        assert restarted[:-1] == first.stacks, f"A's component had started {first.stacks}, and now {restarted}"
-        first.stacks = restarted
+        assert first.group == group, f"A serves in the group {first.group}, not in its idle group {group}"
         assert second_load != successor_load, f"A's second load has B's runtime load ID, {second_load}"
         stops = self.pending_stops()
         assert not stops, f"the store holds stops after A serves again: {stops}"
@@ -2438,8 +2437,8 @@ class LifecycleChecks(RequestChecks):
         await self.named_routes("after A's second load", root)
         routes = await self.slots_hold("A again beside B, after their requests", runtime, slots, again)
         self.run.report.passed(
-            "a public update serves A again beside B: a new engine group on the freed component loads A under a new "
-            "runtime load ID, with an empty prefix cache, and B serves unchanged",
+            "a public update serves A again beside B: the idle engine group loads A under a new runtime load ID "
+            "without an engine start, with an empty prefix cache, and B serves unchanged",
             runtime_load_ids={"A": second_load, "A before its release": root_load, "B": successor_load},
             cached_tokens={root.name: reloaded, **warm},
         )
@@ -2609,14 +2608,12 @@ class LifecycleChecks(RequestChecks):
 
 
 @asynccontextmanager
-async def public_app(
-    run: Run, phase: Path, recipe: Recipe, live: LiveObjects, component: str
-) -> AsyncIterator[LifecycleChecks]:
-    """Serve Reef's public app for ``recipe`` and its ``live`` objects during the block; yield the checks against it.
+async def public_app(run: Run, phase: Path, live: LiveObjects, component: str) -> AsyncIterator[LifecycleChecks]:
+    """Serve Reef's public app for the ``live`` objects of a deployment during the block; yield the checks against it.
 
     A real dispatcher with its serving worker backs the app. Its coordination store is in memory; its records, its
     repository and its staged artifacts are under ``phase``, an existing directory. ``component`` is the component
-    of ``recipe`` whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
+    whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
     the runtime of ``live`` and closes the record store.
     """
     # The dispatcher and the public app load only for the lifecycle profile.
@@ -2630,7 +2627,6 @@ async def public_app(
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
@@ -2641,9 +2637,8 @@ async def public_app(
 
 
 async def qualify_lifecycle(run: Run) -> None:
-    # The recipe of the weight scenario and the harness component load only for this profile.
+    # The harness component loads only for this profile.
     from tests.support.harness_jobs import deployed_live
-    from tests.support.policy_recipe import TestPolicyRecipe
 
     from reef.harness.sync import HARNESS_COMPONENT
 
@@ -2659,7 +2654,7 @@ async def qualify_lifecycle(run: Run) -> None:
     trainer = SeededWeights(native.directory)
     # The app runs every service, so its process holds the training component beside the facts of its backend.
     weight_live = LiveObjects(runtime=runtime, training=trainer)
-    async with public_app(run, weight_phase, TestPolicyRecipe(), weight_live, WEIGHTS_COMPONENT) as weight_checks:
+    async with public_app(run, weight_phase, weight_live, WEIGHTS_COMPONENT) as weight_checks:
         weight_ids = await weight_checks.native_weights(runtime, slots, native, provider)
     assert not trainer.submitted, f"the weight scenario submitted {len(trainer.submitted)} training jobs"
     run.report.passed("the weight scenario submitted no training job")
@@ -2687,7 +2682,7 @@ async def qualify_lifecycle(run: Run) -> None:
         live=LiveObjects(runtime=InferenceProxyRuntime(base_url=provider_url, model_path=PROVIDER_MODEL)),
         harness={"state_dir": str(harness_phase / "harness"), "binary": "/bin/false"},
     )
-    async with public_app(run, harness_phase, Recipe(), harness_live, HARNESS_COMPONENT) as harness_checks:
+    async with public_app(run, harness_phase, harness_live, HARNESS_COMPONENT) as harness_checks:
         harness_ids = await harness_checks.harness_artifacts(provider_url, provider, successor_tree)
     harness_records = harness_checks.stored_records(harness_phase)
 

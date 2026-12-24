@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from tests.support.records import inference, report
 from tests.support.samples import made_task
-from tests.support.step_recipe import StepReport
+from tests.support.step_report import StepReport
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.records import AgentRecord, RequestType

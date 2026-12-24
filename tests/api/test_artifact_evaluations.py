@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import time
@@ -25,8 +26,8 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     finished,
 )
+from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -54,7 +55,7 @@ from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.local_tasks import files_digest
-from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore
+from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
@@ -138,6 +139,70 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             )
             assert separate.status == 202
             assert (await separate.json())["evaluation_id"] != evaluation_id
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_an_evaluation_answers_the_labels_of_its_start(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = ArtifactRuntime()
+    monkeypatch.setattr(runtime, "serving_config", dict)
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
+    route = "/reef/scenarios/s/evaluations"
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+
+            async def answered(status: int, method: str, path: str, body: object = None) -> dict[str, Any]:
+                response = await client.request(method, path, headers=AUTH, json=body)
+                assert response.status == status, await response.text()
+                return await response.json()
+
+            base = {"artifact_id": await created(client, tmp_path, "add"), "harness": {"name": "terminus-2"}}
+            for invalid in (None, {"Title": "Nightly math"}, {"title": 1}):
+                await answered(400, "POST", route, {**base, "labels": invalid})
+            assert (await answered(200, "GET", route))["evaluations"] == []
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+
+            labels = {"team": "evals", "title": "Nightly math"}
+            body = {**base, "start_id": "labelled", "labels": labels}
+            first = await answered(202, "POST", route, body)
+            assert first["labels"] == labels
+            # The start ID identifies the labels too, in any order of their names.
+            reordered = dict(reversed(tuple(labels.items())))
+            again = await answered(202, "POST", route, {**body, "labels": reordered})
+            assert again["evaluation_id"] == first["evaluation_id"]
+            for other in ({"title": "Nightly math"}, {**labels, "run": "2"}, {**labels, "team": "math"}):
+                await answered(409, "POST", route, {**body, "labels": other})
+            await answered(409, "POST", route, {**base, "start_id": "labelled"})
+            assert len(dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
+
+            evaluation = f"{route}/{first['evaluation_id']}"
+            assert (await answered(200, "GET", evaluation))["labels"] == labels
+            assert (await answered(200, "POST", f"{evaluation}/cancel"))["labels"] == labels
+            # The second summary comes from the cache of ended evaluations.
+            for query in ("", "?summary=true", "?summary=true"):
+                assert (await answered(200, "GET", route + query))["evaluations"][0]["labels"] == labels
+            await answered(400, "POST", f"{evaluation}/resume", {"labels": {}})
+            assert (await answered(202, "POST", f"{evaluation}/resume"))["labels"] == labels
+
+            # Without labels, the start keeps the fingerprint of a Reef that knows none.
+            plain = await answered(202, "POST", route, {**base, "start_id": "plain"})
+            assert plain["labels"] == {}
+            canonical = json.dumps(base, sort_keys=True, separators=(",", ":"))
+            with dispatcher.lifecycle.access.locked("s") as current:
+                evaluations = current.store.evaluations
+                assert isinstance(evaluations, KeyedEvaluationStore)
+                started = evaluations.read_started("plain", hashlib.sha256(canonical.encode()).hexdigest())
+            assert started is not None and started[0].evaluation_id == plain["evaluation_id"]
+            # A start without an ID keeps its labels too, with a shared server and with its own.
+            for serving in ({}, {"serving_config": {"dedicated_evaluation": True}}):
+                unkeyed = await answered(202, "POST", route, {**base, **serving, "labels": labels})
+                assert (await answered(200, "GET", f"{route}/{unkeyed['evaluation_id']}"))["labels"] == labels
+            automatic = {"harness": {"name": "terminus-2"}, "labels": labels}
+            await answered(400, "POST", "/reef/scenarios/s/update", {"artifact_evaluation": automatic})
 
     asyncio.run(run())
 

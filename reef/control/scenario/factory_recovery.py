@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,12 @@ class RepositoryCommitSnapshots(CommitSnapshots):
     - a training step that made none: the snapshot that was active then;
     - any other record of one component, or a new training start: the binding of its artifact;
     - any other record of several components: the local view of its selection.
+
+    The prefix fields describe the result of the last ``locate`` that succeeded: ``prefix_len`` is its number of
+    records, ``prefix_tail`` its last record, ``prefix_seen`` the artifact IDs that its records name, and
+    ``prefix_active`` the snapshot that is active after them. Without records they are 0, None, the empty set and
+    ``start``. ``locate`` continues after these records when its argument holds ``prefix_tail`` itself, the same object,
+    at the place ``prefix_len - 1``. Otherwise it starts at the first record.
     """
 
     def __init__(self, backend: RepositoryBackend, start: SnapshotRef) -> None:
@@ -44,6 +50,10 @@ class RepositoryCommitSnapshots(CommitSnapshots):
         self.start = start
         self.bindings: dict[str, SnapshotRef] = {}
         self.start_ids: frozenset[str] | None = None
+        self.prefix_len = 0
+        self.prefix_tail: CommitRecord | None = None
+        self.prefix_seen: set[str] = set()
+        self.prefix_active = start
 
     def binding(self, artifact_id: str) -> SnapshotRef:
         if artifact_id not in self.bindings:
@@ -80,29 +90,46 @@ class RepositoryCommitSnapshots(CommitSnapshots):
         return SnapshotRef(f"{SELECTION_VIEW_PREFIX}{selection_digest(selection)}", None)
 
     def locate(self, records: Sequence[CommitRecord]) -> tuple[CommitRecord, ...]:
+        can_resume = (
+            self.prefix_len > 0
+            and len(records) >= self.prefix_len
+            and records[self.prefix_len - 1] is self.prefix_tail
+        )
+        start_index = self.prefix_len if can_resume else 0
+        tail = records[start_index:]
         wanted = {
             artifact_id
-            for record in records
+            for record in tail
             if record.snapshot == UNLOCATED_SNAPSHOT and (record.checkpoint or record.operation != "training")
             for artifact_id in (record.artifact_ids or {}).values()
             if artifact_id not in self.bindings
         }
         if wanted:
             self.bindings.update(self.backend.artifact_snapshots(wanted))
-        seen: set[str] = set()
-        active = self.start
-        located = []
-        for record in records:
+        if can_resume:
+            seen = set(self.prefix_seen)
+            active = self.prefix_active
+            located = list(records[:start_index])
+        else:
+            seen = set()
+            active = self.start
+            located = []
+        for record in tail:
             if record.snapshot == UNLOCATED_SNAPSHOT:
                 try:
-                    record = replace(record, snapshot=self.snapshot(record, seen, active))
+                    record = record.with_snapshot(self.snapshot(record, seen, active))
                 except ArtifactNotFoundError as exc:
                     raise CommitHistoryError(f"commit {record.commit_number} names a missing artifact: {exc}") from exc
             seen.update((record.artifact_ids or {}).values())
             if record.activates:
                 active = record.snapshot
             located.append(record)
-        return tuple(located)
+        result = tuple(located)
+        self.prefix_len = len(result)
+        self.prefix_tail = result[-1] if result else None
+        self.prefix_seen = seen
+        self.prefix_active = active
+        return result
 
 
 def committed_records(store: ScenarioStore, head_record: CommitRecord | None) -> tuple[CommitRecord, ...]:

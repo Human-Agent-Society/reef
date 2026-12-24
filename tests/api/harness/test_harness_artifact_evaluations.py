@@ -37,7 +37,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations import automatic as automatic_evaluations
 from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
@@ -111,7 +110,7 @@ def test_a_harness_artifact_runs_in_the_task_container_on_the_model_that_the_sce
     harness = HarnessFacts(get_adapter("pi"))
     runtime = CurrentWeightsRuntime() if weights else ProviderRuntime()
     live = served_weights_live(runtime, harness=harness) if weights else LiveObjects(runtime=runtime, harness=harness)
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     lab = TreeCallingLab(tmp_path / "logs")
     dispatcher.workers.add(
         EvaluationRolloutWorker(
@@ -213,7 +212,7 @@ def test_the_model_that_the_scenario_serves_runs_an_agent_without_an_artifact(
         if kind == "provider_harness"
         else served_weights_live(runtime, harness=harness)
     )
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     lab = AgentLab({"add": 1.0, "sort": 0.0})
 
     async def run() -> None:
@@ -299,7 +298,7 @@ def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evalua
 ) -> None:
     runtime = ProviderRuntime()
     live = LiveObjects(runtime=runtime, harness=HarnessFacts(get_adapter("pi")))
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     is_harness = evaluated == "harness_artifact"
     lab = PausedLab(TreeCallingLab(tmp_path / "logs") if is_harness else AgentLab({"add": 1.0, "sort": 1.0}))
     dispatcher.workers.add(
@@ -392,7 +391,7 @@ def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, t
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     if is_harness:
         live = replace(live, harness=HarnessFacts(get_adapter("pi")))
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     served_models = dispatcher.coordination.served_models
 
     def served() -> str | None:
@@ -530,7 +529,7 @@ def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
 @pytest.mark.integration
 def test_a_harness_that_cannot_run_in_a_task_container_is_refused(dispatcher_stack, tmp_path: Path) -> None:
     live = LiveObjects(runtime=ProviderRuntime(), harness=HarnessFacts(get_adapter("native")))
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

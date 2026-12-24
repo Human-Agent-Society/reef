@@ -1710,6 +1710,20 @@ def test_full_weights_reach_the_component_before_the_engines_pause(component, se
     runtime.shutdown()
 
 
+def test_a_pause_whose_answer_is_lost_waits_for_the_drain_and_not_for_an_upload(component, server, monkeypatch):
+    _, backend = pinned_service(component, server)
+    call, timeouts = RemoteControl.call, []
+
+    def recorded(control, method, route, **values):
+        if (method, route) == service_module.remote.PAUSE:
+            timeouts.append(values["timeout_s"])
+        return call(control, method, route, **values)
+
+    monkeypatch.setattr(RemoteControl, "call", recorded)
+    backend.pause()
+    assert timeouts == [backend.service.drain_timeout_s + service_module.PAUSE_MARGIN_S]
+
+
 def test_discarded_staged_weights_change_no_engine_and_leave_no_files(component, server, tmp_path):
     _, events, work, services = component
     _, backend = pinned_service(component, server)
@@ -2015,12 +2029,24 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         assert (server.control.groups[full(1)].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
         with pytest.raises(ReefError, match="has no group"):
             runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        # A stopped group frees its GPUs, and the next group starts there.
+        # A released group keeps its GPUs, admits no request, and takes the next checkpoint of its model.
         assert beside is not None
         runtime.stop_serving(beside)
-        assert not other.control.groups[full(3)].reserved_gpus
-        moved = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        assert moved is not None and moved.url == engine_group_url(other_url, full(4))
+        released = other.control.groups[full(3)]
+        assert released.reserved_gpus == 1 and not released.pins.accepting
+        starts = [event for event in events if event[0] == "start"]
+        reused = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
+        assert reused is not None and reused.url == beside.url and reused.model_name != beside.model_name
+        assert [event for event in events if event[0] == "start"] == starts
+        assert released.pins.accepting
+        # A group of another model needs its GPUs: the idle group stops, and the new one starts there.
+        runtime.stop_serving(reused)
+        coder = engine_group_name("full", 4, "org/coder")
+        runtime.set_scenario_model("chat", "org/coder")
+        runtime.activate_checkpoint(artifacts[3], scenario="chat")
+        moved = runtime.served_artifact(artifacts[3].artifact_id, "chat")
+        assert moved is not None and moved.url == engine_group_url(other_url, coder)
+        assert not released.reserved_gpus and other.control.groups[coder].reserved_gpus == 1
         runtime.shutdown()
         assert "close" not in events[-3:]
         # A new owner stops every group of the components before its scenarios load again.
@@ -2199,6 +2225,118 @@ def test_prefix_sharing_keeps_the_cache_to_one_set_of_weights(component, server,
         if engine is not None:
             engine.release_generation.set()
         runtime.shutdown()
+
+
+def test_a_group_whose_start_and_stop_fail_keeps_its_gpus_until_a_later_stop(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url = component[0]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+        runtime = RuntimeRegistry().build(
+            serving_config(
+                remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                num_gpus=1,
+                artifact_format=ArtifactFormat("full").to_dict(),
+            ),
+            model_path="Qwen/Qwen3-8B",
+            environ=TOKENS,
+        )
+        runtime.set_owner_sequence(1)
+        runtime.open()
+        weights = tmp_path / "hf"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        artifact = Artifact.local(weights)
+        call, open_group = RemoteControl.call, FullWeightServingRuntime.open
+        stops = []
+
+        def failed_open(group):
+            open_group(group)
+            raise RuntimeError("the engines did not become ready")
+
+        def unanswered_stop(control, method, route, **values):
+            if (method, route) == service_module.remote.STOP:
+                stops.append(control.url)
+                raise OSError("the component does not answer")
+            return call(control, method, route, **values)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(FullWeightServingRuntime, "open", failed_open)
+            failing.setattr(RemoteControl, "call", unanswered_stop)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="did not become ready"):
+                    runtime.activate_checkpoint(artifact, scenario="math")
+            # The second start stops only its own engines, not also the ones of the first component.
+            assert stops == [engine_group_url(url, full(1)), engine_group_url(other_url, full(2))]
+            # The engines still hold the GPUs, so no other group starts on them.
+            with pytest.raises(ReefError, match="hold all run"):
+                runtime.activate_checkpoint(artifact, scenario="math")
+        assert server.control.groups[full(1)].backend is not None
+        assert runtime.launcher.unstarted_group_count == 2
+        runtime.activate_checkpoint(artifact, scenario="math")
+        assert server.control.groups[full(1)].backend is None
+        # One stop frees the GPUs that the load needs, so the other group waits for a load that needs its GPUs.
+        assert runtime.launcher.unstarted_group_count == 1 and len(runtime.groups) == 1
+        runtime.shutdown()
+
+
+def test_a_new_owner_reaches_every_component_when_a_stop_fails(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url = component[0]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+
+        def owner(sequence):
+            runtime = RuntimeRegistry().build(
+                serving_config(
+                    remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                    num_gpus=1,
+                    artifact_format=ArtifactFormat("full").to_dict(),
+                ),
+                model_path="Qwen/Qwen3-8B",
+                environ=TOKENS,
+            )
+            runtime.set_owner_sequence(sequence)
+            return runtime
+
+        weights = tmp_path / "hf"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        earlier, later = owner(1), owner(2)
+        earlier.open()
+        for scenario in ("math", "code"):
+            earlier.activate_checkpoint(Artifact.local(weights), scenario=scenario)
+        call = RemoteControl.call
+
+        def unanswered_stop(control, method, route, **values):
+            if (method, route) == service_module.remote.STOP and control.url.startswith(f"{url}/"):
+                # The other component already refuses the requests of the earlier owner's groups.
+                assert other.control.owner_sequence == 2
+                raise OSError("the component does not answer")
+            return call(control, method, route, **values)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(RemoteControl, "call", unanswered_stop)
+            with pytest.raises(OSError, match="does not answer"):
+                later.open()
+        assert server.control.groups[full(1)].backend is not None
+        assert other.control.groups[full(2)].backend is None
+        later.open()
+        assert server.control.groups[full(1)].backend is None
+        earlier.shutdown()
+        later.shutdown()
 
 
 def test_a_runtime_whose_handler_fails_starts_no_engine(component, monkeypatch):
