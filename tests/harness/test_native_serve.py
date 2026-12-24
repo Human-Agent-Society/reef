@@ -605,6 +605,10 @@ def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef:
     record_path.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ServeError, match="'harness_try' is already installed"):
         Server(dest, scenario=SCENARIO, self_tools=True).start()
+    # The start added the checksum, so a stop during the first replacement does not go unseen.
+    stored_tree = serve_types.read_source(dest)
+    assert stored_tree is not None
+    assert serve_types.read_artifact_info(dest) == {**record, "tree_checksum": stored_tree.checksum()}
     assert not (dest / "native" / "serve.sock").exists()
 
 

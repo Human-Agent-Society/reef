@@ -114,7 +114,18 @@ class _Conversation:
 
 
 class Server(ServeState, ArtifactUpdateListener):
-    """The resident process: the mounted host, the sessions, the proxy, the snapshot watch and the socket."""
+    """The resident process: the mounted host, the sessions, the proxy, the snapshot watch and the socket.
+
+    Values of the mount queue, which ``_state_lock`` guards:
+
+    * ``_pending`` is the one queued mount, or None. A newer request replaces it and settles the old one.
+    * ``_next_generation`` is the number of mount requests so far; each request gets the next number.
+    * ``_mounted_generation`` and ``_failed_generation`` are the largest number of a mount that landed and of one that
+      failed, or 0. Neither is larger than ``_next_generation``.
+    * ``_replaced_head`` is a head of the watch that a newer request replaced, or None, and ``_replaced_generation``
+      is the number of the request that named it, or 0.
+    * ``_preparing_count`` is the number of manifest fetches that run now. ``stop`` waits until it is 0.
+    """
 
     @property
     def client(self) -> ArtifactClient:
@@ -241,6 +252,12 @@ class Server(ServeState, ArtifactUpdateListener):
         if stored is not None and checksum is not None and checksum != stored.checksum():
             # A stop between the two renames of ``_install`` left the tree of another artifact.
             stored = None
+        elif stored is not None and checksum is None:
+            # A record of an earlier Reef. With the checksum, a stop during the first replacement is seen as well.
+            with contextlib.suppress(OSError):
+                self._write_record({**artifact_info, "tree_checksum": stored.checksum()}).replace(
+                    self.dest / HARNESS_SNAPSHOT_FILE
+                )
         manifest: Mapping[str, Any] | None = None
         if stored is None:
             # Nothing mounted here yet: the head's source tree, which the boot mount stores for the next start.
@@ -719,11 +736,16 @@ class Server(ServeState, ArtifactUpdateListener):
             "tree_checksum": tree.checksum(),
         }
         # Both are written in full first, so a full disk does not leave a new source under the name of the old artifact.
-        staged_record = self.dest / f"{HARNESS_SNAPSHOT_FILE}.part"
-        staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        staged_record = self._write_record(record)
         shutil.rmtree(self.dest / SOURCE_DIR, ignore_errors=True)
         staging.rename(self.dest / SOURCE_DIR)
         staged_record.replace(self.dest / HARNESS_SNAPSHOT_FILE)
+
+    def _write_record(self, record: Mapping[str, Any]) -> Path:
+        """Write ``record`` in full beside the snapshot file, and return the path that the caller renames onto it."""
+        staged_record = self.dest / f"{HARNESS_SNAPSHOT_FILE}.part"
+        staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        return staged_record
 
     def try_patch(self, patch: TreePatch, try_id: str) -> dict[str, Any]:
         """Mount the served tree with ``patch`` applied for the rest of the open turn; the snapshot file stays."""

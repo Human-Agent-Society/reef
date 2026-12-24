@@ -469,7 +469,11 @@ class EvaluationActivations:
             try:
                 if startup_source is not None:
                     try:
-                        with startup_source.evaluation_store(scenario) as evaluations:
+                        # The lock waits for an evaluation end that writes its marker, so the read does not miss it.
+                        with (
+                            self.access.registry.lock_for(scenario),
+                            startup_source.evaluation_store(scenario) as evaluations,
+                        ):
                             if not evaluations.pending_activations():
                                 continue
                     except ScenarioDeletedError:

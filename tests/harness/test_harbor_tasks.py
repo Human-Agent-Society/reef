@@ -743,6 +743,20 @@ def test_read_harbor_task_validates_in_place_and_caches_digest(
 
 
 @pytest.mark.unit
+def test_a_directory_of_another_task_does_not_stand_for_an_invalid_one(tmp_path: Path) -> None:
+    """Harbor must load the task itself: a valid directory with other files proves nothing about it."""
+    directory = write_harbor_task(task(), tmp_path)
+    with pytest.raises(HarborTaskError, match="Harbor cannot load the task"):
+        HarborTask.from_validated_directory(
+            name="sum-391",
+            files=task().files,
+            config={"agent": {"timeout_sec": "soon"}},
+            metadata={},
+            source_agent_record_ids=(),
+            directory=directory,
+        )
+
+
 def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:
     tags = ["math"]
     created = task(metadata={"tags": tags})

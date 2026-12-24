@@ -122,7 +122,8 @@ class HarborTask:
         except UnicodeEncodeError as exc:
             raise HarborTaskError(f"task.toml is not valid Unicode text: {exc.reason}") from exc
         # Harbor decides what a task is: its own loader reads the directory this value lays out.
-        if validated_directory is not None:
+        # A directory that already holds the task is loaded in place; any other one says nothing about this value.
+        if validated_directory is not None and read_all_entries(validated_directory)[0] == self.directory_files():
             try:
                 HarborTaskLoader(validated_directory)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -148,7 +149,8 @@ class HarborTask:
         source_agent_record_ids: tuple[str, ...],
         directory: Path,
     ) -> HarborTask:
-        """Build a task validated directly against an existing on-disk directory without copying to scratch."""
+        """Build a task that ``directory`` may already hold. Harbor loads ``directory`` in place when its files are
+        :meth:`directory_files`, and a scratch copy of the task otherwise."""
         return cls(
             name=name,
             files=files,

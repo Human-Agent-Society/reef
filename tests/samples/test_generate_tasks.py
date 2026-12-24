@@ -290,10 +290,10 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
         assert generator_state(store).read("note") == "kept"
 
 
-def test_task_training_needs_items_for_room_and_combined_store_read(tmp_path: Path, monkeypatch) -> None:
+def test_task_training_needs_items_for_room_and_combined_store_read(tmp_path: Path) -> None:
     from reef.samples.generated_tasks.pool import PoolReviewRule, TrainingPool
     from reef.samples.generated_tasks.training import SingleUseTraining
-    from reef.storage.scenario.data_service import ServiceTaskStoreReads
+    from reef.storage.scenario.data_service import ServiceTaskStoreReads, StaticDataServiceCredentials
     from reef.testing.generated_tasks import generated_task_store
 
     single = SingleUseTraining(2)
@@ -304,20 +304,37 @@ def test_task_training_needs_items_for_room_and_combined_store_read(tmp_path: Pa
         pool = TrainingPool("s", store, 4, PoolReviewRule())
         assert pool.needs_items_for_room({"t1", "t2", "t3", "t4"}) is False
 
-    class StaticCredentials:
-        def credential(self, scenario: str) -> str:
-            return "token"
-
-    reader = ServiceTaskStoreReads("https://data.example", StaticCredentials(), "s", "generated-tasks")  # type: ignore[arg-type]
     calls: list[str] = []
 
-    def fake_read(route: str, **query: str):
-        calls.append(route)
-        return {"generations": [], "tasks": []}
+    class EmptyStoreReads(ServiceTaskStoreReads):
+        def read(self, route: str, **query: str) -> Mapping[str, Any]:
+            calls.append(route)
+            return {"generations": [], "tasks": []}
 
-    monkeypatch.setattr(reader, "read", fake_read)
+    reader = EmptyStoreReads("https://data.example", StaticDataServiceCredentials("token"), "s", "generated-tasks")
     assert reader.generations_and_tasks(split="train") == ((), ())
     assert calls == [""]
+
+
+def test_a_task_store_snapshot_refuses_generations_and_tasks_that_no_store_has(tmp_path: Path) -> None:
+    import asyncio
+
+    from reef.samples.generated_tasks.samples import SnapshotTaskStoreReads
+    from reef.storage.data.tasks import TaskStoreError
+    from reef.testing.generated_tasks import generated_task_store, run_generation
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        asyncio.run(run_generation("s", store, CountedGenerator(1), description="shell tasks"))
+        (state,), (stored,) = store.generations_and_tasks()
+        train = replace(stored, split="train")
+        assert SnapshotTaskStoreReads(store, (state,), (train,), {}).tasks(split="train") == (train,)
+        for generations, tasks, problem in (
+            ((state, state), (), "out of order"),
+            ((state,), (replace(stored, split="eval"),), "another split"),
+            ((state,), (train, train), "two train tasks"),
+        ):
+            with pytest.raises(TaskStoreError, match=problem):
+                SnapshotTaskStoreReads(store, generations, tasks, {})
 
 
 def test_assigned_split_reuses_source_cache_across_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

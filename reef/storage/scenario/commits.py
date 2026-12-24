@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
@@ -210,15 +210,19 @@ class CommitRecord:
     components: Mapping[str, str] | None = None
     #: Complete component selection for a locally materialized view. These IDs survive cache loss.
     selection: ArtifactSelection | None = None
-    #: True only when copying an already validated record in ``with_snapshot`` to skip JSON re-serialization.
-    already_normalized: InitVar[bool] = False
+    #: A record whose fields, other than ``snapshot``, are the same objects as the ones of this record. The checks
+    #: below ran for them then, and only the ones of ``snapshot`` run again (``with_snapshot``).
+    checked_record: InitVar[CommitRecord | None] = None
 
-    def __post_init__(self, already_normalized: bool) -> None:
-        if already_normalized:
+    def __post_init__(self, checked_record: CommitRecord | None) -> None:
+        if checked_record is not None:
             if not isinstance(self.snapshot, SnapshotRef):
                 raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
             if self.snapshot.selection_view and self.selection is None:
                 raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+            checked = vars(checked_record)
+            if any(value is not checked[name] for name, value in vars(self).items() if name != "snapshot"):
+                raise CommitHistoryError("a copy of a checked commit record changes only its snapshot")
             return
         if self.selection is not None:
             if not isinstance(self.selection, ArtifactSelection):
@@ -466,28 +470,7 @@ class CommitRecord:
 
     def with_snapshot(self, snapshot: SnapshotRef) -> CommitRecord:
         """Return a copy of this normalized record with ``snapshot`` replaced, without re-serializing JSON fields."""
-        return CommitRecord(
-            scenario=self.scenario,
-            commit_number=self.commit_number,
-            snapshot=snapshot,
-            checkpoint=self.checkpoint,
-            algorithm_state=self.algorithm_state,
-            high_water_sequence=self.high_water_sequence,
-            high_water_offset=self.high_water_offset,
-            consumed_ids=self.consumed_ids,
-            recorded_at=self.recorded_at,
-            operation=self.operation,
-            operation_verified=self.operation_verified,
-            activated=self.activated,
-            metrics=self.metrics,
-            training_job_id=self.training_job_id,
-            train_from=self.train_from,
-            isolated=self.isolated,
-            component=self.component,
-            components=self.components,
-            selection=self.selection,
-            already_normalized=True,
-        )
+        return replace(self, snapshot=snapshot, checked_record=self)
 
     def same_fields(self, other: CommitRecord, *, include_recorded_at: bool) -> bool:
         """Compare canonical fields directly without sorting ``consumed_ids`` or copying ``metrics``.

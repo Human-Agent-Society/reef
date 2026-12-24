@@ -1327,7 +1327,11 @@ def test_commit_record_with_snapshot_and_same_fields_avoid_reserialization(monke
         patch.setattr(commits, "to_json_value", forbid_json_value)
         updated = record.with_snapshot(other_snapshot)
     assert updated.snapshot == other_snapshot
-    assert updated != record
+    assert updated != record and record.snapshot != other_snapshot
+    with pytest.raises(commits.CommitHistoryError, match="must be a SnapshotRef"):
+        record.with_snapshot("snapshot:w1:2")  # type: ignore[arg-type]
+    with pytest.raises(commits.CommitHistoryError, match="changes only its snapshot"):
+        replace(record, commit_number=-1, checked_record=record)
     assert updated.same_fields(record.with_snapshot(other_snapshot), include_recorded_at=True)
 
     # When selection is present, equality ignores snapshot to match to_dict().

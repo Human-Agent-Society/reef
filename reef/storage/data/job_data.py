@@ -334,7 +334,7 @@ def parse_job_header(text: str, directory: Path) -> WrittenJobData:
 
 
 def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
-    """Encode a row in canonical sorted-key JSON when sort_keys is true, or insertion order otherwise."""
+    """Encode a row in insertion order for serial writes or digest order for batches."""
     return json.dumps(entry, sort_keys=sort_keys, allow_nan=False, separators=(",", ":"))
 
 
@@ -401,9 +401,8 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
                 kind = row_kind
                 modalities |= sample_modalities(sample)
                 entry = sample_line(sample)
-                text = sample_text(entry, sort_keys=True)
-                digest.update(text.encode("utf-8"))
-                lines.write(text + "\n")
+                digest.update(key_encoding(entry))
+                lines.write(sample_text(entry, sort_keys=False) + "\n")
                 sample_count += 1
         written = WrittenJobData(digest.hexdigest(), sample_count, kind, modalities=modalities)
         (staged / JOB_FILE).write_bytes(job_file(written))

@@ -41,6 +41,7 @@ import logging
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from itertools import pairwise
 from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
@@ -98,8 +99,10 @@ from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, Task
 class SnapshotTaskStoreReads(TaskStoreReads):
     """In-memory snapshot of one task store's generations, train tasks, and documents.
 
-    Values: ``snapshot_generations`` holds all generations in order, ``snapshot_train_tasks`` holds published train
-    tasks, and ``snapshot_documents`` maps document keys to text. ``source`` answers any other read method.
+    Values: ``snapshot_generations`` holds the generations, each one later than the one before.
+    ``snapshot_train_tasks`` holds published tasks of the split ``train`` with distinct names, and
+    ``snapshot_documents`` maps document keys to text. ``source`` answers any other read method. Other generations or
+    tasks raise ``TaskStoreError``, because they come from the answer of a store.
     Purpose: ``GeneratedTaskStage.start`` reads the remote task store twice and reuses existing helpers on the snapshot.
     """
 
@@ -110,6 +113,13 @@ class SnapshotTaskStoreReads(TaskStoreReads):
         snapshot_train_tasks: tuple[StoredTask, ...],
         snapshot_documents: Mapping[str, str],
     ) -> None:
+        numbers = [state.generation for state in snapshot_generations]
+        if any(later <= earlier for earlier, later in pairwise(numbers)):
+            raise TaskStoreError(f"the task store answered generations out of order: {numbers}")
+        if any(stored.split != "train" for stored in snapshot_train_tasks):
+            raise TaskStoreError("the task store answered a task of another split as a train task")
+        if len({stored.name for stored in snapshot_train_tasks}) != len(snapshot_train_tasks):
+            raise TaskStoreError("the task store answered two train tasks of one name")
         self.source = source
         self.snapshot_generations = snapshot_generations
         self.snapshot_train_tasks = snapshot_train_tasks

@@ -303,7 +303,7 @@ def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
     assert (directory / "job.json").read_bytes() == (
         '{"format": 2, "key": "' + key + '", "sample_count": 1, "kind": "task"}'
     ).encode()
-    line = '{"files":{"digest":"digest","name":"task","partition":"store"},"kind":"task","metadata":{},"source_agent_record_ids":[]}\n'
+    line = '{"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"store","digest":"digest","name":"task"}}\n'
     assert (directory / "samples.jsonl").read_text() == line
     assert job_data_key(data) == key
     assert list(job_data_samples(directory, [sample.task_path])) == [sample]
@@ -538,22 +538,3 @@ def test_the_reference_of_a_job_names_the_modalities_of_its_data(tmp_path):
         replace(images, kind="task")
     with pytest.raises(ValueError, match="that holds text"):
         replace(text, modalities=frozenset({"image"}))
-
-
-def test_write_job_data_rows_encodes_each_sample_once(tmp_path, monkeypatch):
-    import reef.storage.data.job_data as job_data
-
-    calls = 0
-    real_sample_text = job_data.sample_text
-
-    def counted_sample_text(entry, *, sort_keys: bool):
-        nonlocal calls
-        calls += 1
-        assert sort_keys is True
-        return real_sample_text(entry, sort_keys=sort_keys)
-
-    monkeypatch.setattr(job_data, "sample_text", counted_sample_text)
-    rows = [image_trajectory("first"), image_trajectory("second")]
-    written = write_job_data_rows(rows, tmp_path / "serial")
-    assert calls == 2
-    assert verify_job_data(tmp_path / "serial") == written

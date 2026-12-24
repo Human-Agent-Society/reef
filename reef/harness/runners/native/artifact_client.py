@@ -113,7 +113,13 @@ class ArtifactClient:
 class HeadWatch:
     """Compares the active artifact of each poll with the mounted one and notifies the listener of a new head once.
 
-    The poll runs on its own thread every ``interval_s``."""
+    The poll runs on its own thread every ``interval_s``.
+
+    Values: ``_mounted`` is the artifact that runs here, or None. ``_announced`` is the last head that the listener
+    got, or None when the next head is news whatever it is. ``_forgotten`` is the head that ``forget`` took from
+    ``_announced``, or None; while it is set, ``_announced`` is None. The next head of a poll clears it, and a mount
+    that lands (``mounted``) moves it back to ``_announced``. ``_lock`` guards the three.
+    """
 
     def __init__(
         self,
