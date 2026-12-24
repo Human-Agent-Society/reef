@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 from abc import abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.protocol.samples import TaskSample
@@ -43,8 +44,35 @@ ROLE_CONFIG_FILE = "role-config.json"
 DRIVER_RESULT_FILE = "driver-result.json"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
+#: The empty file whose ``flock`` the driver of a job holds, in the job's directory. A driver can outlive the component
+#: that started it, and the kernel ends the lock only when the driver ends.
+DRIVER_LOCK_FILE = "driver.lock"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
+
+
+def hold_job(directory: Path) -> TextIO:
+    """Wait until no other driver trains the job in ``directory``, and take the job's lock (``DRIVER_LOCK_FILE``).
+
+    The lock lasts until the caller closes the returned file or its process ends.
+    """
+    lock = (directory / DRIVER_LOCK_FILE).open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def has_running_driver(directory: Path) -> bool:
+    """Whether a driver holds the lock of the job in ``directory`` (``hold_job``)."""
+    with (directory / DRIVER_LOCK_FILE).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
 
 
 class SlimeJobs(LocalJobComponent):

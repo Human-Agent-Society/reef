@@ -87,6 +87,7 @@ from reef.train.slime_backend.jobs import (
     ROLLOUT_FILE,
     SlimeJobs,
     continued_rollout_id,
+    has_running_driver,
     objective_loss_family,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -162,7 +163,8 @@ class SlimeTrainingComponent(SlimeJobs):
     checkpoints there and its metrics in ``driver-result.json``. A cancel or
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
-    restart.
+    restart. When the component's process dies, its driver goes on with the job. The next component then waits until
+    that driver ends (``wait_for_driver``), and resumes the job from the last checkpoint.
 
     The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
     A job trains in the save root of its start (``save_root_of``): its scenario's save root under
@@ -579,10 +581,25 @@ class SlimeTrainingComponent(SlimeJobs):
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
+    def wait_for_driver(self, job: TrainingJob, directory: Path) -> bool:
+        """Wait until no driver of an earlier component trains ``job``, whose directory is ``directory``.
+
+        Return False when the job was cancelled or the component closes before that.
+        """
+        if has_running_driver(directory):
+            logger.warning("job %s waits: the Slime driver of an earlier component still trains it", job.job_id)
+            while has_running_driver(directory):
+                if self.stopping(directory):
+                    return False
+                time.sleep(1)
+        return True
+
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         with self.idle_driver_lock:
             self.reusable_job = job
         try:
+            if not self.wait_for_driver(job, directory):
+                return {}
             self.write_driver_files(job, directory)
             continued = self.continued_driver(job)
         except Exception:
