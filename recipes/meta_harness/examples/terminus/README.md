@@ -96,6 +96,9 @@ sandbox:
 
 Start that service with `REEF_TERMINUS_ENVIRONMENT=e2b` and `E2B_API_KEY`. It needs Linux and bubblewrap.
 
+Use this only with extensions that you trust. The extension runs in the process that holds `E2B_API_KEY`, and
+`egress_hosts` is not a firewall: the process can reach any host.
+
 ## Tests
 
 ```bash

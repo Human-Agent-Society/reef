@@ -137,3 +137,22 @@ def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch,
     with pytest.raises(ValueError, match="no such run"):
         runpy.run_path(script, run_name="__main__")
     assert managers[0].stopped
+
+
+@pytest.mark.unit
+def test_run_coral_reports_the_last_attempts_after_an_interrupt(monkeypatch, tmp_path: Path) -> None:
+    managers = stand_in_coral(monkeypatch, tmp_path)
+    manager_class = sys.modules["coral.agent.manager"].AgentManager
+    steps = []
+
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(manager_class, "monitor_loop", interrupt)
+    # The thread ends without a report: the poll after the join has to send them.
+    monkeypatch.setattr(AttemptWatcher, "run", lambda self, stop: stop.wait(timeout=30))
+    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: steps.append(managers[0].stopped) or [])
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    with pytest.raises(KeyboardInterrupt):
+        runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
+    assert steps == [True]  # one poll, after the agents stopped

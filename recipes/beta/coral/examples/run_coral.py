@@ -37,6 +37,7 @@ def main() -> None:
         manager, scenario=SCENARIO, journal_path=WORK / "calls.jsonl", extra_tags={"coral-run": RUN_ID}
     )
     stop = threading.Event()
+    reporting = None
     try:
         manager.start_all()
         # After start_all: the manager then knows the directory of the run's attempts.
@@ -49,17 +50,20 @@ def main() -> None:
             token=token,
             state_path=WORK / "reported.json",
         )
-        reporting = threading.Thread(target=watcher.run, args=(stop,), daemon=True)
-        reporting.start()
+        thread = threading.Thread(target=watcher.run, args=(stop,), daemon=True)
+        thread.start()
+        reporting = thread
         manager.monitor_loop()  # until the run stops, by its attempt budget or with Ctrl+C
     finally:
         manager.stop_all()
         stop.set()
-    reporting.join(timeout=60)  # the watcher reports once more after the stop
-    if reporting.is_alive():
-        print("The reports did not finish in time: Reef may not have the last attempts")
-    else:
-        watcher.poll_once()  # what an error in the thread left unreported
+        # Also after Ctrl+C or an error, for the attempts that are graded but not reported.
+        if reporting is not None:
+            reporting.join(timeout=60)  # the watcher reports once more after the stop
+            if reporting.is_alive():
+                print("The reports did not finish in time: Reef may not have the last attempts")
+            else:
+                watcher.poll_once()  # what an error in the thread left unreported
 
 
 # CORAL starts its grader as a process, which can import this file again.
