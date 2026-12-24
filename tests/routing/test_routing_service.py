@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ServerTimeoutError, web
+from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponse, ServerTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.routing.routing_fakes import (
     ROUTER_HASH,
@@ -431,6 +431,15 @@ def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) ->
     asyncio.run(run())
 
 
+async def read_cut_stream(response: ClientResponse) -> bytes:
+    """The bytes that the client reads before the connection breaks. Fails when the stream ends normally."""
+    received = bytearray()
+    with pytest.raises(ClientPayloadError):
+        async for chunk in response.content.iter_any():
+            received.extend(chunk)
+    return bytes(received)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("ending", "outcome", "delivery"),
@@ -470,9 +479,13 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
                             json={"model": "auto", "messages": [{"role": "user", "content": "x"}], "stream": True},
                         )
                         assert response.status == 200
-                        body = await response.read()
                         # Provider frames reach the client unchanged, and a stream is never sent twice.
-                        assert body.startswith(content + last)
+                        if terminal:
+                            body = await response.read()
+                            assert body.startswith(content + last)
+                        else:
+                            # The client reads a transport error, not a normal end, and gets no receipt.
+                            assert (content + last).startswith(await read_cut_stream(response))
                         assert len(calls) == 1 and len(router.selections) == 1
                         [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                         assert record.payload["response"]["complete"] is terminal
@@ -488,8 +501,6 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
                             )
                             assert receipt == record.agent_record_id
                             assert body.endswith(b"data: [DONE]\n\n")
-                        else:
-                            assert b'"reef"' not in body
             finally:
                 dispatcher.close()
 
@@ -927,7 +938,7 @@ def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path:
                                 "stream": True,
                             },
                         )
-                        body = await response.read()
+                        body = await read_cut_stream(response)
                         assert b"[DONE]" not in body
                         assert b'"reef"' not in body
                         scenario = dispatcher.lifecycle.registry.get_or_create("coding")

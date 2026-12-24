@@ -112,6 +112,7 @@ def test_reef_eval_examples_declare_their_runtime_dependency(example_dir: Path) 
 def test_reef_eval_entrypoint_dispatches_the_documented_workload(
     monkeypatch,
     capsys,
+    tmp_path,
     example,
     recipe,
     task_name,
@@ -121,6 +122,10 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
     expected_model,
 ) -> None:
     calls = []
+    # Of the six rollouts of a SAO task, one reached its token limit and does not train.
+    trained = 5
+    metadata = {"reef": {"agent_record_ids": ["r"] * 6, "trained_rollouts": trained}}
+    (tmp_path / "result.json").write_text(json.dumps({"agent_result": {"metadata": metadata}}))
 
     class Lab:
         def __init__(self, path):
@@ -128,7 +133,7 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
 
         async def run(self, task, agent, tags=None):
             calls.append((self.path, Path(task), agent, tags))
-            return SimpleNamespace(rewards={"reward": 1.0}, tags={}, uri="file:///trial")
+            return SimpleNamespace(rewards={"reward": 1.0}, tags={}, uri=tmp_path.as_uri())
 
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = Lab
@@ -158,7 +163,7 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
         # query local too, regardless of what is listening on the example port.
         def _training_steps(request, timeout):
             _, route = request.full_url.split("/reef/scenarios/sao-smoke/")
-            served = len(calls) * 6
+            served = len(calls) * trained
             answers = {
                 "artifacts": {
                     "artifacts": [
@@ -194,7 +199,12 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
     assert [tags for _, _, _, tags in calls] == list(expected_tags)
     assert all(agent == {"name": "harness:HarborAgent", "model_name": expected_model} for _, _, agent, _ in calls)
     assert all(lab == example_root / expected_lab for lab, _, _, _ in calls)
-    assert "reward" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "reward" in out
+    if example == "sao":
+        assert [line for line in out.splitlines() if "steps served" in line] == [
+            f"    trained: {count}/{count} steps served" for count in (5, 10, 15)
+        ]
 
 
 @pytest.mark.unit
@@ -209,21 +219,25 @@ def test_tttd_entrypoint_rejects_an_unknown_task(monkeypatch) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("example", ["basic", "tttd"])
+@pytest.mark.parametrize("example", ["basic", "sao", "tttd"])
 def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch, example) -> None:
     class Lab:
         def __init__(self, _path):
             pass
 
-        async def run(self, _task, _agent):
+        async def run(self, _task, _agent, tags=None):
             return SimpleNamespace(rewards={}, tags={"error": "environment failed"}, uri="file:///failed-trial")
 
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = Lab
     monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
+    # The SAO example reads the training's progress before its first trial.
+    training_state = ModuleType("training_state")
+    training_state.TrainingProgress = lambda *_, **__: None
+    monkeypatch.setitem(sys.modules, "training_state", training_state)
 
     with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
-        runpy.run_path(str(EXAMPLE_DIRS[example] / "run.py"))
+        runpy.run_path(str(EXAMPLE_DIRS[example] / "run.py"), run_name="__main__")
 
 
 class _Environment:
@@ -333,7 +347,7 @@ def test_sao_harness_scores_and_reports_every_rollout(monkeypatch) -> None:
             ({"choices": [{"message": {"content": r"\boxed{2^{u-2}}"}}]}, "receipt-correct"),
             (
                 {
-                    "choices": [{"message": {"content": r"\boxed{0}"}}],
+                    "choices": [{"message": {"content": r"\boxed{0}"}, "finish_reason": "length"}],
                     "usage": {"prompt_tokens": 9, "completion_tokens": 2},
                 },
                 "receipt-wrong",
@@ -357,6 +371,8 @@ def test_sao_harness_scores_and_reports_every_rollout(monkeypatch) -> None:
         ["receipt-wrong"],
     ]
     assert context.metadata["reef"]["agent_record_ids"] == ["receipt-correct", "receipt-wrong"]
+    # The second reply reached its token limit: the recipe does not train it, and run.py does not wait for it.
+    assert context.metadata["reef"]["trained_rollouts"] == 1
     assert (context.n_input_tokens, context.n_output_tokens) == (9, 2)
 
 

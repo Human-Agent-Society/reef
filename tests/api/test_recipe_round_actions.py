@@ -142,6 +142,8 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             ("sets", {"key": "k", "records": [{"record": "a", "group": ""}]}),
             ("sets", {"key": "k", "records": ["a", {"record": "a", "group": "g"}]}),
             ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
+            ("train", {"key": "k", "sets": []}),
+            ("train", {"key": "k", "sets": None}),
             ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
             ("resume", {"new_records": 0}),
             ("resume", {"new_records": 1, "at": 5}),

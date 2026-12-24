@@ -110,6 +110,7 @@ from .report import (
     WeekStart,
     dashboards,
     post_week_reports,
+    turn_trains,
 )
 from .tools import DEFAULT_BASH_TIMEOUT_S, ContainerTools
 from .values import JsonValue
@@ -620,11 +621,10 @@ class HarborAgent(BaseAgent):
         if self.pacer is None:
             return
         posted = sum(
-            1
+            turn_trains(turn, self.max_tokens)
             for posted_week, entry in self.records.weeks.items()
             if posted_week in self.records.posted
-            for receipt, tokens, decision in entry.turns
-            if decision is not None and (not self.max_tokens or tokens <= self.max_tokens)
+            for turn in entry.turns
         )
         waited = self.pacer.wait(week, posted)
         if waited > 1.0:
@@ -705,7 +705,7 @@ class HarborAgent(BaseAgent):
                 start.cash,
                 cash_end,
                 len(posted),
-                sum(1 for receipt, tokens, decision in entry.turns if decision is not None),
+                sum(1 for turn in entry.turns if turn["decision"] is not None),
                 len(entry.turns),
             )
         return len(finished)

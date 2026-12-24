@@ -3,9 +3,10 @@
 `reef_terminus` is an example of a harness adapter in a Python package of its own. It adds Harbor's Terminus 2, which
 Reef does not bundle. Read it to [write an adapter](../../../../docs/user-guide/connect-an-agent.rst#write-an-adapter).
 
-No recipe directory uses it. A recipe directory such as [Meta-Harness](../../README.md) evaluates a harness in the
-task's container, and Terminus 2 does not run there. The adapter serves a harness whose rules, skills, commands, config
-and code you [run yourself](#run-a-published-tree-yourself).
+No recipe directory uses it. A recipe directory such as [Meta-Harness](../../README.md) or
+[Reefine](../../../beta/reefine/README.md) evaluates a harness in the task's container, and Terminus 2 does not run
+there. The adapter serves a harness whose rules, skills, commands, config and code you
+[run yourself](#run-a-published-tree-yourself).
 
 From the repository root, in Reef's environment:
 

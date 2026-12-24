@@ -21,7 +21,7 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
 [ -d "$MODEL_DIR/Qwen2.5-7B-Instruct" ] \
     || { echo "run.sh: $MODEL_DIR/Qwen2.5-7B-Instruct not found (hf download Qwen/Qwen2.5-7B-Instruct)" >&2; exit 1; }
 mkdir -p "$RUN_DIR"
-[ -f "$RUN_DIR/token" ] || openssl rand -hex 16 > "$RUN_DIR/token"
+[ -f "$RUN_DIR/token" ] || (umask 077 && openssl rand -hex 16 > "$RUN_DIR/token")
 export REEF_TOKEN="$(cat "$RUN_DIR/token")"
 
 # The stream, in an ephemeral uv environment: reef-eval with Harbor, the
