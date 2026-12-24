@@ -52,4 +52,12 @@ class CloseErrors:
         raise first
 
 
-__all__ = ["CloseErrors"]
+def close_after_failure(close: Callable[[], object]) -> None:
+    """Call ``close`` and log what it raises. A caller that already raises another error, such as a start that failed,
+    uses it so that the failed close does not replace that error."""
+    errors = CloseErrors()
+    errors.attempt(close)
+    errors.log()
+
+
+__all__ = ["CloseErrors", "close_after_failure"]

@@ -27,7 +27,7 @@ import os
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,7 +38,7 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_harness_app, own_dispatcher
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
-from reef.core.closing import CloseErrors
+from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
@@ -207,8 +207,7 @@ class InferenceApp(ServiceApp):
                 worker.start()
                 resources.callback(worker.stop)
         except BaseException:
-            with suppress(Exception):
-                resources.close()
+            close_after_failure(resources.close)
             raise
 
         async def inference_lifetime(app: web.Application) -> AsyncIterator[None]:
@@ -241,8 +240,7 @@ class DataServer(ServiceApp):
                 authorizer=authorizer,
             )
         except BaseException:
-            with suppress(Exception):
-                dispatcher.close()
+            close_after_failure(dispatcher.close)
             raise
 
 
@@ -269,8 +267,7 @@ class HarnessApp(ServiceApp):
                 authorizer=authorizer,
             )
         except BaseException:
-            with suppress(Exception):
-                dispatcher.close()
+            close_after_failure(dispatcher.close)
             raise
 
 
@@ -370,8 +367,7 @@ class TrainingApp(ServiceApp):
                 worker.start()
             app = service_application(settings.tokens, authorizer=authorizer)
         except BaseException:
-            with suppress(Exception):
-                close_training()
+            close_after_failure(close_training)
             raise
 
         async def training_lifetime(app: web.Application) -> AsyncIterator[None]:
