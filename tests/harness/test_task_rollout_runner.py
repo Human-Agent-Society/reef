@@ -8,6 +8,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -830,6 +831,15 @@ def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_w
     assert all(turn["request"] is None for turn in store.snapshot())
 
 
+def test_a_drained_capture_holds_the_bodies_of_its_call_and_no_copy_of_them() -> None:
+    store = TaggedStore({"task": "t1"})
+    call = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, "r", False, 1.0)
+    store.add(call)
+    [drained] = store.drain()
+    assert drained == {**asdict(call), "tags": {"task": "t1"}, "answered": False}
+    assert drained["request"] is call.request and drained["response"] is call.response
+
+
 def test_an_agent_inside_the_container_gets_a_reachable_proxy_address(reef: StandInReef, tmp_path: Path) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
     lab = StandInLab({"reward": 1.0})
@@ -995,6 +1005,61 @@ def test_run_rollouts_async_respects_larger_external_semaphore(
         assert peak == 2
 
     asyncio.run(run())
+
+
+def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Path, monkeypatch) -> None:
+    import reef.harness.harbor.rollouts as rollouts_module
+
+    task_dir = tmp_path / "sample-task"
+    task_dir.mkdir()
+    (task_dir / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
+    runner = TaskRolloutRunner(
+        reef_url="http://127.0.0.1:1",
+        scenario="math",
+        model="model",
+        work_dir=tmp_path / "work",
+        agent={"name": "terminus-2"},
+        lab=StandInLab({}),
+    )
+    calls = 0
+    digest = {"digest": "d"}
+
+    def fake_identity(path: Path) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return {"name": path.name, "path": str(path), **digest}
+
+    monkeypatch.setattr(rollouts_module, "task_identity", fake_identity)
+    assert runner.cached_task_identity(task_dir) == runner.cached_task_identity(task_dir)
+    assert calls == 1
+
+    # Symlink alias keeps a separate cache entry and requested path name.
+    alias = tmp_path / "alias-task"
+    alias.symlink_to(task_dir)
+    assert runner.cached_task_identity(alias) == {"name": "alias-task", "path": str(alias), "digest": "d"}
+    assert calls == 2
+
+    # Editing another file in the task directory invalidates the cached identity.
+    (task_dir / "instruction.md").write_text("updated prompt\n", encoding="utf-8")
+    runner.cached_task_identity(task_dir)
+    assert calls == 3
+
+    # Adding and removing an empty subdirectory each invalidate the cached identity.
+    empty_dir = task_dir / "empty"
+    empty_dir.mkdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 4
+    empty_dir.rmdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 5
+
+    # A read that failed gives no digest. The next report reads again, although the directory stays as it is.
+    (task_dir / "instruction.md").write_text("a prompt of another length\n", encoding="utf-8")
+    digest.clear()
+    assert "digest" not in runner.cached_task_identity(task_dir)
+    digest["digest"] = "d"
+    assert runner.cached_task_identity(task_dir)["digest"] == "d"
+    assert calls == 7
 
 
 def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(

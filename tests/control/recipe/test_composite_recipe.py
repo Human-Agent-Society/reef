@@ -49,12 +49,11 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import read_trainer_specs, scenario_report_type, with_samples_configs
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_components, default_start, scenario_components
 from reef.control.trainers import builder as trainer_builder
-from reef.core.plugins import PluginReference
 from reef.core.reports.any_component import AnyComponentReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.snapshot import RootSource
-from reef.evaluation.activation import AlwaysActivate, NeverActivate
+from reef.evaluation.activation import NeverActivate
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import resolve_proxy_runtime
@@ -673,8 +672,6 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
     checks = _CountedChecks()
     composite = CompositeRecipe(
         components={"harness": _TreeRecipe(), "weights": _ConfigRecipe()},
-        # A step that changes the "held" kind waits for a person to activate it.
-        activation=PluginReference(AlwaysActivate, {"review_kinds": ["held"]}),
     )
     live = composite_live(
         training=config_facts(DefaultStart()),
@@ -700,9 +697,10 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         assert served.artifact_ids(current.revision) == scenario.store.history()[0].components
         assert checks.count == 0
         head = scenario.repository.require_current_artifact()
+        # A held step waits for a person to activate it.
+        scenario.set_activation_rule(NeverActivate())
         scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three"), changed_kinds=frozenset({"held"})),
-            component="harness",
+            TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three")), component="harness"
         )
         assert scenario.repository.require_current_artifact() == head
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id

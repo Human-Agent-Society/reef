@@ -701,3 +701,69 @@ def test_a_renamed_task_directory_is_refused_with_the_reason(tmp_path: Path) -> 
     moved = root.rename(tmp_path / "sum-392")
     with pytest.raises(HarborTaskError, match="edited, renamed or read through another name"):
         read_harbor_task(moved)
+
+
+def test_read_harbor_task_validates_in_place_and_caches_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    import reef.core.tasks.harbor as harbor_module
+
+    created = task()
+    expected_digest = created.digest
+    root = write_harbor_task(created, tmp_path)
+
+    def forbid_tempdir(*args, **kwargs):
+        raise AssertionError("read_harbor_task must validate the existing directory in place")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", forbid_tempdir)
+    loaded = read_harbor_task(root)
+    calls = 0
+    real_task_document = harbor_module.task_document
+
+    def counted_task_document(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_task_document(*args, **kwargs)
+
+    monkeypatch.setattr(harbor_module, "task_document", counted_task_document)
+    assert loaded.digest == expected_digest
+    assert loaded.digest == expected_digest
+    assert calls == 0
+
+
+@pytest.mark.unit
+def test_a_directory_of_another_task_does_not_stand_for_an_invalid_one(tmp_path: Path) -> None:
+    """Harbor must load the task itself: a valid directory with other files proves nothing about it."""
+    directory = write_harbor_task(task(), tmp_path)
+    with pytest.raises(HarborTaskError, match="Harbor cannot load the task"):
+        HarborTask.from_validated_directory(
+            name="sum-391",
+            files=task().files,
+            config={"agent": {"timeout_sec": "soon"}},
+            metadata={},
+            source_agent_record_ids=(),
+            directory=directory,
+        )
+
+
+def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:
+    tags = ["math"]
+    created = task(metadata={"tags": tags})
+    original_digest = created.digest
+    tags.append("changed")
+    assert created.metadata == {"tags": ["math"]}
+    assert created.digest == original_digest
+
+
+def test_a_change_to_the_document_of_a_task_does_not_change_the_task(tmp_path: Path) -> None:
+    created = task(config={"verifier": {"timeout_sec": 60}}, metadata={"tags": ["math"]})
+    document = created.document()
+    metadata, config = document["metadata"], document["config"]
+    assert isinstance(metadata, dict) and isinstance(config, dict)
+    metadata["tags"].append("changed")
+    config["verifier"]["timeout_sec"] = 1
+    assert created.metadata == {"tags": ["math"]} and created.config == {"verifier": {"timeout_sec": 60}}
+    write_harbor_task(created, tmp_path)
+    assert read_harbor_task(tmp_path / created.name).digest == created.digest

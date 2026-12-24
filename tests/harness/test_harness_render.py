@@ -144,7 +144,6 @@ def test_render_refuses_a_tree_it_cannot_lay_out() -> None:
 def test_a_python_tree_is_a_program_with_an_entry_point_and_gets_its_model_in_a_file() -> None:
     python = get_adapter("python")
     main = "import json\n\nprint(json.load(open('model.json'))['model'])\n"
-    assert python.layout.parts["program"].review
     assert problems({"program/main.py": main, "program/turns.py": "def play():\n    return 1\n"}, python) == ()
     assert problems({"program/turns.py": "TURNS = 20\n"}, python) == (
         "the tree needs program/main.py, the program's entry point",

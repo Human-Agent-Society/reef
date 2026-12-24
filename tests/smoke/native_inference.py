@@ -750,6 +750,7 @@ def native_service(run: Run, component_url: str, *, artifact_serving: bool) -> R
         prefix_sharing=artifact_serving,
         executor="auto",
         executor_options={},
+        inference_timeout_s=INFERENCE_TIMEOUT_S,
         environ=os.environ,
     )
     config["startup_timeout"] = ENGINE_START_TIMEOUT_S
@@ -1822,7 +1823,7 @@ class NativeSlot:
         return self.load_id
 
     def release(self) -> None:
-        """Expect no group on the component from now on: its group stopped."""
+        """Expect no serving group on the component from now on: its group is idle, with its engines paused."""
         self.group = self.arm = self.load_id = None
 
 
@@ -2184,7 +2185,7 @@ class LifecycleChecks(RequestChecks):
             await asyncio.sleep(0.5)
         released = time.time()
         group = leaving.group
-        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still runs"
+        assert group not in runtime.groups, f"the stop of {retired.name} is gone, and its group {group} still serves"
         assert bound_until is not None, f"the wait never saw {retired.name} bound while its stop was pending"
         return {
             "stop_due_s": round(stop.stop_after - asked, 3),
@@ -2401,8 +2402,10 @@ class LifecycleChecks(RequestChecks):
         await self.selection("after the update without A", only, artifact_ids)
         # The first slot expects A until the wait has seen its release: A is off the routes, and still bound.
         await self.slots_hold("after the update without A", runtime, slots, only)
+        group = first.group
         release = await self.released_after_grace(runtime, first, second, asked, stop)
-        # A's group stopped, which freed the first component's GPU: no group runs there, and no stack started.
+        # A's group is idle: its engines stay on the first component's GPU, serve nothing, and no stack started.
+        assert group in runtime.idle, f"A's group {group} did not stay for the next checkpoint: {list(runtime.idle)}"
         first.release()
         await self.slots_hold("after the release of A", runtime, slots, only)
         unbound = runtime.served_artifact(root_id, SCENARIO)
@@ -2411,21 +2414,19 @@ class LifecycleChecks(RequestChecks):
         await self.answers("B alone", beside)
         cache = await self.still_cached("B alone", slots)
         self.run.report.passed(
-            "a public update without A ends its route at once, and the serving worker stops A's engine group after "
-            "the grace time, which frees its GPU, while B serves unchanged",
+            "a public update without A ends its route at once, and the serving worker releases A's engine group "
+            "after the grace time, which then serves no checkpoint and keeps its GPUs, while B serves unchanged",
             grace_s=grace,
             **release,
             cached_tokens=cache,
         )
 
-        # A serves again. The first component is the only one with room: a new group starts there and loads A under
-        # a new runtime load ID, with an empty prefix cache. The second slot expects no change.
+        # A serves again. Its idle group loads A under a new runtime load ID, with an empty prefix cache, and no
+        # engine stack starts (``slots_hold``). The second slot expects no change.
         again = {root_id: 0, successor_id: 100}
         routes = await self.serve("serve A again beside B", again)
         second_load = first.bind(root, routes[root_id])
-        restarted = engine_urls(first.log)
-        assert restarted[:-1] == first.stacks, f"A's component had started {first.stacks}, and now {restarted}"
-        first.stacks = restarted
+        assert first.group == group, f"A serves in the group {first.group}, not in its idle group {group}"
         assert second_load != successor_load, f"A's second load has B's runtime load ID, {second_load}"
         stops = self.pending_stops()
         assert not stops, f"the store holds stops after A serves again: {stops}"
@@ -2437,8 +2438,8 @@ class LifecycleChecks(RequestChecks):
         await self.named_routes("after A's second load", root)
         routes = await self.slots_hold("A again beside B, after their requests", runtime, slots, again)
         self.run.report.passed(
-            "a public update serves A again beside B: a new engine group on the freed component loads A under a new "
-            "runtime load ID, with an empty prefix cache, and B serves unchanged",
+            "a public update serves A again beside B: the idle engine group loads A under a new runtime load ID "
+            "without an engine start, with an empty prefix cache, and B serves unchanged",
             runtime_load_ids={"A": second_load, "A before its release": root_load, "B": successor_load},
             cached_tokens={root.name: reloaded, **warm},
         )

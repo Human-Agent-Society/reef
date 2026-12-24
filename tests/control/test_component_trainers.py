@@ -55,6 +55,7 @@ from reef.core.requirements import required_by
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.training_jobs import JobStatus
 from reef.core.work.training import JOBS_QUEUE
+from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.protocol.base import ReefError
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import (
@@ -803,10 +804,11 @@ def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: Dispatchers) -
     assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, h1, HARNESS)
     assert required_by(catalog, component_id(scenario, h1, HARNESS)) == [{"name": "TOKEN", "kind": "env"}]
 
-    # Weights held for review are activated as weights: the served tree stays, so the head stays a listed
+    # Weights that waited for a person are activated as weights: the served tree stays, so the head stays a listed
     # snapshot and names no weights artifact or combination.
-    backends[WEIGHTS].hold_next = True
+    scenario.set_activation_rule(NeverActivate())
     train(scenario, WEIGHTS)
+    scenario.set_activation_rule(AlwaysActivate())
     checkpoint = next(record for record in reversed(scenario.store.history()) if record.made_artifact)
     assert checkpoint.activated is False
     held = checkpoint.snapshot.revision
@@ -923,12 +925,12 @@ def test_a_creation_manifest_read_that_failed_is_asked_again(monkeypatch: Any, d
 @pytest.mark.unit
 def test_an_activation_of_weights_held_at_step_one_is_no_harness_artifact(dispatchers: Dispatchers) -> None:
     """The creation artifact has no record; its manifest still says the activated tree did not change."""
-    dispatcher, backends = dispatchers.open(hold_local_cycles=True)
-    backends[WEIGHTS].hold_next = True
+    dispatcher, _ = dispatchers.open(hold_local_cycles=True)
     scenario = loaded(dispatcher)
+    scenario.set_activation_rule(NeverActivate())
     creation = scenario.repository.require_current_artifact().revision
     train(scenario, WEIGHTS)
-    # The job's checkpoint changed the held kind, so it made an artifact that does not serve.
+    # The rule never activates, so the job made an artifact that does not serve.
     checkpoint = next(record for record in reversed(scenario.store.history()) if record.made_artifact)
     assert checkpoint.activated is False
     held = checkpoint.snapshot.revision

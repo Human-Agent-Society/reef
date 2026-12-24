@@ -28,6 +28,7 @@ from sqlalchemy import (
     UniqueConstraint,
     and_,
     select,
+    text,
 )
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import OperationalError
@@ -74,6 +75,8 @@ def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> T
             Column("sequence", Integer, primary_key=True),
             *columns,
             UniqueConstraint("evaluation_id"),
+            Index("artifact_evaluation_created_seq", "created_at", "sequence"),
+            Index("artifact_evaluation_state_created_seq", "state", "created_at", "sequence"),
             sqlite_autoincrement=True,
         )
     return Table(
@@ -84,6 +87,8 @@ def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> T
         *columns,
         UniqueConstraint("storage_id", "evaluation_id"),
         Index("artifact_evaluation_storage_created", "storage_id", "created_at"),
+        Index("artifact_evaluation_storage_created_seq", "storage_id", "created_at", "sequence"),
+        Index("artifact_evaluation_storage_state_created_seq", "storage_id", "state", "created_at", "sequence"),
     )
 
 
@@ -203,6 +208,13 @@ def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None
         Column("fingerprint", String(64), nullable=False),
         Column("first_work_json", Text),
         Index("artifact_evaluation_start_evaluation", *(column.name for column in scope), "evaluation_id"),
+        Index(
+            "artifact_evaluation_start_pending",
+            *(column.name for column in scope),
+            "start_id",
+            sqlite_where=text("first_work_json IS NOT NULL"),
+            postgresql_where=text("first_work_json IS NOT NULL"),
+        ),
     )
 
 

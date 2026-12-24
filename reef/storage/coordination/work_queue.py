@@ -447,8 +447,11 @@ class WorkQueue(ABC):
         return tuple(item if payload else replace(item, payload={}) for item in found if item is not None)
 
     @abstractmethod
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
-        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``."""
+    def read_changes(
+        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+    ) -> tuple[WorkItem, ...]:
+        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``.
+        Without ``payload``, each item has an empty payload, as for ``items``."""
 
     @abstractmethod
     def items(

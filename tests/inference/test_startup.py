@@ -1684,16 +1684,17 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
         assert not worker.run_once()
         assert not worker.release_due and list(runtime.bindings) == [full(1)]
 
-        # The stop stops the group, and the worker forgets its activation. The same artifact then loads again into
-        # a new group, under the route of the new load.
+        # The stop releases the group, and the worker forgets its activation. The same artifact then loads again
+        # into the idle group, under the route of the new load.
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.lifecycle.publisher.lease_number)
         assert worker.run_once()
-        assert runtime.bindings == {} and worker.activated == {} and launcher.stopped == [full(1)]
+        assert runtime.bindings == {} and worker.activated == {} and list(runtime.idle) == [full(1)]
         control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
-        assert restored == runtime.bindings[full(2)].route and restored.url.endswith(f"/groups/{full(2)}")
-        assert len(launcher.engines[full(2)].backend.loads()) == 1
+        assert restored == runtime.bindings[full(1)].route and restored.url == served.url
+        assert restored.model_name != served.model_name
+        assert len(launcher.engines[full(1)].backend.loads()) == 2 and launcher.stopped == []
     finally:
         worker.stop()
         control.close()

@@ -1,4 +1,4 @@
-"""The native_loop kind end to end: validation, render, host, backend review, the context API and the serve form."""
+"""The native_loop kind end to end: validation, render, host, backend, the context API and the serve form."""
 
 from __future__ import annotations
 
@@ -32,8 +32,6 @@ from tests.support.polling import wait_until
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.core.activation import MadeArtifact
-from reef.evaluation.activation import AlwaysActivate
 from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
@@ -338,21 +336,19 @@ def batch() -> JobData:
 
 
 def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
-    """A kept tree names the part of a loop or a skill that the step adds, changes or removes. An always rule that
-    reviews the part holds the tree."""
+    """A kept tree names the part of a loop or a skill that the step adds, changes or removes."""
 
     def changed_parts(result: TrainingCommit) -> frozenset[str]:
         assert result.metrics["selected"] is True
         return frozenset(result.metrics["patch_parts"].values())
 
-    reviewed = AlwaysActivate(frozenset({"native_loop"}))
     held = loop_backend(tmp_path, "held", lambda workspace, services: TreePatch(LOOP_FILE))
     with_loop = changed_parts(backend_step(held, batch(), HarnessState().to_json()))
-    assert with_loop == {"native_loop"} and not reviewed.activates(MadeArtifact(None, with_loop))
+    assert with_loop == {"native_loop"}
     skill = TreePatch({"skills/marker/SKILL.md": "# marker"})
     free = loop_backend(tmp_path, "free", lambda workspace, services: skill)
     with_skill = changed_parts(backend_step(free, batch(), HarnessState().to_json()))
-    assert with_skill == {"skill"} and reviewed.activates(MadeArtifact(None, with_skill))
+    assert with_skill == {"skill"}
     # The step that takes the loop out changes it too.
     without = loop_backend(
         tmp_path,
@@ -792,7 +788,7 @@ def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path
     results = typed(streamed, "tool/result")
     rejected, accepted = results[:-1], results[-1]
     assert [r.get("error", {}).get("code") for r in rejected] == ["TOOL_FAILED"] * 3
-    assert all("is reviewed code: a person activates it" in r["content"] for r in rejected)
+    assert all("is a native loop: a trial does not change" in r["content"] for r in rejected)
     assert accepted["is_error"] is False, accepted["content"]
     trial = json.loads(accepted["content"])
     assert trial["mounted"] is True

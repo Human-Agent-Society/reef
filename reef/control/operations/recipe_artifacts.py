@@ -5,11 +5,7 @@ tree takes. ``import_artifact`` stores a whole tree that ``src`` wrote as a new 
 artifact chain, as an artifact import does (``ArtifactOperations.publish_import``). It activates nothing and moves no
 training start.
 
-``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate. A round cannot
-ask a person for a review. So ``propose`` refuses an artifact whose reviewed parts differ from those of the active
-artifact (``unreviewed_changes``). What made the artifact does not matter: an import, or a training that the
-activation rule held back. The artifact that is active when the round is decided can be another one than ``propose``
-compared, so the decision compares again (``ScenarioServing.activate_round_artifact``).
+``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate.
 
 An import has a ``key``. The new artifact's ID follows from the run and the key, and its
 ``"import"`` commit keeps the fingerprint of the request as the ``version`` of the files' source. The one commit makes
@@ -30,7 +26,7 @@ from reef.control.operations.recipe_actions import ActionConflictError, action_k
 from reef.control.operations.recipe_rounds import open_round, require_phase
 from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_runs
-from reef.control.scenario.harness_parts import harness_descriptor, unreviewed_changes
+from reef.control.scenario.harness_parts import harness_descriptor
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import RequestStatusError
@@ -156,45 +152,25 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
     changes nothing.
 
     ``ArtifactNotFoundError`` for an artifact that the scenario does not list, and ``ValueError`` for one of another
-    component than the recipe trains, or for a file artifact of which ``unreviewed_changes`` names a part. The files
-    are read while the scenario's lock is free. The candidate is written in a hold of the lock that finds the round
-    still open and the same artifact serving, so an activation meanwhile makes ``propose`` compare again.
+    component than the recipe trains.
     """
-    # The artifact that served when the files were compared; None before the first comparison.
-    compared: tuple[str | None] | None = None
-    while True:
-        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
-            rounds, record = open_round(current, credential)
-            require_phase(credential, "src", "propose a candidate")
-            if artifact_id in record.candidates:
-                return record.answer()
-            listed = current.artifact_catalog.artifacts()
-            row = next((row for row in listed if row["artifact_id"] == artifact_id), None)
-            if row is None:
-                raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
-            run = scenario_recipe_runs(current).running()
-            if run is not None and run.target == NO_TARGET:
-                raise ValueError("the recipe has target none: its rounds propose no artifact")
-            if run is not None and row["component"] not in (None, run.target):
-                raise ValueError(
-                    f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"
-                )
-            component = current.components.files_component
-            if component is None or row["component"] != component:
-                # An artifact without files, such as model weights, has no reviewed part.
-                return rounds.propose(record, artifact_id).answer()
-            serving = current.artifact_status()[component]["active"]
-            if compared == (serving,):
-                return rounds.propose(record, artifact_id).answer()
-            before = None if serving is None else current.resolve_artifact(serving, component)[1]
-            after = current.resolve_artifact(artifact_id, component)[1]
-        waiting = unreviewed_changes(current, component, before, after)
-        if waiting:
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, record = open_round(current, credential)
+        require_phase(credential, "src", "propose a candidate")
+        if artifact_id in record.candidates:
+            return record.answer()
+        listed = current.artifact_catalog.artifacts()
+        row = next((row for row in listed if row["artifact_id"] == artifact_id), None)
+        if row is None:
+            raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
+        run = scenario_recipe_runs(current).running()
+        if run is not None and run.target == NO_TARGET:
+            raise ValueError("the recipe has target none: its rounds propose no artifact")
+        if run is not None and row["component"] not in (None, run.target):
             raise ValueError(
-                f"artifact {artifact_id} changes {', '.join(waiting)} of the active artifact: such a change waits for a "
-                "person's review, and a round cannot ask for a review yet"
+                f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"
             )
-        compared = (serving,)
+        return rounds.propose(record, artifact_id).answer()
 
 
 __all__ = ["MAX_TREE_BYTES", "import_artifact", "propose", "read_tree"]

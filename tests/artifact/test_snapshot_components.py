@@ -26,21 +26,18 @@ from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.scenario import Scenario
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
 from reef.core.snapshot import SnapshotRef
+from reef.evaluation.activation import NeverActivate
 from reef.observability.base import NullExperimentTracker
 from reef.protocol.base import ReefError
-from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"
-#: The changed kinds of a step held for review: ``HOLDING_RULE`` does not activate it.
-HELD = frozenset({"held"})
-#: The activation rule of the scenarios of ``two_component_live``.
-HOLDING_RULE = {"module": "always", "config": {"review_kinds": sorted(HELD)}}
 
 
 def tree(root: Path, files: Mapping[str, str]) -> Path:
@@ -236,6 +233,17 @@ def test_components_reject_ambiguous_component_sets() -> None:
         ScenarioComponents(components={"a": ComponentSpec(), "b": ComponentSpec()}, validator=_RecordingValidator())
 
 
+def commit_inactive(scenario: Scenario, artifact: Artifact, component: str) -> None:
+    """Commit a training step of ``component`` that publishes ``artifact``, which waits for a person: the rule is
+    ``never`` for this step."""
+    rule = scenario.activation_rule
+    scenario.set_activation_rule(NeverActivate())
+    scenario.training_commits.commit(
+        TrainingCommit(state={}, artifact=artifact, component=component), component=component
+    )
+    scenario.set_activation_rule(rule)
+
+
 class SeededComponent(StubTrainingComponent):
     """A training component whose scenarios start from ``files``. The tests commit each training result themselves."""
 
@@ -277,7 +285,7 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         coordination=memory_coordination(),
     ).start()
     try:
-        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent")
         components = scenario.components
         base = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert base.components is not None
@@ -372,12 +380,10 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         assert runtime.activated_ids[served_before:] == [base_weights]
         assert scenario.repository.checkpoint_artifact == tip
 
-        # A harness step held for review is made on the chain tip; activating its harness binds it to the weights
+        # A harness step that waits for a person is made on the chain tip; activating its harness binds it to the weights
         # served now.
         held = Artifact.local(tree(tmp_path / "h3", {"AGENTS.md": "held"}))
-        scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
-        )
+        commit_inactive(scenario, held, HARNESS)
         assert components.read_files(
             scenario.repository.materialize(scenario.repository.require_current_artifact())
         ) == {"AGENTS.md": "evolved"}
@@ -393,13 +399,11 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         assert components.read_files(served) == {"AGENTS.md": "held"}
         assert harness_manifest(dispatcher, "agent")["artifact_id"] == held.artifact_id
 
-        # Weights held for review are activated as weights, under the tree served by then.
+        # Weights that wait for a person are activated as weights, under the tree served by then.
         held_weights = Artifact.local(
             tree(tmp_path / "w3", {"adapter_config.json": '{"r": 32}'}), metadata={"runtime_load_id": "inc:3"}
         )
-        scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=held_weights, component=WEIGHTS, changed_kinds=HELD), component=WEIGHTS
-        )
+        commit_inactive(scenario, held_weights, WEIGHTS)
         held_weights_snapshot = scenario.store.history()[-1].snapshot.revision
         newest = Artifact.local(tree(tmp_path / "h4", {"AGENTS.md": "newest"}))
         scenario.training_commits.commit(
@@ -437,7 +441,6 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
         )
-        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
             initial = {name: state["active"] for name, state in scenario.artifact_status().items()}
             scenario.training_commits.commit(
@@ -456,15 +459,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
                 component=WEIGHTS,
             )
             weights_id = scenario.artifact_status()[WEIGHTS]["active"]
-            scenario.training_commits.commit(
-                TrainingCommit(
-                    state={},
-                    artifact=Artifact.local(tree(tmp_path / "h2", {"AGENTS.md": "held"})),
-                    component=HARNESS,
-                    changed_kinds=HELD,
-                ),
-                component=HARNESS,
-            )
+            commit_inactive(scenario, Artifact.local(tree(tmp_path / "h2", {"AGENTS.md": "held"})), HARNESS)
             starts = {name: state["training_start"] for name, state in scenario.artifact_status().items()}
             checkpoint = scenario.repository.require_checkpoint_artifact()
             artifacts = {row["artifact_id"] for row in scenario.artifact_catalog.artifacts()}
@@ -504,15 +499,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             ]
             # A later held checkpoint stores the current selection independently of the operation history.
             monkeypatch.setattr(recovered.repository.backend, "publish", publish)
-            recovered.training_commits.commit(
-                TrainingCommit(
-                    state={},
-                    artifact=Artifact.local(tree(tmp_path / "h3", {"AGENTS.md": "also held"})),
-                    component=HARNESS,
-                    changed_kinds=HELD,
-                ),
-                component=HARNESS,
-            )
+            commit_inactive(recovered, Artifact.local(tree(tmp_path / "h3", {"AGENTS.md": "also held"})), HARNESS)
         shutil.rmtree(tmp_path / "staged")
         with closing(SQLiteScenarioStorage(tmp_path / "empty-store")) as empty_storage:
             checkpoint_factory = ScenarioFactory(
@@ -596,7 +583,6 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
         )
-        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
             for step in (1, 2):
                 scenario.training_commits.commit(
@@ -623,17 +609,8 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
         )
-        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
-            scenario.training_commits.commit(
-                TrainingCommit(
-                    state={},
-                    artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"})),
-                    component=HARNESS,
-                    changed_kinds=HELD,
-                ),
-                component=HARNESS,
-            )
+            commit_inactive(scenario, Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"})), HARNESS)
             checkpoint = scenario.repository.require_checkpoint_artifact()
             selected_id = scenario.repository.materialize(checkpoint).component(HARNESS).artifact_id
             previous = scenario.repository.require_current_artifact()
@@ -669,14 +646,12 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
         coordination=memory_coordination(),
     ).start()
     try:
-        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent")
         components = scenario.components
         assert components.files_component is not None
         creation = scenario.repository.materialize(scenario.repository.require_current_artifact())
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
-        scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
-        )
+        commit_inactive(scenario, held, HARNESS)
         later = Artifact.local(
             tree(tmp_path / "w1", {"adapter_config.json": '{"r": 8}'}), metadata={"runtime_load_id": "inc:1"}
         )
@@ -706,7 +681,7 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
         coordination=memory_coordination(),
     ).start()
     try:
-        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent")
         scenario.training_commits.commit(
             TrainingCommit(
                 state={}, artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "one"})), component=HARNESS
@@ -750,11 +725,9 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
         coordination=memory_coordination(),
     ).start()
     try:
-        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent")
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
-        scenario.training_commits.commit(
-            TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
-        )
+        commit_inactive(scenario, held, HARNESS)
 
         def refuse(self: ArtifactValidator, artifact: Artifact) -> None:
             raise ReefError("refused by the validator")

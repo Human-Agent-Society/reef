@@ -472,6 +472,90 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
 
+**Calls to a provider or a gateway.** A runtime of your own can return an ``HttpInferenceHandler``
+(`reef/inference/http.py <../../reef/inference/http.py>`__) from ``inference_handler``. It sends each call to one
+base URL. These arguments of its constructor control each call:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Default
+     - What it does
+   * - ``timeout_s``
+     - 300 seconds
+     - Limits the whole call, from the connection to the last byte of the answer
+   * - ``connect_timeout_s``
+     - ``None``: no limit of its own
+     - Limits one attempt to open a connection, with TLS. A host with several addresses can get several attempts. The
+       DNS lookup and the wait for a free connection of the pool do not count. After a timeout, the client gets a 504.
+   * - ``stream_idle_timeout_s``
+     - ``None``: no limit of its own
+     - Limits the silence of an open stream. It counts after the response headers only, and never for a call without
+       a stream: such a call is silent until the generation ends. Some providers send the headers before the first
+       token, so set a limit above the longest wait for that token. After a timeout, the stream of the client ends with
+       a connection error. When Reef converts the call to the dialect of the client, the stream ends with an error
+       event of that dialect instead, and without its terminal event. A converted call that is silent before its
+       first event gets a 504, and a call of an evaluation that is silent before its first bytes fails before its
+       stream starts.
+   * - ``allow_redirects``
+     - ``True``
+     - ``False`` refuses a redirect with a 502. No other address then gets the request and its headers.
+   * - ``call_policy``
+     - ``None``: each call starts at once
+     - Decides when a call starts: an ``UpstreamCallPolicy``
+
+``UpstreamCallPolicy.admit(artifact, path)`` returns an async context manager for one call. Reef enters it before the
+call. Reef leaves it when the call ends: after the JSON answer, at the close of the stream, or after a failure. The exit
+gets the error that ended the call, or none. This policy limits the calls that run at once
+(`call_policy_plugin.py <../../tests/support/call_policy_plugin.py>`__):
+
+.. code:: python
+
+   class CallLimit(UpstreamCallPolicy):
+       """Run at most ``limit`` calls at once, and refuse any other call with a 429.
+
+       ``limit`` is an integer of 0 or more; 0 refuses every call. ``active`` is the number of calls in their scope,
+       from 0 to ``limit``.
+       """
+
+       def __init__(self, limit: int) -> None:
+           if limit < 0:
+               raise ValueError("limit must be 0 or more")
+           self.limit = limit
+           self.active = 0
+           # One handler can serve several event loops, in more than one thread.
+           self.lock = threading.Lock()
+
+       @asynccontextmanager
+       async def admit(self, artifact: InferenceArtifact | None, path: str) -> AsyncIterator[None]:
+           with self.lock:
+               if self.active >= self.limit:
+                   raise UpstreamStatusError(
+                       f"the limit of {self.limit} concurrent calls is reached",
+                       status=429,
+                       retry_after_seconds=1.0,
+                       limit=UpstreamLimit.RATE,
+                   )
+               self.active += 1
+           try:
+               yield
+           finally:
+               with self.lock:
+                   self.active -= 1
+
+- An error that the entry raises refuses the call, and Reef sends nothing. The client of this policy gets the 429 with
+  ``Retry-After``. An evaluation waits and sends the call again, and fails it after a few refusals.
+- An entry can also wait. Give the wait a limit, because ``timeout_s`` does not count it.
+- Do not share an ``asyncio`` lock or semaphore among the calls: one handler can serve several event loops.
+- Each process that builds your runtime has its own policy. With two inference replicas, this policy lets ``limit``
+  calls run at once in each of them.
+
+The ``request_headers`` argument takes an ``UpstreamRequestHeaders``. Reef asks it for the headers of each call, after
+the policy admits the call. So ``headers(artifact, path)`` can return a fresh credential, and read
+``REQUEST_SESSION_KEY`` or a context variable that your ``RequestAuthorizer`` set in ``authorize``. It must not block:
+refresh the credential outside it.
+
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
 (`serve-sglang.yaml <../../recipes/basic/examples/arithmetic/serve-sglang.yaml>`__):
 
@@ -676,6 +760,11 @@ process: the subclass names only its factory.
      - Yes
      - The training service runs a job, polls it, and stops it
      - ``status`` returns a ``JobStatus`` with the state and the saved checkpoints
+   * - ``TrainingComponent.accepted_job(job_id)``
+     - No
+     - Before control's trainer submits a job
+     - The ``JobPayload`` of the job that the component accepted under this ID, or ``None``. Control's queue implements
+       it, so the component of a backend keeps the default, ``None``
    * - ``TrainingComponent.run_scope``
      - No
      - Another worker takes a job that this worker lost, and this worker decides whether to cancel its local run
@@ -755,7 +844,7 @@ The arguments and results:
      - Meaning
    * - ``job_id``
      - ``str``
-     - The ID. A retry of the same job has the same one.
+     - The ID. A retry of the same job has the same one. A training request has one job ID for each component
    * - ``backend``
      - ``str``
      - The name of the backend
@@ -820,6 +909,11 @@ A finished job without checkpoints makes no version.
    * - ``submit``
      - ``RuntimeError``
      - The component is closed
+   * - ``submit``
+     - Any other error
+     - The component may have the job or not, so the caller submits the same job again. Control's trainer does so for
+       10 minutes after the first error, and then fails the training request. The training worker, which gives a
+       queued job to the backend's component, does not use this time: the error ends its attempt at the job.
    * - ``status``
      - ``KeyError``
      - The component never got this job
@@ -1024,9 +1118,9 @@ evaluation, or only when a person activates it. Control asks the rule at two mom
 #. A training job publishes a version. When the rule answers yes, inference loads the version.
 #. An evaluation of a version finishes. When the rule answers yes, control activates the version.
 
-A recipe round decides which of its own versions serves (`Decide which version serves
-<write-a-recipe.rst#decide-which-version-serves>`__). The rule has one effect on a round: Reef refuses a proposal that
-changes a kind of ``review_kinds`` (below).
+The rule alone decides, for a harness as for weights: what a version changes plays no role. A recipe round decides
+which of its own versions serves (`Decide which version serves <write-a-recipe.rst#decide-which-version-serves>`__), and
+the rule has no effect on it.
 
 **Base class.** None to subclass: a scenario takes a built-in rule only. A client sets the rule, and a client must not
 choose the code that the service imports. For a decision of your own, give the recipe `tests
@@ -1040,7 +1134,7 @@ choose the code that the service imports. For a decision of your own, give the r
 
    curl -sS "$REEF_URL/reef/scenarios/demo/update" \
      -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
-     -d '{"activation": {"module": "always", "config": {"review_kinds": ["skill"]}}}'
+     -d '{"activation": {"module": "never"}}'
 
 ``{"activation": null}`` restores the default, ``always``.
 
@@ -1057,8 +1151,7 @@ choose the code that the service imports. For a decision of your own, give the r
      - Control
      - None
      - None
-     - A harness version that changes a kind of ``config.review_kinds`` waits for a person. A round cannot ask a person,
-       so Reef refuses its proposal of such a version.
+     - Takes no config
      - `test_activation_rules.py <../../tests/evaluation/test_activation_rules.py>`__ needs no external service
    * - ``never``
      - Control
@@ -1082,8 +1175,8 @@ for ``evaluated`` without ``artifact_evaluation``.
 
 **Guarantees and limits.**
 
-- The rule decides from the version alone: its component, the kinds of harness files that it changes, and one
-  evaluation. It reads no record, no training metric and no earlier version.
+- The rule decides from the version alone: its component and one evaluation. It reads no record, no training
+  metric and no earlier version.
 - An evaluation whose harness is an item of the data store activates nothing.
 
 `Hold new versions back <../user-guide/operate.rst#hold-new-versions-back>`__ sets each rule step by step.
@@ -1478,7 +1571,7 @@ changes the harness code.
      package: uv
      version: "0.13.4"
      binary_path: "venv/bin/uv"
-   # What Reef may evolve: the program's modules. A program is code, so a change always waits for a person.
+   # What Reef may evolve: the program's modules.
    evolve:
      program: program/{name}.py
    dirs:
