@@ -13,8 +13,9 @@ import re
 import string
 from pathlib import Path
 
-#: The first word after an answer marker, on the marker's line. A marker with nothing after it gives no answer.
-ANSWER = re.compile(r"#{3,}[^\S\r\n]*([^\s#]\S*)")
+#: The first word after an answer marker, on the marker's line and up to the next ``#``. A marker with nothing after it
+#: gives no answer. The lookbehind tries each run of ``#`` once, so a reply of many ``#`` stays fast.
+ANSWER = re.compile(r"(?<!#)#{3,}[^\S\r\n]*([^\s#]+)")
 
 
 def last_reply(logs: Path) -> str:
