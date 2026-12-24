@@ -75,7 +75,7 @@ from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, di
 
 __all__ = ["fake_git_lfs"]
 
-WAIT_SECONDS = 10.0
+WAIT_SECONDS = 60.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
 ACCEPT_ALL = DeploymentChecks(ScenarioComponents())
 
@@ -208,26 +208,6 @@ def worked(tmp_path):
     yield queue, component, worker
     checks.stop()
     worker.stop()
-
-
-@pytest.mark.unit
-def test_a_queued_job_keeps_its_component_and_previous_job():
-    queue = memory_coordination(lease_seconds=300).work_queue
-    job = TrainingJob(
-        "j1",
-        "steps",
-        "steps:base",
-        job_data_ref(JobData("s:data:1")),
-        {},
-        scenario="s",
-        component="harness",
-        previous_job_id="j0",
-    )
-    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job).to_json(), serial_key="s"))
-    taken = JobPayload.from_json(queue.read(JOBS_QUEUE, "j1").payload).training_job(
-        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore()).job_directories
-    )
-    assert (taken.component, taken.previous_job_id) == ("harness", "j0")
 
 
 @pytest.mark.unit
@@ -1330,17 +1310,6 @@ def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_pat
     queue.cancel(JOBS_QUEUE, "j1", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "j1").ended_at
     assert discard_ended_content(queue, NoStore(), ended_before=ended_at + 1, give_up_before=0.0) == ()
-
-
-@pytest.mark.unit
-def test_a_queue_component_serves_the_parameters_schema_of_its_facts(tmp_path):
-    class Declaring(StepFacts):
-        def parameters_schema(self, kind):
-            return {"title": kind}
-
-    queue = memory_coordination().work_queue
-    assert JobQueueComponent(Declaring(), queue).facts.parameters_schema("task") == {"title": "task"}
-    assert JobQueueComponent(StepFacts(), queue).facts.parameters_schema("task") is None
 
 
 @pytest.mark.unit

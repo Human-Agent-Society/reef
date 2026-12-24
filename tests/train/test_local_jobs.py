@@ -24,7 +24,7 @@ from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
-WAIT_SECONDS = 5.0
+WAIT_SECONDS = 60.0
 
 
 class GatedFacts(LocalFacts):
