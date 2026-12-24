@@ -1,6 +1,6 @@
 # Research loop
 
-The request `run.py research` files, the text of the fenced block below, one line:
+The request that `run.py research` sends, the text of the fenced block below, one line:
 
 ```text
 when I ask a research question, first search for the relevant papers, download and read them, then answer with citations

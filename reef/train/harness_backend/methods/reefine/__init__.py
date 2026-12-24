@@ -1,10 +1,10 @@
 """Reefine (beta), the built-in harness method ``reefine``: harness refinement from a user's training requests.
 
-A recipe names it as ``evolution.method: reefine`` with its one setting in ``evolution.method.config``:
-``trial_timeout_s``, the limit of each trial. The deployment sets the agent and the gateway for images, embeddings,
-speech and decisions (``harness.agent``, ``harness.multimodal``). The Reefine recipe (``recipes/beta/reefine``) names
-it and holds Reefine's control: one job per request, the floor evaluation on the health task, and the activation of a
-tree that changes an extension.
+A training request names it as ``parameters.objective: reefine`` with its one setting in
+``parameters.algorithm_options``: ``trial_timeout_s``, the limit of each trial. The deployment sets the agent and the
+gateway for images, embeddings, speech and decisions (``harness.agent``, ``harness.multimodal``). The Reefine recipe
+(``recipes/beta/reefine``) files these requests and holds what follows a job: the health task, and the wait of a tree
+that changes an extension for a person.
 
 ``algorithm``
     ``ReefineMethod``: a job with a request answers it, a job without one learns one skill from its traces.

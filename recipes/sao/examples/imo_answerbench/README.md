@@ -45,12 +45,23 @@ It mounts the Docker socket, and the checkout at its host path. That page also s
    and reports each one when it has a score. Then Harbor's verifier scores the last completion.
 
 For each task, `run.py` prints `[N] imo-K: reward ...` and then `trained: N/M steps served`. Each rollout is one job.
-The round after the job proposes its version, which then serves. `run.py` waits until the versions of all six rollouts
-served, so the next task gets the newest weights. It stops with an error when a job fails or the recipe run ends.
+The round after the job proposes its version, which then serves. `run.py` waits until the versions of the task's
+rollouts served, so the next task gets the newest weights. It stops with an error when a job fails or the recipe run
+ends.
+
+A rollout whose reply reaches the 2048-token limit does not train. It makes no job, and `run.py` does not wait for it.
+`M` counts the rollouts that train since the start.
+
 Exiting or interrupting the script also stops its Reef process.
 
-A second `./run.sh` goes on with the scenario, the versions and the recipe run in `./work`. It refuses another config.
+A second `./run.sh` goes on with the scenario, the versions and the recipe run in `./work`. It refuses another
+config, and a run of another version of the recipe directory, such as one from before an update of the checkout.
 To start anew, move `./work` away.
+
+> **Limit:** Rollouts that the start before reported, and that did not train before it stopped, train first in the next
+> start. The drivers count the versions of the whole scenario, so they count the versions of those rollouts too. After a
+> stop in the middle of training, `run.py` may start a task before all rollouts of the task before it trained.
+> `stream.py` may start rollouts earlier than its limit allows, and may end before its last batches trained.
 
 Ray, Slime, Megatron, and SGLang take minutes to start. If startup fails, read `work/reef.log`. Set the startup
 limits with `training.ready-timeout` and `reef.ready-timeout` in `serve.yaml`. On the first start, Reef loads the
@@ -243,8 +254,14 @@ completion with the verifier's rule and reports it against its receipt. Held-out
 - `run.sh` reads the model from `~/models/Qwen3-30B-A3B-Thinking-2507`. `SAO_MODEL_PATH` names another directory.
 - Reef writes the files of each recipe round below `SAO_CKPT_DIR`, and the host's Docker reads them there. So mount
   `SAO_CKPT_DIR` in the image's container at its host path.
-- When its budget is spent, `stream.py` waits until each full batch has a new version that served. A rollout that is too
-  old does not train, so the wait can end with a `TimeoutError` after `SAO_TRAIN_DRAIN_TIMEOUT_S`.
+- When its budget is spent, `stream.py` waits until each full batch of rollouts that train has a new version that
+  served. It does not count a rollout whose reply reached the token limit. A rollout that is too old does not train
+  either, so the wait can end with a `TimeoutError` after `SAO_TRAIN_DRAIN_TIMEOUT_S`.
+- `stream.py` generates at most `SAO_AHEAD` batches, 3 by default, beyond the one that trains next. Rollouts in flight
+  count. When no new version serves for `SAO_STALL_S` seconds, 2700 by default, it goes on by one batch. That must be
+  longer than a step takes.
+- `stream.py` stops with an error when a job fails, when the recipe run ends, when Reef is gone for a minute, or when
+  Reef gives no full answer for 20 minutes. It first waits for the rollouts in flight.
 - `serve-30b.yaml` needs two 8-GPU nodes in one Ray cluster. Set `RAY_ADDRESS` to that cluster's head.
 - The host-side scripts need `aiohttp`, `datasets` and `matplotlib`. Install them with `pip install -e ".[stream]"`
   from this directory.
@@ -270,15 +287,13 @@ The batch-128 SAO runs in Results use `serve-30b-multi.yaml` on an existing Ray 
 - `SAO_ROLLOUT_GPUS` GPUs on other nodes hold the engines, tensor parallel 4 each.
 - The runs kept `SAO_CKPT_DIR` on shared storage with the retention cap of the stack file, so Reef's service reads
   the exports that the training nodes write.
-- `SAO_PROGRESS_FILE` paces the driver on the trainer. From a host that sees `SAO_CKPT_DIR`, write the number of
-  completed optimizer steps into it, for example the highest exported step: `ls "$SAO_CKPT_DIR/hf" | sort -n | tail -1`.
 - The problems JSONL has the columns that `export_problems.py` writes, here filled from the DeepMath pools of
   Results.
 
 ```bash
 export RAY_ADDRESS=<head>:6379 SAO_TRAIN_NODES=4 SAO_ROLLOUT_GPUS=<engine GPUs> SAO_CKPT_DIR=<shared dir>
 SAO_BATCH=128 SAO_IN_FLIGHT=256 SAO_SERVE_YAML=serve-30b-multi.yaml SAO_DRIVER=stream.py \
-SAO_PROBLEMS=work/deepmath.jsonl SAO_PROGRESS_FILE=work/progress SAO_BUDGET=12800 ./run.sh
+SAO_PROBLEMS=work/deepmath.jsonl SAO_BUDGET=12800 ./run.sh
 ```
 
 The GRPO(+DIS) control is not part of this example. It ran the same topology with a loss family that keeps the DIS
@@ -477,6 +492,7 @@ harness/              agent harness (imports reef_client, not reef)
   __init__.py           lazily exports HarborAgent
   agent.py              HarborAgent: six scored rollouts per problem, one report each
   grader.py             \boxed{} extraction and the strict equivalence rule, shared with stream.py and evaluate.py
+  finish.py             which rollouts train: those whose reply ended normally
   report.py             posts Harbor's verifier reward against the trial's receipts
 serve.yaml            smoke stack config: Reef + Ray + Slime/Megatron + SGLang, critic on the actor GPU
 serve-30b.yaml        Qwen3-30B-A3B-Thinking-2507 on two 8-GPU nodes (one trains, one serves), fed by stream.py
