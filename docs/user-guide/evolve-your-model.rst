@@ -2,9 +2,9 @@ Evolve a model: the SDFT recipe
 ===============================
 
 `SDFT <https://arxiv.org/abs/2601.19897>`__, Self-Distillation Fine-Tuning, teaches a model from demonstrations
-without training on the demonstrations themselves. The student answers a request on its own. The teacher, a
-copy of the student that updates gradually, reads the request with a demonstration. The loss moves the student's
-answer toward the teacher's distribution.
+without training on the demonstrations themselves. The model first answers a request on its own: this is the
+student. The same model then reads the request with a demonstration added: this is the teacher. The loss moves the
+student's answer toward the teacher's distribution.
 
 Here you run the SDFT quickstart. At the end, a small model has trained five steps on your reports, and the scenario
 serves the trained version. Then the page walks through the recipe directory,
@@ -137,10 +137,8 @@ The client prints a line for each step, with the artifact that serves and the lo
 also prints the model's answer to one question before the first step and after the last one. ``SDFT_STEPS`` sets the
 number of steps.
 
-The values below come from a run on two H100 GPUs with the recipe file of the same built-in classes, before the
-recipe became a recipe directory. A round makes the same samples and the same job as that recipe file
-(`Test it without a GPU`_). The losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and
-after:
+The values below were measured on two H100 GPUs, in an earlier run that trained the same samples with the same jobs. The
+losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and after:
 
 .. code:: text
 
@@ -498,15 +496,14 @@ functions that run on the GPU workers:
 
    name = "sdft"
    settings_type = SdftSettings
-   # GPU workers, at the start of each training call: the self-teacher scores the student's reply of each sample.
+   # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
    before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
    # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
    loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"
 
-The workers train a job in one call for each checkpoint that it saves. At the start of each call,
-``sdft_actor_pre_train`` runs one forward pass with the self-teacher's weights over each teacher sequence of the call,
-and keeps the teacher's distribution at each token of the reply. Then ``sdft_loss`` runs at each optimizer step
-(`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
+Before the workers train a job, ``sdft_actor_pre_train`` runs one forward pass with the self-teacher's weights over
+each teacher sequence, and keeps the teacher's distribution at each token of the reply. Then ``sdft_loss`` runs at
+each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/sdft/worker.py>`__):
 
 .. code:: python
 
@@ -570,8 +567,8 @@ that it reads:
 
 A few constraints follow from this design:
 
-- A job trains its data once: the teacher scores the replies of a call before the call's first optimizer step, so a
-  second pass would reuse old scores.
+- A job trains its data once: the teacher is the model as the job starts, so a second pass would distil a teacher that
+  the first pass already moved away from.
 - The training service does not import ``worker.py``, which imports torch. It reads the file and checks that both
   functions exist, so a misspelt name fails when a job is submitted, before a GPU worker starts.
 - SDFT runs on Slime only, because the loss reads the teacher's whole distribution at each token, which Tinker's losses
@@ -592,10 +589,10 @@ Test it without a GPU
 ---------------------
 
 The tests run the classes in memory, with no model. One reports four answers, has a round register them through the
-round API, and checks the student's calls and the teacher's requests against those of the recipe file of the same
-built-in classes. It also checks the job: the ``sdft`` objective, the options of ``config.json`` and four samples
-(`test_sdft_quickstart.py <../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small
-tensors on a CPU (`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
+round API, and checks the student's calls and the teacher's requests. It also checks the job: the ``sdft`` objective,
+the options of ``config.json`` and four samples (`test_sdft_quickstart.py
+<../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small tensors on a CPU
+(`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
 
 .. code:: bash
 
@@ -621,8 +618,7 @@ Start from the quickstart's ``serve.yaml`` and ``config.json``. Keep their GPU l
   `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
-For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config, or the recipe
-file, of its example.
+For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config of its example.
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
@@ -635,8 +631,8 @@ settings (`artifact imports <../reference/http-api-artifacts.rst#post-reef-scena
 Limits
 ------
 
-- The self-teacher persists across jobs on the same workers. New workers initialize it from the student's
-  current weights.
+- The teacher of a one-step job is the model as the step starts. Each job starts its own training workers, so
+  ``teacher-update-rate`` has an effect only when a job holds several steps.
 - A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 

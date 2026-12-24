@@ -96,7 +96,7 @@ class ScriptedSession(E2BSession):
         self.argv = list(argv)
         if self.stop is not None:
             self.stop.set()
-            self.is_closed.wait(10)
+            assert self.is_closed.wait(10), "the stop did not close the sandbox that runs"
             raise ProgramLaunchError("the E2B sandbox could not run the process: it is gone")
         (root / "sessions").mkdir(parents=True, exist_ok=True)
         (root / "sessions" / "session.jsonl").write_text("".join(json.dumps(event) + "\n" for event in self.events))
@@ -554,7 +554,7 @@ class ScriptedClaudeSession(E2BSession):
         self.readonly = list(readonly_paths)
         if self.stop is not None:
             self.stop.set()
-            self.is_closed.wait(10)
+            assert self.is_closed.wait(10), "the stop did not close the sandbox that runs"
             raise ProgramLaunchError("the E2B sandbox could not run the process: it is gone")
         if self.launch_error:
             raise ProgramLaunchError(self.launch_error)

@@ -1,7 +1,7 @@
 """The Environment Designer: what the model is asked for a Harbor task, and how its reply becomes one.
 
-The prompt, the parse of the reply and the checks of the task are those of Reef's generator (``reef/samples/generator``),
-which the recipe classes of SPADE use. The files of ``prompts/`` hold the task contract, word for word.
+The prompt, the parse of the reply and the checks of the task are those of Reef's generator (``reef/samples/generator``).
+The files of ``prompts/`` hold the task contract, word for word.
 """
 
 import fnmatch

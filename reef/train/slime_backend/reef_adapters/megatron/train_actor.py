@@ -202,7 +202,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             self.optimizer_updates = APPLIED_LEARNING_RATE.completed_updates
         if self.self_teacher is not None and samples == start_samples:
             # Slime steps the scheduler only with the optimizer. Both skip a step whose gradients are not finite.
-            self.self_teacher.record_skipped_rollout()
+            # Slime backed up the actor's weights at the end of the rollout, which the teacher can compare.
+            self.self_teacher.record_skipped_rollout(self)
         if megatron_lora_enabled(self.args):
             record_worker_metrics(collect_lora_train_metrics(self.model))
         return result

@@ -4,7 +4,7 @@ GEPA improves the text of an agent's harness by reflection. A reflection model r
 feedback and rewrites one file; the new harness serves when its mean validation score beats that of the harness that
 serves. The method reproduces [GEPA](https://arxiv.org/abs/2507.19457), reflective prompt evolution, after upstream
 GEPA v0.1.2, and does not depend on the `gepa` package. It is a recipe directory, `recipe/`, whose script runs the search
-in rounds. Reef's earlier built-in method `gepa` is gone ([Move from the built-in method](#move-from-the-built-in-method)).
+in rounds.
 
 - **You will:** evolve the rules of a pi harness on AIME problems, and see each version that scores higher serve.
 - **You need:** a Reef checkout (`recipes/` is not in the wheel), an OpenAI-compatible model endpoint, and Docker on the
@@ -15,7 +15,7 @@ in rounds. Reef's earlier built-in method `gepa` is gone ([Move from the built-i
 [AIME with GEPA](examples/aime/rounds/README.md) gives every command, from the tasks to the run.
 
 For your own tasks, the recipe directory needs two benchmarks of Harbor tasks: one for the minibatches and one for the
-validation pass. The scenario mounts no recipe file and uses both benchmarks in `train`:
+validation pass. The scenario uses both benchmarks in `train`:
 
 ```bash
 reef recipe run my-agent recipes/gepa/recipe \
@@ -106,20 +106,16 @@ the config of the run:
 
 ## Results
 
-No measured results of the recipe directory. The built-in method that it replaces ran on AIME 2025 with two seeds
-against upstream GEPA: a mean held-out gain of 16.00 points against 12.67 for upstream; the order changes between seeds.
-The [record of those runs](https://github.com/Human-Agent-Society/reef/blob/4f14e4653619b491477bdb95900e107a9ed45f0a/recipes/gepa/examples/aime/README.md#the-validation-contract) has their setup and scores.
-
-The recipe directory draws the same parents, components and minibatches as the built-in method, sends the same prompts,
-and accepts and archives by the same rules. The tests compare it with a recorded search of that method.
+No measured results
 
 ## Limits
 
 - GEPA's merge of two candidates is not implemented: each child comes from one parent.
 - The reflection prompt is upstream's, word for word, so it holds the texts of the runs without a fence. Use tasks that
-  you trust, or an [`activation`](../../docs/user-guide/recipes/recipe-file.rst#the-activation-section) rule with
-  `review_kinds`, which lets a person activate each change of those kinds.
-  The version that adds `base_rules` waits too, and the run then ends: activate that version, then start the run again.
+  you trust, or let a person activate each new version. For that, add a
+  [`tests/` script](../../docs/developer-guide/write-a-recipe.rst#with-a-tests-script) to your copy of the directory
+  that decides each round with `activate` null. Each proposal then stays in the artifact list, where a person can
+  activate it. Leave `base_rules` empty in such a run: import the rules of a harness that has none before the run.
 
 ## How a search goes on
 
@@ -145,45 +141,6 @@ and accepts and archives by the same rules. The tests compare it with a recorded
 - While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
   no try, no iteration and no metric call. After 12 rounds in a row, the run ends with the reason.
 - A model that Reef does not know by its name, or a key that is refused, ends the run, with the reason.
-
-## Move from the built-in method
-
-Reef's built-in harness method `gepa` is gone. A scenario whose recipe file names it does not load after the upgrade:
-each request to the scenario returns 400 with `unknown evolution.method 'gepa'`. The other scenarios of the deployment
-are not affected. A training request with the objective `gepa`, and a job of the method that waited for the upgrade, fail
-with the same error.
-
-1. Unmount the recipe from each such scenario, before or after the upgrade. The scenario keeps its records and its
-   artifacts, and serves the same harness:
-
-   ```bash
-   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
-   export REEF_TOKEN=reef-local             # its token
-   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
-   ```
-
-2. Give the deployment file a token, `reef.recipe-sources` and `reef.recipe-api-url`, as in
-   [`serve.yaml`](examples/aime/rounds/serve.yaml), and Docker on the host of Reef. Keep its `harness.adapter`.
-3. Make each task a Harbor task whose verifier gives the score of your `scorer`, and upload them as two benchmarks: the
-   tasks that your client ran and reported, and those of `evolution.evaluation.tasks`.
-4. Move the settings to `config` of the recipe directory, and start it on the same scenario:
-
-   | Recipe file and deployment file | Recipe directory |
-   |---|---|
-   | `evolution.method.config.minibatch_size`, `seed`, `skip_perfect_score`, `perfect_score`, `components` | the same names, with the same defaults |
-   | `evolution.method.config.max_metric_calls` | the same name; the default is 150, not no limit |
-   | `evolution.method.config.trainset_size` | no setting: the search always follows the order of the training benchmark |
-   | `evolution.method.config.feedback`, a `Feedback` class | the function `feedback` of `src/feedback.py` |
-   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` |
-   | the runs that a client reports | `train_benchmark`: Reef runs each parent itself |
-   | `evolution.evaluation.tasks` and `scorer` | `validation_benchmark` |
-   | `evolution.evaluation.repeats` | `validation_rollouts` |
-   | `evolution.evaluation.policy: compare` with `statistic: mean` | no setting: the script always compares means |
-   | `evolution.seed` with a `rules.md` | `base_rules`, for a harness that has no file to rewrite |
-
-The new search starts from the harness that serves. It does not read the archive of the built-in method. A failed run of a
-child now counts against it on the validation tasks; the built-in method left out every pair with a failed run.
 
 ## Files
 

@@ -279,7 +279,7 @@ Before you use it
 -----------------
 
 - A child that is better serves at once. To review it first, list the kinds of file in ``review_kinds`` of the
-  scenario's `activation rule <recipes/recipe-file.rst#the-activation-section>`__: a child that changes one of them
+  scenario's `activation rule <operate.rst#hold-new-versions-back>`__: a child that changes one of them
   stays in the artifact list until a person activates it, and the search goes on from the harness that serves. The
   version that adds ``base_rules`` to a harness without rules waits too, and the run then ends. Activate that version,
   then start the run again.
@@ -290,6 +290,4 @@ Before you use it
 `GEPA's page <../../recipes/gepa/README.md>`__ has its configuration and its results. Other harness recipes learn in
 another way: `Meta-Harness <../../recipes/meta_harness/README.md>`__ also changes code, and
 `ACE <../../recipes/ace/README.md>`__ and `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ learn from live
-sessions. To write a method that runs as a training job of Reef, see
-`HarnessAlgorithm <recipes/recipe-classes.rst#harness-algorithm>`__. Next, `Evolve a model <evolve-your-model.rst>`__
-trains weights with SDFT.
+sessions. Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT.

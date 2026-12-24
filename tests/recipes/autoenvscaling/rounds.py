@@ -38,7 +38,8 @@ from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.queue import WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -246,31 +247,8 @@ class Rounds:
     def step(self, *, is_failing: bool = False) -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The attempt
         fails only when ``is_failing``, or when it stops (``stop_after``)."""
-        self.settle()
-        if self.designers is not None:
-            self.designers.settle()
-        self.pass_time()
-        self.step_loop()
-        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
-        assert item is not None, f"no round is due: {self.resume()}"
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
-        round_file = self.work / "round.json"
-        context = RoundTrialWorker.context(read_recipe_manifest(self.recipe), work)
-        round_file.write_text(json.dumps(context.document(for_tests=False)))
-        credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
-        environ = {
-            **os.environ,
-            "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", SCENARIO),
-            "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
-            "REEF_ROUND_FILE": str(round_file),
-            **({} if self.designers is None else self.designers.environ),
-        }
-        script = self.recipe / "src" / "run.py"
-        self.lab.is_open.clear()
-        try:
-            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
-        finally:
-            self.lab.is_open.set()
+        item = self.take()
+        finished = self.run_attempt(RECIPE_ROUND_KIND_CONTRACT.payload_of(item))
         self.output += finished.stdout + finished.stderr
         error = (
             None
@@ -283,6 +261,47 @@ class Rounds:
         assert self.script_stops.took(finished) or (finished.returncode != 0) == is_failing, finished.stderr
         self.step_loop()
         return finished
+
+    def check_refused(self, configs: Sequence[tuple[Mapping[str, Any], str]]) -> None:
+        """Check that the script refuses each of ``configs`` with its message, before it writes its state."""
+        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(self.take())
+        for config, message in configs:
+            finished = self.run_attempt(work, config)
+            assert finished.returncode != 0 and message in finished.stderr, (config, finished.stderr)
+            assert self.progress() == {}, config
+
+    def take(self) -> WorkItem:
+        """The attempt of the round that is due, once what the last round waits for in time passed."""
+        self.settle()
+        if self.designers is not None:
+            self.designers.settle()
+        self.pass_time()
+        self.step_loop()
+        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert item is not None, f"no round is due: {self.resume()}"
+        return item
+
+    def run_attempt(
+        self, work: RoundWork, config: Mapping[str, Any] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the script for the attempt ``work``, with the values of ``config`` in place of those of the run."""
+        round_file = self.work / "round.json"
+        document = RoundTrialWorker.context(read_recipe_manifest(self.recipe), work).document(for_tests=False)
+        round_file.write_text(json.dumps({**document, "config": {**document["config"], **(config or {})}}))
+        credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
+        environ = {
+            **os.environ,
+            "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", SCENARIO),
+            "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
+            "REEF_ROUND_FILE": str(round_file),
+            **({} if self.designers is None else self.designers.environ),
+        }
+        script = self.recipe / "src" / "run.py"
+        self.lab.is_open.clear()
+        try:
+            return run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+        finally:
+            self.lab.is_open.set()
 
     def step_loop(self) -> None:
         """One step of the round loop, which decides a round again at its next step while a commit is pending."""

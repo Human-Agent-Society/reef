@@ -2156,7 +2156,7 @@ def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_ca
             {**parameters(SLIME_ALGORITHMS["sao"]), **options},
             scenario="s",
         )
-        with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in recipe\.algorithm"):
+        with pytest.raises(ValueError, match=r"both set sao-lambda-alpha; keep it in algorithm_options"):
             component.check_job(sao)
         # Without options, the job runs with the same deployment.
         component.check_job(replace(sao, parameters=parameters(SLIME_ALGORITHMS["sao"])))

@@ -198,8 +198,8 @@ class SlimeTrainingComponent(SlimeJobs):
     write to the save root. The component then starts no driver and archives no scenario, and each job, archive and
     ``close`` raises the failure (``release_failure``). A driver that took workers leaves ``UNRELEASED_DRIVER_FILE``
     then, so a new component fails in the same way: a restart alone says nothing about the workers. An operator checks
-    that the old driver and its workers ended, deletes the file and restarts the component. A job that was cancelled,
-    or that ``close`` interrupted, keeps its state, and only the log has the error.
+    that the old driver, its workers and its placement group are gone, deletes the file and restarts the component. A
+    job that was cancelled, or that ``close`` interrupted, keeps its state, and only the log has the error.
     A driver can outlive the component's process. It then keeps the lock of ``DRIVER_LOCK_FILE``, which lets one
     component of the save root at a time have a driver. Until the lock is free, a job of another component waits,
     ``archive_scenario`` raises after ``ARCHIVE_WAIT_S``, and ``close`` leaves the serving session. A job and an
@@ -626,7 +626,7 @@ class SlimeTrainingComponent(SlimeJobs):
         None: a driver of another component runs, or another component already waits. ``driver_request`` then stays
         for the next call, so a caller that waits no more calls ``drop_driver_lock``. ``RuntimeError``: a driver of
         another component ended, also before this component started, and it did not confirm the release of its workers
-        (``release_failure``).
+        (``release_failure``). ``PermissionError``: this user cannot open a lock file (``locked_file``).
         """
         with self.idle_driver_lock:
             if self.driver_lock is not None:
@@ -639,7 +639,11 @@ class SlimeTrainingComponent(SlimeJobs):
             if driver_lock is None:
                 return None
             try:
-                unreleased = read_json(self.root / UNRELEASED_DRIVER_FILE)
+                try:
+                    unreleased = read_json(self.root / UNRELEASED_DRIVER_FILE)
+                except PermissionError:
+                    # A driver of another user left the file, which says enough without its content.
+                    unreleased = {"job": "unknown"}
                 if unreleased is not None:
                     self.set_release_failure(unreleased["job"], "unknown")
                     raise RuntimeError(self.release_failure)
@@ -772,8 +776,9 @@ class SlimeTrainingComponent(SlimeJobs):
             self.release_failure = (
                 f"the Slime driver of job {job_id} did not confirm the release of its workers (exit status "
                 f"{exit_status}; the job's {DRIVER_LOG} has the details). No Slime job trains and no scenario is "
-                "archived until you check that the old driver and its Ray workers ended, delete "
-                f"{self.root / UNRELEASED_DRIVER_FILE} if it exists, and restart the training service"
+                "archived. Check that the old driver, its Ray workers and its own Ray placement group are gone, "
+                f"delete {self.root / UNRELEASED_DRIVER_FILE} if it exists, and only then restart each training "
+                "service with this error"
             )
             logger.error("%s", self.release_failure)
 
@@ -1036,8 +1041,12 @@ class SlimeTrainingComponent(SlimeJobs):
 
 def locked_file(path: Path) -> int | None:
     """A new descriptor of the file ``path``, which the call creates, with the ``flock`` of the file, or None while
-    another open file has the lock. The caller closes the descriptor. The lock ends when no process has it open."""
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    another open file has the lock. The caller closes the descriptor. The lock ends when no process has it open.
+
+    The umask or the directory's default ACL can restrict group access to a new file. Existing permissions stay
+    in place. A denied open raises ``PermissionError`` regardless of who holds the lock.
+    """
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o660)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

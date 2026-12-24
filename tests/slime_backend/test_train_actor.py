@@ -191,8 +191,10 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
 
 @pytest.mark.unit
 @pytest.mark.parametrize("no_save_optim", [False, True])
+# An expert bias that no rollout changes makes no difference.
+@pytest.mark.parametrize("has_expert_bias", [False, True])
 def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skipped(
-    monkeypatch, tmp_path, no_save_optim
+    monkeypatch, tmp_path, no_save_optim, has_expert_bias
 ) -> None:
     module = _load_train_actor(monkeypatch)
     _stub_module(monkeypatch, "slime.observability.timer", timer=_StubTimer().context)
@@ -212,6 +214,7 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
             if is_finite:
                 self.model["w"].add_(1.0)
                 self.opt_param_scheduler.num_steps += 8
+        self.weights_backuper.backup(opsd_worker.ACTOR_TAG)
 
     save_file, written = torch.save, []
 
@@ -242,6 +245,7 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
             ckpt_step=loaded_rollout,
             no_load_optim=not is_restored,
             finetune=False,
+            moe_router_enable_expert_bias=has_expert_bias,
             reef_learning_rate_schedule_state=None,
             rollout_batch_size=4,
             n_samples_per_prompt=2,
@@ -251,6 +255,8 @@ def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skippe
         actor.model, actor.weights_backuper = parts.model, parts.weights_backuper
         actor._switch_model = parts.weights_backuper.restore
         actor.model["w"].fill_(weight)
+        if has_expert_bias:
+            actor.model["decoder.layers.0.mlp.router.expert_bias"] = torch.zeros(4)
         actor.opt_param_scheduler = types.SimpleNamespace(num_steps=trained_samples if is_restored else 0)
         rollouts = 0 if loaded_rollout is None else loaded_rollout + 1
         actor.opt_param_scheduler.num_steps += scheduler_samples_to_restore(

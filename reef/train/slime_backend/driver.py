@@ -42,7 +42,7 @@ from pathlib import Path
 from types import FrameType
 
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.durable_files import read_json, write_json
+from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
 from reef.train.slime_backend.jobs import (
@@ -161,8 +161,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise
     finally:
         if workers.is_released:
-            # First, so an error here keeps the exit status of a failed release.
+            # First, so an error here keeps the exit status of a failed release. Without the sync, a crash of the host
+            # could bring the file back after the driver reported the release.
             unreleased.unlink(missing_ok=True)
+            fsync_dir(unreleased.parent)
             atexit.unregister(os._exit)
 
 

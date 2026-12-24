@@ -142,7 +142,7 @@ class SlimeDeployment(TrainingDeployment):
         if "hf-checkpoint" in options:
             # Each scenario names the model that it trains; each job's driver gets it (--hf-checkpoint).
             raise DeployConfigError(
-                "training.options.hf-checkpoint names a model: name each scenario's model in its recipe file instead"
+                "training.options.hf-checkpoint names a model: name each scenario's model with reef recipe run --model instead"
             )
         config["reef"].update(training_backend_options=options)
         # The Reef server parses Slime's arguments, with Megatron's parser, before it serves its first request.

@@ -252,16 +252,11 @@ def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
     abstract = [
         value
         for module in reference.kinds()
-        for name in reference.base_names(module)
+        for name in reference.roles(module)["bases"]
         if hasattr(value := getattr(module, name), "from_config")
     ]
-    # The guide names these three as classes in no kind yet.
-    outside = [
-        ("reef.train.harness_backend.contract", "HarnessAlgorithm"),
-        ("reef.evaluation.harness.scoring", "TaskScorer"),
-        ("reef.evaluation.harness.tasks", "TaskCollector"),
-    ]
-    abstract += [getattr(importlib.import_module(module), name) for module, name in outside]
+    # The guide names this one as a class in no kind yet.
+    abstract.append(importlib.import_module("reef.train.harness_backend.contract").HarnessAlgorithm)
     declared = {}
     for base in abstract:
         parameters = [

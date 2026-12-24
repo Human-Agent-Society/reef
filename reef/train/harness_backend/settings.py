@@ -26,7 +26,7 @@ TRAINING_DIR = ".training"
 
 
 #: The keys of the deployment's ``harness`` section, which the recipe's ``evolution`` section refuses.
-DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent"})
+DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent", "multimodal"})
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,9 @@ class HarnessDeploymentSettings(Settings):
     scenario's history and job records: ``scenario_state_dir`` and ``component_state_dir`` name a scenario's and
     a component's directory under it, and ``training_dir`` the directory of the harness training component's jobs
     and starts. ``agent`` is which coding agent a method runs (``reef.train.harness_backend.agent.settings``),
-    ``None`` for none. ``run_sandbox`` and ``agent_sandbox`` are not keys of the section: they are the deployment's
+    ``None`` for none. ``multimodal`` is the gateway for images, embeddings, speech and decisions that a method gives
+    its agent (``reef.train.harness_backend.multimodal``), ``None`` for none. ``run_sandbox`` and
+    ``agent_sandbox`` are not keys of the section: they are the deployment's
     ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
@@ -84,6 +86,14 @@ class HarnessDeploymentSettings(Settings):
             "The coding agent a method runs: adapter, binary and timeout-s. sandbox.harness-agent sets where it "
             "runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no "
             "agent, and a job whose method needs one fails its check."
+        ),
+    )
+    multimodal: Mapping[str, Any] | None = config_option(
+        None,
+        help=(
+            "The gateway for images, embeddings, speech and decisions that a method's agent reaches in its trials: "
+            "preset (openrouter or openai-compatible), url, and api-key or api-key-env. Without a key, Reef uses the "
+            "served model's key when that model is at the same address. Unset, those routes answer 501."
         ),
     )
     run_sandbox: Mapping[str, Any] = field(default_factory=dict)

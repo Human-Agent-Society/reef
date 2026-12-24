@@ -29,6 +29,7 @@ from reef.observability.wandb import WandbSettings
 from reef.protocol.base import ReefError
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.train.harness_backend.agent.settings import AGENT_KEYS
+from reef.train.harness_backend.multimodal import MULTIMODAL_KEYS
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 _DESCRIPTION = """reef serve — connect an external provider or start a configured stack.
@@ -115,6 +116,7 @@ METADATA_KEYS = field_names(ModelMetadata)
 DECLARED_KEYS: Mapping[tuple[str, ...], frozenset[str]] = {
     ("harness",): field_names(HarnessDeploymentSettings),
     ("harness", "agent"): AGENT_KEYS,
+    ("harness", "multimodal"): MULTIMODAL_KEYS,
     ("harness", "models", "*"): MODEL_KEYS,
     ("harness", "models", "*", "metadata"): METADATA_KEYS,
     ("harness", "model_metadata", "*"): METADATA_KEYS,

@@ -49,7 +49,7 @@ class SdftAlgorithm(DistillAlgorithm):
 
     name = "sdft"
     settings_type = SdftSettings
-    # GPU workers, at the start of each training call: the self-teacher scores the student's reply of each sample.
+    # GPU workers, before they train the job's samples: the self-teacher scores the student's reply of each sample.
     before_train = "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train"
     # GPU workers, at each optimizer step: the divergence between the self-teacher and the student.
     loss = "reef.train.slime_backend.objectives.sdft.worker:sdft_loss"

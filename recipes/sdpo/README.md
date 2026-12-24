@@ -64,11 +64,10 @@ reef recipe stop sdpo-chemistry RUN_ID
 
 ## What it trains
 
-The served model trains on its own tokens. As the student, it reads the question alone. The teacher also sees
-a correct response from a sibling (another attempt at the same question). By default, the teacher uses a copy
-of the student's weights that workers keep across jobs. The copy updates gradually, so its weights can differ
-from the student's. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one
-bucket for the rest of the vocabulary.
+The served model's weights, on the student's own tokens. The teacher is the served model that reads the question with a
+correct sibling's response: a sibling is another attempt at the same question. The student reads the question alone.
+The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket for the rest of the
+vocabulary.
 
 One **step** is a complete grid: `groups_per_step` questions with `rollouts_per_group` attempts each. One step is one
 job and one optimizer step.
@@ -162,8 +161,8 @@ defaults are the method's ([`SdpoSettings`](../../reef/train/slime_backend/objec
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `teacher` | string | `self` | Who scores the student's response. `self` is SDPO's method: a copy of the student's weights, which the same workers keep across jobs. |
-| `teacher-update-rate` | number, 0 to 1 | `0.05` | How far the self-teacher moves toward the student before each training call. `0` freezes it. |
+| `teacher` | string | `self` | Who scores the student's response: a copy of the weights that a job starts with. |
+| `teacher-update-rate` | number, 0 to 1 | `0.05` | How far the self-teacher moves toward the student after each step of one job. |
 | `divergence` | string | `jsd` | The loss at each token: the Jensen-Shannon divergence. |
 | `top-k` | integer | `100` | The token IDs of each position that the loss compares. |
 | `top-k-source` | string | `student` | Who selects these IDs. |

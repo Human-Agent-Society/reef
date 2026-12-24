@@ -28,6 +28,15 @@ from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.polling import wait_until
 from tests.support.slime_component import finished, install_slime_parser_stubs
+from tests.support.slime_driver import (
+    REUSABLE_DRIVER,
+    SETTINGS,
+    ScriptedComponent,
+    new_service,
+    ran,
+    sft_job,
+    stub_slime_parser,
+)
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
 from reef.artifact.artifact import Artifact
@@ -86,12 +95,6 @@ from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 
-SETTINGS = SlimeSettings(
-    arguments=("--seq-length=4096", "--hf-checkpoint=/models/test"),
-    execution={"execution": {"training": "ray"}},
-    ray_address="ray://head:10001",
-    namespace="test",
-)
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does, in the save
 #: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them. A relative path is
 #: relative to the driver's own working directory, the job's directory.
@@ -127,54 +130,10 @@ time.sleep(600)
 """
 
 
-class Component(SlimeTrainingComponent):
-    """The component with a driver that runs ``script`` on the job's directory."""
+class Component(ScriptedComponent):
+    """The component with a driver that saves one checkpoint."""
 
     script = SAVING_DRIVER
-
-    def driver_command(self, directory: Path) -> list[str]:
-        return [sys.executable, "-c", self.script, str(directory)]
-
-
-def stub_slime_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
-    """Slime's parse of the deployment's arguments, without Slime: the arguments it got, in ``calls``."""
-    calls: list[tuple[str, ...]] = []
-
-    def prepare(arguments, **options):
-        calls.append(tuple(arguments))
-        # Slime keeps the checkpoint paths as written.
-        paths = dict(
-            argument[2:].split("=", 1) for argument in arguments if argument.startswith(("--save=", "--save-hf="))
-        )
-        roots = {"save": paths["save"], "save_hf": paths["save-hf"]} if paths else {}
-        # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
-        models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
-        model = models[-1] if models else None
-        args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots)
-        args.keep_old_actor = "--keep-old-actor" in arguments
-        args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
-        # Slime sets these itself for a save root without a checkpoint, as in the service.
-        args.no_load_optim = args.no_load_rng = args.finetune = True
-        # As finalize_reef_slime_args does: Slime calls Reef's own hooks, which call the deployment's.
-        args.custom_megatron_init_path = "reef.initialize"
-        args.custom_megatron_before_train_step_hook_path = "reef.before_step"
-        for argument in arguments:
-            if argument.startswith("--megatron-config-path="):
-                args.megatron_config_path = argument.split("=", 1)[1]
-        return args, None
-
-    monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
-    monkeypatch.setattr(argument_module, "prepare_slime_arguments", prepare)
-    # The job's loss family keeps the parsed arguments as they are.
-    monkeypatch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
-    monkeypatch.setattr(
-        slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
-    )
-    # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
-    lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
-    lora.megatron_lora_enabled = lambda args: False  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, lora.__name__, lora)
-    return calls
 
 
 @pytest.fixture
@@ -197,17 +156,6 @@ def exit_calls(monkeypatch) -> list[tuple[Any, ...]]:
     registry = types.SimpleNamespace(register=lambda *call: calls.append(call), unregister=_unregister)
     monkeypatch.setattr(driver, "atexit", registry)
     return calls
-
-
-def sft_job(component: SlimeTrainingComponent, job_id: str = "job-0", start: str | None = None) -> TrainingJob:
-    return TrainingJob(
-        job_id,
-        "slime",
-        start or component.base_start,
-        job_data_ref(batch_for(0)),
-        parameters("sft"),
-        scenario="s",
-    )
 
 
 @pytest.mark.unit
@@ -517,115 +465,6 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
         component.close()
 
 
-#: ``driver.main`` over a runner that trains nothing. The runner saves one checkpoint for each job, as
-#: ``SlimeJobRunner`` does, and adds a line ``<process ID> <event>`` to ``driver-events`` in the component's save root
-#: when it starts, trains and closes. Its start replaces the handler of SIGTERM, as Ray can. It copies the file of the
-#: last ``--megatron-config-path``, which Slime reads, to ``parsed-role-config`` in its first job's directory. An empty
-#: file in the job's directory, the driver's working directory, changes a job: ``lost-worker`` fails the check of the
-#: workers, ``skipping`` saves no checkpoint, ``failing`` stops the job after its training started, and the workers'
-#: release hangs with ``stuck`` and raises with ``failing-close``. With ``leaving-child`` the job starts a process that
-#: outlives the driver, and adds the event ``child <process ID>``. While ``held-start`` exists, the driver writes the
-#: file ``starting`` and does not start its workers. While ``hanging`` exists, the job trains and does not end. While
-#: ``held-close`` exists, the workers' release waits after the event ``closing``.
-REUSABLE_DRIVER = """
-import os, signal, subprocess, sys, time, types
-from pathlib import Path
-from reef.storage.durable_files import write_json
-from reef.train.slime_backend.checkpoints import SlimeStart
-from reef.train.slime_backend.dataset import save_root
-
-class Runner:
-    def __init__(self, settings, job, directory):
-        paths = dict(a[2:].split("=", 1) for a in settings.arguments if a.startswith("--save"))
-        self.starts, self.megatron = save_root(paths["save-hf"]) / "reef-starts", Path(paths["save"])
-        self.events = directory.parent.parent / "driver-events"
-        held = SlimeStart.read(Path(job.start)).rollout_id
-        self.next_rollout_id = 0 if held is None else held + 1
-        role_configs = [a.split("=", 1)[1] for a in settings.arguments if a.startswith("--megatron-config-path=")]
-        if role_configs:
-            (directory / "parsed-role-config").write_text(Path(role_configs[-1]).read_text())
-        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(70))
-        self.record("start")
-
-    def record(self, event):
-        with open(self.events, "a") as events:
-            events.write(f"{os.getpid()} {event}\\n")
-
-    def prepare_next_job(self):
-        if Path("lost-worker").exists():
-            raise RuntimeError("a training worker died")
-
-    def run(self, job, directory):
-        print("training", job.job_id)
-        if Path("skipping").exists():
-            return {"skipped": 1}
-        rollout_id = self.next_rollout_id
-        write_json(directory / "rollout.json", {"rollout_id": rollout_id, "step": 2})
-        self.record(f"train {job.job_id}")
-        if Path("leaving-child").exists():
-            # The child inherits each descriptor that the driver does not keep for itself.
-            child = subprocess.Popen(["sleep", "600"], close_fds=False, start_new_session=True)
-            self.record(f"child {child.pid}")
-        if Path("failing").exists():
-            raise RuntimeError("the training step failed")
-        while Path("hanging").exists():
-            time.sleep(0.01)
-        start = self.starts / f"rollout_{rollout_id}"
-        SlimeStart(rollout_id, None, {}, None).write(start)
-        (self.megatron / f"iter_{rollout_id:07d}").mkdir(parents=True)
-        (self.megatron / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
-        write_json(directory / "checkpoints.json", {"checkpoints": [
-            {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}}]})
-        self.next_rollout_id += 1
-        return {"rollout_id": rollout_id}
-
-    def close(self):
-        if Path("stuck").exists():
-            self.record("stuck")
-            time.sleep(600)
-        if Path("held-close").exists():
-            self.record("closing")
-            while Path("held-close").exists():
-                time.sleep(0.01)
-        self.record("close")
-        if Path("failing-close").exists():
-            raise RuntimeError("the workers did not end")
-
-class SlimeWorkers:
-    # Before the start there is nothing to release.
-    is_released, has_closed, runner = True, False, None
-
-    def start(self, settings, job, directory, *, serving):
-        self.is_released = False
-        self.runner = Runner(settings, job, directory)
-        return self.runner
-
-    def close(self):
-        if not self.has_closed:
-            self.has_closed = True
-            if self.runner is not None:
-                self.runner.close()
-            self.is_released = True
-
-runner = types.ModuleType("reef.train.slime_backend.runner")
-runner.SlimeWorkers = SlimeWorkers
-runner.dispose_component_serving = None
-sys.modules[runner.__name__] = runner
-from reef.train.slime_backend import driver
-while Path("held-start").exists():
-    Path("starting").touch()
-    time.sleep(0.01)
-driver.main()
-"""
-
-
-def new_service() -> Component:
-    """A component whose drivers run ``REUSABLE_DRIVER``, without its job thread, as after a restart of the service."""
-    component = Component(SETTINGS)
-    component.script = REUSABLE_DRIVER
-    return component
-
-
 @pytest.fixture
 def stepped(tmp_path, parsed):
     """The component of ``new_service``. A test runs each job (``ran``)."""
@@ -647,13 +486,6 @@ def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
     """Submit ``job`` and return its status once it ended."""
     component.submit(job)
     wait_until(lambda: component.status(job.job_id).state != "running")
-    return component.status(job.job_id)
-
-
-def ran(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
-    """Submit ``job`` to a component without a job thread, run it to its end in this thread and return its status."""
-    component.submit(job)
-    component.run_job(component.queue.popleft())
     return component.status(job.job_id)
 
 
@@ -682,7 +514,9 @@ def confirm_release(root: Path, job: TrainingJob, failure: str) -> None:
         restarted = new_service()
         if call == "job":
             refused = ran(restarted, replace(job, job_id=f"refused-{number}"))
-            assert refused.state == "failed" and failure in refused.error and str(record) in refused.error
+            assert refused.state == "failed" and failure in refused.error
+            assert "its Ray workers and its own Ray placement group are gone" in refused.error
+            assert f"delete {record} if it exists, and only then restart each training service" in refused.error
         else:
             with pytest.raises(RuntimeError, match=failure):
                 restarted.archive_scenario(job.scenario)
@@ -932,10 +766,10 @@ SERVICE = """
 import signal, sys
 from pathlib import Path
 import pytest
-from tests.slime_backend import test_slime_driver as driver_tests
-driver_tests.stub_slime_parser(Path(sys.argv[1]), pytest.MonkeyPatch())
-component = driver_tests.new_service()
-driver_tests.ran(component, driver_tests.sft_job(component))
+from tests.support import slime_driver
+slime_driver.stub_slime_parser(Path(sys.argv[1]), pytest.MonkeyPatch())
+component = slime_driver.new_service()
+slime_driver.ran(component, slime_driver.sft_job(component))
 signal.pause()
 """
 
@@ -1279,6 +1113,80 @@ def test_a_driver_that_does_not_release_its_workers_for_another_service_has_no_s
         other.close()
     assert (reusing.root / UNRELEASED_DRIVER_FILE).exists() and scenario_save_root(reusing.root, "s").is_dir()
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "close"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("mask", "mode"), [(0o000, 0o660), (0o002, 0o660), (0o022, 0o640), (0o077, 0o600)])
+def test_the_umask_decides_who_can_open_a_new_lock_file_and_an_existing_one_stays(stepped, mask, mode):
+    paths = [stepped.root / name for name in (DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE)]
+
+    def files() -> list[tuple[int, int]]:
+        return [(path.stat().st_ino, path.stat().st_mode & 0o777) for path in paths]
+
+    previous = os.umask(mask)
+    try:
+        assert stepped.take_driver_lock() is not None
+        assert slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE) is None
+        stepped.drop_driver_lock()
+        created = files()
+        assert [file_mode for _, file_mode in created] == [mode, mode]
+
+        # The mode that an administrator gives an existing file stays, and so does the file.
+        for path in paths:
+            path.chmod(0o640)
+        assert stepped.take_driver_lock() is not None
+        stepped.drop_driver_lock()
+        assert files() == [(inode, 0o640) for inode, _ in created]
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens every file")
+@pytest.mark.parametrize("name", [DRIVER_LOCK_FILE, DRIVER_REQUEST_FILE])
+def test_a_service_that_cannot_open_a_lock_file_starts_no_driver_and_leaves_the_file(stepped, name):
+    path, save_root = stepped.root / name, scenario_save_root(stepped.root, "s")
+    save_root.mkdir(parents=True)
+    path.touch()
+    path.chmod(0o444)
+    created = path.stat()
+    try:
+        refused = ran(stepped, sft_job(stepped))
+        assert refused.state == "failed" and "PermissionError" in refused.error and str(path) in refused.error
+        with pytest.raises(PermissionError):
+            stepped.archive_scenario("s")
+        assert stepped.driver_lock is None and stepped.driver_request is None
+        assert (path.stat().st_ino, path.stat().st_mode) == (created.st_ino, created.st_mode)
+    finally:
+        path.chmod(0o644)
+    assert save_root.is_dir() and not (stepped.root / "driver-events").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_a_service_that_cannot_read_the_record_of_a_driver_starts_no_other_one(stepped):
+    # Only its owner can read the record, so a service of another user knows no more than that a driver left it.
+    record, save_root = stepped.root / UNRELEASED_DRIVER_FILE, scenario_save_root(stepped.root, "s")
+    save_root.mkdir(parents=True)
+    write_json(record, {"job": "job-9"})
+    record.chmod(0)
+    failure = "driver of job unknown did not confirm the release of its workers"
+
+    refused = ran(stepped, sft_job(stepped))
+    assert refused.state == "failed" and failure in refused.error and f"delete {record}" in refused.error
+    restarted = new_service()
+    with pytest.raises(RuntimeError, match=failure):
+        restarted.archive_scenario("s")
+    with pytest.raises(RuntimeError, match=failure):
+        restarted.close()
+    assert record.exists() and save_root.is_dir() and not (stepped.root / "driver-events").exists()
+
+    record.unlink()
+    restarted = new_service()
+    try:
+        assert ran(restarted, sft_job(restarted, "job-1")).state == "finished"
+    finally:
+        restarted.close()
 
 
 #: The start of a driver's script. The process blocks SIGTERM, as the component started it, and goes on to its imports
@@ -2942,6 +2850,42 @@ def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, c
         driver.main([str(job_directory(tmp_path, batch_for(0), False))])
     assert exited.value.code == RELEASE_FAILED_EXIT_STATUS
     assert "the workers did not end" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["release", "failed release", "failed sync"])
+def test_the_removal_of_the_marker_is_durable_before_the_driver_reports_the_release(
+    tmp_path, monkeypatch, exit_calls, ending
+):
+    failed_status = (os._exit, RELEASE_FAILED_EXIT_STATUS)
+    marker = tmp_path / UNRELEASED_DRIVER_FILE
+    synced: list[tuple[Path, bool, list[tuple[Any, ...]]]] = []
+
+    class EndingRunner(Runner):
+        def close(self):
+            assert marker.exists()
+            if ending == "failed release":
+                raise RuntimeError("the workers did not end")
+
+    def sync(path: Path) -> None:
+        synced.append((path, marker.exists(), list(exit_calls)))
+        if ending == "failed sync":
+            raise OSError("the disk failed")
+
+    replace_runner(monkeypatch, lambda settings, serving: EndingRunner(settings, {}))
+    monkeypatch.setattr(driver, "fsync_dir", sync)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    arguments = [str(job_directory(tmp_path, batch_for(0), False))]
+    if ending == "release":
+        driver.main(arguments)
+    else:
+        with pytest.raises(SystemExit if ending == "failed release" else OSError):
+            driver.main(arguments)
+
+    # The sync comes after the removal, and the status of a failed release stays until the sync ended.
+    assert synced == ([] if ending == "failed release" else [(tmp_path, False, [failed_status])])
+    assert exit_calls == ([] if ending == "release" else [failed_status])
+    assert marker.exists() is (ending == "failed release")
 
 
 @pytest.mark.unit

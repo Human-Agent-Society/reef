@@ -2,8 +2,8 @@ HTTP API: evaluation
 ====================
 
 An evaluation runs Harbor tasks and scores the results. A **rollout** is one run of one task in a sandbox. What the
-scenario serves does not change while an evaluation runs. When it ends, the activation rule of the scenario can activate
-the evaluated artifact.
+scenario serves does not change while an evaluation runs. When it ends, the `activation rule
+<http-api-scenarios.rst#activation-rules>`__ of the scenario can activate the evaluated artifact.
 
 The headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__. Reads send ``Cache-Control:
 no-store``.
@@ -169,10 +169,8 @@ or ``nop``, it takes no ``log_probs`` either.
        Why it failed.
 
    ``recipe_call`` : object or null
-       ``{trainer, call_id}`` when a recipe started it; null for a client and for an automatic evaluation. ``trainer``
-       is the key of the trainer whose recipe asked for it (``StartEvaluation``), empty for the only trainer of a
-       scenario, and ``call_id`` the ID of that decision. For a script of a recipe round, ``trainer`` is
-       ``round/<component>``. A client cannot set it.
+       ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
+       evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
 **Errors:**
 
@@ -332,18 +330,23 @@ package, inside the ZIP:
 
 .. code:: json
 
-   {"deps": ["rg"]}
+   {"deps": ["rg", "python3"]}
 
 .. container:: config
 
    ``deps`` : list : required
-       Distinct names of supported commands. ``rg`` is the only one: ripgrep from ``@vscode/ripgrep`` 1.18.0, for Linux
-       x64 and arm64.
+       Distinct names of supported commands, for Linux x64 and arm64:
+
+       - ``rg``: ripgrep from ``@vscode/ripgrep`` 1.18.0.
+       - ``python3``: the standalone CPython 3.12 of ``python-build-standalone``. The agent gets it only when the image
+         has no ``python3`` of version 3.7 or later, so an image keeps its own Python and packages.
 
 - The file has at most 4 KiB and no other key.
 - The command is on the ``PATH`` of the agent. Services and verifiers keep their own ``PATH``.
-- The worker downloads the pinned build from ``registry.npmjs.org`` when its cache does not have it, checks the SHA-256,
-  and uploads the binary through Harbor. The sandbox needs no network access for this step.
+- The worker downloads the pinned build from ``registry.npmjs.org`` or ``github.com`` when its cache does not have it,
+  checks the SHA-256, and uploads it through Harbor. The sandbox needs no network access for this step.
+- A stdio MCP server of a task whose command is ``python3`` needs no entry here. When the image has no such Python, Reef
+  starts the server with the standalone one, which stays off the ``PATH`` of the agent.
 - An adapter can set ``deps: [rg]`` in ``adapter.yaml``. An artifact can add tools, but cannot remove those of the
   adapter. OpenCode includes ``rg`` by default.
 - For an artifact with tools of its own, ``policy_evaluation.harness.plugin`` includes ``reef-deps.json``. The adapter
@@ -1226,18 +1229,30 @@ the activation rule of the scenario applies.
        ``true`` also runs the rollouts again that scored after their agent ran out of time (``AgentTimeoutError``). The
        new attempt replaces the score.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running``.
+   ``expected_attempts`` : object or null : all failed rollouts
+       Maps each rollout ID (``evaluation_rollout:<evaluation_id>:<task_index:05d>:<repeat:05d>``) to its expected
+       nonnegative integer ``attempt_count``. Only matching failed rollouts run again. A count below the stored count,
+       or equal to the count of an attempt that has not ended, replays without changing that rollout.
+
+**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running`` unless ``expected_attempts``
+replayed an already retried selection, in which case the evaluation keeps its current state.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Another key or value.
+       Another key or value, or an invalid ``expected_attempts`` selection.
    404
        An unknown evaluation.
    409
-       No rollout to run again, or the rollouts expired. Start a new evaluation.
+       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
+       It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
+       in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
+       whole-evaluation check passed, but retention removed a rollout in ``expected_attempts`` (count 1 or more)
+       while a later rollout of the same run remains. Read the rollouts again and make a new selection, or start a
+       new evaluation.
 
 **Example:**
 

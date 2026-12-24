@@ -286,8 +286,9 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
     training.report_step(1)
     wait_for(lambda status: status.running_job_id is not None)
     training.component.fail("RuntimeError: out of memory")
-    failed = wait_for(lambda status: status.finished_jobs == 2)
-    assert failed.failed_job_error == "RuntimeError: out of memory"
+    # The status is read without a lock: for a moment it can count the job without its error.
+    failed = wait_for(lambda status: status.failed_job_error is not None)
+    assert (failed.finished_jobs, failed.failed_job_error) == (2, "RuntimeError: out of memory")
     assert failed.served_artifact_id == finished.served_artifact_id
 
 

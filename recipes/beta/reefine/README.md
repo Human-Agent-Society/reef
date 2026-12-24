@@ -30,7 +30,7 @@ reef serve -c recipes/beta/reefine/examples/configs/serve.yaml \
   --inference.upstream-api-key dummy
 ```
 
-In another terminal, mount the recipe file on a new scenario and send a request:
+In another terminal, create a scenario with the recipe and send a request:
 
 ```bash
 reef scenario mount my-harness recipes/beta/reefine/examples/configs/recipe.yaml --url http://127.0.0.1:8901
@@ -39,10 +39,10 @@ curl -sS -H "x-reef-scenario: my-harness" -H "Content-Type: application/json" \
   http://127.0.0.1:8901/reef/train
 ```
 
-The body holds what a person asks for ([the request](#the-request)). The reply's `page_path` is the request's page.
-It shows the job's state, then the result with the design, how to use the change, and the review. A tree that changes an extension stays inactive until you set it as `served` with
-`POST /reef/scenarios/my-harness/update`. The [example](examples/README.md) walks through these steps, and its
-`run.sh` runs scripted demos.
+The body holds what a person asks for ([the request](#the-request)). The reply's `page_path` is the request's page. It
+shows the job's state, then the result with the design, how to use the change, and the review. A tree that changes an
+extension stays inactive until you set it as `served` with `POST /reef/scenarios/my-harness/update`. The
+[example](examples/README.md) walks through these steps, and its `run.sh` runs scripted demos.
 
 ## What it trains
 
@@ -71,9 +71,10 @@ A request needs no report. The [route](../../../docs/reference/http-api-training
 The evaluation runs a health task: it checks that the tree still works, not that the change does what was asked. The
 job page shows the design and the review.
 
-[`recipe.py`](recipe.py) names the class of each Reef service, and
+The job is in
 [`algorithm.py`](../../../reef/train/harness_backend/methods/reefine/algorithm.py),
-[`agent.py`](../../../reef/train/harness_backend/methods/reefine/agent.py) and [`answer.py`](../../../reef/train/harness_backend/methods/reefine/answer.py) describe the job.
+[`agent.py`](../../../reef/train/harness_backend/methods/reefine/agent.py) and
+[`answer.py`](../../../reef/train/harness_backend/methods/reefine/answer.py).
 
 ## When to use it
 
@@ -86,26 +87,18 @@ To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.
 
 ## Configuration
 
-The [settings reference](../../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys.
-
-Recipe file ([`configs/recipe.yaml`](examples/configs/recipe.yaml),
-[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
+The recipe's settings are in [`configs/recipe.yaml`](examples/configs/recipe.yaml):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `recipe.implementation` | string | required | `recipes.beta.reefine.recipe:ReefineRecipe`, whose classes and defaults are in [`recipe.py`](recipe.py) |
+| `recipe.implementation` | string | required | `recipes.beta.reefine.recipe:ReefineRecipe`, the recipe in [`recipe.py`](recipe.py) |
 | `recipe.config.training-mode` | string | `manual` | `manual` runs one job per request. `auto` also runs one job per report, which learns one skill from it. The method reads every report as a failure, so report failures only |
 | `recipe.config.evolution.method.config.trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
-| `recipe.config.evolution.method.config.multimodal` | object | none | The gateway for images, speech, embeddings and decisions: `preset`, `url`, and `api_key` or `api_key_env` ([`multimodal.py`](../../../reef/train/harness_backend/methods/reefine/multimodal.py)) |
 | `recipe.config.evolution.evaluation.tasks` | list of strings | required | The tasks of the evaluation; the example names the health task |
 | `recipe.config.evolution.evaluation.policy` | string | `floor` | With your own `tasks` and a `scorer`, set `compare` to require a better score |
 | `recipe.config.evolution.evaluation.scorer` | string | the health task's | The class that scores a task |
 | `recipe.config.evolution.max_model_calls_per_step` | integer | 0 | The most model calls of one request; the agent makes one per turn. 0 sets no limit |
 | `activation` | object | review of `extension` | By default, a person activates each tree that changes an `extension` file |
-
-`reef.plugins.recipe_host:HarnessEvolutionRecipe` with `evolution.method: reefine` runs the method without the recipe's
-classes and defaults.
 
 Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 [the deployment file](../../../docs/reference/configuration.rst)):
@@ -117,6 +110,10 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 - `harness.agent`: the `timeout_s` (1800 s) of the agent, as
   [`agent_settings`](../../../reef/train/harness_backend/agent/settings.py) reads it. `null` answers in text, as
   [`configs/serve-demo.yaml`](examples/configs/serve-demo.yaml) does.
+- `harness.multimodal`: the gateway for images, speech, embeddings and decisions that the agent's trials reach. The
+  operator sets it once for the deployment, and
+  [the multimodal gateway](../../../docs/reference/configuration-harness.rst#the-multimodal-gateway) describes its
+  keys. The example names OpenRouter with the key of `REEF_MULTIMODAL_API_KEY`.
 - `sandbox.harness-agent.provider`: where the agent runs. Unset, it runs in the host's sandbox where the host has one.
 - `harness.state_dir`: with `sandbox.harness-agent.provider: none`, keep it outside every directory with an `AGENTS.md`
   or `CLAUDE.md` above it, because pi reads them.
@@ -133,7 +130,7 @@ No measured results. The example's [historical runs](examples/README.md#historic
 ```text
 beta/reefine/
   __init__.py          exports ReefineRecipe and AnswerScorer
-  recipe.py            ReefineRecipe: the class of each Reef service, and the defaults of the evolution section
+  recipe.py            ReefineRecipe: the recipe and its defaults
   scorer.py            evaluation: AnswerScorer, the health task's scorer
   seed/                the first tree of a new scenario: one starter skill
   health/              the health task as a Harbor task directory, for terminus
@@ -156,7 +153,6 @@ reefine/
   trial_driver.mjs     the scripted trial runner on the pi SDK
   pi_extension_api.md  the summary of pi's extension API that the agent reads
   harness_facts/       the facts of each adapter other than pi (<adapter>.yaml)
-  multimodal.py        the image, speech, embedding and decision gateway settings
 ```
 
 The method's tests are in

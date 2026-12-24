@@ -1,4 +1,4 @@
-"""Convert extracted TMax tasks into seed tasks: Harbor tasks that reef writes, for ``seed_tasks_path``.
+"""Convert extracted TMax tasks into seed tasks: Harbor tasks that reef writes.
 
 TMax (Ivison et al., 2026) releases TMax-15K as ``tasks.zip`` (``allenai/TMax-15K``). Unzip it yourself, then run::
 
@@ -388,7 +388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """The command: 0 when every task converted, 1 when one was refused."""
     parser = argparse.ArgumentParser(description="Convert extracted TMax tasks into AutoEnvScaling seed tasks.")
     parser.add_argument("--tasks", type=Path, required=True, help="the extracted TMax tasks, one directory each")
-    parser.add_argument("--out", type=Path, required=True, help="the seed directory, for seed_tasks_path")
+    parser.add_argument("--out", type=Path, required=True, help="the seed directory")
     parser.add_argument(
         "--select",
         type=Path,

@@ -1,10 +1,9 @@
 """An activation rule: whether a version that training made serves at once, after its evaluation, or never.
 
 Control asks the scenario's ``ActivationRule`` twice: ``activates`` when a training step publishes a version, and
-``activates_evaluated`` when an evaluation of a version finishes. A rule that names a side in ``sides`` waits for the
-evaluation, so it overrides ``activates_evaluated``: Reef refuses one that does not. The ``activation`` section of a
-recipe file names the rule and its config. A decision that needs no config, or that reads only the scores, can be a
-plain ``Evaluation`` of ``reef.protocol.evaluation.selection``, which a recipe class names.
+``activates_evaluated`` when an evaluation of a version finishes. The scenario setting ``activation`` names a built-in
+rule and its config: ``always``, ``never`` or ``evaluated``. It takes no other class. A recipe round decides about its
+own versions without the rule.
 
 The base classes of this kind: ``ActivationRule``.
 """

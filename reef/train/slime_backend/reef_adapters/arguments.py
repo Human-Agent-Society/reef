@@ -73,6 +73,8 @@ class SlimeArguments(Namespace):
     no_load_rng: bool
     # Megatron's --finetune: the workers load the weights of a checkpoint without its optimizer state.
     finetune: bool = False
+    # Megatron's --moe-router-enable-expert-bias: a training step can change the bias, also if it skips the optimizer.
+    moe_router_enable_expert_bias: bool = False
     ckpt_step: int | None
     reef_executor_backend: str
     reef_train_executor_options: dict[str, object]

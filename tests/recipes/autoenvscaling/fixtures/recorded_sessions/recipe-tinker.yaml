@@ -1,7 +1,7 @@
 # The recipe file of serve-tinker.yaml beside this file: generated tasks, with AutoEnvScaling as task generator. Once
 # Reef serves, mount it on the scenario that trains (REEF_AUTOENVSCALING_SOURCES_PATH and
 # REEF_AUTOENVSCALING_DESIGNER_URL come from the shell):
-#   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/recorded_sessions/recipe-tinker.yaml
+#   reef scenario mount autoenvscaling tests/recipes/autoenvscaling/fixtures/recorded_sessions/recipe-tinker.yaml
 # The model that the scenario serves and Tinker trains a LoRA of.
 model: Qwen/Qwen3.5-9B
 recipe:

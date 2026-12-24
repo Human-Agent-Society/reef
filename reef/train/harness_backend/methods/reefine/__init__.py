@@ -1,9 +1,10 @@
 """Reefine (beta), the built-in harness method ``reefine``: harness refinement from a user's training requests.
 
-A recipe names it as ``evolution.method: reefine`` with its two settings in ``evolution.method.config``:
-``trial_timeout_s``, the limit of each trial, and ``multimodal``, the gateway for images, embeddings, speech and
-decisions. The Reefine recipe (``recipes/beta/reefine``) names it and holds Reefine's control: one job per
-request, the floor evaluation on the health task, and the activation of a tree that changes an extension.
+A recipe names it as ``evolution.method: reefine`` with its one setting in ``evolution.method.config``:
+``trial_timeout_s``, the limit of each trial. The deployment sets the agent and the gateway for images, embeddings,
+speech and decisions (``harness.agent``, ``harness.multimodal``). The Reefine recipe (``recipes/beta/reefine``) names
+it and holds Reefine's control: one job per request, the floor evaluation on the health task, and the activation of a
+tree that changes an extension.
 
 ``algorithm``
     ``ReefineMethod``: a job with a request answers it, a job without one learns one skill from its traces.
@@ -12,6 +13,5 @@ request, the floor evaluation on the health task, and the activation of a tree t
     templates in ``prompts/``, and each adapter's facts are in ``harness_facts/``.
 ``agent``
     The agent answer: a pi session changes the job's ``harness/``, checks and tries the change, and stops.
-    ``agent_gateway`` and ``trial`` serve it, and ``multimodal`` relays the provider calls of the harness and its
-    trials.
+    ``agent_gateway`` and ``trial`` serve it; the gateway relays the provider calls of the harness and its trials.
 """

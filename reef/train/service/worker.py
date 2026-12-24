@@ -220,8 +220,8 @@ class TrainingJobWorker(QueueWorker):
 
         No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
         other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
-        ``lost_runs``. The queue row stays locked while the worker confirms the cancellation and reads the run's
-        resources (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the
+        ``lost_runs``. The queue row stays locked while the worker cancels the run and reads its resources
+        (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the
         resources of a later attempt. The slow writes of the cancellation run before and after that, because the row
         lock can block every other writer of the queue. The resources stay when the item finished and no other known
         run scope finished it: the next job can continue on them. The caller releases the returned resources and then
@@ -235,13 +235,13 @@ class TrainingJobWorker(QueueWorker):
                 return None
             resources: object | None = None
             with (
-                self.component.cancellation(job_id) as cancellation,
+                self.component.cancellation(job_id) as cancel_run,
                 self.queue.locked_item(JOBS_QUEUE, job_id) as current,
             ):
                 # Control can have retried the job, or added it again, since the first look.
                 if self.can_adopt_run(current):
                     return None
-                cancellation.confirm()
+                cancel_run()
                 if current is None or current.state == "failed" or self.has_other_scope(current):
                     resources = self.component.job_resources(job_id)
             self.lost_runs.remove(job_id)
@@ -312,11 +312,11 @@ class TrainingJobWorker(QueueWorker):
                         self.checks.validate(job.scenario, job.component, Path(checkpoint.artifact_path))
                     except (ValueError, ReefError) as exc:
                         with (
-                            self.component.cancellation(job.job_id) as cancellation,
+                            self.component.cancellation(job.job_id) as cancel_run,
                             self.queue.locked_item(JOBS_QUEUE, item.id) as current,
                         ):
                             self.check_job_claim(item, current)
-                            cancellation.confirm()
+                            cancel_run()
                         # A person reads the records of a refused job first.
                         self.store_records(item, job)
                         raise ItemFailedError(

@@ -27,7 +27,8 @@ protocol definitions within Reef.
 - **`config/`**: the deployment configuration: its settings, and reading and resolving the file. It is fixed once `reef serve`
   starts.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes, and the commands that act on a
-  running Reef: `reef scenario mount`, and `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
+  running Reef: `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
+  `reef token create` calls no Reef: it signs a token for a client of one scenario.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
     `service_contracts.py` describes each service and its queues; the services reference is generated from it.
@@ -50,9 +51,8 @@ Manages the scenarios and runs their training in the background.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
   - `operations/`: client data, task, harness and recipe operations.
-  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, and in
-    `rounds/` its runs and the loop that opens and decides their rounds. For a recipe class: the contract, its
-    loading, and the decision interface between control and the recipe.
+  - `recipe/`: the recipes that control runs on a scenario. It keeps the uploaded recipe directories, and in
+    `rounds/` their runs and the loop that opens and decides their rounds.
 
 ### Domain
 

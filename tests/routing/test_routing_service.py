@@ -36,6 +36,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.http.auth import ClientCredential, client_token_for
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedAttempt
@@ -114,6 +115,40 @@ def test_routed_abort_retry_records_each_attempt_without_selecting_again(tmp_pat
                         assert first["router_config_hash"] == second["router_config_hash"] == ROUTER_HASH
                         assert second["prior_attempt_ids"] == [aborted.agent_record_id]
                         assert response.headers["x-reef-agent-record-id"] == succeeded.agent_record_id
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_client_token_creates_no_routed_scenario(tmp_path: Path, stream: bool) -> None:
+    async def run() -> None:
+        received = []
+
+        async def upstream(request: web.Request) -> web.Response:
+            received.append(await request.json())
+            return web.json_response({"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
+            client_headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
+            payload = {"model": "auto", "messages": [{"role": "user", "content": "hi"}]}
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        call = {**payload, "stream": stream}
+                        response = await client.post("/v1/chat/completions", headers=client_headers, json=call)
+                        assert response.status == 404, await response.text()
+                        assert received == [] and dispatcher.scenarios.list() == ()
+                        # The service token creates the scenario, and then the client token calls it.
+                        for headers in (routing_headers(), client_headers):
+                            response = await client.post("/v1/chat/completions", headers=headers, json=payload)
+                            assert response.status == 200, await response.text()
             finally:
                 dispatcher.close()
 
@@ -827,6 +862,7 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
                         handler,
                         decision=decision,
                         scenario_model="student-v1",
+                        create=True,
                     )
                 # Refused before any provider call, record or Scenario.
                 assert received == [] and opened == [] and dispatcher.scenarios.list() == ()
@@ -838,6 +874,7 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
                     handler,
                     decision=decision,
                     scenario_model="student-v1",
+                    create=True,
                 )
                 body = b"".join([chunk async for chunk in stream.chunks])
                 await stream.close()

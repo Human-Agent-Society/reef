@@ -18,7 +18,7 @@ import threading
 import uuid
 from abc import abstractmethod
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -27,7 +27,7 @@ from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.storage.data.job_data import JobDataRef, LocalJobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
-from reef.train.component import JobCancellation, JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
+from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
 
 logger = logging.getLogger(__name__)
 
@@ -67,29 +67,6 @@ def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> Tr
         train_from_artifact_id=submitted.get("train_from_artifact_id"),
         model=submitted.get("model"),
     )
-
-
-class LocalJobCancellation(JobCancellation):
-    """The cancellation of a job of the ``LocalJobComponent`` ``jobs``.
-
-    Values: ``result`` is the complete and synced ``RESULT_FILE`` of the cancelled job under another name, or None
-    for an unknown or ended job, which stays as it is.
-    Purpose: ``confirm`` only gives the file its name, so it is short.
-    """
-
-    def __init__(self, jobs: LocalJobComponent, job_id: str, result: Path | None) -> None:
-        super().__init__(jobs, job_id)
-        self.jobs = jobs
-        self.result = result
-
-    def confirm(self) -> None:
-        if self.result is None:
-            return
-        # The first result stays, also the one of another process that shares the jobs directory.
-        with suppress(FileExistsError):
-            os.link(self.result, self.jobs.job_directory(self.job_id) / RESULT_FILE)
-        if self.job_id in self.jobs.queue:
-            self.jobs.queue.remove(self.job_id)
 
 
 class LocalJobComponent(TrainingComponent):
@@ -263,31 +240,32 @@ class LocalJobComponent(TrainingComponent):
 
         A subclass can override this method and call it: it never calls ``cancellation``, which can call the override.
         """
-        with self.local_cancellation(job_id) as cancellation:
-            cancellation.confirm()
+        with self.local_cancellation(job_id) as cancel_job:
+            cancel_job()
 
     @contextmanager
-    def cancellation(self, job_id: str) -> Iterator[JobCancellation]:
-        """``local_cancellation``, or the default for a subclass that overrides ``cancel``: ``confirm`` then calls the
+    def cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
+        """``local_cancellation``, or the default for a subclass that overrides ``cancel``: the function then calls the
         override, which can do more than end the job."""
         if type(self).cancel is LocalJobComponent.cancel:
             prepared = self.local_cancellation(job_id)
         else:
             prepared = super().cancellation(job_id)
-        with prepared as cancellation:
-            yield cancellation
+        with prepared as cancel_job:
+            yield cancel_job
 
     @contextmanager
-    def local_cancellation(self, job_id: str) -> Iterator[JobCancellation]:
-        """Prepare the result of the cancelled job, which ``confirm`` gives its name. It is durable after the block.
+    def local_cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
+        """Prepare the result of the cancelled job. The function only gives the file its name, which is durable after
+        the block. For an unknown or ended job, the function does nothing.
 
-        The block holds ``jobs_lock``. So ``confirm`` waits for no write of the job thread, which records neither a
+        The block holds ``jobs_lock``. So the function waits for no write of the job thread, which records neither a
         checkpoint nor a result in between.
         """
         directory = self.job_directory(job_id)
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
-                yield LocalJobCancellation(self, job_id, None)
+                yield lambda: None
                 return
             with tempfile.NamedTemporaryFile(
                 "w", encoding="utf-8", dir=directory, prefix=f".{RESULT_FILE}.", suffix=".tmp"
@@ -295,8 +273,16 @@ class LocalJobComponent(TrainingComponent):
                 json.dump({"state": "failed", "metrics": {}, "error": "cancelled"}, result)
                 result.flush()
                 os.fsync(result.fileno())
+
+                def _cancel_job() -> None:
+                    # The first result stays, also the one of another process that shares the jobs directory.
+                    with suppress(FileExistsError):
+                        os.link(result.name, directory / RESULT_FILE)
+                    if job_id in self.queue:
+                        self.queue.remove(job_id)
+
                 try:
-                    yield LocalJobCancellation(self, job_id, Path(result.name))
+                    yield _cancel_job
                 finally:
                     fsync_dir(directory)
 

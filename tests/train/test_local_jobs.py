@@ -22,7 +22,7 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
-from reef.train.component import JobCancellation, JobFailedWithMetricsError, ScenarioRoot
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
 WAIT_SECONDS = 5.0
@@ -253,10 +253,10 @@ def test_a_cancellation_without_its_confirmation_or_after_a_result_changes_nothi
         pass
     assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
 
-    with component.cancellation("a") as cancellation:
+    with component.cancellation("a") as cancel_job:
         # Another process of the same jobs directory ends the job after the cancellation was prepared.
         write_json(directory / RESULT_FILE, {"state": "finished", "metrics": {}})
-        cancellation.confirm()
+        cancel_job()
     assert component.status("a").state == "finished"
     # No prepared result stays in the job's directory.
     assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
@@ -282,10 +282,10 @@ class OwnCancellationComponent(GatedComponent):
         self.calls: list[str] = []
 
     @contextmanager
-    def cancellation(self, job_id: str) -> Iterator[JobCancellation]:
+    def cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
         self.calls.append(job_id)
-        with super().cancellation(job_id) as cancellation:
-            yield cancellation
+        with super().cancellation(job_id) as cancel_job:
+            yield cancel_job
 
 
 class OwnCancelAndCancellationComponent(OwnCancellationComponent, OwnCancelComponent):
@@ -311,8 +311,8 @@ def test_a_cancellation_calls_each_override_of_a_subclass_once(tmp_path, compone
     assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
 
     component.calls.clear()
-    with component.cancellation("a") as cancellation:
-        cancellation.confirm()
+    with component.cancellation("a") as cancel_job:
+        cancel_job()
     assert component.calls == confirmed
     # A direct cancel works too.
     component.cancel("b")

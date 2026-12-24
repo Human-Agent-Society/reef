@@ -96,7 +96,7 @@ below, run the script and commit its output:
 
    * - You changed
      - Run
-   * - A deployment or recipe setting
+   * - A setting of the deployment file
      - ``python .github/scripts/check_settings_reference.py --write``
    * - A service, a work queue or its messages
      - ``python .github/scripts/check_service_reference.py --write``

@@ -70,6 +70,8 @@ The training settings are the ones that the authors gave for this experiment in 
 
 How a run goes:
 
+- The task's containers get a [client token](../../../../docs/user-guide/production.rst#give-a-client-a-token) of the
+  stage's scenario. The service token stays in the stack and in `run.py`.
 - `run.py` starts each stage from the previous stage's HF export. The first stage starts from the base model.
 - The stack uses eight GPUs: four for the actor and four for the serving engines.
 - `stage.py` sends the 32 prompts of each step through Reef, and reports each demonstration as the report's
@@ -106,7 +108,7 @@ harbor/science/       the Science Q&A stage
     judge_server.py   the reef-eval template judge
   tests/grade.py      the verifier that returns the judge's final score
 serve.yaml            the training stack config
-recipe.yaml           the recipe file of the sdft algorithm, which run.py mounts on each stage's scenario
+recipe.yaml           the training settings of each stage, which run.py uses
 docker-compose.yaml   the stack in the reef image on eight GPUs
 run.sh                checks the setup and runs run.py
 results/              the learning curve of the recorded run

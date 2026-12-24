@@ -89,8 +89,7 @@ of the first and the last version with `rollouts_per_task` 5. The recipe's scrip
 
 ## Results
 
-No measured results. The [results of 2026-09-02](https://github.com/Human-Agent-Society/reef/blob/4f14e4653619b491477bdb95900e107a9ed45f0a/recipes/gepa/examples/aime/README.md#the-validation-contract) are of Reef's earlier
-built-in method, whose example replaced pi's system prompt and turned its tools off.
+No measured results.
 
 ## Files
 

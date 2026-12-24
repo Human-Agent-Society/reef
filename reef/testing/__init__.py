@@ -21,8 +21,6 @@ tool: the package lists none.
   writes the scenario's owner and evaluations with it before it runs code that reads them (``ScenarioReads``).
 - ``samples`` — ``scenario_samples``: the samples of a scenario on a data store, as its trainers read them. A test of
   code that writes a scenario's data items checks the result with it.
-
-The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) shows a test that uses it.
 """
 
 from reef.testing.pipeline import OfflineJob, OfflinePipeline

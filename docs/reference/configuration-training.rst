@@ -2,7 +2,8 @@ Slime training options and jobs
 ===============================
 
 Slime reads its settings from two places. The deployment file (``serve.yaml``) sets the GPUs and the layout of the
-workers under ``training.options``. The recipe sets the parameters of each job, with the training hyperparameters. This
+workers under ``training.options``. Each training brings the parameters of its job, with the training hyperparameters:
+the ``src`` script of a recipe passes them to ``reef.train``, and a person sends them with ``POST /reef/train``. This
 page covers both. To choose a training backend, see `Train <../user-guide/production.rst#train>`__.
 
 A minimal example
@@ -22,25 +23,35 @@ names no model: each scenario names the model that it trains.
        actor-num-gpus-per-node: 4
        num-gpus-per-node: 8
 
-The recipe sets the hyperparameters. A recipe file (``recipe.yaml``) has them in
-``recipe.config.job-parameters.options``, here of `SFT
-<../user-guide/recipes/sft.rst>`__, whose page has the whole file:
+The recipe sets the hyperparameters. In the `minimal recipe <../../recipes/minimal/README.md>`__, the ``config`` of
+``recipe.yml`` has the key ``job_parameters``, and ``src/run.py`` passes its value to each training:
 
-.. code:: yaml
+.. code:: python
 
-   model: Qwen/Qwen3-8B
-   recipe:
-     config:
-       job-parameters:
-         options:
-           global-batch-size: 32
-           rollout-batch-size: 32
-           num-rollout: 100000000
-           lr: 1e-5
+   reef.train(key="round-0-job", sets=sets, objective="sft", parameters=reef.config["job_parameters"])
 
-In a recipe directory, ``src`` gives the parameters to each training that it starts. For example, the `minimal
-recipe <../../recipes/minimal/README.md>`__ takes them from ``job_parameters`` of its `config.json
-<../../recipes/minimal/examples/slime/config.json>`__, beside its `deployment file
+A run gives the values with ``--config``. This file (``config.json``) sets Slime's hyperparameters:
+
+.. code:: json
+
+   {
+     "job_parameters": {
+       "options": {
+         "global-batch-size": 32,
+         "rollout-batch-size": 32,
+         "num-rollout": 100000000,
+         "lr": 1e-5,
+         "disable-compute-advantages-and-returns": true
+       }
+     }
+   }
+
+.. code:: bash
+
+   reef recipe run my-scenario recipes/minimal/recipe --model Qwen/Qwen3-8B --config @config.json
+
+``job_parameters`` is a name that the recipe chose: Reef's own recipes that train weights use it. For complete files,
+see the minimal recipe's `config.json <../../recipes/minimal/examples/slime/config.json>`__ and `deployment file
 <../../recipes/minimal/examples/slime/serve.yaml>`__.
 
 Set Slime's options
@@ -50,8 +61,8 @@ Slime's native flags go in two places, without the leading ``--``:
 
 - The training hyperparameters go in the job parameter ``options``. They are the batch sizes and iterations, the
   optimizer and learning rate, the loss and advantage flags, and the rollout sampling flags. The list is
-  ``SLIME_JOB_OPTIONS`` in `parameters.py <../../reef/train/slime_backend/parameters.py>`__. Set them in the recipe, or
-  in ``parameters.options`` of a training request.
+  ``SLIME_JOB_OPTIONS`` in `parameters.py <../../reef/train/slime_backend/parameters.py>`__. Set them in ``options`` of
+  the parameters that the training gets.
 - All other flags go under ``training.options`` of the deployment file. They set the GPUs, the parallelism, the
   memory use, the checkpoints, the model architecture and Slime's rollout engines.
 
@@ -90,8 +101,9 @@ The options that most deployments set:
 The job parameters
 ------------------
 
-These are the parameters of a Slime job. Set them in ``recipe.config.job-parameters`` of a recipe file, or in
-``parameters`` of a `training request <http-api-training.rst#set-the-job-parameters>`__:
+These are the parameters of a Slime job. Pass them in ``parameters`` of `reef.train <recipe-script-api.rst#train>`__, or
+in ``parameters`` of a `training request <http-api-training.rst#set-the-job-parameters>`__. ``reef.train`` also takes
+the objective in its own argument, ``objective``.
 
 .. list-table::
    :header-rows: 1
@@ -104,8 +116,9 @@ These are the parameters of a Slime job. Set them in ``recipe.config.job-paramet
    * - ``objective``
      - string
      - Required
-     - The algorithm that trains: a built-in name, such as ``sft`` or ``slime_dataset``, or a ``package.module:Name``
-       reference.
+     - The algorithm that trains: the name of a built-in algorithm of Slime, such as ``sft`` or ``slime_dataset``. A
+       recipe can name only the objectives that ``permissions.objectives`` of its ``recipe.yml`` lists. A training
+       request can also name the class of an algorithm, as ``package.module:Name``.
    * - ``options``
      - object
      - ``{}``
@@ -113,11 +126,12 @@ These are the parameters of a Slime job. Set them in ``recipe.config.job-paramet
    * - ``algorithm_options``
      - object
      - ``{}``
-     - The options of the algorithm, by name without its prefix.
+     - The options of the algorithm. Each option is the worker flag ``--<loss family>-<name>``. For example, ``sdft``
+       takes ``{"divergence": "forward"}``. Tinker takes no ``algorithm_options``.
    * - ``save_interval``
      - integer
      - Unset
-     - Steps between two saved checkpoints: optimizer steps, or rollout iterations in a task or dataset job. Unset saves
+     - Steps between two saved checkpoints: optimizer steps, or rollout iterations in a task job. Unset saves
        only at the end of the job.
    * - ``scheduling``
      - object
@@ -135,17 +149,30 @@ These are the parameters of a Slime job. Set them in ``recipe.config.job-paramet
    * - ``load_optimizer_state``
      - boolean
      - Unset
-     - ``true`` needs a start checkpoint that holds the optimizer state, and ``false`` starts Adam again. Unset keeps the
-       live state when the job continues on the same workers. New workers load the state when the checkpoint holds it.
-       With a weights-only checkpoint, they start Adam again.
+     - ``true`` needs a start checkpoint that holds the optimizer state, and ``false`` starts Adam again. Unset loads the
+       state when the checkpoint holds it.
    * - ``harbor``
      - object
      - Unset
      - Runs the tasks of a task job. Required there (`Task jobs on Slime`_).
-   * - ``dataset``
-     - object
-     - Unset
-     - The prompts of a dataset job (`Dataset jobs on Slime`_).
+
+A flag that both ``algorithm_options`` and ``training.options`` set fails the job's check. Keep it in
+``algorithm_options``.
+
+What a job of trajectories trains
+---------------------------------
+
+A trajectory set gives a job whole conversations. In each conversation, the turns of the agent train, and the other
+turns are context. These turns of the agent do not train:
+
+- A turn with ``is_copied_context: true``.
+- A turn whose model call ended abnormally. ``metrics.extra.finish_reason`` is then a truncation (``length``,
+  ``max_tokens``, ``max_output_tokens`` or ``model_context_window_exceeded``), ``abort``, ``content_filter``,
+  ``refusal``, ``error``, ``failed`` or ``cancelled``. A turn without a finish reason trains.
+
+A trajectory that cannot train is skipped with a warning. A turn can hold an image when the training backend trains on
+images (`Upload trajectories <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__). Serve and
+train with one chat template, thinking mode included.
 
 How the jobs run
 ----------------
@@ -153,9 +180,9 @@ How the jobs run
 The model
 ~~~~~~~~~
 
-- Each scenario trains the model that it names (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Its
-  jobs load the model's Hugging Face config, tokenizer and weights as ``hf-checkpoint``. ``training.options`` cannot set
-  ``hf-checkpoint``.
+- Each scenario trains the model that it names (`The model of a scenario
+  <http-api-scenarios.rst#the-model-of-a-scenario>`__). Its jobs load the model's Hugging Face config, tokenizer and
+  weights as ``hf-checkpoint``. ``training.options`` cannot set ``hf-checkpoint``.
 - Reef derives the architecture flags that ``training.options`` leaves out from the model's config. It knows the layout
   of Llama, Mistral, Qwen2 and Qwen3 models, dense and MoE.
 - The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
@@ -167,9 +194,8 @@ The model
 Turns and checkpoints
 ~~~~~~~~~~~~~~~~~~~~~
 
-- The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
-  dataset job of another scenario stops the rollout engines of the scenario before it. Slime may keep the training
-  GPUs allocated between jobs.
+- The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task
+  job of another scenario stops the rollout engines of the scenario before it.
 - ``save``, ``save-hf`` and ``critic-save`` name the deployment's save root. Each scenario trains in a save root of
   its own under ``reef-scenarios/`` there, with the same layout, so its checkpoint retention keeps its own rollouts.
   A ``load`` in the save root moves with it; a ``load`` elsewhere, such as converted starting weights, stays.
@@ -193,7 +219,7 @@ Checks that fail a job
    CPU copy of their buffers. Their optimizer step can then write zeros into the weights with expandable segments,
    so Reef refuses expandable segments: ``expandable_segments:True`` in ``PYTORCH_CUDA_ALLOC_CONF`` or
    ``PYTORCH_ALLOC_CONF``, or ``SLIME_ENABLE_EXPANDABLE_SEGMENTS=1``. This check permits ``use-critic`` alone, but
-   task and dataset jobs refuse it (`Engines and estimator <#engines-and-estimator>`__).
+   task jobs refuse it (`Engines and estimator <#engines-and-estimator>`__).
 
 Train without an inference engine
 ---------------------------------
@@ -203,16 +229,17 @@ deployment file.
 
 - Upload trajectories with the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__,
   or import records with ``POST /reef/records``.
-- Name the starting weights with the recipe file's ``model``. The trainer uses the GPUs of
-  ``training.options.actor-*``.
-- Leave out the inference engine settings, the ``teacher`` section and the ``generator`` section.
-- Mount no composite recipe on the scenarios.
+- Name the starting weights with the model of the scenario: ``--model`` of ``reef recipe run``, or ``model`` of
+  ``POST /reef/scenarios``. The trainer uses the GPUs of ``training.options.actor-*``.
+- Leave out the inference engine settings and the ``teacher`` section.
 - Inference routes return 404.
 
 Task jobs on Slime
 ------------------
 
-A task job runs Harbor tasks on Slime's rollout engines and trains on the verifier rewards. Start the rollout
+A task job runs Harbor tasks on Slime's rollout engines and trains on the verifier rewards. The tasks are the ``train``
+tasks of a benchmark that the scenario uses. A recipe can make tasks with ``register_tasks`` and train on them, as the
+`continual environments recipe <../../recipes/beta/continual_envs/README.md>`__ does. Start the rollout
 engines in the deployment file (``serve.yaml``):
 
 .. code:: yaml
@@ -223,37 +250,34 @@ engines in the deployment file (``serve.yaml``):
        colocate: true
        rollout-num-gpus-per-engine: 1
 
-Set the job parameters in the recipe file (``recipe.yaml``), here of a
-`generated-task recipe <../user-guide/recipes/generated-tasks.rst>`__:
+Give the training its tasks and the objective ``slime_dataset``, in ``src`` of the recipe:
 
-.. code:: yaml
+.. code:: python
 
-   recipe:
-     implementation: reef.plugins.samples:WeightTrainingRecipe
-     report: reef.plugins.samples:ScoredRolloutReport
-     config:
-       job-parameters:
-         objective: slime_dataset
-         save_interval: 10
-         harbor:
-           sandbox: modal
-           concurrency: 8
-         options:
-           advantage-estimator: grpo
-           loss-type: policy_loss
-           num-rollout: 100000000
-           rollout-batch-size: 4
-           n-samples-per-prompt: 4
-           global-batch-size: 16
-           rollout-max-response-len: 2048
-   pipeline:
-     samples:
-       module: reef.plugins.samples:GeneratedTaskSamples
-     jobs:
-       module: reef.plugins.samples:GeneratedTaskJobData
+   # "tasks/fix-parser" is the directory of one Harbor task.
+   tasks = reef.register_tasks(key="tasks-0", directories=["tasks/fix-parser"], split="train")
+   reef.train(key="job-0", sets=[tasks], objective="slime_dataset", parameters=reef.config["job_parameters"])
 
-Name the built-in algorithm ``slime_dataset`` as the ``objective``. It accepts task and dataset jobs. Set the
-optimizer and learning-rate flags in ``options``.
+Set the parameters in the recipe's ``config``, here in a file for ``--config`` (``config.json``):
+
+.. code:: json
+
+   {
+     "job_parameters": {
+       "save_interval": 10,
+       "harbor": {"sandbox": "modal", "concurrency": 8},
+       "options": {
+         "advantage-estimator": "grpo",
+         "num-rollout": 100000000,
+         "rollout-batch-size": 4,
+         "n-samples-per-prompt": 4,
+         "global-batch-size": 16,
+         "rollout-max-response-len": 2048
+       }
+     }
+   }
+
+Set the optimizer and learning-rate flags in ``options`` too.
 
 ``harbor`` has these keys. Each one is optional:
 
@@ -275,7 +299,7 @@ optimizer and learning-rate flags in ``options``.
      - The rollouts that run at once.
    * - ``agent``
      - object
-     - Terminus
+     - Terminus 2
      - A Harbor agent config, with the placeholders ``{model}``, ``{base_url}`` and ``{api_key}``.
    * - ``agent_host``
      - string
@@ -290,7 +314,15 @@ optimizer and learning-rate flags in ``options``.
      - ``8``
      - The most tokens at the end of a prompt that the next prompt may drop, while the response after them still trains.
 
-``step_deadline_seconds`` is a key of Tinker's ``rollout`` only. Slime's ``harbor`` refuses it.
+**On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys and
+these:
+
+- ``rollouts_per_task``, at least 2, in place of Slime's option ``n-samples-per-prompt``. It is required.
+- ``max_failed_fraction``, between 0 and 1: the job fails before it trains when a larger share of its rollouts failed.
+- ``step_deadline_seconds``. Slime's ``harbor`` refuses it.
+
+The objective is then an algorithm of Tinker, such as ``group_mean_baseline``. Tinker trains a task only when at least
+two of its rollouts give a training sample.
 
 A task job refuses these settings, because Reef supplies the tasks, the rollouts and the scores:
 
@@ -304,7 +336,7 @@ Engines and estimator
 
 - Set ``rollout-num-gpus`` for separate rollout GPUs, or ``colocate`` to share the training GPUs. LoRA actors cannot
   use rollout engines.
-- Task and dataset jobs need an estimator without a critic, such as ``grpo``. They refuse
+- Task jobs need an estimator without a critic, such as ``grpo``. They refuse
   ``advantage-estimator: ppo`` and ``use-critic``.
 - An estimator that compares the samples of a prompt needs ``n-samples-per-prompt`` of at least 2 in a task job:
   ``grpo``, ``gspo``, ``cispo`` and ``reinforce_plus_plus_baseline``. With ``disable-rewards-normalization``, one
@@ -348,6 +380,8 @@ Scores and excluded rollouts
   status. Reef checks the agent's requests that declared tools. When the trial reports an error, Reef also checks
   its final request.
 - Verifier timeouts are unscored by default. Set ``harbor.verifier_timeout_reward`` to a number to score them.
+- The job metrics ``failed_rollouts`` and ``scored_share`` give the count of the rollouts that failed and the share
+  that has a score.
 - ``rollout/raw_reward`` and ``best_reward`` checkpoint retention use the mean of the iteration's verifier scores.
   A scored zero counts in this mean. An unscored trial contributes no score.
 - Score centering records the top ``score-centering-top-k`` log probabilities of each sampled token.
@@ -360,48 +394,3 @@ Hosts and credentials
 - Set ``harbor.agent_host`` for sandboxed agents.
 - The actor inherits from the training service the E2B credentials, API and sandbox URLs and domain, and the Modal
   credentials.
-
-Dataset jobs on Slime
----------------------
-
-A dataset job trains on a Slime prompt dataset, on request. Mount a recipe file (``recipe.yaml``) whose jobs class
-is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no samples:
-
-.. code:: yaml
-
-   recipe:
-     implementation: reef.plugins.samples:WeightTrainingRecipe
-     config:
-       training-mode: manual
-       job-parameters:
-         objective: slime_dataset
-         options:
-           advantage-estimator: grpo
-           num-rollout: 100000000
-           rollout-batch-size: 32
-           n-samples-per-prompt: 8
-           global-batch-size: 256
-   pipeline:
-     jobs:
-       module: reef.plugins.samples:DatasetJobData
-
-``DatasetJobData`` implements only ``manual``, so the recipe sets ``training-mode: manual``. Reef refuses the
-recipe with ``auto``.
-
-Send ``POST /reef/train`` with the dataset:
-
-.. code:: json
-
-   {"text": "GRPO on the prompts", "session": "s", "artifact_id": "artifact-1",
-    "parameters": {"dataset": {"path": "/data/prompts.jsonl", "epochs": 1}, "save_interval": 10}}
-
-- Use an absolute ``dataset.path`` on the Ray cluster. Reef sets ``data-source-path`` from the request.
-- Set Slime's dataset and reward plugin options under ``training.options`` in the deployment file. Set the batch
-  sizes and the estimator in the job's ``options``.
-- Each epoch budgets one rollout per ``rollout-batch-size`` usable prompts. Reef counts the prompts after Slime
-  applies its length limit. Choose a batch size that divides that count.
-- An incompatible dataset fails before generation. Oversampling and rollout filters can change which prompts train.
-- ``save_interval`` counts rollout iterations. Omit it to save only at the end of the job.
-- Startup cannot check a custom ``rollout-function-path``, because it can return any number of samples. When Slime
-  drops samples of such a rollout after the last full optimizer step, the worker logs the planned and converted
-  sample counts.

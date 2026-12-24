@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 from argparse import Namespace
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -476,9 +477,9 @@ def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_
 
     # The replica writes nothing, also after a rollout whose steps were all skipped.
     files = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
-    replica.record_skipped_rollout()
+    replica.record_skipped_rollout(restarted_actor(2))
     assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == files
-    writer.record_skipped_rollout()
+    writer.record_skipped_rollout(restarted_actor(2))
     assert json.loads(metadata_path(path).read_text())["held_rollouts"] == [2, 3]
 
 
@@ -548,7 +549,7 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
         # Every step of the rollout is skipped, so its checkpoint will hold the same weights. The record does not write
         # the weights of the copy again.
         weights_file = path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()
-        copy.record_skipped_rollout()
+        copy.record_skipped_rollout(actor)
         assert (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()) == weights_file
         assert sorted(file.name for file in path.parent.iterdir()) == ["rank-0.pt", "rank-0.pt.meta.json"]
         # The next job starts from the checkpoint before the rollout if the save fails, if the job is cancelled, or if
@@ -582,7 +583,7 @@ def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
     teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options))
     copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
     assert teacher_weight(copy, actor) == 1.5
-    copy.record_skipped_rollout()
+    copy.record_skipped_rollout(actor)
 
     # The save fails. The job trains rollout 1 again from rollout 0, and no step is skipped this time.
     retry = restarted_actor(0, **options)
@@ -608,7 +609,7 @@ def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None
     for rollout_id in range(1, last_rollout + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout()
+        copy.record_skipped_rollout(actor)
 
 
 @pytest.mark.unit
@@ -638,7 +639,7 @@ def test_a_retry_replaces_the_rollouts_whose_numbers_it_trains_again(
     for rollout_id in range(1, skipped_retries + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout()
+        copy.record_skipped_rollout(actor)
     trained_rollout = skipped_retries + 1
     actor.training_rollout_id = trained_rollout
     assert teacher_weight(copy, actor) == 1.5
@@ -683,18 +684,126 @@ def test_skipped_rollouts_leave_every_bit_of_the_copy(tmp_path, update_rate: flo
     expected = copy.weights["w"].clone()
 
     for rollout_id in range(2, 12):
-        copy.record_skipped_rollout()
+        copy.record_skipped_rollout(actor)
         actor.training_rollout_id = rollout_id
         teacher_weight(copy, actor)
     assert torch.equal(copy.weights["w"], expected)
 
     # A new worker has the same copy.
-    copy.record_skipped_rollout()
+    copy.record_skipped_rollout(actor)
     new_copy = worker.KeptCopy(update_rate, path)
     new_actor = JobActor(weight=0.0, trained_samples=8, loaded_rollout=11, trains_rollout=12)
     new_actor.model["w"].copy_(actor.model["w"])
     teacher_weight(new_copy, new_actor)
     assert torch.equal(new_copy.weights["w"], expected)
+
+
+#: The expert bias of a router, as Slime's backups name it.
+EXPERT_BIAS = "module.module.decoder.layers.0.mlp.router.expert_bias"
+
+
+def teacher_weight_and_bias(copy: worker.KeptCopy, actor: FakeActor) -> tuple[float, float]:
+    """The weight and the expert bias that a pass on the self-teacher runs on."""
+    copy.switch_in(actor)
+    values = float(actor.model["w"][0]), float(actor.model[EXPERT_BIAS][0])
+    copy.switch_out(actor)
+    return values
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
+@pytest.mark.parametrize(
+    ("biases", "expected"),
+    [
+        ((0.0, 0.0), [(1.5, 0.0), (1.5, 0.0)]),
+        ((2.0, 2.0), [(1.75, 1.0), (1.75, 1.0)]),
+        ((0.0, 2.0), [(1.5, 0.0), (1.75, 1.0)]),
+        ((2.0, 4.0), [(1.75, 1.0), (1.875, 2.5)]),
+    ],
+)
+def test_a_skipped_rollout_moves_the_copy_only_if_it_changed_an_expert_bias(
+    tmp_path, monkeypatch, options: dict[str, Any], biases: tuple[float, float], expected: list[tuple[float, float]]
+) -> None:
+    """Rollout 0 trains the weight from 1.0 to 2.0. Every optimizer step of the rollouts 1 and 2 is skipped, and
+    ``biases`` is the expert bias after each. ``expected`` is the self-teacher in the pass after each."""
+    live, saved_biases = tmp_path / "live", (0.0, *biases)
+
+    def new_copy(root: Path) -> worker.KeptCopy:
+        fresh_worker(monkeypatch)
+        args = Namespace(save=str(root / "megatron"), moe_router_enable_expert_bias=True)
+        return worker.process_self_teacher(args, OpsdSettings(teacher_update_rate=0.5, top_k=2))
+
+    def new_worker_pass(loaded_rollout: int) -> tuple[float, float]:
+        """The first pass of a new worker that loaded the checkpoint of ``loaded_rollout``. The live files stay."""
+        new_actor = restarted_actor(loaded_rollout, skipped_rollouts=loaded_rollout, **options)
+        new_actor.model[EXPERT_BIAS] = torch.tensor([saved_biases[loaded_rollout]])
+        root = shutil.copytree(live, tmp_path / "read")
+        values = teacher_weight_and_bias(new_copy(root), new_actor)
+        shutil.rmtree(root)
+        return values
+
+    copy, actor = new_copy(live), JobActor(weight=1.0, trained_samples=0, **options)
+    actor.model[EXPERT_BIAS] = torch.tensor([0.0])
+    passes = [teacher_weight_and_bias(copy, actor)]
+    actor.model["w"].fill_(2.0)
+    actor.opt_param_scheduler.num_steps = 8
+    for rollout_id in (1, 2):
+        actor.training_rollout_id = rollout_id
+        passes.append(teacher_weight_and_bias(copy, actor))
+        actor.model[EXPERT_BIAS].fill_(saved_biases[rollout_id])
+        # Slime does this at the end of each rollout.
+        actor.weights_backuper.backup(worker.ACTOR_TAG)
+        copy.record_skipped_rollout(actor)
+        # A new worker goes on as the live one does. If the training service refused the new checkpoint, it trains the
+        # rollout again with the same copy.
+        assert new_worker_pass(rollout_id) == expected[rollout_id - 1]
+        assert new_worker_pass(rollout_id - 1) == passes[rollout_id]
+    # The checkpoint of rollout 0 has the weights that the copy last moved toward only if rollout 1 kept them.
+    # Otherwise, the copy starts again.
+    assert new_worker_pass(0) == ((1.5, 0.0) if biases[0] == 0.0 else (2.0, 0.0))
+    actor.training_rollout_id = 3
+    passes.append(teacher_weight_and_bias(copy, actor))
+    assert passes == [(1.0, 0.0), (1.5, 0.0), *expected]
+
+
+def pipeline_stage(rank: int, root: str) -> None:
+    """One of two pipeline stages, of which only the first has a router. The skipped rollout 1 changes its expert bias,
+    and the skipped rollout 2 does not. Both stages must decide the same."""
+    rendezvous, limit = f"file://{root}/ranks", timedelta(seconds=60)
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=limit)
+    slime_groups = ModuleType("slime.utils.distributed_utils")
+    slime_groups.get_gloo_group = lambda: torch.distributed.group.WORLD  # type: ignore[attr-defined]
+    sys.modules[slime_groups.__name__] = slime_groups
+    biases = {EXPERT_BIAS: torch.tensor([0.0])} if rank == 0 else {}
+    path = Path(root) / f"rank-{rank}.pt"
+    try:
+        copy, actor = worker.KeptCopy(0.5, path, has_expert_bias=True), JobActor(weight=1.0, trained_samples=0)
+        actor.model.update(biases)
+        weights = [teacher_weight(copy, actor)]
+        actor.model["w"].fill_(2.0)
+        actor.opt_param_scheduler.num_steps = 8
+        for rollout_id in (1, 2):
+            actor.training_rollout_id = rollout_id
+            weights.append(teacher_weight(copy, actor))
+            for bias in biases.values():
+                bias.fill_(2.0)
+            actor.weights_backuper.backup(worker.ACTOR_TAG)
+            copy.record_skipped_rollout(actor)
+            # A new worker reads the same decision from its own file, without the other stage.
+            new_actor = restarted_actor(rollout_id, skipped_rollouts=rollout_id)
+            new_actor.model.update({name: bias.clone() for name, bias in biases.items()})
+            new_copy = worker.KeptCopy(0.5, path, writes_kept=False, has_expert_bias=True)
+            assert teacher_weight(new_copy, new_actor) == 1.75
+        actor.training_rollout_id = 3
+        weights.append(teacher_weight(copy, actor))
+        assert weights == [1.0, 1.5, 1.75, 1.75]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_all_pipeline_stages_move_the_copy_when_one_changed_its_expert_bias(tmp_path) -> None:
+    torch.multiprocessing.spawn(pipeline_stage, args=(str(tmp_path),), nprocs=2, join=True)
 
 
 @pytest.mark.unit

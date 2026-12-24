@@ -167,7 +167,8 @@ class KeptCopy(TeacherWeights):
     """The self-teacher: a copy of the weights that moves toward the policy, kept from one job to the next.
 
     Values: ``update_rate`` is a number in [0, 1); ``path`` is the file of the kept copy, or None to keep it in
-    the worker's memory only; ``writes_kept`` controls whether this rank writes the shared shard file.
+    the worker's memory only; ``writes_kept`` controls whether this rank writes the shared shard file;
+    ``has_expert_bias`` is whether the model balances its experts with a bias (``--moe-router-enable-expert-bias``).
     ``weights_persisted`` tracks whether ``weights`` have been written to ``path``; ``backup_dirty`` tracks whether
     ``weights`` differ from the actor's ``TEACHER_TAG`` backup.
     Purpose: ``opsd_actor_pre_train`` switches it in for the pass over the hinted samples (or calls ``advance``
@@ -187,18 +188,26 @@ class KeptCopy(TeacherWeights):
 
     When every optimizer step of ``trained_rollout`` was skipped, its checkpoint has the weights of ``held_rollouts``
     too, and the metadata then names it there (``record_skipped_rollout``). The next worker can load any of these
-    checkpoints, because the training service can still refuse the new one.
+    checkpoints, because the training service can still refuse the new one. With ``has_expert_bias`` such a rollout can
+    still change the weights: Megatron updates the bias before it skips the step. If a bias changed on any rank, the
+    rollout counts as trained: the metadata does not name it in ``held_rollouts``, and the copy moves.
     """
 
-    def __init__(self, update_rate: float, path: Path | None, *, writes_kept: bool = True) -> None:
+    def __init__(
+        self, update_rate: float, path: Path | None, *, writes_kept: bool = True, has_expert_bias: bool = False
+    ) -> None:
         if not 0 <= update_rate < 1:
             raise ValueError(f"the kept copy needs an update rate in [0, 1), got {update_rate}")
         self.update_rate = update_rate
         self.path = path
         self.writes_kept = writes_kept
+        self.has_expert_bias = has_expert_bias
         self.weights: dict[str, torch.Tensor] = {}
+        #: With ``has_expert_bias``, a copy of this rank's expert biases at this worker's last pass, by weight name.
+        #: Empty on a rank without a router.
+        self.expert_biases: dict[str, torch.Tensor] = {}
         #: This worker's count of trained samples for the weights that the copy last moved toward. None: the copy did
-        #: not move toward the weights that the worker loaded.
+        #: not move toward the weights that the worker loaded, or that a rollout without an optimizer step changed.
         self.moved_at: int | None = None
         #: The rollouts whose checkpoints have the model's weights at this worker's last pass, None for the startup
         #: weights. The last one is the rollout that this worker loaded, or saved before that pass.
@@ -250,9 +259,14 @@ class KeptCopy(TeacherWeights):
             held_rollouts = kept_held_rollouts(kept, loaded_rollout, trained_samples)
             goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
             runs_again = loaded_rollout in held_rollouts
-            if goes_on and not (args.no_load_optim or args.finetune) and kept["moved_at"] == trained_samples:
+            if (
+                goes_on
+                and not (args.no_load_optim or args.finetune or self.has_expert_bias)
+                and kept["moved_at"] == trained_samples
+            ):
                 # An earlier version does not record that every step of the rollout was skipped. The count, which the
-                # optimizer state restored, is then still the one of the writer's pass.
+                # optimizer state restored, is then still the one of the writer's pass. With an expert bias, the same
+                # count does not prove the same weights, so only ``held_rollouts`` does.
                 runs_again = True
             if not goes_on and not runs_again:
                 logger.warning(
@@ -316,11 +330,29 @@ class KeptCopy(TeacherWeights):
             partial_meta.write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(partial_meta, meta_file)
 
-    def record_skipped_rollout(self) -> None:
-        """Name ``trained_rollout`` in the metadata as one of the rollouts whose checkpoints have the model's weights.
+    def expert_bias_changed(self, actor: Any) -> bool:
+        """Whether an expert bias changed on any rank since the last pass, by the backup that ``actor`` made since."""
+        biases = actor.weights_backuper.get(ACTOR_TAG)
+        changed = any(not torch.equal(bias, biases[name]) for name, bias in self.expert_biases.items())
+        if torch.distributed.is_initialized():
+            # A pipeline stage without a router, or with an unchanged one, must move its part of the copy too. All
+            # ranks get here together: they have the same arguments, and they skip the same optimizer steps.
+            from slime.utils.distributed_utils import get_gloo_group
+
+            on_any_rank = torch.tensor(int(changed), device="cpu")
+            torch.distributed.all_reduce(on_any_rank, op=torch.distributed.ReduceOp.MAX, group=get_gloo_group())
+            changed = bool(on_any_rank.item())
+        return changed
+
+    def record_skipped_rollout(self, actor: Any) -> None:
+        """Name ``trained_rollout`` in the metadata as one of the rollouts whose checkpoints have the model's weights,
+        unless the rollout changed an expert bias.
 
         The weights file stays as it is: the copy already moved toward these weights.
         """
+        if self.has_expert_bias and self.expert_bias_changed(actor):
+            self.moved_at = None
+            return
         self.write_kept(weights_changed=False, held_rollouts=[*self.held_rollouts, self.trained_rollout])
 
     def advance(self, actor: Any) -> bool:
@@ -341,6 +373,10 @@ class KeptCopy(TeacherWeights):
                 self.weights_persisted = False
                 self.backup_dirty = True
         backuper.backup(ACTOR_TAG)
+        if self.has_expert_bias:
+            self.expert_biases = {
+                name: tensor.clone() for name, tensor in backuper.get(ACTOR_TAG).items() if "expert_bias" in name
+            }
         has_new_weights = self.moved_at != trained_samples
         if self.trained_rollout is not None:
             # The model holds the rollout that this worker trained and saved last. A new worker that runs the present
@@ -410,7 +446,12 @@ def process_self_teacher(args: Namespace, settings: DistillAlgorithmSettings) ->
         else:
             _, writes_kept = kept_copy_shard_identity()
             PROCESS_SELF_TEACHERS.append(
-                KeptCopy(settings.teacher_update_rate, kept_copy_path(args), writes_kept=writes_kept)
+                KeptCopy(
+                    settings.teacher_update_rate,
+                    kept_copy_path(args),
+                    writes_kept=writes_kept,
+                    has_expert_bias=args.moe_router_enable_expert_bias,
+                )
             )
     return PROCESS_SELF_TEACHERS[0]
 

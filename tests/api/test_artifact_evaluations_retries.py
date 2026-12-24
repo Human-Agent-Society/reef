@@ -146,6 +146,58 @@ def test_a_retry_runs_the_failed_rollouts_and_a_resume_runs_the_cancelled_and_un
     asyncio.run(run())
 
 
+def test_http_retry_accepts_expected_attempts_and_rejects_invalid_values(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    )
+    queue = dispatcher.coordination.work_queue
+
+    async def run() -> None:
+        server = TestServer(create_app(dispatcher, tokens=TOKEN))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
+            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
+            evaluation_id = accepted["evaluation_id"]
+            route = f"/reef/scenarios/s/evaluations/{evaluation_id}"
+            selected = await taken(queue)
+            peer = await taken(queue)
+            queue.fail(EVALUATIONS_QUEUE, selected.id, "w", "provider unavailable", retryable=False)
+            queue.fail(EVALUATIONS_QUEUE, peer.id, "w", "provider unavailable", retryable=False)
+            await finished(client, evaluation_id)
+            before = queue.items(EVALUATIONS_QUEUE, scenario="s")
+
+            for invalid in ({}, {selected.id: -1}, {selected.id: True}, [selected.id], "not-a-dict", 1):
+                refused = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": invalid})
+                assert refused.status == 400, invalid
+                error = await refused.json()
+                assert error["error"]["code"] == "invalid_request"
+                assert error["error"]["retryable"] is False
+                assert error["request_id"]
+            assert queue.items(EVALUATIONS_QUEUE, scenario="s") == before
+
+            expected = {selected.id: selected.attempt_count}
+            retried = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
+            assert retried.status == 202, await retried.text()
+            assert (await retried.json())["state"] == "running"
+            unchanged_peer = queue.read(EVALUATIONS_QUEUE, peer.id)
+            assert unchanged_peer is not None
+            assert (unchanged_peer.state, unchanged_peer.attempt_count) == ("failed", 1)
+
+            replacement = await taken(queue)
+            assert (replacement.id, replacement.attempt_count) == (selected.id, 2)
+            queue.fail(EVALUATIONS_QUEUE, replacement.id, "w", "failed again", retryable=False)
+            settled_evaluation = await finished(client, evaluation_id)
+            settled = queue.items(EVALUATIONS_QUEUE, scenario="s")
+
+            replayed = await client.post(f"{route}/retry", headers=AUTH, json={"expected_attempts": expected})
+            assert replayed.status == 202, await replayed.text()
+            assert (await replayed.json())["state"] == settled_evaluation["state"]
+            assert queue.items(EVALUATIONS_QUEUE, scenario="s") == settled
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("limit", [3, None])
 def test_a_resume_can_change_max_concurrent_rollouts(dispatcher_stack, tmp_path: Path, limit: int | None) -> None:
     dispatcher = dispatcher_stack.enter_context(

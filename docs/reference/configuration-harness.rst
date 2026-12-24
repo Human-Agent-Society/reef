@@ -2,15 +2,17 @@ The harness section
 ===================
 
 The ``harness`` section of the deployment file (``serve.yaml``) names the harness that every scenario of the deployment
-evolves, and the models and the coding agent that evolve it. With it, the deployment has a harness component. Without
-it, no recipe of the deployment can change a harness.
+has. With it, the deployment has a harness component. Without it, no recipe of the deployment can change a harness.
 
-The recipe says how the harness evolves:
+A harness changes in one of two ways:
 
-- In a recipe directory with ``target: harness``, the scripts decide it (`The recipe directory
-  <../user-guide/recipes/recipe-directory.rst>`__).
-- In a recipe file, the method, the seed tree, and the job and evaluation limits do (`Harness evolution
-  <../user-guide/recipes/recipe-file.rst#harness-evolution>`__).
+- **By a recipe.** The scripts of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ whose
+  ``target`` is ``harness`` edit the harness and choose the version that serves. They call the served model, and the models of
+  ``inference.models`` (`Name models outside Reef <configuration-inference.rst#name-models-outside-reef>`__).
+- **By a method.** A **method** is a harness training algorithm, such as the built-in ``reefine``. A training names it
+  in its ``objective``: a person's `training request <http-api-training.rst#set-the-job-parameters>`__, or
+  ``reef.train`` in a recipe. Its job runs in the training service, with the models, the coding agent and the sandbox of
+  this page.
 
 A minimal example
 -----------------
@@ -68,21 +70,18 @@ The keys
      - object
      - Unset
      - The coding agent of a method (`The coding agent`_).
+   * - ``harness.multimodal``
+     - object
+     - Unset
+     - The gateway for images, embeddings, speech and decisions (`The multimodal gateway`_).
    * - ``harness.inference-url``
      - string
      - Unset
      - The URL at which clients reach the inference service. Set it when that service has an address of its own.
-   * - ``sandbox.harness-runs``
-     - object
-     - ``{}``
-     - Where the runs of a harness recipe run (`The sandboxes`_).
    * - ``sandbox.harness-agent``
      - object
      - Unset
-     - Where the coding agent runs (`The sandboxes`_).
-
-A **method** is a harness training algorithm. Its jobs run in the training service, with the models, the agent and the
-sandboxes of this page.
+     - Where the coding agent runs (`The sandbox of the agent`_).
 
 The models
 ----------
@@ -176,44 +175,86 @@ check. Its keys:
      - ``1800``
      - The time limit of the agent in seconds.
 
-The sandboxes
--------------
+The multimodal gateway
+----------------------
 
-``sandbox.harness-runs`` and ``sandbox.harness-agent`` each name a ``provider``, with its options beside it:
+Set ``harness.multimodal`` once for the deployment to let a method's agent try changes that use images, embeddings,
+speech or decisions. The ``reefine`` method uses it on requests that its coding agent answers. The agent and its
+trials call the gateway through Reef and hold no key. Its keys:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 15 20 45
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``preset``
+     - string
+     - ``openrouter``
+     - The kind of gateway: ``openrouter``, or ``openai-compatible`` for OrcaRouter, LiteLLM and others.
+       ``openai-compatible`` serves no decisions.
+   * - ``url``
+     - string
+     - The preset's address
+     - The gateway's HTTP or HTTPS address, without ``/v1``. ``openai-compatible`` requires it.
+   * - ``api-key``
+     - string
+     - Unset
+     - The key itself. Reef uses it before ``api-key-env``. An empty value is no key.
+   * - ``api-key-env``
+     - string
+     - Unset
+     - The environment variable that holds the key. Use it to keep the key out of the file.
+
+.. code:: yaml
+
+   harness:
+     agent: {}
+     multimodal:
+       preset: openai-compatible
+       url: https://gateway.example.com
+       api-key-env: MULTIMODAL_API_KEY
+
+Without a key, Reef uses the key of the served model when that model is at the same address. Without either key, and
+without the section, the multimodal routes answer ``501`` to the agent.
+
+``reef serve`` refuses an unknown key, preset or unusable ``url`` before it starts a process. The training service
+reads the variable of ``api-key-env`` when it starts, and stops with an error when it needs the variable and the
+variable has no value. In a deployment with separate services, only the training service needs the variable.
+
+The sandbox of the agent
+------------------------
+
+``sandbox.harness-agent`` names the ``provider`` of the sandbox in which a method's coding agent runs, with the
+provider's options beside it:
 
 .. code:: yaml
 
    sandbox:
-     harness-runs:          # the runs of a harness recipe
-       provider: host
-       egress_hosts: [api.e2b.dev]
-     harness-agent:         # the coding agent of a method (harness.agent)
+     harness-agent:
        provider: host
 
 .. list-table::
    :header-rows: 1
-   :widths: 25 40 35
+   :widths: 30 40 30
 
    * - ``provider``
-     - Where the program runs
+     - Where the agent runs
      - Options
    * - ``none``
-     - On the Reef host, without isolation. The default of ``harness-runs``.
+     - On the Reef host, without isolation.
      - None
    * - ``host``
      - In the host's sandbox: bubblewrap on Linux, Seatbelt on macOS.
-     - ``harness-runs``: ``egress_hosts``, ``limits``, ``env_from``. ``harness-agent``: none.
+     - None
    * - ``e2b``, ``modal``, or ``package.module:ClassName``
      - In a cloud sandbox
-     - The provider's options. ``harness-runs`` also takes ``forward_ports`` and ``env_from``.
+     - The provider's options
 
-- ``env_from`` lists the host variables that a run gets. Each one must be set and not empty.
-- ``limits`` holds ``cpu_seconds``, ``memory_bytes``, ``processes`` and ``file_bytes``, each an integer. The default
-  ``0`` sets no limit.
-- On the host sandbox, any ``egress_hosts`` entry opens the whole network.
-- E2B and Modal allow outbound internet, and refuse a nonempty ``egress_hosts`` or ``limits``.
-- Without ``sandbox.harness-agent``, the coding agent runs in the host's sandbox where the host has one. Where the
-  host has none, the agent is off: the ``reefine`` method then answers in text, and a job of another method that
-  needs the agent fails its check.
+Without ``sandbox.harness-agent``, the coding agent runs in the host's sandbox where the host has one. Where the host
+has none, the agent is off: the ``reefine`` method then answers in text, and a job of another method that needs the
+agent fails its check.
 
 For sandbox setup, see `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__.
