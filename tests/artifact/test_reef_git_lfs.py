@@ -429,6 +429,22 @@ def test_a_snapshot_is_fetched_once_for_each_clone(tmp_path: Path, fake_git_lfs:
 
 
 @pytest.mark.integration
+def test_a_restarted_backend_reads_the_snapshots_that_it_made_without_the_remote(
+    tmp_path: Path, fake_git_lfs: None
+) -> None:
+    remote = tmp_path / "artifacts.git"
+
+    # The cache of checkouts would answer without the clone, so the restarted backend has an empty one.
+    def open_backend(cache: str) -> GitLFSRepositoryBackend:
+        return GitLFSRepositoryBackend("scenario", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / cache)
+
+    root = open_backend("cache").register(root_tree(tmp_path / "root"), metadata={"generation": "root"})
+    restarted = open_backend("empty-cache")
+    remote.rename(tmp_path / "away.git")
+    assert restarted.snapshot_metadata(root)["generation"] == "root"
+
+
+@pytest.mark.integration
 def test_git_lfs_repository_registers_publishes_and_materializes(
     tmp_path: Path,
     fake_git_lfs: None,

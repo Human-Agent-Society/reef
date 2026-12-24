@@ -115,11 +115,11 @@ class ArtifactOperations:
         """
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
-        imported = changes.read_import(files, component, directory=directory, item=item)
-        if isinstance(imported, ComponentArtifact):
-            self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
-            return imported
-        component, local = imported
+            listed = changes.listed_import(component, item)
+        if listed is not None:
+            self.work.request_artifact_copy(scenario, artifact_ids=(listed.artifact_id,))
+            return listed
+        component, local = changes.read_import(files, component, directory=directory, item=item)
         return self.publish_import(scenario, local, component, source=source)
 
     def publish_import(

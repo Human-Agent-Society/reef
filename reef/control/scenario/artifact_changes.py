@@ -242,21 +242,24 @@ class ArtifactChanges:
                 self.commits.advance_to(record)
             return selected
 
+    def listed_import(self, component: str | None, item: ItemIdentity | None) -> ComponentArtifact | None:
+        """The artifact of ``item`` that ``component`` lists already, or None. ``component`` None is the scenario's
+        one component. The caller holds the scenario's lock, so that a reload does not close the records meanwhile."""
+        component, _ = self.artifacts.import_target(component)
+        if item is None or item.artifact_id is None:
+            return None
+        with self.commits.publication_lock:
+            return ComponentArtifact(component, item.artifact_id) if self.lists(component, item.artifact_id) else None
+
     def read_import(
         self, files: SourceFiles, component: str | None, *, directory: Path, item: ItemIdentity | None
-    ) -> ComponentArtifact | tuple[str, Artifact]:
+    ) -> tuple[str, Artifact]:
         """The first step of an import (``ArtifactOperations.import_artifact``), without a lock of the scenario.
 
         Return the component that ``files`` go to, and the unpublished artifact that its layout checked and stored in
-        the empty ``directory`` (``ArtifactLayout.stored``). When the component lists the artifact of ``item`` already,
-        return that artifact, and read no file. ``component`` None is the scenario's one component."""
+        the empty ``directory`` (``ArtifactLayout.stored``). ``component`` None is the scenario's one component."""
         component, layout = self.artifacts.import_target(component)
-        artifact_id = None if item is None else item.artifact_id
-        if artifact_id is not None:
-            with self.commits.publication_lock:
-                if self.lists(component, artifact_id):
-                    return ComponentArtifact(component, artifact_id)
-        return component, layout.stored(files, directory, artifact_id=artifact_id)
+        return component, layout.stored(files, directory, artifact_id=None if item is None else item.artifact_id)
 
     def lists(self, component: str, artifact_id: str) -> bool:
         """Whether ``component`` lists the artifact ``artifact_id``. The caller holds the publication lock."""

@@ -30,6 +30,7 @@ from reef.artifact.sources import (
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, ScenarioNotFoundError
@@ -361,6 +362,38 @@ def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkey
             assert {call.result(timeout=30).artifact_id for call in running} == {item.artifact_id}
         assert [record.operation for record in scenario.store.history()].count("import") == 1
         assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_looks_up_its_item_under_the_scenarios_lock(tmp_path, monkeypatch) -> None:
+    # A reload takes the same lock, so it cannot close the records during the lookup.
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    item = ItemIdentity("item-1", "artifact:of-the-item")
+    lists = ArtifactChanges.lists
+    was_locked: list[bool] = []
+
+    def is_locked() -> bool:
+        with value.lifecycle.registry.lock_for("math", blocking=False) as acquired:
+            return not acquired
+
+    def recorded(changes: ArtifactChanges, component: str, artifact_id: str) -> bool:
+        # The lock is reentrant, so another thread asks for it.
+        with ThreadPoolExecutor(1) as pool:
+            was_locked.append(pool.submit(is_locked).result())
+        return lists(changes, component, artifact_id)
+
+    monkeypatch.setattr(ArtifactChanges, "lists", recorded)
+    try:
+        for _ in range(2):
+            imported = value.artifacts.import_artifact(
+                "math", opened(files), None, source=source(files), directory=store(tmp_path), item=item
+            )
+            assert imported.artifact_id == item.artifact_id
+        assert was_locked == [True, True, True]
     finally:
         value.close()
 
