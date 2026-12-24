@@ -31,6 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
+from reef.core.cancellation import wait_ended
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
@@ -363,7 +364,7 @@ class HarborRolloutSession:
             # The loop ended meanwhile when the rollout has just finished, and there is nothing to cancel.
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(task.cancel)
-            await asyncio.wait({finished})
+            await wait_ended(finished)
             with contextlib.suppress(asyncio.CancelledError):
                 finished.exception()
             raise

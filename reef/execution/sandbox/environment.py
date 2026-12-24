@@ -16,6 +16,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
 
+from reef.core.cancellation import wait_ended
 from reef.execution.lifecycle import Execution, validate_wait_timeout
 from reef.execution.sandbox.process import (
     PROCESS_OWNER,
@@ -113,11 +114,14 @@ class ExecutorEnvironment(BaseEnvironment):
         try:
             opened = await asyncio.shield(opening)
         except asyncio.CancelledError:
-            opened = await asyncio.shield(opening)
+            await wait_ended(opening)
+            opened = opening.result()
             self.executor = opened
             self.owns_session = opened is not executor
             if opened is not executor:
-                await asyncio.to_thread(opened.close)
+                closing = asyncio.create_task(asyncio.to_thread(opened.close))
+                await wait_ended(closing)
+                closing.result()
             self.closed = True
             raise
         self.executor = opened
@@ -186,11 +190,12 @@ class ExecutorEnvironment(BaseEnvironment):
                 self.process_owner.stop()
                 self.started = False
                 self.owns_session = True
-                try:
-                    await asyncio.to_thread(self.executor.close)
-                finally:
-                    with contextlib.suppress(ProgramLaunchError, ProgramTimeoutError):
-                        await asyncio.shield(pending)
+                closing = asyncio.create_task(asyncio.to_thread(self.executor.close))
+                await wait_ended(closing)
+                await wait_ended(pending)
+                with contextlib.suppress(ProgramLaunchError, ProgramTimeoutError):
+                    pending.result()
+                closing.result()
                 self.closed = True
                 raise
         finally:
@@ -310,7 +315,8 @@ class ProgramExecution(Execution):
                 try:
                     await asyncio.shield(cleanup)
                 except asyncio.CancelledError:
-                    await cleanup
+                    await wait_ended(cleanup)
+                    cleanup.result()
                     raise
             except Exception as exc:
                 self.cleanup_error = exc
