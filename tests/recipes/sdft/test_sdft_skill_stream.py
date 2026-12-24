@@ -140,6 +140,8 @@ def test_the_stage_counts_the_training_steps_with_a_client_token(
             reef.dispatcher.records.accept_record(graded)
         after = skills.wait_for_training(before + 1, 60)
     assert after >= before + 1
-    assert skills.training_step_count() == skills.training_step_count(after)
+    # The scenario can commit between two reads, and the count never falls.
+    counts = [skills.training_step_count(), skills.training_step_count(after), skills.training_step_count()]
+    assert after <= counts[0] <= counts[1] <= counts[2]
     monkeypatch.setattr(skills, "SCENARIO", "other")
     assert skills.training_step_count() == skills.SERVICE_GONE
