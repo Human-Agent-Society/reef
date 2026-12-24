@@ -94,7 +94,7 @@ FAKE_SDK = textwrap.dedent(
         def forward(self, data, loss_fn, loss_fn_config=None):
             # The log probabilities of the job's start, for the rendered rows that serving recorded none for.
             _log({"event": "forward", "rows": len(data), "loss_fn": loss_fn, "from": self.origin})
-            outputs = [{"logprobs": TensorData(data=[-0.5] * len(datum.loss_fn_inputs["target_tokens"].data))}
+            outputs = [{"logprobs": TensorData(data=[-0.5] * len(datum.loss_fn_inputs["target_tokens"]))}
                        for datum in data]
             return _Future(SimpleNamespace(loss_fn_outputs=outputs))
         def forward_backward(self, data, loss_fn, loss_fn_config=None):

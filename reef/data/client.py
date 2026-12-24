@@ -7,6 +7,7 @@ The server's clock is authoritative; the inherited ``now`` arguments do not over
 from __future__ import annotations
 
 import threading
+import time
 from collections import OrderedDict, deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from reef.core.http.data import (
     CLAIM_FIELDS,
     log_line,
     object_value,
+    optional_time,
     parse_log_line,
     task_incarnation,
     utc_time,
@@ -33,6 +35,7 @@ from reef.core.work.training import JOBS_QUEUE
 from reef.data.http_client import DataClient, RemoteQueueSizeError
 from reef.data.wire import RevisionConflictError, check_path_identifier
 from reef.protocol.base import JsonValue, require_integer
+from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.work_queue import (
     FairGroup,
     WorkBacklog,
@@ -95,6 +98,7 @@ class RemoteWorkQueue(WorkQueue):
             transport=transport,
         )
         self.lock_queue = lock_queue
+        self.clock = HostClock()
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()
         self.claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]] = {}
@@ -108,6 +112,10 @@ class RemoteWorkQueue(WorkQueue):
         with self.claim_lock:
             self.claims.clear()
             self.claims_by_attempt.clear()
+
+    def current_time(self) -> float:
+        """The data service's time, from the last claim; this process's own time before the first claim."""
+        return self.clock.current_time()
 
     def resource(self, queue: str) -> Resource:
         """The registered domain resource for this queue; unknown queues have no HTTP fallback."""
@@ -499,7 +507,11 @@ class RemoteWorkQueue(WorkQueue):
             body["fair_group"] = fair_group
         if item_ids is not None:
             body[resource.ids_field] = sorted(item_ids)
+        asked = time.monotonic()
         value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
+        server_time = None if value is None else optional_time(value.get("server_time"), "server_time")
+        if server_time is not None:
+            self.clock.record(asked, time.monotonic(), server_time)
         items = self.response_items(value, "assignments")
         return items[0] if items else None
 

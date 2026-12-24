@@ -13,19 +13,23 @@ of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 from __future__ import annotations
 
 import hashlib
+import logging
+import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock, Thread
 
 import sqlalchemy
 from sqlalchemy import URL, ColumnElement, MetaData, create_engine, func, insert, select, update
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
 from reef.protocol.base import ReefError
+from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.schema import (
     ADDED_INDEXES,
@@ -35,6 +39,11 @@ from reef.storage.sql.coordination.schema import (
     coordination_tables,
 )
 from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
+
+logger = logging.getLogger(__name__)
+
+#: How long the earlier sample of the server's time serves after a sample that failed.
+SAMPLE_RETRY_SECONDS = 5.0
 
 
 #: The counter row that numbers the changes of the work queues.
@@ -70,6 +79,15 @@ class CoordinationDatabase(CoordinationResource):
     @abstractmethod
     def locks_rows(self) -> bool:
         """Whether ``SELECT ... FOR UPDATE`` is needed to serialize transactions (it is for PostgreSQL)."""
+
+    def current_time(self) -> float:
+        """The time that the work items of this database are compared with, in seconds since the epoch. The default is
+        this process's clock, for a database that one host uses."""
+        return time.time()
+
+    def moment(self, now: float | None) -> float:
+        """``now``, or ``current_time`` when it is None."""
+        return self.current_time() if now is None else float(now)
 
     @contextmanager
     def write(self, sequence: int) -> Iterator[tuple[Connection, SequenceCounter]]:
@@ -212,6 +230,9 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
                 finally:
                     self.served_counter = None
 
+    def current_time(self) -> float:
+        return self.parent.current_time()
+
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
 
@@ -250,6 +271,9 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
     def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
         raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
 
+    def current_time(self) -> float:
+        return self.parent.current_time()
+
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
 
@@ -259,7 +283,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
 
 class SQLiteCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a SQLite file, ``<directory>/coordination.sqlite3``, or in memory without a
-    directory. It holds one connection and serializes its use with a lock, as the SQLite data store does."""
+    directory. It holds one connection and serializes its use with a lock."""
 
     def __init__(self, directory: Path | None) -> None:
         metadata = MetaData()
@@ -321,16 +345,26 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
 
 
 class PostgresCoordinationDatabase(CoordinationDatabase):
-    """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema."""
+    """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema.
+
+    ``clock`` estimates the database server's clock, so the services on every host use the same time for the work items
+    (``current_time``). ``clock_engine`` gives the connection of each sample after the first: a new one, outside the pool
+    of ``engine``. ``clock_lock`` is held while a thread takes a sample, so at most one runs. ``next_sample_at`` is the
+    earliest time of this process's monotonic clock for the next sample, ``SAMPLE_RETRY_SECONDS`` after the last attempt.
+    """
 
     def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
         validate_postgres_schema(schema)
+        self.clock = HostClock()
+        self.clock_lock = Lock()
+        self.next_sample_at = 0.0
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
             self.engine: Engine | None = create_engine(
                 postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
             )
+            self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
         key = int.from_bytes(
@@ -342,6 +376,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 self.create(connection, metadata)
+                self.sample_clock(connection)
                 # To replace the view waits for each open transaction that read it, so only the first start makes it.
                 if not sqlalchemy.inspect(connection).has_table(BACKLOG_VIEW, schema=schema):
                     query = backlog_view_query(self.tables.work_item).compile(
@@ -356,6 +391,39 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     @property
     def locks_rows(self) -> bool:
         return True
+
+    def current_time(self) -> float:
+        """The database server's time by the last sample. When the next sample is due, a thread takes it, and no caller
+        waits for it: the caller can hold a lock or a lease. The earlier sample is wrong by little more meanwhile,
+        because it moves on with the monotonic clock."""
+        if self.clock.due and time.monotonic() >= self.next_sample_at and self.clock_lock.acquire(blocking=False):
+            # The next attempt comes later also when this sample fails, or says too little (``HostClock.record``).
+            self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
+            try:
+                Thread(target=self.refresh_clock, name="reef-coordination-clock", daemon=True).start()
+            except RuntimeError as error:
+                self.clock_lock.release()
+                logger.warning(
+                    "could not start the thread that reads the time of the coordination database: %s", error
+                )
+        return self.clock.current_time()
+
+    def refresh_clock(self) -> None:
+        """Sample the server's time over a connection of its own, and release ``clock_lock``, which the caller of the
+        thread holds. A failure leaves the earlier sample in use."""
+        try:
+            with self.clock_engine.connect() as connection:
+                self.sample_clock(connection)
+        except SQLAlchemyError as error:
+            logger.warning("could not read the time of the coordination database: %s", error)
+        finally:
+            self.clock_lock.release()
+
+    def sample_clock(self, connection: Connection) -> None:
+        """Read the database server's time over ``connection`` into ``clock``."""
+        asked = time.monotonic()
+        host_time = connection.execute(select(func.extract("epoch", func.clock_timestamp()))).scalar_one()
+        self.clock.record(asked, time.monotonic(), float(host_time))
 
     @contextmanager
     def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
