@@ -380,6 +380,10 @@ class GeneratedTaskStage(ReportStage):
         #: bodies, to tell whether it is a source session.
         self.source_calls: dict[str, bool] = {}
         self.waiting_sources: list[SourceSession] = []
+        #: The records that ``release_records`` named while a source session claimed them. The stage releases each
+        #: one when the last claim on it ends (``end_source_claims``), because the session's round still reads it. No
+        #: report of this stage trains, so only source sessions claim records.
+        self.claimed_releases: set[str] = set()
         self.rounds = settings.rounds
         if self.rounds > 0 and context.sample_listing is None:
             raise ValueError("rounds need the samples of a scenario session: the stage stores their tasks there")
@@ -565,8 +569,12 @@ class GeneratedTaskStage(ReportStage):
             self.waiting_sources.append(session)
 
     def release_records(self, agent_record_ids: frozenset[str]) -> None:
-        super().release_records(agent_record_ids)
-        for record_id in agent_record_ids:
+        # A commit can consume a record that an ended report owned before a source session claimed it.
+        claimed = agent_record_ids & self.claim_counts.keys()
+        self.claimed_releases |= claimed
+        released = agent_record_ids - claimed
+        super().release_records(released)
+        for record_id in released:
             self.source_calls.pop(record_id, None)
 
     def session_calls(self, calls: Sequence[str]) -> dict[str, AgentRecord] | None:
@@ -685,9 +693,14 @@ class GeneratedTaskStage(ReportStage):
         self.waiting_sources = []
 
     def end_source_claims(self, sources: Iterable[SourceSession]) -> None:
-        """End the claims of ``sources``, which neither wait for a round nor run in one any more."""
+        """End the claims of ``sources``, which neither wait for a round nor run in one any more, and release each
+        record of ``claimed_releases`` that no claim holds now."""
         for source in sources:
             self.end_claim(source.record_ids())
+        unclaimed = frozenset(self.claimed_releases - self.claim_counts.keys())
+        if unclaimed:
+            self.claimed_releases -= unclaimed
+            self.release_records(unclaimed)
 
     def background_jobs_running(self) -> bool:
         """Return True while a round runs: its end can start the next round without a new record."""

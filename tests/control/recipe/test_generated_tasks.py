@@ -739,6 +739,36 @@ def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tm
     assert {"rec-a", "rep-a"} <= p.classic_recipe.skipped, "the next commit names them"
 
 
+def test_a_waiting_session_keeps_a_call_that_a_commit_consumed_until_its_round_ends(tmp_path: Path) -> None:
+    worker = DeferredGenerations()
+    p, _ = rounds(tmp_path, ScriptedGenerator(), worker=worker, **SOURCES)
+    call, _ = session("a", {"source": "session"})
+    untagged, _ = session("untagged", {})
+    p.push(call)
+    p.push(untagged)
+    # A report on a tagged and an untagged call is no source session: it ends and owns both calls.
+    both = report("rep-both", "rec-untagged", None, 0.5, arm=None)
+    payload = {**both.payload, "references": ["rec-a", "rec-untagged"]}
+    p.push(
+        AgentRecord.create(
+            scenario="tasks", request_type=RequestType.REPORT, payload=payload, agent_record_id="rep-both"
+        )
+    )
+    assert {"rec-a", "rec-untagged", "rep-both"} <= p.classic_recipe.skipped
+    # A later report on the tagged call alone is a source session, which waits for a round.
+    p.push(report("rep-a", "rec-a", None, 0.5, arm=None))
+    p.settle_ended_records(frozenset(p.classic_recipe.skipped))
+    assert "rec-a" in task_stage(p).source_calls, "the session still names the call"
+    p.ready(BATCH_SIZE)
+    assert [record.agent_record_id for record in worker.submitted[0].source_records] == ["rec-a", "rep-a"]
+    worker.finish()
+    p.ready(BATCH_SIZE)
+    # The round ended, so the stage releases the consumed call, and the recipe does not skip it again.
+    assert "rec-a" not in task_stage(p).source_calls and "rec-a" not in task_stage(p).inferences
+    assert "rec-a" not in p.classic_recipe.skipped
+    assert "rep-a" in p.classic_recipe.skipped
+
+
 def test_without_a_share_of_sessions_the_rounds_read_only_the_description(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator()
     p, _ = rounds(tmp_path, task_generator, rounds=1, source_tag="source=session")
