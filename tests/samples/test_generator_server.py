@@ -1310,12 +1310,30 @@ def test_a_delete_of_an_absent_name_does_not_remove_a_task_written_while_it_wait
     async def body(generator: HttpGenerator) -> int:
         writer.start()
         assert await asyncio.to_thread(held.wait, 5)
-        deleting = asyncio.create_task(generator.request("DELETE", f"/tasks/{task.name}"))
-        await asyncio.sleep(0.2)
-        release.set()
-        status, _ = await deleting
-        await asyncio.to_thread(writer.join, 5)
+        try:
+            status, _ = await asyncio.wait_for(generator.request("DELETE", f"/tasks/{task.name}"), timeout=5)
+        finally:
+            release.set()
+            await asyncio.to_thread(writer.join, 5)
         return status
 
     assert run_with(built, body) == 404
     assert (tmp_path / "tasks" / task.name / "task.toml").is_file()
+
+
+def test_deleting_an_externally_removed_cached_task_allows_rewriting_its_content(tmp_path: Path) -> None:
+    import shutil
+
+    built, _, _, _ = service(tmp_path)
+    task = distinct_task(0)
+
+    async def body(generator: HttpGenerator) -> tuple[int, int, int]:
+        created, _ = await generator.request("POST", "/tasks", body=task_document(task))
+        shutil.rmtree(tmp_path / "tasks" / task.name)
+        deleted, _ = await generator.request("DELETE", f"/tasks/{task.name}")
+        rewritten, _ = await generator.request(
+            "POST", "/tasks", body=task_document(replace(task, name="rewritten-after-external-delete"))
+        )
+        return created, deleted, rewritten
+
+    assert run_with(built, body) == (201, 404, 201)

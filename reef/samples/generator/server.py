@@ -567,7 +567,16 @@ class GeneratorServer:
                 return 200, {"path": str(path), "name": task.name, "digest": task.digest}
             digest = content_hash(task)
             if digest in self.known_hashes():
-                return 409, {"error": "duplicate of a task already under the root", "duplicate": True}
+                stale = [
+                    name
+                    for name, cached in (self.name_hashes or {}).items()
+                    if cached == digest and not (self.tasks_root / name).is_dir()
+                ]
+                if self.name_hashes is not None:
+                    for name in stale:
+                        self.name_hashes.pop(name, None)
+                if digest in (self.name_hashes or {}).values():
+                    return 409, {"error": "duplicate of a task already under the root", "duplicate": True}
             try:
                 path = write_harbor_task(task, self.tasks_root)
             except HarborTaskConflictError as exc:
