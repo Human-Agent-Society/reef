@@ -10,7 +10,6 @@ from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
-    REQUEST_VALUE_BYTES,
     CallKey,
     IndexedCall,
     RecentRequestValues,
@@ -18,6 +17,7 @@ from reef.core.trajectory.index import (
     TrajectoryIndex,
     call_key,
     conversations,
+    kept_bytes,
     sha256_text,
     trajectory_calls,
     value_bytes,
@@ -108,7 +108,9 @@ def test_a_key_checks_its_hashes() -> None:
 def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
     """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
     messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
-    sizes = [len(value_bytes(message)) + REQUEST_VALUE_BYTES for message in messages]
+    sizes = [
+        kept_bytes(value_bytes(message), RequestValues().value(message, OPENAI_CHAT).form) for message in messages
+    ]
     values = RecentRequestValues(max_bytes=sum(sizes[:3]))
     grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
     keys = [call_key(payload, values) for payload in grown]
@@ -138,6 +140,12 @@ def test_recent_request_values_keep_the_values_used_last_within_their_limit() ->
         limited, unlimited = call_key(deep, values), call_key(deep)
         assert limited is not None and unlimited is not None
         assert limited.list_sha256 == unlimited.list_sha256
+
+    # The parsed arguments of a tool call can take much more memory than their JSON text, and the limit counts them.
+    arguments = '{"rows":[' + ",".join('{"a":1}' for _ in range(1000)) + "]}"
+    function = {"name": "write", "arguments": arguments}
+    rows = {"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}
+    assert kept_bytes(value_bytes(rows), values.value(rows, OPENAI_CHAT).form) > 10 * len(arguments)
 
     # A value that alone passes the limit is made, and not kept.
     large = RecentRequestValues(max_bytes=1)

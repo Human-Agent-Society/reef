@@ -46,6 +46,8 @@ import threading
 from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -105,8 +107,14 @@ POLLERS = 8
 SANDBOX_MARGIN_S = 600
 #: How long a new relay has to answer before the session gives up on it.
 RELAY_READY_S = 60.0
+#: The most provider calls at the same time when one operation covers several ports or sandboxes.
+PROVIDER_CALL_THREADS = 8
 #: The (provider, owner) pairs this process has reaped: each once, before its first sandbox.
 REAPED_OWNERS: set[tuple[str, str]] = set()
+#: The tag that names the process that started a sandbox, and its value for this process. A failed sweep lets this
+#: process open sandboxes before the next sweep, so the reaper never stops a sandbox that carries this value.
+PROCESS_LABEL = "reef_process"
+PROCESS_ID = secrets.token_hex(16)
 REAP_LOCK = threading.Lock()
 #: Headers that describe one connection and never cross the tunnel.
 HOP_BY_HOP = frozenset(
@@ -319,7 +327,8 @@ class RemoteExecutor(ProgramExecutor):
 
     @abstractmethod
     def reap(self) -> int:
-        """Stop this deployment's running sandboxes and answer how many; without an ``owner`` none is touched."""
+        """Stop this deployment's running sandboxes that another process started (``is_leftover``) and answer how
+        many; without an ``owner`` none is touched."""
 
     def for_program(self, program: SandboxProgram, *, binary: str | None = None) -> tuple[ProgramExecutor, str]:
         """Resolve the program in the sandbox's image, without installing it on the Reef host."""
@@ -349,8 +358,17 @@ class RemoteExecutor(ProgramExecutor):
         return replace(self, forward_ports=ports, timeout_s=max(self.timeout_s, timeout_s)).open()
 
     def labels(self) -> dict[str, str]:
-        """The tags every sandbox this executor starts carries."""
+        """The tags of this deployment's sandboxes, which a listing for ``reap`` asks for."""
         return {"reef": "sandbox", **({"reef_owner": self.owner} if self.owner else {})}
+
+    def started_labels(self) -> dict[str, str]:
+        """The tags of a sandbox that this executor starts: ``labels`` and the ID of this process."""
+        return {**self.labels(), PROCESS_LABEL: PROCESS_ID}
+
+    def is_leftover(self, tags: Mapping[str, str]) -> bool:
+        """Whether ``reap`` stops a sandbox with ``tags``: it has this executor's non-empty owner, and another
+        process, or a build without ``PROCESS_LABEL``, started it."""
+        return bool(self.owner) and tags.get("reef_owner") == self.owner and tags.get(PROCESS_LABEL) != PROCESS_ID
 
     def reap_once(self) -> None:
         """Stop this deployment's leftovers the first time this process opens a sandbox; a failed look is
@@ -405,6 +423,9 @@ class RemoteSession(ProgramExecutor):
     implements the provider's primitives (:meth:`write_file`, :meth:`read_file`, :meth:`run`, :meth:`start`,
     :meth:`public_url`, :meth:`stop`) and :meth:`launch`, and overrides :meth:`tunnel_headers` for a provider that
     requires headers at a public address; this class forwards ports, copies roots and closes.
+
+    :meth:`forward_all` starts several ports at the same time, so the primitives and :meth:`forward` must accept calls
+    from several threads.
     """
 
     #: The provider's name, for messages.
@@ -414,6 +435,9 @@ class RemoteSession(ProgramExecutor):
         self.env = dict(env or {})
         self.closed = False
         self.pumps: list[TunnelPump] = []
+        #: Whether the relay script is in the sandbox; the lock lets one of several ports write it.
+        self.relay_written = False
+        self.relay_lock = threading.Lock()
 
     @abstractmethod
     def write_file(self, path: str, data: bytes, *, as_root: bool = False) -> None:
@@ -455,12 +479,39 @@ class RemoteSession(ProgramExecutor):
         """The session itself: it is already open, and its owner closes it."""
         return self
 
+    def forward_all(self, ports: Sequence[int]) -> None:
+        """Forward each of the distinct ``ports``: the one at index ``i`` through the sandbox port
+        ``TUNNEL_PORT_BASE + i``, with one call of :meth:`forward`.
+
+        Several ports start at the same time, each in a copy of the caller's context. When one fails, wait for the
+        starts that already run, stop every pump of the session and raise the first error.
+        """
+        if len(ports) < 2:
+            for port in ports:
+                self.forward(port, TUNNEL_PORT_BASE)
+            return
+        with ThreadPoolExecutor(min(len(ports), PROVIDER_CALL_THREADS), thread_name_prefix="reef-forward") as pool:
+            starts = [
+                pool.submit(copy_context().run, self.forward, port, TUNNEL_PORT_BASE + i)
+                for i, port in enumerate(ports)
+            ]
+            try:
+                for start in as_completed(starts):
+                    start.result()
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                self.stop_pumps()
+                raise
+
     def forward(self, port: int, tunnel_port: int) -> None:
         """Make the Reef host's ``127.0.0.1:port`` answer at the same address inside the sandbox."""
         secret = secrets.token_urlsafe(32)
         secret_file = f"/root/reef-relay-{port}.secret"
         try:
-            self.write_file("/root/reef-relay.py", RELAY_SCRIPT.read_bytes(), as_root=True)
+            with self.relay_lock:
+                if not self.relay_written:
+                    self.write_file("/root/reef-relay.py", RELAY_SCRIPT.read_bytes(), as_root=True)
+                    self.relay_written = True
             self.write_file(secret_file, secret.encode(), as_root=True)
             self.run(f"chmod 600 {secret_file}", as_root=True)
             self.start(
@@ -495,12 +546,15 @@ class RemoteSession(ProgramExecutor):
             self.run(f"rm -f {archive}")
         unpack(data, root / relative if relative else root)
 
-    def close(self) -> None:
-        if self.closed:
-            return
+    def stop_pumps(self) -> None:
         for pump in self.pumps:
             pump.stop()
         self.pumps.clear()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.stop_pumps()
         try:
             self.stop()
         except Exception as exc:

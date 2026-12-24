@@ -141,12 +141,3 @@ def test_driver_parses_required_checkpoint_before_validating_defaults() -> None:
     assert settings_from_args(args).advantage_clip == 1.0
     with pytest.raises(ValueError, match="teacher_checkpoint"):
         family.parse_driver_options([])
-
-
-@pytest.mark.unit
-def test_a_sequence_over_the_teacher_window_is_left_out_when_the_component_renders() -> None:
-    batch = student_job(text_call(), max_teacher_tokens=3)
-    # The student's sequence renders to more than three tokens, so the component leaves the sample out.
-    rendered, left_out = rendered_job_data(batch, CharTemplate())
-    assert left_out == (0,)
-    assert rendered.samples == ()

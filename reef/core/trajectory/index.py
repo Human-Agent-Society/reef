@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -107,8 +108,26 @@ class RequestValues:
         return found
 
 
-#: The memory that ``RecentRequestValues`` counts for the objects of a kept value, in addition to its key bytes.
-REQUEST_VALUE_BYTES = 1024
+#: The memory that ``kept_bytes`` counts for the objects that each kept value has: the key, the ``RequestValue``, its
+#: hash and its place in the mapping.
+KEPT_VALUE_BYTES = 768
+
+
+def kept_bytes(provider_bytes: bytes, form: JsonValue) -> int:
+    """The memory in bytes of one value that ``RecentRequestValues`` keeps: the size of ``provider_bytes``, plus the
+    size of each object in ``form``, plus ``KEPT_VALUE_BYTES``. An object that ``form`` holds in two places counts
+    twice."""
+    size = sys.getsizeof(provider_bytes) + KEPT_VALUE_BYTES
+    pending: list[JsonValue] = [form]
+    while pending:
+        item = pending.pop()
+        size += sys.getsizeof(item)
+        if isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return size
 
 
 @dataclass
@@ -117,13 +136,8 @@ class RecentRequestValues(RequestValues):
 
     Values: ``made`` is as in ``RequestValues``, in the order of the last use of each value, the oldest first. The
     form of each kept value shares no object with the provider value that made it. ``max_bytes`` is a positive int.
-    ``held_bytes`` is the sum, over the keys of ``made``, of the length of the ``value_bytes`` plus
-    ``REQUEST_VALUE_BYTES``; after each ``value`` call it is at most ``max_bytes``. ``lock`` guards ``made`` and
-    ``held_bytes``.
-
-    ``held_bytes`` is an estimate of the memory, not a measurement. The key and the form each hold the text, so long
-    ASCII messages take about twice ``held_bytes``. Python stores a text with an emoji in four bytes for each
-    character, so such messages take about five times ``held_bytes``.
+    ``held_bytes`` is the sum of the ``kept_bytes`` of the values in ``made``; after each ``value`` call it is at most
+    ``max_bytes``. ``lock`` guards ``made`` and ``held_bytes``.
 
     Purpose: a store keeps one for its lifetime and gives it to ``call_key`` for each record that it writes. An
     agent sends its whole conversation again in each call, so the store converts and hashes only the messages that
@@ -132,7 +146,7 @@ class RecentRequestValues(RequestValues):
     """
 
     made: OrderedDict[tuple[str, bool, bytes], RequestValue] = field(default_factory=OrderedDict)
-    max_bytes: int = 16 * 2**20
+    max_bytes: int = 32 * 2**20
     held_bytes: int = field(default=0, init=False)
     lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
@@ -160,7 +174,7 @@ class RecentRequestValues(RequestValues):
         # The writer's caller can change ``value`` after the write. The kept form must not change with it, so it comes
         # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
         made = RequestValue(atif_form(pickle.loads(name[2]), provider, system=system))
-        size = len(name[2]) + REQUEST_VALUE_BYTES
+        size = kept_bytes(name[2], made.form)
         if size > self.max_bytes:
             return made
         with self.lock:
@@ -168,8 +182,8 @@ class RecentRequestValues(RequestValues):
                 self.made[name] = made
                 self.held_bytes += size
                 while self.held_bytes > self.max_bytes:
-                    oldest, _ = self.made.popitem(last=False)
-                    self.held_bytes -= len(oldest[2]) + REQUEST_VALUE_BYTES
+                    oldest, dropped = self.made.popitem(last=False)
+                    self.held_bytes -= kept_bytes(oldest[2], dropped.form)
         return made
 
 

@@ -1265,6 +1265,9 @@ The session's abstract methods, as the base class declares them:
    def stop(self) -> None:
        """Stop the sandbox."""
 
+A provider's ``open`` starts the relays with ``RemoteSession.forward_all(ports)``. It starts several ports at the same
+time, so these methods must accept calls from several threads.
+
 ``launch`` gets these arguments:
 
 .. list-table::
