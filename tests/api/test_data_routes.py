@@ -1459,6 +1459,16 @@ def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_crede
             assert (await client.get("/reef/scenarios/math/samples", headers=user)).status == 200
             assert (await client.get("/reef/scenarios/other/samples", headers=user)).status == 401
             assert (await client.post("/reef/scenarios", headers=user, json={"name": "new"})).status == 401
+            # The check of the guide reads each route that the other services read.
+            for route in (
+                "task-store?name=generated-tasks",
+                "task-store/documents?name=generated-tasks",
+                "task-store/state-documents?name=generated-tasks&prefix=",
+                "samples",
+                "record-reads?record_id=none",
+            ):
+                checked = await client.get(f"/reef/scenarios/math/{route}", headers=AUTH)
+                assert checked.status == (200 if accepts_service_tokens else 401), route
             reads = DataServiceReads(str(client.make_url("")).rstrip("/"), credentials).task_reads("math")
             opened = reads.open("generated-tasks")
             if accepts_service_tokens:
