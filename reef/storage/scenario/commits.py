@@ -24,7 +24,9 @@ from reef.protocol.base import ReefError
 class RecordProgress:
     """Record-consumption watermark pinned by a commit record.
 
-    ``consumed_ids`` names the rows the step's job data consumed.
+    ``consumed_ids`` names the rows the step's job data consumed. ``high_water_sequence`` and ``high_water_offset``
+    are the position of a trainer that reads records on its own, and 0 for the job of a training request, whose data
+    the request names. The stored commit keeps them, because every Reef that reads the format requires them.
     """
 
     high_water_sequence: int

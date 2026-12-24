@@ -415,7 +415,7 @@ def called_trajectory(
 ) -> Mapping[str, Any] | None:
     """The one trajectory of ``calls`` that ``report``, a report of ``scenario``, gives: the calls in this order, each
     reply of which trains, with the report's score as the reward, or no reward without one. Its metadata is that of a
-    scored rollout's sample (``ScoredRolloutSamples``), with ``calls`` as its ``references``. None when the
+    scored rollout's sample, with ``calls`` as its ``references``. None when the
     scenario no longer keeps each call; ``ValueError`` for a record that is no call, and for calls with different
     tools."""
     if not all(call in available for call in calls):

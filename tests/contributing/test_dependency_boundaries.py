@@ -94,7 +94,6 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         control / "data_access.py",
         REPO_ROOT / "reef/data/worker.py",
         control / "operations/samples.py",
-        control / "operations/sample_processing.py",
         control / "operations/recipe_rounds.py",
         control / "operations/data.py",
         control / "operations/data_sets.py",
@@ -200,8 +199,7 @@ def test_control_http_exception_covers_only_the_api_subtree(tmp_path: Path) -> N
 
 
 def test_harbor_task_values_and_validation_do_not_depend_on_harness() -> None:
-    for module_name in ("reef.core.tasks.harbor", "reef.samples.generator.harbor"):
-        assert _imports_of(module_imports(source_of(module_name)), "reef.harness") == [], module_name
+    assert _imports_of(module_imports(source_of("reef.core.tasks.harbor")), "reef.harness") == []
 
 
 def test_artifact_repository_does_not_depend_on_scenario_or_trainer() -> None:
@@ -571,7 +569,7 @@ def test_client_commands_do_not_load_the_service_stack() -> None:
     _assert_isolated_import(
         "import sys\n"
         "from reef.cli import main\n"
-        "for command in ('token', 'recipe', 'scenario'):\n"
+        "for command in ('token', 'recipe'):\n"
         "    try:\n"
         "        main([command, '--help'])\n"
         "    except SystemExit as stopped:\n"
@@ -1022,195 +1020,10 @@ def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
                 ), f"{path.relative_to(REPO_ROOT)} imports {target}"
 
 
-@cache
-def recipe_classes() -> tuple[tuple[str, ast.ClassDef], ...]:
-    """Each class of the recipe packages, with the path of its file in the repository."""
-    paths = [*(REPO_ROOT / "reef" / "control" / "recipe").rglob("*.py"), *(REPO_ROOT / "recipes").rglob("*.py")]
-    return tuple(
-        (path.relative_to(REPO_ROOT).as_posix(), node)
-        for path in sorted(paths)
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.ClassDef)
-    )
-
-
-def test_a_recipe_declares_configuration_without_loading_or_building_components() -> None:
-    # RFC #1390 assigns loading to the recipe loader and construction to the services.
-    forbidden = {
-        "build",
-        "build_trainers",
-        "build_pipeline",
-        "_build_trainer",
-        "from_environment",
-        "from_resolved_config",
-        "service_config",
-        "select_weight_training",
-        "resolve_training_component",
-        "build_backend",
-        "build_evaluator",
-        "build_policy",
-        "built_fields",
-        "config_with_defaults",
-    }
-    found: set[tuple[str, str, str]] = set()
-    for relative, node in recipe_classes():
-        is_recipe = node.name == "Recipe" or any(
-            (base.attr if isinstance(base, ast.Attribute) else base.id).endswith("Recipe")
-            for base in node.bases
-            if isinstance(base, ast.Attribute | ast.Name)
-        )
-        for item in node.body:
-            if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            special = item.name.startswith("__") and item.name.endswith("__")
-            if item.name in forbidden or (is_recipe and item.name.startswith("_") and not special):
-                found.add((relative, node.name, item.name))
-    assert not found
-
-
-#: The classes of the objects that run a harness job: the component, the backend, the evaluator and the policies.
-HARNESS_JOB_CLASSES = frozenset(
-    {
-        "HarnessTrainingComponent",
-        "HarnessBackend",
-        "HarnessTaskEvaluator",
-        "ComparePolicy",
-        "FloorPolicy",
-        "NoEvaluationPolicy",
-    }
-)
-
-
-def test_a_recipe_builds_no_harness_backend_evaluator_or_policy() -> None:
-    called: set[str] = set()
-    module = ast.parse((REPO_ROOT / "reef" / "control" / "recipe" / "harness.py").read_text(encoding="utf-8"))
-    for node in ast.walk(module):
-        if isinstance(node, ast.Call):
-            function = node.func
-            name = (
-                function.id
-                if isinstance(function, ast.Name)
-                else function.attr if isinstance(function, ast.Attribute) else None
-            )
-            if name in HARNESS_JOB_CLASSES:
-                called.add(name)
-    assert not called
-
-
-#: The types of the objects that run, and of the values that are built from a live runtime: a recipe class has no
-#: field and no method that holds or returns one (RFC #1390). A name that ends in ``TrainingComponent`` counts too.
-LIVE_OBJECT_TYPES = frozenset(
-    {
-        "InferenceRuntime",
-        "TrainingComponent",
-        "DataStore",
-        "RecordStore",
-        "ServedEndpoint",
-        "ModelBinding",
-        "ModelBindings",
-        "HarnessModels",
-    }
-)
-
-#: The methods that held, swapped or asked a live object on a recipe before RFC #1390 gave the live objects to
-#: ``reef.control.scenario.live_objects.LiveObjects``, and the three methods that a recipe may only define as a pure
-#: function of its configuration. The deployment declares the components (``scenario_components``), so no recipe
-#: defines ``build_components``.
-LIVE_OBJECT_METHODS = frozenset(
-    {
-        "job_components",
-        "with_job_components",
-        "with_served_endpoint",
-        "harness_served_model",
-        "harness_models",
-        "build_components",
-        "default_start",
-        "check_root_start",
-    }
-)
-
-#: ``(file, class, method)`` of each such method that is kept on purpose, with the reason. Each one reads the
-#: recipe's configuration fields alone; ``reef.control.scenario.live_objects`` adds what a live object knows.
-KEPT_LIVE_OBJECT_METHODS: dict[tuple[str, str, str], str] = {
-    ("reef/control/recipe/base.py", "Recipe", "default_start"): (
-        "pure configuration: the empty start; a tree recipe overrides it with the seed of its configuration"
-    ),
-    ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe", "default_start"): (
-        "pure configuration: the seed tree that evolution.seed names"
-    ),
-}
-
-
-def test_a_recipe_class_holds_and_returns_no_live_object() -> None:
-    # A recipe is configuration (RFC #1390): the process holds the runtime, the training components, the stores and
-    # the served endpoint in ``reef.control.scenario.live_objects.LiveObjects``. No class of the recipe packages has a field
-    # annotation or a method return annotation that names a live object type, and none defines a method that held
-    # or asked one, apart from the kept methods.
-    def live_names(annotation: ast.expr | None) -> set[str]:
-        names: set[str] = set()
-        if annotation is None:
-            return names
-        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-            annotation = ast.parse(annotation.value, mode="eval").body
-        for node in ast.walk(annotation):
-            name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
-            if name is not None and (name in LIVE_OBJECT_TYPES or name.endswith("TrainingComponent")):
-                names.add(name)
-        return names
-
-    annotated: set[tuple[str, str, str]] = set()
-    methods: set[tuple[str, str, str]] = set()
-    for relative, node in recipe_classes():
-        for item in node.body:
-            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                if live_names(item.annotation):
-                    annotated.add((relative, node.name, item.target.id))
-            elif isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-                if live_names(item.returns):
-                    annotated.add((relative, node.name, item.name))
-                if item.name in LIVE_OBJECT_METHODS:
-                    methods.add((relative, node.name, item.name))
-    assert not annotated
-    assert methods == set(KEPT_LIVE_OBJECT_METHODS)
-
-
-#: The methods that ``CompositeRecipe`` defines. ``__post_init__`` checks the invariants of the mapping.
-COMPOSITE_RECIPE_METHODS = frozenset({"__post_init__"})
-
-#: The members that answered for the recipes of a composite before RFC #1390 made the composite a mapping. No
-#: recipe class of ``reef/control/recipe`` defines one: ``reef.control.recipe.composite.component_recipes`` gives the recipes of a
-#: deployment, and the owner of each result asks them.
-COMPOSITE_FAN_OUT_MEMBERS = frozenset(
-    {
-        "harness_adapter",
-        "scenario_state_dirs",
-        "for_record2sample_configs",
-        "report_contract",
-    }
-)
-
-
-def test_a_composite_recipe_is_a_mapping_of_child_recipes() -> None:
-    # A composite computes nothing from its children (RFC #1390): the class defines ``__post_init__`` alone, and
-    # no recipe class keeps a member that existed to give a caller the composite's answer.
-    fan_out: set[tuple[str, str]] = set()
-    composite_methods: set[str] | None = None
-    for relative, node in recipe_classes():
-        if not relative.startswith("reef/control/recipe/"):
-            continue
-        methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)}
-        fan_out.update((node.name, name) for name in methods & COMPOSITE_FAN_OUT_MEMBERS)
-        if node.name == "CompositeRecipe":
-            composite_methods = methods
-    assert composite_methods == COMPOSITE_RECIPE_METHODS
-    assert fan_out == set()
-
-
 def test_only_configuration_writes_a_default_start() -> None:
-    # A new scenario's root comes from configuration (RFC #1390): a recipe's own ``default_start`` or the
+    # A new scenario's root comes from configuration (RFC #1390): the
     # ``default_start`` of a training backend's facts. No training component, and no other class of ``reef``,
     # defines the method, so no running component makes a root.
-    recipes = {("reef/control/recipe/base.py", "Recipe"), ("reef/control/recipe/harness.py", "HarnessEvolutionRecipe")}
     others: list[tuple[str, str]] = []
     for path in sorted((REPO_ROOT / "reef").rglob("*.py")):
         relative = str(path.relative_to(REPO_ROOT))
@@ -1221,7 +1034,7 @@ def test_only_configuration_writes_a_default_start() -> None:
             if not isinstance(node, ast.ClassDef):
                 continue
             defines = any(isinstance(item, ast.FunctionDef) and item.name == "default_start" for item in node.body)
-            if defines and not node.name.endswith("Facts") and (relative, node.name) not in recipes:
+            if defines and not node.name.endswith("Facts"):
                 others.append((relative, node.name))
     assert others == []
 

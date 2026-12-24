@@ -18,9 +18,7 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for
 
-from reef.core.training_request import TrainingRequest
 from reef.protocol.training.job_data import JobData
-from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.slime_backend.checkpoints import SlimeStart
@@ -469,20 +467,6 @@ def test_task_source_fills_a_rollout_that_spans_multiple_task_epochs(tmp_path, m
     ]
     assert [group[0].group_index for group in groups] == list(range(8))
     assert [group[0].prompt for group in source.get_samples(2)] == ["b", "c"]
-
-
-@pytest.mark.unit
-def test_the_dataset_stage_makes_a_requests_job_with_its_parameters() -> None:
-    from reef.train.jobs.dataset import DatasetJobData
-
-    recipe = {"objective": OBJECTIVE, "save_interval": 4}
-    stage = DatasetJobData(PipelineContext("s", job_parameters={"trajectory": recipe}))
-    # The stage sets its own job size, so its config needs none.
-    assert stage.job_samples == 1
-    request = TrainingRequest("train", "s", "r", id="r1", parameters={"dataset": {"path": "/d"}})
-    data = JobData("scenario:request:r1", (), request=request)
-    assert stage.make_job_data((), "scenario:request:r1").samples == ()
-    assert stage.job_parameters(data, ()) == {"objective": OBJECTIVE, "save_interval": 4, "dataset": {"path": "/d"}}
 
 
 @pytest.mark.unit

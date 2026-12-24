@@ -5,7 +5,7 @@ when it starts. At the start of each training call, a worker calls ``sdft_actor_
 the call. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
-A sample holds two token sequences. The samples service gives their requests (``reef.samples.distill``), and the training
+A sample holds two token sequences. The sample gives their requests, and the training
 service renders them:
 
 - the student's sequence: the request, then the student's reply;

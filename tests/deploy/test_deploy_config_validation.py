@@ -12,6 +12,7 @@ from reef.cli import main as cli_main
 from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
 from reef.deploy.execution import validate_processes
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.process import _command_argv
 
 
@@ -325,3 +326,12 @@ def test_cli_exits_2_without_a_traceback(tmp_path: Path, capsys) -> None:
     err = capsys.readouterr().err
     assert "[reef] ERROR" in err and "must be a YAML object" in err
     assert "Traceback" not in err
+
+
+def test_an_unknown_task_sandbox_provider_is_a_config_error(tmp_path: Path) -> None:
+    deployment = {
+        "inference": {"upstream-url": "http://localhost:8000"},
+        "sandbox": {"tasks": {"provider": "singularity"}},
+    }
+    with pytest.raises(ValueError, match=r"sandbox\.tasks\.provider must be docker or e2b"):
+        resolve_deployment_config(deployment, None, tmp_path / "serve.yaml")

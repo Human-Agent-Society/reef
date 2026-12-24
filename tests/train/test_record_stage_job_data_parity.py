@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Self
@@ -24,7 +24,7 @@ from typing import Any, Self
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
-from tests.support.recipe_stages import job_sized_stages
+from tests.support.recipe_stages import StageClasses
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
@@ -34,25 +34,21 @@ from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.plugins import NoSettings
-from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
 from reef.protocol.samples import Sample, TaskSample, TrajectorySample
 from reef.samples.context import PipelineContext
-from reef.samples.distill import DistillSamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
 from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"
@@ -107,23 +103,22 @@ def describe_item(item: Sample) -> dict[str, object]:
     }
 
 
-def stage_configs(**configs: Mapping[str, object]) -> dict[str, dict[str, Mapping[str, object]]]:
-    """A deployment's ``pipeline`` section: each named stage's config, for the stage class of the spec."""
-    return {stage: {"config": config} for stage, config in configs.items()}
+def stage_configs(**configs: Mapping[str, object]) -> dict[str, Mapping[str, object]]:
+    """The config of each named stage: ``samples`` and ``jobs``."""
+    return dict(configs)
 
 
 @dataclass
 class StreamRun:
     """One stream's trainer, its record store, and what its commits recorded.
 
-    ``spec`` names the two stage classes, as a recipe does; ``pipeline`` is
-    the deployment's ``pipeline`` section over it. ``job_samples`` is the
-    trainer's samples in one step: the jobs class's config value,
-    unless ``pipeline`` sets it.
+    ``spec`` names the two stage classes; ``pipeline`` holds their configs
+    (``stage_configs``). ``job_samples`` is the trainer's samples in one step:
+    the jobs class's config value, unless ``pipeline`` sets it.
     """
 
-    spec: PipelineSpec
-    pipeline: Mapping[str, object] = field(default_factory=dict)
+    spec: StageClasses
+    pipeline: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
@@ -142,8 +137,9 @@ class StreamRun:
             self.records,
             pipeline_factory=partial(
                 TrainingPipeline.of,
-                replace(
-                    job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples),
+                self.spec.settings(
+                    self.pipeline.get("samples"),
+                    {"job_samples": self.job_samples, **self.pipeline.get("jobs", {})},
                     max_artifact_lag=self.max_artifact_lag,
                 ),
             ),
@@ -271,7 +267,7 @@ class AssembledSamples(ReportSamples):
         self.assembly = SampleAssembly(SampleAssemblySettings())
 
     def make_sample(self, context: ReportContext) -> TrajectorySample:
-        return self.assembly.build(context, context.require_score())
+        return self.assembly.build(context, 0.0 if context.score is None else context.score)
 
 
 class SlotGroupSamples(AssembledSamples):
@@ -292,14 +288,13 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-# Each recipe builds its two stages. These specs name the same stages, as the recipe would.
+# The two stage classes of each stream.
 
-THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
-ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
-DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
+THRESHOLD_STAGES = StageClasses(samples=ThresholdSamples, jobs=ThresholdJobData)
+SLOT_GROUP_STAGES = StageClasses(samples=SlotGroupSamples, jobs=ThresholdJobData)
+ORDERED_MIX_STAGES = StageClasses(samples=OrderedMixSamples, jobs=ThresholdJobData)
 #: The harness-evolution pipeline of reported traces.
-TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
+TRACE_STAGES = StageClasses(samples=ReportSamples, jobs=TraceJobData)
 
 
 @dataclass(frozen=True)
@@ -348,7 +343,7 @@ class ToySamples(JudgedTurns):
 
 
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ThresholdJobData)
+TOY_COMPUTED_STAGES = StageClasses(samples=ToySamples, jobs=ThresholdJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -412,42 +407,6 @@ def ordered_steps() -> list[Step]:
     ]
 
 
-def distill_inference(record_id: str, question: str = "What is the boiling point of water?") -> AgentRecord:
-    return AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=record_id,
-        payload={
-            "messages": [{"role": "user", "content": question}],
-            "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "response": {"choices": [{"message": {"role": "assistant", "content": "About 90 degrees."}}]},
-            "tokens": [5, 6, 7, 1, 2, 3],
-            "loss_mask": [1, 1, 1],
-            "rollout_log_probs": [-0.1, -0.2, -0.3],
-        },
-    )
-
-
-def distill_report(record_id: str, reference: str, teacher_context: str) -> AgentRecord:
-    body = TeacherContextReport(teacher_context=teacher_context).to_dict(references=(reference,))
-    return AgentRecord.create(
-        scenario="s", request_type=RequestType.REPORT, agent_record_id=record_id, references=(reference,), payload=body
-    )
-
-
-def distill_steps() -> list[Step]:
-    return [
-        distill_inference("i0"),
-        distill_report("r0", "i0", "100 degrees Celsius."),
-        # A long request: its teacher sequence overflows the window. The stage keeps its sample with the teacher
-        # request, and the training component leaves the sample out when it renders the teacher sequence.
-        distill_inference("i1", "x" * 400),
-        distill_report("r1", "i1", "Water boils at 100 degrees."),
-        distill_inference("i2"),
-        distill_report("r2", "i2", "Water boils at 100 degrees."),
-    ]
-
-
 def computed_steps() -> list[Step]:
     return [
         Serve("e:1"),
@@ -482,7 +441,6 @@ def trace_steps(mode_requests: bool) -> list[Step]:
 
 def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
-    distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
         "ungrouped_reload": (ungrouped_stream(), [*ungrouped_steps()[:5], RELOAD, *ungrouped_steps()[5:]]),
@@ -494,7 +452,6 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             StreamRun(ORDERED_MIX_STAGES, job_samples=3),
             ordered_steps(),
         ),
-        "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
             StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),

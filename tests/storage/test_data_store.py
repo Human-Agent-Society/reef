@@ -3921,7 +3921,7 @@ def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monke
             {"b1": 1, "b2": 2, "missing": 0},
             2,
         )
-        store.task_collections.write("acme", TaskCollection("col", ("b1",), (), "task"), allow_new_benchmarks=True)
+        store.task_collections.write("acme", TaskCollection("col", ("b1",), (), "task"))
         store.holds.hold("acme", "s-eval", "collection", "col", "eval")
         store.holds.hold("acme", "s-train", "collection", "col", "train")
         assert store.holds.holders("acme", "collection", ["col"]) == ("s-eval", "s-train")

@@ -66,7 +66,6 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
 from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.data.app import create_data_app
@@ -81,7 +80,6 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
-from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import Coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -124,16 +122,13 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
     control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
-        SamplesWorker,
         DataWorker,
         EvaluationRolloutWorker,
         TaskTemplateWorker,
         RoundTrialWorker,
     }
-    # Control runs the record selections; the samples service makes the samples of the sets that they form.
-    assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
+    assert worker_types(tmp_path / "control", frozenset({"control"})) == control
     # A process without control drops what it keeps of each deleted scenario.
-    assert worker_types(tmp_path / "samples", frozenset({"samples"})) == {SamplesWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "data", frozenset({"data"})) == {DataWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
         EvaluationRolloutWorker,
@@ -489,19 +484,14 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 class Changes(StoreChanges):
     """Record scenario names in notification order for one watcher.
 
-    Both lists start empty. ``records_added`` appends the loaded scenario's name to ``records``.
-    ``wake_training`` appends the name of each requested wake to ``woken``.
+    The list starts empty. ``wake_training`` appends the name of each requested wake to ``woken``.
     """
 
     def __init__(self) -> None:
-        self.records: list[str] = []
         self.woken: list[str] = []
 
     def retry_owner_copies(self) -> None:
         return
-
-    def records_added(self, current) -> None:
-        self.records.append(current.name)
 
     def wake_training(self, scenario: str) -> None:
         self.woken.append(scenario)
@@ -517,28 +507,15 @@ class RefusedActivation(RoundActivation):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("initial_sequence", [0, 3])
-def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(initial_sequence) -> None:
-    sequence = {"math": initial_sequence}
-    scenario = SimpleNamespace(name="math", records=SimpleNamespace(last_sequence=lambda name: sequence[name]))
-    registry = SimpleNamespace(loaded_scenarios=lambda: (scenario,))
+def test_control_learns_of_requests_jobs_and_routes_that_other_processes_add() -> None:
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
     queue = memory_coordination().work_queue
     changes = Changes()
     round_loop = RoundLoop(registry, queue, None, RefusedActivation())
     watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
 
     watcher.run_round()
-    first_records = [] if initial_sequence == 0 else ["math"]
-    assert changes.records == first_records and changes.woken == []
-    sequence["math"] = 5
-    request_selection(queue, "math", "weights", trigger="records")
-    item = queue.take(SAMPLES_QUEUE, "samples-1", [RECORD_SELECTION_KIND])
-    queue.finish(SAMPLES_QUEUE, item.id, "samples-1", {"changed": True, "background": False})
-    watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
-    watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
-    changes.woken.clear()
+    assert changes.woken == []
     # A training request that another process queued wakes control once.
     TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
     watcher.run_round()

@@ -149,8 +149,6 @@ class ScenarioSnapshots:
                     operation=record.operation,
                     active=record.checkpoint and record.snapshot.revision == active_id,
                     activated=record.snapshot.revision in activated,
-                    high_water_sequence=record.high_water_sequence,
-                    high_water_offset=record.high_water_offset,
                     metrics=record.metrics,
                     isolated=record.isolated,
                     component=record.component,
@@ -489,10 +487,8 @@ class ScenarioSnapshots:
             "activated": activated,
             "served": served,
         }
-        if row["operation"] == "training":
-            listed["record_progress"] = dict(row["record_progress"])
-            if row.get("isolated") and row.get("component") in (None, component):
-                listed["isolated"] = True
+        if row["operation"] == "training" and row.get("isolated") and row.get("component") in (None, component):
+            listed["isolated"] = True
         if row["operation"] == "import":
             # An import's metrics hold where its content was read from, and the parent that ``artifact_parents`` gives.
             listed["source"] = row["metrics"]["source"]
@@ -566,8 +562,6 @@ class ScenarioSnapshots:
         operation: str,
         active: bool,
         activated: bool,
-        high_water_sequence: int = 0,
-        high_water_offset: int = 0,
         metrics: Mapping[str, Any] | None = None,
         isolated: bool = False,
         component: str | None = None,
@@ -582,10 +576,6 @@ class ScenarioSnapshots:
             "operation": operation,
             "active": active,
             "activated": activated,
-            "record_progress": {
-                "high_water_sequence": high_water_sequence,
-                "high_water_offset": high_water_offset,
-            },
         }
         if metrics is not None:
             row["metrics"] = dict(metrics)

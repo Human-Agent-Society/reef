@@ -42,6 +42,12 @@ from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.samples import (
+    RECORD_SELECTION_KIND,
+    RECORD_SELECTION_KIND_CONTRACT,
+    SAMPLES_QUEUE,
+    RecordSelection,
+)
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
 from reef.execution.workers import ItemDeferredError
@@ -1615,6 +1621,33 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     queue.cancel(JOBS_QUEUE, "c", "cancelled")
     ended_at = queue.read(JOBS_QUEUE, "c").ended_at
     assert sweep(ended_at + 101) == 0 and sweep(ended_at + 201) == 1
+
+
+@pytest.mark.unit
+def test_the_sweep_ends_a_samples_item_that_no_service_took_for_the_retention(tmp_path, monkeypatch):
+    queue = memory_coordination(lease_seconds=600).work_queue
+    for item_id, added_at in (("runs", 100.0), ("waits", 100.0), ("fresh", 900.0)):
+        work = RECORD_SELECTION_KIND_CONTRACT.new_work(
+            SAMPLES_QUEUE, item_id, "math", RECORD_SELECTION_KIND, RecordSelection("math", "weights")
+        )
+        queue.append(work, now=added_at)
+    now = 150.0
+    monkeypatch.setattr(queue.database, "current_time", lambda: now)
+    # The samples service of an earlier Reef still holds the lease of this item.
+    taken = queue.take(SAMPLES_QUEUE, "earlier", (RECORD_SELECTION_KIND,))
+    assert taken is not None and taken.id == "runs"
+    sweeper = EndedWorkSweeper(queue, InMemoryRepositoryBackend.factory(), retention_seconds=500.0)
+
+    def states(at: float) -> dict[str, str]:
+        nonlocal now
+        now = at
+        sweeper.sweep()
+        return {item.id: item.state for item in queue.items(SAMPLES_QUEUE)}
+
+    assert states(650.0) == {"runs": "assigned", "waits": "failed", "fresh": "queued"}
+    # The worker is gone, and nothing took the item again; the cancelled item goes with the retention.
+    assert states(1300.0) == {"runs": "failed", "fresh": "queued"}
+    assert states(1500.0) == {"runs": "failed", "fresh": "failed"}
 
 
 @pytest.mark.unit

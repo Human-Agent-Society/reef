@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
 from contextlib import closing
 
 import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
-from tests.support.polling import wait_until
 
 from reef.core.work.queue import NewWork
 from reef.execution import work_logs
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkLogLine
@@ -84,43 +81,6 @@ def test_a_worker_without_a_log_keeps_nothing(queue, caplog):
     with caplog.at_level(logging.INFO, logger="reef"):
         assert Quiet(queue).run_once()
     assert queue.logs.read("jobs", "a", 1) == ()
-
-
-class Judge(BackgroundJobRunner):
-    """Logs one line when its job runs, after ``release`` is set."""
-
-    def __init__(self) -> None:
-        self.release = threading.Event()
-
-    async def run(self, job):
-        await asyncio.to_thread(self.release.wait)
-        logger.info("judged %s", job.receipt)
-        return job
-
-
-@pytest.mark.unit
-def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_attempt(queue, caplog):
-    judge = Judge()
-    background = BackgroundJobWorker(judge, thread_name="judge", concurrency=1)
-
-    class Submitting(LoggingWorker):
-        def run_item(self, item, lease_lost):
-            logger.info("submit")
-            assert background.submit(SupportsReceipt("r1"))
-            return {}
-
-    try:
-        with caplog.at_level(logging.INFO, logger="reef"):
-            assert Submitting(queue).run_once()
-            assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit"]
-            judge.release.set()
-            wait_until(lambda: bool(background.poll()), message="background job did not finish")
-            # The job ended after its attempt: the flusher writes its line to that attempt.
-            work_logs.FLUSHER.flush()
-    finally:
-        judge.release.set()
-        background.close()
-    assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit", "judged r1"]
 
 
 @pytest.fixture

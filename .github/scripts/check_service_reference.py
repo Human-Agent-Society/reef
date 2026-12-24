@@ -24,6 +24,7 @@ from reef.core.messages import EmptyMessage, Message, message_field_specs
 from reef.core.work.catalog import QUEUES
 from reef.core.work.queue import AnyWorkKind, QueueContract
 from reef.deploy.server.service_contracts import SERVICES, ServiceContract
+from reef.execution.workers import SERVICE_NAMES
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "reference" / "services.rst"
@@ -80,11 +81,16 @@ def kind_section(kind: AnyWorkKind) -> list[str]:
     return lines
 
 
+def service_links(names: tuple[str, ...]) -> str:
+    """Links to the sections of the services among ``names``, the names of a queue contract."""
+    return ", ".join(f"`{name}`_" for name in names if name in SERVICE_NAMES)
+
+
 def queue_section(queue: QueueContract) -> list[str]:
     """The section of one queue."""
     lines = [f"``{queue.name}``", "~" * (len(queue.name) + 4), "", queue.summary, ""]
-    lines.append(f"- **Added by:** {', '.join(f'`{name}`_' for name in queue.producers)}")
-    lines.append(f"- **Run by:** {', '.join(f'`{name}`_' for name in queue.consumers)}")
+    lines.append(f"- **Added by:** {service_links(queue.producers)}")
+    lines.append(f"- **Run by:** {service_links(queue.consumers)}")
     lines.append("")
     for kind in queue.kinds:
         lines.extend(kind_section(kind))
@@ -126,7 +132,7 @@ def render() -> str:
         "========",
         "",
         (
-            "A Reef deployment runs seven services. ``reef serve`` runs all of them in one process, and "
+            "A Reef deployment runs six services. ``reef serve`` runs all of them in one process, and "
             "``reef serve --service NAME`` runs one (`Split the services "
             "<../user-guide/production.rst#split-the-services>`__). A service asks another for work by adding an item "
             "to a queue. The other service runs the item and stores a result. Services use SQL directly by default. "
@@ -136,9 +142,9 @@ def render() -> str:
         "",
         ".. figure:: ../assets/services-light.svg",
         (
-            "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
+            "   :alt: The six services around the shared store and the queues between them. Clients call inference, "
             "which forwards each call to the engine and appends its record. Control runs the recipe rounds, commits "
-            "versions and adds the work of the other services to their queues. Samples, training and evaluation take work from "
+            "versions and adds the work of the other services to their queues. Training and evaluation take work from "
             "their queues. Data and harness answer their routes and ask control to commit."
         ),
         "",

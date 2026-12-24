@@ -103,8 +103,8 @@ deployment file <configuration.rst>`__).
        ``--inference.upstream-api-key``. Explicit URL and key flags take priority.
    * - ``--service NAME``
      - All services
-     - Runs one service in this process: ``control``, ``inference``, ``samples``, ``training``, ``evaluation``,
-       ``data`` or ``harness`` (`Split the services <../user-guide/production.rst#split-the-services>`__).
+     - Runs one service in this process: ``control``, ``inference``, ``training``, ``evaluation``, ``data``
+       or ``harness`` (`Split the services <../user-guide/production.rst#split-the-services>`__).
    * - ``--print-config``
      - Off
      - Prints each resolved setting and its source, and exits without starting processes. Secret fields show as

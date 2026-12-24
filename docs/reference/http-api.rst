@@ -400,7 +400,7 @@ List artifacts, read their files and import new ones.
 Training
 ~~~~~~~~
 
-Training requests, jobs, the training start, samples and sample processing.
+Training requests, jobs, the training start and samples.
 
 .. list-table::
    :header-rows: 1
@@ -424,14 +424,6 @@ Training requests, jobs, the training start, samples and sample processing.
      - Set the training start
    * - `GET /reef/scenarios/{scenario}/samples <http-api-training.rst#get-reef-scenarios-scenario-samples>`__
      - List samples
-   * - `GET /reef/scenarios/{scenario}/next-job <http-api-training.rst#get-reef-scenarios-scenario-next-job>`__
-     - Preview the next job
-   * - `GET /reef/scenarios/{scenario}/sample-processing <http-api-training.rst#get-reef-scenarios-scenario-sample-processing>`__
-     - List sample processing tasks
-   * - `GET /reef/scenarios/{scenario}/sample-processing/{task_id} <http-api-training.rst#get-reef-scenarios-scenario-sample-processing-task-id>`__
-     - Read a sample processing task
-   * - `GET /reef/scenarios/{scenario}/sample-processing/{task_id}/logs <http-api-training.rst#get-reef-scenarios-scenario-sample-processing-task-id-logs>`__
-     - Read sample processing logs
 
 Evaluation
 ~~~~~~~~~~

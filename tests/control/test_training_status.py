@@ -44,7 +44,6 @@ def scenario_double(
     pipeline = SimpleNamespace(
         background_jobs_running=lambda: background_jobs_running,
         context=PipelineContext("s"),
-        facts=SimpleNamespace(training_modes=frozenset({"auto"})),
     )
     trainer = SimpleNamespace(
         pipeline=pipeline,
@@ -64,6 +63,7 @@ def scenario_double(
         commits=SimpleNamespace(commit_status={"commit_number": 0, "last_training_commit": last_training_commit}),
         artifact_status=lambda: {"weights": {"active": "base", "training_start": "base"}},
         served_artifact_id=lambda: "base",
+        pending_requests=lambda: 0,
         close=lambda: None,
     )
 
@@ -88,7 +88,8 @@ def test_status_exposes_the_ready_state_and_the_pipeline_status_without_job_fiel
     status = training_status(scenario_double(job_data_ready=True, pipeline_status=outcome)).build()["scenarios"]["s"]
 
     assert status["job_data_ready"] is True
-    assert status["pipeline"] == outcome
+    assert status["pipeline"] == {**outcome, "pending_requests": 0}
+    assert "training_mode" not in status
     # The trainer has no job loop.
     assert "training_jobs" not in status
     assert "finished_jobs" not in status

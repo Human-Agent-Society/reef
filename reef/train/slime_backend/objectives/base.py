@@ -1,8 +1,8 @@
 """Common contract for algorithms exposed by the Slime training backend.
 
 Subclass :class:`SlimeAlgorithm`, set the class attributes, implement the
-abstract method, and name the class in the recipe's
-``WeightTrainingRecipe.algorithm``::
+abstract method, and name the class in a training request's
+``parameters.objective``::
 
     class MyMethodAlgorithm(SlimeAlgorithm):
         name = "my_method"
@@ -85,8 +85,7 @@ module's source file defines each function, when it resolves the algorithm
 refuses the job when it is submitted, and does not fail on a GPU. Each worker
 imports the functions when it starts.
 
-The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
-module therefore imports the algorithm's module, which imports no torch, Ray or
+The algorithm's module imports no torch, Ray or
 Slime; only the workers import the worker module.
 Naming conventions, enforced by
 ``tests/slime_backend/test_slime_algorithm_contract.py``: the spec class is
