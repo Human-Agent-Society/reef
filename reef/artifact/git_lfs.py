@@ -194,16 +194,27 @@ class GitLFSRepositoryBackend(RepositoryBackend):
     def bind_artifact_ids(self, snapshot: Artifact, *, uploads_lfs: bool = True) -> None:
         """Bind each artifact ID of the stored ``snapshot`` to it, as ``artifact_snapshot`` states: push the
         immutable binding ref of the ID unless it exists, and fetch an existing one to compare its content.
-        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
+        ``uploads_lfs`` is as for ``GitWorkspace.push``. For a multi-component snapshot, look up existing refs
+        in one ``ls-remote`` call and upload LFS objects at most once for the shared commit."""
         ref = snapshot.ref
-        for artifact_id in artifact_components(snapshot):
-            ref_name = self.artifact_ref_name(artifact_id)
-            existing = self._workspace.ls_remote(ref_name)
+        ref_names = {artifact_id: self.artifact_ref_name(artifact_id) for artifact_id in artifact_components(snapshot)}
+        if not ref_names:
+            return
+        if len(ref_names) > 1:
+            existing_by_ref = self._workspace.ls_remote_many(tuple(ref_names.values()))
+        else:
+            only_ref = next(iter(ref_names.values()))
+            found = self._workspace.ls_remote(only_ref)
+            existing_by_ref = {} if found is None else {only_ref: found}
+        uploaded_lfs = False
+        for artifact_id, ref_name in ref_names.items():
+            existing = existing_by_ref.get(ref_name)
             if existing is None:
+                push_lfs = uploads_lfs and not uploaded_lfs
                 try:
-                    self._workspace.push(
-                        f"{ref.revision}:{ref_name}", expected=(ref_name, ""), uploads_lfs=uploads_lfs
-                    )
+                    self._workspace.push(f"{ref.revision}:{ref_name}", expected=(ref_name, ""), uploads_lfs=push_lfs)
+                    if push_lfs:
+                        uploaded_lfs = True
                     continue
                 except ArtifactPublicationError:
                     existing = self._workspace.ls_remote(ref_name)
@@ -504,14 +515,14 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         which also holds the backend's own two files."""
         if files.content is not None:
             content = self.contents.commit(files.content)
-            self._workspace.client.git("fetch", "origin", content)
+            self._workspace.fetch_version(content)
             holds_files = bool(self._workspace.client.git("ls-tree", content, CONTENT_DIRECTORY))
             return (f"{content}:{CONTENT_DIRECTORY}" if holds_files else None), False
         artifact_id = str(files.artifact_id)
         commit = self._workspace.ls_remote(self.artifact_ref_name(artifact_id))
         if commit is None:
             raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
-        self._workspace.client.git("fetch", "origin", commit)
+        self._workspace.fetch_version(commit)
         snapshot = self.stored_snapshot(commit)
         components = artifact_components(snapshot)
         if artifact_id not in components:

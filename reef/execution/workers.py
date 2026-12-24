@@ -15,15 +15,43 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from weakref import WeakKeyDictionary
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.queue import RUN_SCOPE, WorkItem
 from reef.execution.work_logs import capture_log
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import FairGroup, LeasePool, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
 logger = logging.getLogger(__name__)
+
+
+class RequeueSchedule:
+    """Shared cooldown for ``requeue_expired()`` across workers using the same ``WorkMaintenance``.
+
+    Values: ``lock`` serializes reads and updates of ``next_at`` (monotonic seconds).
+    Purpose: ``QueueWorker.run_once`` checks and advances ``next_at`` so sibling workers do not run duplicate scans.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+
+REQUEUE_SCHEDULES_LOCK = threading.Lock()
+REQUEUE_SCHEDULES: WeakKeyDictionary[WorkMaintenance, RequeueSchedule] = WeakKeyDictionary()
+
+
+def requeue_schedule_for(maintenance: WorkMaintenance) -> RequeueSchedule:
+    """Return the shared ``RequeueSchedule`` for ``maintenance``."""
+    with REQUEUE_SCHEDULES_LOCK:
+        schedule = REQUEUE_SCHEDULES.get(maintenance)
+        if schedule is None:
+            schedule = RequeueSchedule()
+            REQUEUE_SCHEDULES[maintenance] = schedule
+        return schedule
+
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
@@ -326,6 +354,7 @@ class QueueWorker(ServiceWorker):
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
         self.next_requeue_at: float = 0.0
+        self.lease_pool = LeasePool(self.queue, self.worker_id)
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -412,7 +441,10 @@ class QueueWorker(ServiceWorker):
         with self._item_threads_lock:
             self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
             has_running_items = bool(self.item_threads)
-        return self.thread is None and not has_running_items
+        drained = self.thread is None and not has_running_items
+        if drained:
+            self.lease_pool.close()
+        return drained
 
     def stop(self) -> None:
         self.begin_stop()
@@ -429,6 +461,7 @@ class QueueWorker(ServiceWorker):
                 thread.join()
             with self._item_threads_lock:
                 self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+        self.lease_pool.close()
 
     def run(self) -> None:
         while not self.stopped.is_set():
@@ -463,8 +496,18 @@ class QueueWorker(ServiceWorker):
         self.last_poll_at = now
         try:
             if now >= self.next_requeue_at:
-                self.requeue_expired()
-                self.next_requeue_at = now + max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
+                interval = max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
+                schedule = requeue_schedule_for(self.queue.maintenance)
+                with schedule.lock:
+                    if now >= schedule.next_at:
+                        schedule.next_at = now + interval
+                        self.next_requeue_at = schedule.next_at
+                        should_requeue = True
+                    else:
+                        self.next_requeue_at = schedule.next_at
+                        should_requeue = False
+                if should_requeue:
+                    self.requeue_expired()
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,
@@ -517,10 +560,10 @@ class QueueWorker(ServiceWorker):
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""
         try:
-            with LeaseExtender(self.queue, item, self.worker_id) as extender:
+            with self.lease_pool.extend(item) as lease_lost:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
                 self.last_lease_at = time.monotonic()
-                result = self.run_item(item, extender.lease_lost)
+                result = self.run_item(item, lease_lost)
             self.finish_item(item, result)
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)

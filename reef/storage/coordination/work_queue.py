@@ -26,7 +26,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 
 FairGroup = Literal["scenario", "id_prefix"]
@@ -582,11 +582,132 @@ class LeaseExtender:
                 wait_seconds = normal_wait_seconds
 
 
+@dataclass
+class LeaseEntry:
+    """One active work item managed by ``LeasePool``.
+
+    Values: ``token`` is a unique monotonically assigned integer key inside its ``LeasePool``; ``item`` is the
+    claimed ``WorkItem``; ``lease_lost`` is set when ``extend_lease`` raises ``WorkLeaseLostError``; ``next_due``
+    is the monotonic timestamp (seconds) for the next extension attempt.
+    Purpose: ``LeasePool`` stores one entry per active item while ``extend()`` is open.
+    """
+
+    token: int
+    item: WorkItem
+    lease_lost: threading.Event
+    next_due: float
+
+
+class LeasePool:
+    """Extends the leases of all active items for one worker on a single background thread.
+
+    Values: ``queue`` holds the items; ``worker_id`` owns the leases; ``lock`` and ``wakeup`` coordinate
+    ``entries`` (mapping ``token`` to ``LeaseEntry``) and ``closed``. On transient errors other than
+    ``WorkLeaseLostError``, an entry retries after ``min(LEASE_RETRY_MAX_SECONDS, queue.lease_seconds / 10)``
+    seconds. On ``WorkLeaseLostError``, ``entry.lease_lost`` is set and the entry leaves ``entries``.
+    Purpose: ``QueueWorker`` opens ``with self.lease_pool.extend(item) as lease_lost:`` for every claimed item
+    and calls ``close()`` after its item threads exit.
+    """
+
+    def __init__(self, queue: WorkQueue, worker_id: str) -> None:
+        self.queue = queue
+        self.worker_id = worker_id
+        self.lock = threading.Lock()
+        self.wakeup = threading.Condition(self.lock)
+        self.closed = False
+        self.thread: threading.Thread | None = None
+        self.entries: dict[int, LeaseEntry] = {}
+        self.next_token = 0
+
+    @contextmanager
+    def extend(self, item: WorkItem) -> Iterator[threading.Event]:
+        """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost."""
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        with self.wakeup:
+            if self.closed:
+                raise RuntimeError(f"lease pool for worker {self.worker_id!r} is closed")
+            token = self.next_token
+            self.next_token += 1
+            entry = LeaseEntry(
+                token=token,
+                item=item,
+                lease_lost=threading.Event(),
+                next_due=time.monotonic() + normal_wait_seconds,
+            )
+            self.entries[token] = entry
+            if self.thread is None:
+                self.thread = threading.Thread(target=self.run, name=f"reef-leases-{self.worker_id}", daemon=True)
+                self.thread.start()
+            self.wakeup.notify()
+        try:
+            yield entry.lease_lost
+        finally:
+            with self.wakeup:
+                self.entries.pop(token, None)
+                self.wakeup.notify()
+
+    def close(self) -> None:
+        """Stop the background renewal thread after active items finish."""
+        with self.wakeup:
+            self.closed = True
+            thread = self.thread
+            self.wakeup.notify_all()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join()
+        with self.wakeup:
+            if self.thread is thread:
+                self.thread = None
+
+    def run(self) -> None:
+        normal_wait_seconds = self.queue.lease_seconds / 3
+        retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
+        while True:
+            due: list[LeaseEntry] = []
+            with self.wakeup:
+                while not self.entries and not self.closed:
+                    self.wakeup.wait()
+                if self.closed and not self.entries:
+                    return
+                now = time.monotonic()
+                earliest = min(entry.next_due for entry in self.entries.values())
+                if earliest > now:
+                    self.wakeup.wait(timeout=earliest - now)
+                    continue
+                for entry in self.entries.values():
+                    if entry.next_due <= now:
+                        # Advance temporarily so another loop cannot re-select an in-flight entry.
+                        entry.next_due = now + normal_wait_seconds
+                        due.append(entry)
+            for entry in due:
+                with self.lock:
+                    if entry.token not in self.entries:
+                        continue
+                try:
+                    self.queue.extend_lease(entry.item.queue, entry.item.id, self.worker_id, claim=entry.item)
+                except WorkLeaseLostError:
+                    entry.lease_lost.set()
+                    with self.wakeup:
+                        self.entries.pop(entry.token, None)
+                except Exception:
+                    logger.exception("could not extend the lease of %s", entry.item.id)
+                    with self.wakeup:
+                        if entry.token in self.entries:
+                            entry.next_due = time.monotonic() + retry_wait_seconds
+                            self.wakeup.notify()
+                else:
+                    with self.wakeup:
+                        if entry.token in self.entries:
+                            entry.next_due = time.monotonic() + normal_wait_seconds
+                            self.wakeup.notify()
+
+
 __all__ = [
     "LEASE_EXPIRED_ERROR",
     "LEASE_RETRY_MAX_SECONDS",
     "FairGroup",
+    "LeaseEntry",
     "LeaseExtender",
+    "LeasePool",
     "WorkConflictError",
     "WorkLeaseLostError",
     "WorkLogs",

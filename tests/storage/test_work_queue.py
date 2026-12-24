@@ -2228,3 +2228,78 @@ def test_request_skips_write_transaction_when_matching_queued_item_covers_time(o
     monkeypatch.undo()
     earlier = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=5.0, now=2.0)
     assert earlier.id == first.id and earlier.available_at == 5.0
+
+
+@pytest.mark.unit
+def test_lease_pool_shares_one_thread_and_handles_loss_and_errors(open_coordination, monkeypatch) -> None:
+    from reef.storage.coordination.work_queue import LeasePool
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.3)
+    items = queue.append_many([NewWork("jobs", f"p-{i}", "s", "job", {}) for i in range(3)])
+    claims = [queue.take("jobs", "w1", ["job"]) for _ in items]
+    assert all(claim is not None for claim in claims)
+    claim_list = [claim for claim in claims if claim is not None]
+
+    extended: list[str] = []
+    flaked = False
+    original_extend = queue.extend_lease
+
+    def wrapped_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
+        nonlocal flaked
+        if item_id == claim_list[0].id and not flaked:
+            flaked = True
+            raise RuntimeError("transient error")
+        if item_id == claim_list[2].id:
+            raise WorkLeaseLostError("lost")
+        extended.append(item_id)
+        return original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+
+    monkeypatch.setattr(queue, "extend_lease", wrapped_extend)
+    pool = LeasePool(queue, "w1")
+    before_threads = threading.active_count()
+    try:
+        with (
+            pool.extend(claim_list[0]) as lost0,
+            pool.extend(claim_list[1]) as lost1,
+            pool.extend(claim_list[2]) as lost2,
+        ):
+            assert threading.active_count() == before_threads + 1
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not (
+                lost2.is_set() and claim_list[0].id in extended and claim_list[1].id in extended
+            ):
+                time.sleep(0.02)
+            assert lost2.is_set()
+            assert not lost0.is_set()
+            assert not lost1.is_set()
+            assert claim_list[0].id in extended
+            assert claim_list[1].id in extended
+    finally:
+        pool.close()
+    assert pool.thread is None
+
+
+@pytest.mark.unit
+def test_queue_workers_share_requeue_expired_throttle_and_lease_pool_thread(open_coordination, monkeypatch) -> None:
+    from reef.execution.workers import QueueWorker
+
+    class RecordingWorker(QueueWorker):
+        def __init__(self, queue, worker_id: str, *, slots: int = 1) -> None:
+            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=0.05, slots=slots)
+            self.requeue_calls = 0
+
+        def requeue_expired(self) -> None:
+            self.requeue_calls += 1
+
+        def run_item(self, item, lease_lost):
+            return {"ok": True}
+
+    queue = open_coordination().queue
+    first = RecordingWorker(queue, "w-a")
+    second = RecordingWorker(queue, "w-b")
+    assert first.run_once() is False
+    assert second.run_once() is False
+    assert first.requeue_calls + second.requeue_calls == 1
+    first.stop()
+    second.stop()
