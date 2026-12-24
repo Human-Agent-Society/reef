@@ -427,6 +427,10 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
     from reef.artifact.memory import InMemoryRepositoryBackend
 
     pytest.importorskip("ray")  # the component process starts its own Ray session
+    if (os.cpu_count() or 1) < 3:
+        # Each of the two engine bundles reserves one CPU, and the engines' control actor needs a third. Ray waits
+        # for the missing CPU without an error, until the start limit of four hours.
+        pytest.skip("the component needs three CPUs")
     # The default start is a base root, which control writes from the backend's facts: the engines serve the base
     # model for it and load no adapter.
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
