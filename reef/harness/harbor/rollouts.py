@@ -148,6 +148,19 @@ class ReefEvalLab(TaskLab):
         return row.error
 
 
+async def stop_tasks(tasks: Sequence[asyncio.Future[Any]]) -> None:
+    """Cancel those of ``tasks`` that still run and wait for their cleanup. A cancel of this call raises after that
+    cleanup, so it does not interrupt a trial that stops its sandbox; a second cancel does."""
+    for task in tasks:
+        task.cancel()
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await cleanup
+        raise
+
+
 async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
     """Await ``work``, the trials of a loop, and then their logging callbacks, also when ``work`` raises
     (``flush_logging_callbacks``). Return what ``work`` returned."""
@@ -557,10 +570,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         ]
-        builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
-            for task_path in build_task_paths
-        }
+        builds: dict[Path, asyncio.Future[str]] = {}
 
         async def run_one(task_path: Path) -> TaskRollout:
             build_error = await builds[task_path] if task_path in builds else ""
@@ -582,15 +592,15 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 return await self.run_async(task_path)
 
         with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
+            # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
+            for task_path in build_task_paths:
+                builds[task_path] = asyncio.ensure_future(self.build_task_environment(task_path, slots))
             rollouts = [asyncio.ensure_future(run_one(task_path)) for task_path in task_paths]
             try:
                 return list(await asyncio.gather(*rollouts))
             finally:
                 # When one rollout raises, the batch has no result: the others stop before the caller goes on.
-                left = [task for task in (*rollouts, *builds.values()) if not task.done()]
-                for task in left:
-                    task.cancel()
-                await asyncio.gather(*left, return_exceptions=True)
+                await stop_tasks([*rollouts, *builds.values()])
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
         """The environment config of each trial and environment build of the task at ``task_path``: the time limits

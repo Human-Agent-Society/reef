@@ -1085,3 +1085,72 @@ def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts
     assert sorted(receipt for rollout in rollouts for receipt in rollout.receipts) == [f"rec-{n}" for n in range(1, 7)]
     assert running.shared_proxy is None
     assert threading.active_count() <= before_threads + 1
+
+
+class CleaningLab(TemplateLab):
+    """A ``TemplateLab`` whose first trial raises, and whose later trials run until they are cancelled and then take a
+    moment to stop their sandbox. ``stopping`` is set when such a stop begins; ``stopped`` counts the ones that ended.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trials = 0
+        self.stopping = asyncio.Event()
+        self.stopped = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.trials += 1
+        if self.trials == 1:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("the lab is gone")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.stopping.set()
+            await asyncio.sleep(0.05)
+            self.stopped += 1
+
+
+def batch_of(run: TaskRolloutRunner, tmp_path: Path, count: int) -> list[RolloutRequest]:
+    """``count`` requests for one new task."""
+    task_path = tmp_path / "batch-task"
+    task_path.mkdir()
+    (task_path / "task.toml").write_text("")
+    return [RolloutRequest(run.harness, run.policy_model, str(task_path))] * count
+
+
+def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_cancelled(reef, tmp_path) -> None:
+    async def fail(is_cancelled: bool, work_dir: Path) -> int:
+        lab = CleaningLab()
+        run = runner(reef, work_dir, lab)
+        batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, work_dir, 2), asyncio.Semaphore(2)))
+        await lab.stopping.wait()
+        if is_cancelled:
+            batch.cancel()
+        with pytest.raises(asyncio.CancelledError if is_cancelled else RuntimeError):
+            await batch
+        return lab.stopped
+
+    for is_cancelled in (False, True):
+        work_dir = tmp_path / str(is_cancelled)
+        work_dir.mkdir()
+        assert asyncio.run(fail(is_cancelled, work_dir)) == 1
+
+
+def test_a_batch_whose_capture_proxy_does_not_start_builds_no_environment(reef, tmp_path, monkeypatch) -> None:
+    @contextlib.contextmanager
+    def no_proxy(self):
+        raise OSError("no free port")
+        yield
+
+    monkeypatch.setattr(TaskRolloutRunner, "shared_capture_proxy", no_proxy)
+    lab = TemplateLab()
+    run = runner(reef, tmp_path, lab, environment="e2b")
+
+    async def batch() -> None:
+        with pytest.raises(OSError, match="no free port"):
+            await run.run_rollouts_async(batch_of(run, tmp_path, 2), asyncio.Semaphore(2))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(batch())
+    assert lab.template_builds == [] and lab.builds == []

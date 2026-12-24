@@ -297,13 +297,13 @@ def test_a_runner_returns_its_rollout_when_a_logging_callback_runs_past_the_limi
     assert "the logging callbacks of a rollout did not end within 0.01 seconds" in caplog.text
 
 
-def logging_worker_of(root: Path, lab: LoggingLab) -> ServedWorker:
+def logging_worker_of(root: Path, lab: LoggingLab, **settings: object) -> ServedWorker:
     """An evaluation worker of ``lab`` whose queue holds one rollout without a model, so the lab's trial needs no call
     through Reef to be scored."""
     queue = memory_coordination().work_queue
     agent = {"name": "oracle"}
     add_rollout(queue, replace(rollout(), artifact_id=None, component=None, model=None, selection={}, agent=agent))
-    return ServedWorker(queue, OpenEndpoints(root), worker_id="w", lab=lab, poll_seconds=0.01)
+    return ServedWorker(queue, OpenEndpoints(root), worker_id="w", lab=lab, poll_seconds=0.01, **settings)
 
 
 def test_an_evaluation_worker_lets_the_logging_callbacks_of_a_trial_end_before_its_loop_closes(tmp_path: Path) -> None:
@@ -327,7 +327,8 @@ def test_an_evaluation_worker_lets_the_logging_callbacks_end_also_when_a_trial_r
 def test_a_stop_ends_the_wait_for_logging_callbacks_and_keeps_the_finished_rollout(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # A process manager can kill the worker once its finish timeout has passed, and the score is not stored yet.
+    # A process manager can kill the worker soon after its stop, and the score is not stored yet. The wait ends when the
+    # stop begins, not at the end of the finish timeout.
     monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
     waiting, ended = threading.Event(), []
 
@@ -339,12 +340,13 @@ def test_a_stop_ends_the_wait_for_logging_callbacks_and_keeps_the_finished_rollo
             ended.append(asyncio.current_task().cancelling())
 
     monkeypatch.setattr(event_loops, "flush_logging_callbacks", endless_flush)
-    worker = logging_worker_of(tmp_path, LoggingLab())
+    worker = logging_worker_of(tmp_path, LoggingLab(), on_stop="finish", finish_timeout_s=3600.0)
     worker.start()
     try:
         assert waiting.wait(30)
     finally:
         worker.stop()
+    assert not worker.rollouts_cancelled.is_set()
     [item] = worker.queue.items(EVALUATIONS_QUEUE)
     assert (item.state, ended) == ("finished", [1])
 
