@@ -2617,6 +2617,76 @@ def test_a_failed_load_lets_the_requests_of_other_adapters_end_before_it_reports
             load.result(timeout=5)
 
 
+def test_a_load_fails_when_another_request_leaves_the_engines_uncertain_meanwhile(component, server, tmp_path):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    backend.resume()
+    name = adapter_name("math", "owner:6")
+    engine = component[3][-1].engines
+    engine.release_load.clear()
+    with ThreadPoolExecutor(1) as pool:
+        load = pool.submit(load_marker, backend, tmp_path, "A", "owner:6", adapter=name)
+        try:
+            assert engine.entered_load.wait(5)
+            default_group(server).pins.quarantine()
+        finally:
+            engine.release_load.set()
+        with pytest.raises(RuntimeError, match="the engines became uncertain during the load"):
+            load.result(timeout=5)
+    assert name not in default_group(server).pins.adapters
+
+
+@pytest.mark.parametrize("failure", ["the drain times out", "the engine refuses"])
+def test_a_failed_unload_lets_the_requests_of_other_adapters_end_before_it_reports(
+    component, server, tmp_path, monkeypatch, failure
+):
+    backend = pinned_service(component, server, layout="adapter")[1]
+    math, code = adapter_name("math", "owner:6"), adapter_name("code", "owner:7")
+    load_marker(backend, tmp_path, "A", "owner:6", adapter=math)
+    load_marker(backend, tmp_path, "B", "owner:7", adapter=code)
+    backend.resume()
+    group = default_group(server)
+
+    def refuse(engines, name):
+        raise RuntimeError("the toy engine refuses")
+
+    monkeypatch.setattr(FakeEngines, "unload_adapter", refuse)
+
+    async def generation(name, ended):
+        pin = group.pins.admit(name, {"lora_path": name})
+        try:
+            await ended.wait()
+        finally:
+            group.pins.release(pin)
+
+    async def run():
+        stuck, other = asyncio.Event(), asyncio.Event()
+        generations = [asyncio.create_task(generation(code, other))]
+        if failure == "the drain times out":
+            group.pins.drain_timeout_s = 0.2
+            generations.append(asyncio.create_task(generation(math, stuck)))
+        await asyncio.sleep(0)
+        request = SimpleNamespace(
+            headers={"Authorization": f"Bearer {CONTROL_TOKEN}", "x-reef-owner-sequence": "1"},
+            match_info={"group": group.name, "name": math},
+        )
+        unload = asyncio.create_task(server.weights.unload_adapter(request))
+        while not group.pins.uncertain:
+            await asyncio.sleep(0.01)
+        group.pins.drain_timeout_s = 5
+        await asyncio.sleep(0.05)
+        # The failure waits for the other adapter's request only, and a new owner could take the lock meanwhile.
+        assert not unload.done() and not group.lock.locked()
+        other.set()
+        with pytest.raises((web.HTTPServiceUnavailable, RuntimeError)):
+            await asyncio.wait_for(unload, 2)
+        assert not generations[0].cancelled() and generations[0].done()
+        assert all(not running.done() for running in generations[1:])
+        stuck.set()
+        await asyncio.gather(*generations)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("reason", ["no free slot", "an earlier component"])
 def test_an_adapter_load_pauses_the_engines_without_a_free_slot_or_the_components_support(
     component, server, tmp_path, monkeypatch, reason

@@ -317,6 +317,7 @@ class RemoteInferenceWeights:
         loaded = False
         backend_loaded = False
         adapter_recorded = False
+        failed_while_owned = False
 
         def record_adapter() -> None:
             nonlocal adapter_recorded
@@ -358,6 +359,9 @@ class RemoteInferenceWeights:
                         self.control.check_owner(request, group)
                         if set(versions) != {runtime_load_id}:
                             raise RuntimeError("the engines did not acknowledge the loaded revision")
+                        if pins.uncertain:
+                            # A request of another adapter failed during the load, so no route is admitted.
+                            raise web.HTTPServiceUnavailable(text="the engines became uncertain during the load")
                         pins.loaded = True
                         if adapter_name is None:
                             pins.full_load_id = runtime_load_id
@@ -367,10 +371,9 @@ class RemoteInferenceWeights:
                 except BaseException as exc:
                     if pins.enabled:
                         pins.quarantine()
-                        if isinstance(exc, Exception) and not isinstance(exc, web.HTTPException):
-                            # Recovery replaces the engines, so let the requests of other adapters end first. An
-                            # HTTP refusal, such as that of a superseded owner, must not delay the new owner.
-                            await pins.finish_active()
+                        failed_while_owned = isinstance(exc, Exception) and not isinstance(
+                            exc, web.HTTPPreconditionFailed
+                        )
                     raise
         finally:
             if backend_loaded and not pins.enabled and adapter_name is not None:
@@ -379,6 +382,9 @@ class RemoteInferenceWeights:
             # Engines read full weights once; an adapter's files stay until it is unloaded.
             if uploaded and (adapter_name is None or not loaded):
                 shutil.rmtree(directory, ignore_errors=True)
+            if failed_while_owned:
+                # Outside the group's lock, so that a new owner can take the engines over at once.
+                await group.pins.finish_others(None)
         record_adapter()
         return web.json_response({"ok": True})
 
@@ -386,41 +392,54 @@ class RemoteInferenceWeights:
         group = self.control.authorized_group(request)
         name = request.match_info["name"]
         pins = group.pins
-        async with self.control.lock(request, group):
-            backend = group.running_backend()
-            serving = pins.enabled and pins.accepting
-            mutated = False
-            backend_unloaded = False
+        failed_while_owned = False
+        try:
+            async with self.control.lock(request, group):
+                backend = group.running_backend()
+                serving = pins.enabled and pins.accepting
+                mutated = False
+                backend_unloaded = False
 
-            def run_unload() -> None:
-                nonlocal backend_unloaded
-                backend.unload_adapter(name)
-                backend_unloaded = True
+                def run_unload() -> None:
+                    nonlocal backend_unloaded
+                    backend.unload_adapter(name)
+                    backend_unloaded = True
 
-            try:
-                if pins.enabled:
-                    if not serving:
-                        await pins.drain()
-                    await pins.drain_adapter(name)
+                try:
+                    if pins.enabled:
+                        if not serving:
+                            await pins.drain()
+                        await pins.drain_adapter(name)
+                        self.control.check_owner(request, group)
+                        # A request of another adapter can fail during the wait and leave the engines uncertain.
+                        if pins.uncertain:
+                            raise web.HTTPServiceUnavailable(
+                                text="recover uncertain engines before unloading adapters"
+                            )
                     self.control.check_owner(request, group)
-                    # A request of another adapter can fail during the wait and leave the engines uncertain.
-                    if pins.uncertain:
-                        raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
-                self.control.check_owner(request, group)
-                mutated = True
-                if pins.enabled and not serving:
-                    await control_call(group, backend.pause)
-                await control_call(group, run_unload)
-                self.control.check_owner(request, group)
-            except BaseException:
-                if pins.enabled and mutated:
-                    pins.quarantine()
-                raise
-            finally:
-                if backend_unloaded:
-                    adapter = group.adapters.pop(name, None)
-                    if adapter is not None and adapter.uploaded:
-                        shutil.rmtree(adapter.path, ignore_errors=True)
+                    mutated = True
+                    if pins.enabled and not serving:
+                        await control_call(group, backend.pause)
+                    await control_call(group, run_unload)
+                    self.control.check_owner(request, group)
+                except BaseException as exc:
+                    if pins.enabled and mutated:
+                        pins.quarantine()
+                    failed_while_owned = (
+                        pins.uncertain
+                        and isinstance(exc, Exception)
+                        and not isinstance(exc, web.HTTPPreconditionFailed)
+                    )
+                    raise
+                finally:
+                    if backend_unloaded:
+                        adapter = group.adapters.pop(name, None)
+                        if adapter is not None and adapter.uploaded:
+                            shutil.rmtree(adapter.path, ignore_errors=True)
+        finally:
+            if failed_while_owned:
+                # Outside the group's lock, so that a new owner can take the engines over at once.
+                await pins.finish_others(name)
         return web.json_response({"ok": True})
 
 

@@ -240,7 +240,7 @@ class RequestPins:
     ``accepting`` and not ``uncertain``; a concurrent quarantine can invalidate a resume's admission flag.
     ``active`` maps each forwarding task of this event loop to the served-model name that its request selected;
     ``idle`` is set exactly when it is empty. ``released`` is set each time a task leaves ``active``, for
-    ``drain_adapter``, which clears it.
+    ``drain_adapter`` and ``finish_others``, which clear it.
 
     Purpose: each ``EngineGroup`` of a ``RemoteInferenceServer`` owns one, for the group's engines. The server's
     control routes record the configuration and each binding that the group's engines acknowledged, and its
@@ -363,8 +363,9 @@ class RequestPins:
     async def drain_adapter(self, name: str) -> None:
         """Stop admitting the adapter ``name`` and wait for its requests; other names stay admitted.
 
-        A request that outlasts the drain bound quarantines the engines, as in ``drain``. A wait that ends in another
-        way, such as a cancelled one, admits the name again when it was admitted before.
+        A request that outlasts the drain bound quarantines the engines, as in ``drain``, but keeps running until
+        recovery: the caller first lets the other requests end (``finish_others``). A wait that ends in another way,
+        such as a cancelled one, admits the name again when it was admitted before.
         """
         admitted = name in self.adapters
         self.adapters.discard(name)
@@ -378,14 +379,23 @@ class RequestPins:
             await asyncio.wait_for(_released(), self.drain_timeout_s)
         except TimeoutError as exc:
             self.quarantine()
-            await self.interrupt()
             raise web.HTTPServiceUnavailable(text="adapter drain timed out; engine recovery is required") from exc
         except BaseException:
             if admitted and not self.uncertain:
                 self.adapters.add(name)
             raise
 
-    async def finish_active(self) -> None:
-        """Wait at most the drain bound until no request runs, and leave the requests that outlast it alone."""
+    async def finish_others(self, name: str | None) -> None:
+        """Wait at most the drain bound until only requests of the adapter ``name`` run, or none when it is None.
+
+        A failed load or unload calls this after ``quarantine`` closed admission and before it reports the failure,
+        because the recovery that follows cancels every request. Requests that outlast the bound keep running.
+        """
+
+        async def _finished() -> None:
+            while any(active_name != name for active_name in self.active.values()):
+                self.released.clear()
+                await self.released.wait()
+
         with suppress(TimeoutError):
-            await asyncio.wait_for(self.idle.wait(), self.drain_timeout_s)
+            await asyncio.wait_for(_finished(), self.drain_timeout_s)
