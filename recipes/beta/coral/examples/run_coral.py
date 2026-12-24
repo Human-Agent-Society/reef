@@ -23,6 +23,7 @@ WORK = Path("work/coral").resolve()
 
 
 def main() -> None:
+    token = os.environ["REEF_TOKEN"]  # before any agent starts: without it the watcher cannot report
     os.environ["REEF_API_BASE"] = f"{REEF_URL}/v1"  # litellm_config.yaml reads it, and REEF_TOKEN
     config = CoralConfig.from_yaml(TASK / "task.yaml")
     config.task_dir = TASK
@@ -35,31 +36,34 @@ def main() -> None:
     journal = attach_reef_adapter_to_agent_manager(
         manager, scenario=SCENARIO, journal_path=WORK / "calls.jsonl", extra_tags={"coral-run": RUN_ID}
     )
-    manager.start_all()
-
-    # After start_all: the manager then knows the directory of the run's attempts.
-    watcher = AttemptWatcher(
-        coral_dir=manager.paths.coral_dir,
-        journal=journal,
-        reef_url=REEF_URL,
-        scenario=SCENARIO,
-        run_id=RUN_ID,
-        token=os.environ["REEF_TOKEN"],
-        state_path=WORK / "reported.json",
-    )
     stop = threading.Event()
-    reporting = threading.Thread(target=watcher.run, args=(stop,), daemon=True)
-    reporting.start()
+    reporting = None
     try:
+        manager.start_all()
+        # After start_all: the manager then knows the directory of the run's attempts.
+        watcher = AttemptWatcher(
+            coral_dir=manager.paths.coral_dir,
+            journal=journal,
+            reef_url=REEF_URL,
+            scenario=SCENARIO,
+            run_id=RUN_ID,
+            token=token,
+            state_path=WORK / "reported.json",
+        )
+        thread = threading.Thread(target=watcher.run, args=(stop,), daemon=True)
+        thread.start()
+        reporting = thread
         manager.monitor_loop()  # until the run stops, by its attempt budget or with Ctrl+C
     finally:
         manager.stop_all()
         stop.set()
-        reporting.join(timeout=60)  # the watcher reports once more after the stop
-        if reporting.is_alive():
-            print("The reports did not finish in time: Reef may not have the last attempts")
-        else:
-            watcher.poll_once()  # what an error in the thread left unreported
+        # Also after Ctrl+C or an error, for the attempts that are graded but not reported.
+        if reporting is not None:
+            reporting.join(timeout=60)  # the watcher reports once more after the stop
+            if reporting.is_alive():
+                print("The reports did not finish in time: Reef may not have the last attempts")
+            else:
+                watcher.poll_once()  # what an error in the thread left unreported
 
 
 # CORAL starts its grader as a process, which can import this file again.
