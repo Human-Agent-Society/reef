@@ -69,51 +69,13 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Guides",
-    files: [
-      "user-guide/use-reef.rst",
-      "user-guide/connect-an-agent.rst",
-      "user-guide/evolve-your-model.rst",
-      "user-guide/evolve-your-harness.rst",
-    ],
-  },
-  {
-    title: "Python API",
-    files: [
-      "reference/recipe-script-api.rst",
-      "reference/python-protocols.rst",
-      "developer-guide/write-a-recipe.rst",
-      "developer-guide/write-an-algorithm.rst",
-      "user-guide/recipes/recipe-classes.rst",
-    ],
-  },
-  {
-    title: "Deployment",
-    files: [
-      "user-guide/production.rst",
-      "user-guide/operate.rst",
-      "concepts/state-model.rst",
-      "developer-guide/production-interfaces.rst",
-      "reference/cli.rst",
-      "reference/configuration.rst",
-      "reference/configuration-inference.rst",
-      "reference/configuration-training.rst",
-      "reference/configuration-harness.rst",
-      "reference/configuration-routing.rst",
-      "reference/configuration-observability.rst",
-      "reference/configuration-settings.rst",
-    ],
-  },
-  {
-    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
+    // Recipes: the definition of a recipe first, then how to write one, then the recipes and algorithms that exist.
     title: "Recipes",
     files: [
-      "user-guide/recipes.rst",
       "user-guide/recipes/recipe-directory.rst",
-      "user-guide/recipes/recipe-file.rst",
-      // Methods of Reef's own classes
-      "user-guide/recipes/sft.rst",
-      "user-guide/recipes/generated-tasks.rst",
+      "developer-guide/write-a-recipe.rst",
+      "reference/recipe-script-api.rst",
+      "user-guide/recipes.rst",
       // Recipes with control of their own
       "../recipes/tttd/README.md",
       "../recipes/openclawrl/README.md",
@@ -135,6 +97,44 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/beta/autoenvscaling/README.md",
       "../recipes/beta/continual_envs/README.md",
       "../recipes/beta/spade/README.md",
+      // The recipe file, the older form, and the methods of Reef's own classes
+      "user-guide/recipes/recipe-file.rst",
+      "user-guide/recipes/sft.rst",
+      "user-guide/recipes/generated-tasks.rst",
+    ],
+  },
+  {
+    title: "Guides",
+    files: [
+      "user-guide/use-reef.rst",
+      "user-guide/connect-an-agent.rst",
+      "user-guide/evolve-your-model.rst",
+      "user-guide/evolve-your-harness.rst",
+    ],
+  },
+  {
+    title: "Python API",
+    files: [
+      "reference/python-protocols.rst",
+      "developer-guide/write-an-algorithm.rst",
+      "user-guide/recipes/recipe-classes.rst",
+    ],
+  },
+  {
+    title: "Deployment",
+    files: [
+      "user-guide/production.rst",
+      "user-guide/operate.rst",
+      "concepts/state-model.rst",
+      "developer-guide/production-interfaces.rst",
+      "reference/cli.rst",
+      "reference/configuration.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
     ],
   },
   {
