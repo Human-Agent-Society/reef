@@ -523,7 +523,8 @@ def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
     results: list[TaskRolloutResult] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
-        if record.get("cause") is not None and record["cause"] not in ROLLOUT_FAILURE_CAUSES:
+        cause = record.get("cause")
+        if isinstance(cause, str) and cause and cause not in ROLLOUT_FAILURE_CAUSES:
             record = {**record, "cause": OTHER_FAILURE_CAUSE}
         results.append(TaskRolloutResult(**record))
     return tuple(results)

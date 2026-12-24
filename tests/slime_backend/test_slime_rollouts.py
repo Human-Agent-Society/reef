@@ -819,6 +819,12 @@ def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -
         TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
         TaskRolloutResult("t", "add", 0, None, False, "a later cause", OTHER_FAILURE_CAUSE),
     )
+    for malformed in ("", 123, ["x"], {"k": "v"}):
+        (tmp_path / TASK_ROLLOUTS_FILE).write_text(
+            json.dumps({**later_line, "cause": malformed}) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="cause must be one of"):
+            read_task_rollout_results(tmp_path)
 
 
 @pytest.mark.unit
